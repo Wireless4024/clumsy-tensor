@@ -164,6 +164,13 @@ impl MeshLayout {
         })
     }
 
+    /// The first axis along which more than one coordinate holds the same range.
+    pub fn replicated_axis(&self) -> Option<MeshAxis> {
+        MeshAxis::ALL
+            .into_iter()
+            .find(|&axis| self.mesh.extent(axis) > 1 && self.spread(axis) == Some(&Spread::Replica))
+    }
+
     /// The executor requires at least one element on each holder of a shard.
     pub(super) fn empty_shard(&self) -> Option<MeshAxis> {
         MeshAxis::ALL.into_iter().find(|&axis| match self.spread(axis) {

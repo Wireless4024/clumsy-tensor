@@ -22,6 +22,7 @@ use super::canon::{
 use super::refusal::{
     Algorithm,
     Cause,
+    InputFault,
     Lowering,
     Refusal,
     RefusedAt,
@@ -86,11 +87,32 @@ impl OpKey {
 pub struct InputBinding {
     /// Canonical name of the stored input, unique within the row.
     pub name: Box<str>,
-    /// Where the complete cotangent is assembled before returning to storage. None for a
-    /// frozen input. The input label itself says where storage lives.
+    /// Where the complete cotangent is assembled. Normally it then returns to
+    /// storage. For a replica with a sharded update it stays on its owner.
+    /// None for a frozen input. The input label says where storage lives.
     pub gradient: Option<MeshLayout>,
     /// The view passed to the region, not necessarily the view in storage.
     pub compute: MeshLayout,
+}
+
+impl InputBinding {
+    /// For a checked, replicated parameter, the cut that owns the gradient and
+    /// optimizer state. Only the replica cut differs from storage. A pin on
+    /// another axis may still feed compute by broadcast.
+    pub fn update_shard(&self, storage: &MeshLayout) -> Option<&MeshLayout> {
+        let axis = MeshAxis::Replica;
+        let gradient = self.gradient.as_ref()?;
+        (storage.spread(axis) == Some(&Spread::Replica)
+            && self.compute.spread(axis) == Some(&Spread::Replica)
+            && matches!(gradient.spread(axis), Some(Spread::Shard { .. }))
+            && MeshAxis::ALL.into_iter().all(|at| {
+                at == axis
+                    || (slot(storage, at) == slot(gradient, at)
+                        && (slot(storage, at) == slot(&self.compute, at)
+                            || (storage.pinned(at).is_some() && self.compute.spread(at) == Some(&Spread::Replica))))
+            }))
+        .then_some(gradient)
+    }
 }
 
 /// A value of a region. The inputs come first, then the result of each step in order.
@@ -185,6 +207,48 @@ impl SemanticPlan {
         named_view(&self.inputs, &self.steps, value).is_some()
     }
 
+    pub(super) fn update_layout(&self, input: usize) -> Option<&MeshLayout> {
+        self.binding(input)?.update_shard(&self.values[input].label.layout)
+    }
+
+    /// For a replicated input updated in parts, the weight layout stepped by
+    /// the owners. Other inputs are updated where stored, or are not trained.
+    pub fn update_shard(&self, input: usize) -> Option<ValueLabel> {
+        let layout = self.update_layout(input)?.clone();
+        let label = &self.values[input].label;
+        Some(ValueLabel {
+            layout,
+            dims: label.dims.clone(),
+            format: label.format,
+        })
+    }
+
+    /// Pack the part of a replica that this coordinate will step. Keep the
+    /// writable copy independent of the model until the gather succeeds.
+    pub async fn pack_update(
+        &self,
+        input: usize,
+        coord: super::MeshCoord,
+        weight: &crate::Tensor,
+    ) -> crate::Result<crate::TensorMut> {
+        let Some(shard) = self.update_shard(input) else {
+            anyhow::bail!("input {input} has no sharded update");
+        };
+        self.mesh.check(coord)?;
+        let label = &self.values[input].label;
+        anyhow::ensure!(
+            label.local_dims(coord).is_some_and(|dims| *dims == *weight.shape()) && label.format == weight.format(),
+            "wrong replicated weight for input {input} at {coord}"
+        );
+        let axis = MeshAxis::Replica;
+        let Some(Spread::Shard { tensor_axis, pieces }) = shard.layout.spread(axis) else {
+            unreachable!()
+        };
+        let held = pieces.held_by(coord.index(axis));
+        let part = super::transit::take(&weight.detach(), *tensor_axis, &held).await?;
+        crate::TensorMut::copy(&part).await
+    }
+
     pub fn values(&self) -> &[PlannedValue] {
         &self.values
     }
@@ -233,7 +297,14 @@ impl SemanticPlan {
     /// The label of the cotangent of `id`, or `None` when no cotangent flows back to it.
     pub fn cotangent(&self, id: ValueId) -> Option<ValueLabel> {
         let value = self.value(id)?;
-        if value.tracked { value.label.cotangent() } else { None }
+        if !value.tracked {
+            return None;
+        }
+        let mut label = value.label.cotangent()?;
+        if let Some(shard) = self.update_layout(id.0 as usize) {
+            label.layout = shard.clone();
+        }
+        Some(label)
     }
 
     /// The first entry of the exchange that collects what `used` sends back.
@@ -385,6 +456,43 @@ impl PlanBuilder {
         let mut incoming = Vec::new();
         let mut pending: Vec<_> = contributions.iter().map(Vec::len).collect();
         let mut returns = BTreeMap::new();
+        // A replicated weight already has its compute data. Only the adjoint
+        // needs an exchange, immediately after each use (including tied uses).
+        // A broadcast of a pinned weight doesn't add copies of its gradient.
+        let mut owners = vec![None; self.values.len()];
+        for (input, binding) in self.inputs.iter().enumerate() {
+            if let Some(layout) = binding
+                .as_ref()
+                .and_then(|b| b.update_shard(&self.values[input].label.layout))
+            {
+                owners[input] = Some((input, layout));
+            }
+        }
+        for value in 0..self.values.len() {
+            let Some((input, layout)) = owners[value] else { continue };
+            let invalid = || {
+                Refusal::from(Cause::Input {
+                    input: input as u32,
+                    fault: InputFault::Placement,
+                })
+            };
+            if outputs.contains(&ValueId(value as u32)) {
+                return Err(invalid());
+            }
+            for (used, sent) in contributions[value].drain(..) {
+                let step = used.step as usize;
+                if matches!(
+                    self.steps[step].class,
+                    OpClass::Transition(Transition::BroadcastFrom { .. })
+                ) {
+                    owners[self.inputs.len() + step] = Some((input, layout));
+                } else if self.partial_weight(used, &sent, &self.values[value].label.layout) {
+                    returns.insert(step, (used, ValueId(input as u32), sent, Some(layout)));
+                } else {
+                    return Err(invalid());
+                }
+            }
+        }
         for (index, step) in self.steps.iter().enumerate() {
             let value = self.inputs.len() + index;
             if !materialize[value]
@@ -394,12 +502,12 @@ impl PlanBuilder {
                 // The gather is a logical view. Its uses will send each sum
                 // straight to the shard, not through a whole cotangent here.
                 for (used, layout) in contributions[value].drain(..) {
-                    returns.insert(used.step as usize, (used, shard, layout));
+                    returns.insert(used.step as usize, (used, shard, layout, None));
                 }
             } else if matches!(&step.class, OpClass::Transition(t) if t.exchanges()) {
                 entries.push(ExchangeEntry::Forward { step: index as u32 });
             }
-            if let Some((used, shard, _)) = returns.get(&index) {
+            if let Some((used, shard, _, None)) = returns.get(&index) {
                 entries.push(ExchangeEntry::Gather {
                     used: *used,
                     shard: *shard,
@@ -431,10 +539,12 @@ impl PlanBuilder {
                 incoming.push(layout);
             }
             if let Some(step) = value.checked_sub(self.inputs.len()) {
-                if let Some((used, shard, layout)) = returns.remove(&step) {
-                    let stored = &self.value(shard).label.layout;
-                    entries.push(ExchangeEntry::Gather { used, shard });
-                    incoming.push(stored.clone());
+                if let Some((used, shard, layout, update)) = returns.remove(&step) {
+                    let stored = update.unwrap_or(&self.value(shard).label.layout);
+                    if update.is_none() {
+                        entries.push(ExchangeEntry::Gather { used, shard });
+                        incoming.push(stored.clone());
+                    }
                     let axis = MeshAxis::Replica;
                     let Some(Spread::Shard { tensor_axis, pieces }) = stored.spread(axis) else {
                         unreachable!()
@@ -490,14 +600,18 @@ impl PlanBuilder {
         }
         contributions
             .iter()
-            .all(|(used, sent)| {
-                matches!(
-                    self.steps[used.step as usize].class,
-                    OpClass::Add | OpClass::Mul | OpClass::MatMul { rhs_transposed: true }
-                ) && sent.spread(axis) == Some(&Spread::Partial(ReduceKind::Sum))
-                    && MeshAxis::ALL.into_iter().all(|at| at == axis || matches(sent, at))
-            })
+            .all(|(used, sent)| self.partial_weight(*used, sent, layout))
             .then_some(shard)
+    }
+
+    fn partial_weight(&self, used: Use, sent: &MeshLayout, layout: &MeshLayout) -> bool {
+        matches!(
+            self.steps[used.step as usize].class,
+            OpClass::Add | OpClass::Mul | OpClass::MatMul { rhs_transposed: true }
+        ) && sent.spread(MeshAxis::Replica) == Some(&Spread::Partial(ReduceKind::Sum))
+            && MeshAxis::ALL
+                .into_iter()
+                .all(|at| at == MeshAxis::Replica || slot(sent, at) == slot(layout, at))
     }
 
     /// The exchanges one value's cotangent needs. Uses whose contribution is spread like the

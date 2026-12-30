@@ -28,6 +28,7 @@ use clumsy_tensor::mesh::{
     Run,
     SemanticPlan,
     Spread,
+    ValueId,
     ValueLabel,
     World,
 };
@@ -1290,7 +1291,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                 loss = said
                     .with_context(|| format!("the note on the outcome of window {number}"))?
                     .loss;
-                apply(&mut self.seats, found.steps, number).await?;
+                apply(&mut self.seats, found.steps, number, world, plan).await?;
                 self.at.version += 1;
                 self.at.cursor += samples;
                 self.in_step()?;
@@ -1356,7 +1357,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                 !found.veto,
                 "the log says window {number} was committed, and this run finds in it what is not finite"
             );
-            apply(&mut self.seats, found.steps, number).await?;
+            apply(&mut self.seats, found.steps, number, self.world, plan).await?;
             loss = found.loss;
         }
         self.at = record.after();
@@ -1430,9 +1431,9 @@ async fn run<T: OptimizerElement + Serialize + DeserializeOwned>(
             )));
         }
         steps.push(step);
-        // A replica the window has no term of says nothing of it.
+        // A replay seat without samples can still own a reduced gradient.
+        veto |= kept.veto;
         if at.weight.is_some() {
-            veto |= kept.veto;
             losses.push((coord.index(REPLICA), kept.loss));
         }
     }
@@ -1449,16 +1450,25 @@ async fn apply<T: OptimizerElement + Serialize + DeserializeOwned>(
     seats: &mut [Seat<T>],
     steps: Box<[PreparedStep<T>]>,
     window: u64,
+    world: &World,
+    plan: &SemanticPlan,
 ) -> Result<()> {
-    for (seat, step) in seats.iter_mut().zip(steps) {
+    // Local owners exchange their stepped ranges with one another, so poll
+    // their commits together just as we do for the row itself.
+    try_join_all(seats.iter_mut().zip(steps).map(|(seat, step)| async move {
         let updated = seat.optimizer.parameters().active_len();
-        let taken = seat.optimizer.commit(step).await?;
+        let taken = seat
+            .optimizer
+            .commit(step, Some((world, plan, seat.coord, window)))
+            .await?;
         ensure!(
             taken == updated,
             "window {window} is committed, and the optimizer at {} took {taken} of its {updated} updates",
             seat.coord
         );
-    }
+        anyhow::Ok(())
+    }))
+    .await?;
     Ok(())
 }
 
@@ -1552,8 +1562,8 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
     /// the window takes over all its replicas, so the program weighs nothing itself. A
     /// coordinate of a replica the window has no term of sends none.
     ///
-    /// Named inputs in the agreed row identify the parameters. Only the coordinates that
-    /// store them keep their cotangents. A window carries one run, so call this once in each.
+    /// Named inputs in the agreed row identify the parameters. Each updater
+    /// keeps only its cotangent ranges. Call this once per seat and window.
     ///
     /// `gpu_gradient_budget` is the number of bytes this seat may keep on CUDA or HIP
     /// through the verdict, **in addition** to the memory needed with host staging.
@@ -1610,6 +1620,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
             if !run.tracks_input(input, variable.tensor()) {
                 return Err(refused(format!("input {input} is not the parameter {name} at {coord}")));
             }
+            refusing(self.seat.optimizer.check_shard(name, self.plan, coord, input))?;
             // An optimizer exclusion skips the update, not the input's autograd history.
             if parameter.options().enabled {
                 *update = Some(parameter);
@@ -1621,12 +1632,15 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
         run.backward_with(sent, async |input, cotangent| {
             let Some(parameter) = updates[input] else { return Ok(()) };
             let name = parameter.name();
-            let held = parameter.variable().tensor();
-            if !cotangent.layout().dims().eq(held.layout().dims()) {
-                let (came, holds): (Vec<_>, Vec<_>) =
-                    (cotangent.layout().dims().collect(), held.layout().dims().collect());
+            let holds = self
+                .plan
+                .cotangent(ValueId(input as u32))
+                .and_then(|label| label.local_dims(coord))
+                .context("no local gradient for an optimizer slot")?;
+            if *cotangent.shape() != *holds {
+                let came = cotangent.shape();
                 return Err(refused(format!(
-                    "the cotangent of the parameter {name} at {coord} has dims {came:?} and the parameter {holds:?}"
+                    "the cotangent of the parameter {name} at {coord} has dims {came:?} and its update has {holds:?}"
                 )));
             }
             let came = cotangent.dtype();
@@ -1643,12 +1657,8 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
                      F64 or a BF16 tensor"
                 )));
             }
-            // What a replica the window has no term of receives is the sum of the others'
-            // terms, which they check themselves.
-            if self.weight.is_some() {
-                let finite = all_finite(&cotangent).await;
-                veto |= !finite.with_context(|| format!("the cotangent of the parameter {name} at {coord}"))?;
-            }
+            let finite = all_finite(&cotangent).await;
+            veto |= !finite.with_context(|| format!("the cotangent of the parameter {name} at {coord}"))?;
             optimizer
                 .stage(&mut step, name, &cotangent, &mut gpu_gradient_budget)
                 .await

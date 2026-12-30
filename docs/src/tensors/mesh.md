@@ -190,8 +190,10 @@ with one owner, as in the [CPU fixture](https://github.com/Wireless4024/clumsy-t
 ## Going backward
 
 For a [named weight](../training/optimizers.md#values-held-in-parts),
-the input label describes storage. The row places the weight first in
-its gradient layout (if tracked) and then in its compute layout.
+the input label describes storage. Ordinarily the row places the weight
+first in its gradient layout (if tracked) and then in its compute layout.
+For ZeRO-2 the gradient cut is only a backward destination; forward goes
+directly from storage to compute.
 An unchanged layout needs no step. A changed axis uses a broadcast from a
 pin or a gather of shards, then takes the requested pieces if needed. This
 can materialize a replica; it is not a direct shard-to-shard transfer. On
@@ -242,10 +244,10 @@ async callback once, including zeros. One callback can overlap the walk to
 the next input. Do not update a weight there: backward may still need it,
 and [the window can still be vetoed](../training/mesh-training.md#what-the-driver-settles).
 
-The cotangents a coordinate gets back are those of the parts it holds, which
-is what an optimizer of its process takes: a store that is told what its
-tensors hold trains [values held in parts](../training/optimizers.md#values-held-in-parts)
-with AdamW as one owner would train the whole.
+`SemanticPlan::cotangent` describes the ranges each coordinate gets back:
+normally its storage ranges, but only its update ranges for a ZeRO-2 weight.
+AdamW trains these [values held in parts](../training/optimizers.md#values-held-in-parts)
+as one owner would train the whole.
 
 ## Replicas in gangs
 
@@ -269,10 +271,13 @@ when the devices compute alike.
 With every gang present, a named input sharded across replicas can instead
 use an all-gather. For [ZeRO-3](../training/mesh-training.md#shard-weights-across-replicas),
 the row lists `ExchangeEntry::Gather` at the consuming operand, first for
-forward and again before its local backward computation. Each use sends a
-reduce-scatter straight to the shard: each holder adds only the terms for
-its pieces, in gang order. Sending no seed does not excuse a replica from
-either exchange. `World::agree` refuses other replica-axis traffic such as
+forward and again before its local backward computation. ZeRO-2 keeps
+the weights resident and omits both gathers. In both cases each use sends
+a reduce-scatter straight to the gradient owners, which add only the terms
+for their pieces in gang order. Even a replica with no seed participates.
+For ZeRO-2, `World::gather_update` distributes the stepped weight pieces
+after a commit and before the next window.
+`World::agree` refuses other replica-axis traffic such as
 forward reductions, activation gathers and sums of activation cotangents.
 
 One gang and several use the same *windows*, the [rounds of the cohort](../runtime/gangs.md#run-several-gangs-as-one-job)

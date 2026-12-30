@@ -312,9 +312,11 @@ exchange named weights and sum input cotangents. `Publisher::shards`,
 `Relay::shards` and `Spoke::shards` send unequal parts on the slot's hub
 links. In `Gather`, each source supplies its shard once; in `Scatter`, it
 sends each peer the term for that peer's shard. The owners add the terms.
-These exchanges require the full seal. As for a broadcast, a loss during
-the exchange voids the window; results are not safe to apply on their own. The
-`World` hands `asking` and `admit` on to the program, and the driver of a
+These exchanges require the full seal. Before the verdict a loss voids
+the window; results are not safe to apply on their own. A `Gather` of
+committed ranges (`committed: true`) uses the same seal after the verdict.
+It fails on a missing transfer rather than filling in zeros.
+The `World` hands `asking` and `admit` on to the program, and the driver of a
 mesh program that trains takes a gang back
 [on a checkpoint](../training/mesh-training.md#take-a-lost-gang-back). The
 mesh guide shows [replicas in gangs](../tensors/mesh.md#replicas-in-gangs).

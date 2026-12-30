@@ -8,7 +8,13 @@ use super::*;
 #[derive(Clone, Copy)]
 pub enum Shards<'a> {
     /// Send the local shard once and receive the other shards.
-    Gather { local: &'a [u8], lengths: &'a [usize] },
+    /// A committed update has no later verdict to discard placeholders:
+    /// losing a source must fail the exchange instead.
+    Gather {
+        local: &'a [u8],
+        lengths: &'a [usize],
+        committed: bool,
+    },
     /// Send each other gang its term and receive all terms for our `bytes`.
     /// `parts` has an empty slot for this gang, which keeps its term locally.
     Scatter { parts: &'a [Vec<u8>], bytes: usize },
@@ -20,7 +26,7 @@ impl Shards<'_> {
         let n = gangs as usize;
         let me = own.gang.gang as usize;
         let fits = match self {
-            Self::Gather { local, lengths } => lengths.len() == n && lengths.get(me) == Some(&local.len()),
+            Self::Gather { local, lengths, .. } => lengths.len() == n && lengths.get(me) == Some(&local.len()),
             Self::Scatter { parts, .. } => parts.len() == n && parts.get(me).is_some_and(Vec::is_empty),
         };
         if !fits
@@ -57,7 +63,11 @@ impl Column {
         // routes in lockstep with correctly shaped placeholders until verdict.
         let mut mine = Vec::with_capacity(n);
         match shards {
-            Shards::Gather { local, lengths } => {
+            Shards::Gather {
+                local,
+                lengths,
+                committed,
+            } => {
                 let tag = label(GATHER, window, entry);
                 mine.push(Vec::new());
                 for (owner, &bytes) in lengths.iter().enumerate() {
@@ -65,14 +75,23 @@ impl Column {
                         local
                     } else {
                         let received = match peers[owner] {
-                            Some(link) => link.shard(&tag, bytes).await.ok(),
-                            None => None,
+                            Some(link) => link.shard(&tag, bytes).await,
+                            None => Err(io::Error::other("lost a weight shard owner")),
                         };
-                        mine.push(received.unwrap_or_else(|| vec![0; bytes]));
+                        mine.push(if committed {
+                            received.map_err(|error| self.own.failed(error))?
+                        } else {
+                            received.unwrap_or_else(|_| vec![0; bytes])
+                        });
                         &mine[owner]
                     };
                     let others = links.iter().filter(|link| link.end.peer.gang as usize != owner);
-                    join_all(others.map(|link| link.route.send(&tag, &part))).await;
+                    let sent = join_all(others.map(|link| link.route.send(&tag, &part))).await;
+                    if committed {
+                        for result in sent {
+                            result.map_err(|error| self.own.failed(error))?;
+                        }
+                    }
                 }
             }
             Shards::Scatter { parts, bytes } => {
@@ -135,7 +154,7 @@ impl Spoke {
             .idle(async {
                 let mut mine = Vec::with_capacity(n);
                 match shards {
-                    Shards::Gather { local, lengths } => {
+                    Shards::Gather { local, lengths, .. } => {
                         let tag = label(GATHER, window, entry);
                         for (owner, &bytes) in lengths.iter().enumerate() {
                             if owner == me {

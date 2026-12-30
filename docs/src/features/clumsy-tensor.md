@@ -898,9 +898,10 @@ BNB8 blocks must stay intact in storage but can span compute slices.
 The row derives the backward exchanges for each group of uses that contribute
 in the same layout. Each changed axis takes one all-reduce, all-gather or
 broadcast. A replica shared across both sample and head cuts gets the sum
-across both axes, slices before replicas. The [ZeRO-3 MLP](../training/mesh-training.md#shard-weights-across-replicas)
-gathers named replica shards per use and returns each partial cotangent
-with a reduce-scatter. Unequal and disjoint pieces are supported.
+across both axes, slices before replicas. The [ZeRO MLP](../training/mesh-training.md#shard-weights-across-replicas)
+reduce-scatters each use's partial cotangent to the owners of unequal or
+disjoint pieces. Stage 2 keeps weights replicated and gathers updates on
+commit. Stage 3 gathers named weight shards per use.
 `Run::backward_with` delivers completed input gradients during backward;
 `Run::backward` collects them all.
 

@@ -62,22 +62,22 @@ pub struct PlacedParameter {
 /// The parts at one coordinate. Absence is distinct from holding an empty tensor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalParameter {
-    /// Persistent weights and, when selected, the corresponding update and moments.
+    /// Persistent weights. Normally the updater owns these same ranges.
     pub storage: Option<Held>,
-    /// The complete gradient at the boundary between computation and return to storage.
+    /// Complete gradient before return to storage. For ZeRO-2 these ranges
+    /// own the update and moments, and there is no return to storage.
     pub gradient: Option<Held>,
     /// The view used by the region. This need not have any local persistent state.
     pub compute: Option<Held>,
 }
 
 impl Parameter {
-    /// Each element of a selected weight has one updater. Pin or shard each nontrivial
-    /// storage axis; replicas belong in `compute` or `gradient`. A frozen weight can be
-    /// stored in replicas and has no gradient layout.
-    /// To use a weight across gangs, replicate its compute view. Pin storage to
-    /// replica 0 for a broadcast, or shard both storage and gradient along the
-    /// replica axis for ZeRO-3. The latter requires every gang. A data-parallel
-    /// MLP borrows the gathered weight per use and returns a reduced shard.
+    /// Each element of a selected weight has one updater. Pin or shard each
+    /// nontrivial storage axis, or keep a replica with a sharded gradient for
+    /// ZeRO-2. A frozen weight has no gradient layout.
+    /// Across gangs, use a replicated compute view. Pin storage on replica 0
+    /// for a broadcast or shard both storage and gradient for ZeRO-3. Both
+    /// ZeRO stages require every gang and reduce gradients per MLP use.
     pub fn place(
         self,
         storage: MeshLayout,
@@ -97,11 +97,13 @@ impl Parameter {
         input
             .check()
             .map_err(|fault| anyhow::anyhow!("invalid placement of {}: {fault:?}", placed.parameter.name))?;
-        for axis in MeshAxis::ALL {
-            ensure!(
-                !input.tracked
-                    || placed.storage.mesh().extent(axis) == 1
-                    || placed.storage.spread(axis) != Some(&Spread::Replica),
+        // Explicit bindings can train independent copies. A placed parameter
+        // requires a single updater even when it steps storage directly.
+        if input.tracked
+            && let Some(axis) = placed.storage.replicated_axis()
+            && input.binding.as_ref().unwrap().update_shard(&placed.storage).is_none()
+        {
+            anyhow::bail!(
                 "{} would have more than one updater along {axis}",
                 placed.parameter.name
             );
@@ -132,7 +134,7 @@ impl PlacedParameter {
     }
 
     /// Use this input in `dry_run`. The region sees the compute view, while `follow`
-    /// takes the storage view and `Run::backward` returns its cotangent there.
+    /// takes storage and `Run::backward` returns the updater's gradient.
     pub fn declared(&self) -> Declared {
         Declared {
             label: ValueLabel {
@@ -240,7 +242,8 @@ impl PlacedParameter {
 }
 
 /// Named inputs are stored state, unlike samples that the surviving gangs
-/// can divide up again. Check storage, not the possibly replicated compute view.
+/// can divide up again. A replicated weight with partitioned moments still
+/// needs every update owner, even though every gang can run the forward pass.
 pub(super) fn check_owners(plan: &SemanticPlan, replicas: &[u32]) -> Result<()> {
     let axis = MeshAxis::Replica;
     if replicas.len() == plan.mesh().extent(axis) as usize {
@@ -250,7 +253,8 @@ pub(super) fn check_owners(plan: &SemanticPlan, replicas: &[u32]) -> Result<()> 
         let Some(binding) = plan.binding(input) else {
             continue;
         };
-        let storage = &plan.values()[input].label.layout;
+        let stored = &plan.values()[input].label.layout;
+        let storage = binding.update_shard(stored).unwrap_or(stored);
         // A named shard has a nonempty, distinct piece on every holder.
         // Only a copy or a surviving pin can tolerate an absent replica.
         ensure!(
