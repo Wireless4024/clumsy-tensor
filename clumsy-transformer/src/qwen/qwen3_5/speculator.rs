@@ -36,18 +36,19 @@ pub(super) type Speculator = DraftHead<Mtp>;
 
 impl Speculator {
     pub(super) async fn attach(metadata: HeadMetadata, root: &VarBuilder, c: &Config) -> Result<Self> {
-        metadata.attach(root, c, c.embedding.hidden_size, async |v, required, foreign| {
+        metadata.attach(root, c, c.embedding.hidden_size, async |v, required| {
+            let Some(kind) = Mtp::target_layer(c) else {
+                ensure!(
+                    !required,
+                    "MTP drafting needs a full-attention target layer and a single MTP layer that shares the model's embeddings"
+                );
+                return Ok(None);
+            };
             if !v.contains("fc.weight")? {
                 ensure!(!required, "MTP drafting needs an MTP head in the model's weights or in a draft model");
                 return Ok(None);
             }
-            if let Some(kind) = Mtp::target_layer(c).filter(|_| foreign.is_none()) {
-                return Ok(Some(Mtp::load(v, c, kind).await?));
-            }
-            let reason = "MTP drafting needs a full-attention target layer and a single MTP layer that shares the model's embeddings";
-            ensure!(!required, "{reason}");
-            log::warn!("MTP head is not loaded: {reason}");
-            Ok(None)
+            Ok(Some(Mtp::load(v, c, kind).await?))
         }).await
     }
     pub(super) fn mtp(&self) -> Option<&Mtp> {

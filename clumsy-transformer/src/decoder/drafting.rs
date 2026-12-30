@@ -91,7 +91,7 @@ impl HeadMetadata {
         root: &VarBuilder,
         config: &impl ModelConfig,
         width: usize,
-        load_mtp: impl AsyncFnOnce(VarBuilder, bool, Option<Rc<str>>) -> Result<Option<M>>,
+        load_mtp: impl AsyncFnOnce(VarBuilder, bool) -> Result<Option<M>>,
     ) -> Result<DraftHead<M>> {
         if let Some(draft) = self.draft {
             let target = Target {
@@ -109,7 +109,12 @@ impl HeadMetadata {
             Drafter::Mtp => true,
             Drafter::Auto => false,
         };
-        Ok(match load_mtp(root.pp("mtp"), required, self.foreign_mtp).await? {
+        if let Some(name) = self.foreign_mtp {
+            ensure!(!required, "unsupported MTP tensor {name}");
+            log::warn!("MTP head is not loaded: unsupported tensor {name}");
+            return Ok(DraftHead::None);
+        }
+        Ok(match load_mtp(root.pp("mtp"), required).await? {
             Some(head) => DraftHead::Mtp(
                 Box::new(head),
                 self.options.max_tokens.unwrap_or(DraftOptions::MTP_TOKENS),

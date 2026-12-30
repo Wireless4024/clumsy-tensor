@@ -1033,6 +1033,36 @@ async fn native_gemma_assistant_reloads_without_the_donor() -> Result<()> {
 }
 
 #[clumsy_compute_macros::test]
+#[ignore = "generated Qwen3.5 MTP fixture: see clumsy-transformer/MANUAL_TESTS.md"]
+async fn qwen_auto_exports_no_part_of_an_unsupported_mtp_head() -> Result<()> {
+    let path = fixture("qwen3_5_mtp");
+    let config = TransformerConfig::from_json(serde_json::from_slice(&fs::read(path.join("config.json"))?)?)?;
+    let mut source = SourceArchive::open(&path).await?;
+    // The target supports MTP, but this head carries a second decoder layer.
+    let added = source.adopt(source.fork(), |name| {
+        name.strip_prefix("mtp.layers.0.")
+            .map(|key| format!("mtp.layers.1.{key}").into())
+    })?;
+    assert!(added > 0);
+    let options = ModelLoadOptions {
+        lanes: Some(lanes()),
+        ..Default::default()
+    };
+    let model = AutoTransformerModel::from_archive(config, source, Device::Cpu, options.clone()).await?;
+    let directory = Directory::new()?;
+    let exported = model
+        .export(
+            &directory.0,
+            clumsy_transformer::TransformerExport::Shards(Default::default()),
+        )
+        .await?;
+    let source = SourceArchive::open(exported.index).await?;
+    AutoTransformerModel::from_checkpoint(source.fork(), Device::Cpu, options).await?;
+    assert!(!source.tensors().keys().any(|name| name.starts_with("mtp.")));
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 #[ignore = "generated HF fixtures: qwen3-5 and qwen3-5-dspark"]
 async fn native_dspark_follows_the_loaded_head() -> Result<()> {
     use clumsy_transformer::Drafter;

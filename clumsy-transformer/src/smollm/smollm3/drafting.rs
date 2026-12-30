@@ -28,13 +28,7 @@ impl Head {
     pub(super) async fn attach(metadata: HeadMetadata, root: &VarBuilder, config: &Config) -> Result<Self> {
         let w = config.decoder.hidden_size;
         metadata
-            .attach(root, config, w, async |mtp, required, foreign| {
-                if let Some(name) = foreign {
-                    let unsupported = "drafting supports a one-step head of mtp.fc.weight and mtp.norm.weight";
-                    ensure!(!required, "SmolLM3 MTP {unsupported}, not {name}");
-                    log::warn!("SmolLM3 MTP head is not loaded: {unsupported}, not {name}");
-                    return Ok(None);
-                }
+            .attach(root, config, w, async |mtp, required| {
                 if !required && !mtp.contains("fc.weight")? {
                     return Ok(None);
                 }
