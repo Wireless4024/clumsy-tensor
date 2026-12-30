@@ -96,6 +96,13 @@ impl Part {
     }
 }
 
+pub(super) enum Partition {
+    Gather,
+    ReduceScatter,
+    /// Gather the stepped ranges after the verdict, not speculative weights.
+    Publish,
+}
+
 /// In one gang every payload follows its gang route. With several, gang `g` runs replica
 /// `g`. Corresponding slots exchange named weights and sum input cotangents in a window.
 pub(super) struct CohortExchange {
@@ -108,6 +115,8 @@ pub(super) struct CohortExchange {
     plans: RefCell<Vec<[u8; 32]>>,
     /// The window that is open.
     window: RefCell<Option<Rc<Window>>>,
+    /// The seal used for distributing stepped ranges, only until the next window.
+    committed: RefCell<Option<Rc<Window>>>,
 }
 
 impl CohortExchange {
@@ -118,6 +127,7 @@ impl CohortExchange {
             part: OnceCell::new(),
             plans: RefCell::default(),
             window: RefCell::default(),
+            committed: RefCell::default(),
         }
     }
 
@@ -207,6 +217,7 @@ impl CohortExchange {
             return Err(refused("the member in slot 0 of gang 0 opens the windows of a job"));
         };
         self.closed()?;
+        self.committed.take();
         let window = Rc::new(hub.open(state, note).await?);
         self.window.replace(Some(window.clone()));
         Ok(window)
@@ -221,6 +232,7 @@ impl CohortExchange {
             ));
         }
         self.closed()?;
+        self.committed.take();
         let window = match part {
             Part::Publisher(_) => unreachable!("the publisher was refused"),
             Part::Relay(relay) => relay.opened().await?,
@@ -281,7 +293,10 @@ impl CohortExchange {
                 spoke.outcome(window).await?
             }
         };
-        self.window.take();
+        let closed = self.window.take();
+        if decided.verdict == Verdict::Commit {
+            self.committed.replace(closed);
+        }
         Ok(decided)
     }
 
@@ -401,16 +416,26 @@ impl CohortExchange {
         Ok(source.clone())
     }
 
-    async fn partition(
+    // Ordinary exchanges run inside an open window. A committed update is
+    // gathered on the same links, but must never accept placeholder bytes.
+    pub(super) async fn partition(
         &self,
         pass: u64,
         entry: u32,
         at: MeshCoord,
-        transition: &Transition,
+        op: Partition,
         shard: &ValueLabel,
         source: &Tensor,
     ) -> Result<Tensor> {
-        let window = self.window_of(pass)?;
+        let window = match op {
+            Partition::Gather | Partition::ReduceScatter => self.window_of(pass)?,
+            Partition::Publish => self
+                .committed
+                .borrow()
+                .clone()
+                .filter(|w| w.number == pass)
+                .context("no committed window for this update")?,
+        };
         let Some(Spread::Shard { tensor_axis, pieces }) = shard.layout.spread(REPLICA) else {
             return Err(refused("a shard exchange needs a cut along replicas"));
         };
@@ -432,11 +457,12 @@ impl CohortExchange {
             .bytes()
             .context("a shard is larger than memory")
         };
-        match transition {
-            Transition::AllGather { .. } => {
+        match op {
+            Partition::Gather | Partition::Publish => {
                 let local = to_le_bytes(source).await?;
                 let lengths = (0..n).map(bytes).collect::<Result<Box<[_]>>>()?;
                 let send = Shards::Gather {
+                    committed: matches!(op, Partition::Publish),
                     local: &local,
                     lengths: &lengths,
                 };
@@ -451,7 +477,7 @@ impl CohortExchange {
                 }
                 transit::assemble(shards, *tensor_axis, pieces).await
             }
-            Transition::ReduceScatter { .. } => {
+            Partition::ReduceScatter => {
                 let mut parts = Vec::with_capacity(n as usize);
                 for i in 0..n {
                     parts.push(if i == me {
@@ -479,7 +505,6 @@ impl CohortExchange {
                 }
                 sum.context("a mesh axis has a coordinate")
             }
-            _ => Err(refused("expected an all-gather or reduce-scatter")),
         }
     }
 
@@ -597,8 +622,15 @@ impl Exchange for CohortExchange {
         shard: &'a ValueLabel,
         source: &'a Tensor,
     ) -> Option<LocalBoxFuture<'a, Result<Tensor>>> {
-        (self.several() && transition.axis() == REPLICA)
-            .then(|| self.partition(pass, entry, at, transition, shard, source).boxed_local())
+        if !self.several() || transition.axis() != REPLICA {
+            return None;
+        }
+        let op = match transition {
+            Transition::AllGather { .. } => Partition::Gather,
+            Transition::ReduceScatter { .. } => Partition::ReduceScatter,
+            _ => return None,
+        };
+        Some(self.partition(pass, entry, at, op, shard, source).boxed_local())
     }
 
     fn poison(&self, cause: &str) {

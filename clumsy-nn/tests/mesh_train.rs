@@ -60,6 +60,8 @@ use clumsy_tensor::mesh::{
     MeshShape,
     PieceMap,
     SemanticPlan,
+    Spread,
+    ValueId,
     ValueLabel,
     World,
     dry_run,
@@ -165,6 +167,8 @@ struct Asked {
     forgets: bool,
     /// Give each gang its own rows of the scale instead of a copy.
     shard_scale: bool,
+    /// Split only updates, leaving a copy of the weights on each replica.
+    zero2: bool,
     /// Split every weight along the replica axis, independently of samples.
     zero3: bool,
     /// The learning rate of the optimizer at the last coordinate before its first step and
@@ -383,21 +387,28 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
     let labels = labels(mesh, &samples, &inner, T::DTYPE);
     let counted = counted.unwrap_or_else(|| labels[0].clone());
     let mut declared = replicated(&labels);
-    if asked.zero3 {
+    if asked.zero2 || asked.zero3 {
         // The width is cut 2:1:1, including disjoint ranges on replica 0.
-        // Scale has no inner axis: only slice 0 stores its width shard.
+        // Only slice 0 updates scale: other slices borrow it by broadcast.
         let pieces = Arc::new(PieceMap::new(WIDTH, 1, &[1, 2, 3], &[0, 1, 2, 0], replicas)?);
         for input in 1..5 {
             let compute = labels[input].layout.clone();
-            let split = clumsy_tensor::mesh::Spread::Shard {
+            let split = Spread::Shard {
                 tensor_axis: usize::from(CUT[input] == Some(0)),
                 pieces: pieces.clone(),
             };
-            let gradient = compute.clone().across(REPLICA, split.clone())?;
-            let storage = if input == 1 {
-                MeshLayout::at(mesh, MeshCoord::ORIGIN)?.across(REPLICA, split)?
+            let replica = if input == 1 {
+                MeshLayout::at(mesh, MeshCoord::ORIGIN)?.across(REPLICA, Spread::Replica)?
             } else {
-                gradient.clone()
+                compute.clone()
+            };
+            let (storage, gradient) = if asked.zero2 {
+                (replica.clone(), replica.across(REPLICA, split)?)
+            } else {
+                (
+                    replica.across(REPLICA, split.clone())?,
+                    compute.clone().across(REPLICA, split)?,
+                )
             };
             let weight = mesh::Parameter {
                 name: NAMES[input].into(),
@@ -431,12 +442,12 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
         declared[4].binding = None;
     }
     let plan: Rc<SemanticPlan> = Rc::new(dry_run(mesh, declared, block).await?);
-    if asked.zero3 {
+    if asked.zero2 || asked.zero3 {
         let gathers = plan
             .forward_entries()
             .iter()
             .filter(|e| matches!(e, ExchangeEntry::Gather { .. }));
-        assert_eq!(gathers.count(), NAMES.len() - 1, "all four weights must be borrowed");
+        assert_eq!(gathers.count(), if asked.zero3 { NAMES.len() - 1 } else { 0 });
     }
     world.agree(&plan).await?;
 
@@ -499,7 +510,8 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
             moments: MomentPolicy::Dense,
             ..Default::default()
         };
-        let mut adam = AdamW::<T>::new_with_options(model.parameters(), config(), schedules, options, state).await?;
+        let mut adam =
+            AdamW::<T>::for_mesh(model.parameters(), config(), schedules, options, state, &plan, *coord).await?;
         if asked.ahead && odd {
             let nothing = async |parameter: &NamedVar| {
                 let dims: Vec<usize> = parameter.tensor().layout().dims().collect();
@@ -652,10 +664,9 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
             outputs.borrow_mut().push((taken.clone(), values));
         }
         at.backward(run, [Some(output.clone())], 0).await?;
-        if asked.zero3 {
-            let expected: usize = plan.values()[1..5]
-                .iter()
-                .filter_map(|v| v.label.local_dims(coord))
+        if asked.zero2 || asked.zero3 {
+            let expected: usize = (1..5)
+                .filter_map(|input| plan.cotangent(ValueId(input))?.local_dims(coord))
                 .map(|dims| dims.iter().product::<usize>() * size_of::<T>())
                 .sum();
             let bytes = at.gradient_bytes();
@@ -680,7 +691,7 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
     let mut settled = Vec::new();
     loop {
         while let Some(window) = trainer.step(until, &plan, &each).await? {
-            if (asked.shard_scale || asked.zero3) && window.verdict == Decision::Void {
+            if (asked.shard_scale || asked.zero2 || asked.zero3) && window.verdict == Decision::Void {
                 lost_shard.set(true);
             }
             let loss = window.loss.map(|(sum, count)| (sum.to_bits(), count));
@@ -1079,6 +1090,7 @@ fn a_member_of_a_job_that_trains() {
             after_backward: world.setting("after_backward").is_some(),
             forgets: world.setting("forgets").is_some(),
             shard_scale: world.setting("shard_scale").is_some(),
+            zero2: world.setting("zero2").is_some(),
             zero3: world.setting("zero3").is_some(),
             log: world.setting("log").map(PathBuf::from),
             checkpoints: world.setting("checkpoint").map_or_else(Vec::new, numbers),
@@ -1560,15 +1572,38 @@ fn the_gangs_that_stand_train_on_without_a_gang_that_is_lost() {
 }
 
 #[test]
+fn zero2_skips_without_publishing_any_update() {
+    let asked = Asked {
+        zero2: true,
+        poison: 7..8,
+        shows: Shows::Windows,
+        ..Default::default()
+    };
+    let left = alone(asked, Position { version: 2, ..UNTIL }, Vec::new()).unwrap();
+    assert_eq!(verdicts(&left), [Commit, Skip, Commit]);
+    assert_eq!(left.held[0], left.held[1]);
+    assert_ne!(left.held[1], left.held[2]);
+}
+
+#[test]
+fn zero2_gangs_resume_as_replicas_with_the_same_weights_and_moments() {
+    resume_as_replicas("zero2");
+}
+
+#[test]
 fn zero3_gangs_resume_as_replicas_with_the_same_weights_and_moments() {
-    let kept = scratch("zero3-kept");
+    resume_as_replicas("zero3");
+}
+
+fn resume_as_replicas(stage: &str) {
+    let kept = scratch(&format!("{stage}-kept"));
     let settings = [
         ("log", kept.to_str().unwrap().to_owned()),
-        ("zero3", String::new()),
+        (stage, String::new()),
         ("checkpoint", "2".to_owned()),
         ("until", "2".to_owned()),
     ];
-    let (end, seen) = job("zero3", &settings, 0);
+    let (end, seen) = job(stage, &settings, 0);
     assert_eq!(end, End::Finished, "{}", said(&seen, 0, 0));
     let checkpoint = Checkpoint::latest(&kept).unwrap().unwrap();
     let mut parts = Vec::new();
@@ -1600,9 +1635,18 @@ fn zero3_gangs_resume_as_replicas_with_the_same_weights_and_moments() {
 }
 
 #[test]
+fn zero2_losing_an_owner_before_forward_prevents_the_next_row() {
+    lose_owner("zero2");
+}
+
+#[test]
 fn zero3_losing_an_owner_before_forward_prevents_the_next_row() {
-    let settings = [("zero3", String::new()), ("dies", "1:1:1".to_owned())];
-    let (end, seen) = job("lost-zero3", &settings, 0);
+    lose_owner("zero3");
+}
+
+fn lose_owner(stage: &str) {
+    let settings = [(stage, String::new()), ("dies", "1:1:1".to_owned())];
+    let (end, seen) = job(&format!("lost-{stage}"), &settings, 0);
     let cause = said(&seen, 0, 0);
     assert!(cause.contains("no remaining owner of scale"), "{end:?}: {cause}");
 }

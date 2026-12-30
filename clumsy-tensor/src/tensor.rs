@@ -926,7 +926,7 @@ mod tests {
     };
 
     #[clumsy_compute_macros::test]
-    async fn mesh_releases_a_tied_weight_between_uses_and_scatters_each_term() -> Result<()> {
+    async fn mesh_scatters_each_tied_term_and_releases_whole_temporaries_between_uses() -> Result<()> {
         use crate::mesh::*;
         use futures_util::future::LocalBoxFuture;
         use std::cell::RefCell;
@@ -993,33 +993,44 @@ mod tests {
                 true,
             )
         };
-        let mut w = input(&[2]);
-        w.binding = Some(InputBinding {
-            name: "w".into(),
-            gradient: Some(cut.clone()),
-            compute: home.across(MeshAxis::Replica, Spread::Replica)?,
-        });
-        let plan = Rc::new(dry_run(mesh, [input(&[2, 2]), w], twice).await?);
-        for seeded in [true, false] {
-            let watch = Rc::new(Watch::default());
-            let x = Tensor::from_slice(&[1f64, 1.], &[1, 2])?;
-            let part = Tensor::from_slice(&[2f64], &[1])?;
-            let run = follow(
-                &plan,
-                at,
-                0,
-                &Device::Cpu,
-                watch.clone(),
-                [Some(x.clone()), Some(part)],
-                twice,
-            )
-            .await?;
-            assert_eq!(watch.0.borrow().len(), 2);
-            assert!(watch.0.borrow().iter().all(|storage| storage.strong_count() == 0));
-            let [_, gradient] = run.backward([seeded.then_some(x)]).await?;
-            assert_eq!(gradient.unwrap().as_slice::<f64>()?[0], if seeded { 4. } else { 0. });
-            assert_eq!(watch.0.borrow().len(), 6); // two more gathers, two whole gradient terms
-            assert!(watch.0.borrow().iter().all(|storage| storage.strong_count() == 0));
+        let compute = home.across(MeshAxis::Replica, Spread::Replica)?;
+        for replicated in [true, false] {
+            let mut w = input(&[2]);
+            if replicated {
+                w.label.layout = compute.clone();
+            }
+            w.binding = Some(InputBinding {
+                name: "w".into(),
+                gradient: Some(cut.clone()),
+                compute: compute.clone(),
+            });
+            let plan = Rc::new(dry_run(mesh, [input(&[2, 2]), w], twice).await?);
+            for seeded in [true, false] {
+                let watch = Rc::new(Watch::default());
+                let x = Tensor::from_slice(&[1f64, 1.], &[1, 2])?;
+                let part = if replicated {
+                    Tensor::from_slice(&[2f64, 3.], &[2])?
+                } else {
+                    Tensor::from_slice(&[2f64], &[1])?
+                };
+                let run = follow(
+                    &plan,
+                    at,
+                    0,
+                    &Device::Cpu,
+                    watch.clone(),
+                    [Some(x.clone()), Some(part)],
+                    twice,
+                )
+                .await?;
+                let gathers = if replicated { 0 } else { 2 };
+                assert_eq!(watch.0.borrow().len(), gathers);
+                assert!(watch.0.borrow().iter().all(|storage| storage.strong_count() == 0));
+                let [_, gradient] = run.backward([seeded.then_some(x)]).await?;
+                assert_eq!(gradient.unwrap().as_slice::<f64>()?[0], if seeded { 4. } else { 0. });
+                assert_eq!(watch.0.borrow().len(), 2 * gathers + 2); // two whole gradient terms
+                assert!(watch.0.borrow().iter().all(|storage| storage.strong_count() == 0));
+            }
         }
         Ok(())
     }

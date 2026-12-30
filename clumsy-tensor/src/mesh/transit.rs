@@ -16,6 +16,7 @@ use futures_util::future::{
 
 use super::scope::Seat;
 use super::{
+    Exchange,
     ExchangeKey,
     Landing,
     MeshAxis,
@@ -31,12 +32,14 @@ use super::{
 use crate::operation::shape::cat;
 use crate::{
     DType,
+    Device,
     Result,
     Tensor,
 };
 
 /// Compute step `step` of the seat's plan, a transition, from this coordinate's local tensor
-/// of its source. `None` means the result does not live at this coordinate.
+/// of its source. `None` means no tensor here at this step: the placement
+/// excludes this coordinate, or the gather is deferred to each use.
 pub(super) async fn run(seat: &Seat, step: u32, source: Option<&Tensor>) -> Result<Option<Tensor>> {
     let plan = &seat.plan;
     let planned = &plan.steps()[step as usize];
@@ -103,7 +106,11 @@ async fn exchanged(
         return Ok(None);
     };
     let lane = Lane {
-        seat,
+        exchange: seat.exchange.as_ref(),
+        pass: seat.pass,
+        coord: seat.coord,
+        device: &seat.device,
+        extent: seat.plan.mesh().extent(transition.axis()),
         entry,
         axis: transition.axis(),
         dtype: to.format.value_dtype(),
@@ -169,9 +176,6 @@ async fn exchanged(
             try_join(sends, lane.sum(&kept, &dims)).await?.1
         }
         Transition::AllGather { .. } => {
-            let Some(Spread::Shard { tensor_axis, pieces }) = from.layout.spread(lane.axis) else {
-                anyhow::bail!("entry {entry} gathers what is not sharded along its axis");
-            };
             let mine = present()?;
             if let Some(gather) = seat
                 .exchange
@@ -179,30 +183,42 @@ async fn exchanged(
             {
                 return gather.await.map(Some);
             }
-            let gather = async {
-                let mut shards = Vec::with_capacity(lane.extent() as usize);
-                for holder in 0..lane.extent() {
-                    let shard = if holder == own {
-                        mine.clone()
-                    } else {
-                        let held = from.local_dims(lane.at(holder));
-                        lane.receive(holder, &held.context("a peer along the axis holds its shard")?)
-                            .await?
-                    };
-                    shards.push(shard);
-                }
-                assemble(shards, *tensor_axis, pieces).await
-            };
-            try_join(lane.share(mine), gather).await?.1
+            lane.gather(mine, from).await?
         }
         Transition::TakeShard { .. } => anyhow::bail!("taking a shard exchanges nothing"),
     };
     Ok(Some(result))
 }
 
+pub(super) async fn gather_update(
+    exchange: &dyn Exchange,
+    pass: u64,
+    entry: u32,
+    coord: MeshCoord,
+    shard: &ValueLabel,
+    mine: &Tensor,
+) -> Result<Tensor> {
+    let axis = MeshAxis::Replica;
+    let lane = Lane {
+        exchange,
+        pass,
+        entry,
+        coord,
+        axis,
+        device: &mine.device().to_owned(),
+        extent: shard.layout.mesh().extent(axis),
+        dtype: shard.format.value_dtype(),
+    };
+    lane.gather(mine, shard).await
+}
+
 /// The hand-offs of one entry as one coordinate takes part in them.
 struct Lane<'a> {
-    seat: &'a Seat,
+    exchange: &'a dyn Exchange,
+    pass: u64,
+    coord: MeshCoord,
+    device: &'a Device,
+    extent: u32,
     entry: u32,
     axis: MeshAxis,
     /// The element type the entry carries.
@@ -210,31 +226,47 @@ struct Lane<'a> {
 }
 
 impl<'a> Lane<'a> {
-    fn own(&self) -> u32 {
-        self.seat.coord.index(self.axis)
+    async fn gather(&self, mine: &Tensor, from: &ValueLabel) -> Result<Tensor> {
+        let Some(Spread::Shard { tensor_axis, pieces }) = from.layout.spread(self.axis) else {
+            anyhow::bail!("entry {} gathers what is not sharded along its axis", self.entry);
+        };
+        let gather = async {
+            let mut shards = Vec::with_capacity(self.extent as usize);
+            for holder in 0..self.extent {
+                let shard = if holder == self.own() {
+                    mine.clone()
+                } else {
+                    let held = from.local_dims(self.at(holder));
+                    self.receive(holder, &held.context("a peer along the axis holds its shard")?)
+                        .await?
+                };
+                shards.push(shard);
+            }
+            assemble(shards, *tensor_axis, pieces).await
+        };
+        Ok(try_join(self.share(mine), gather).await?.1)
     }
 
-    fn extent(&self) -> u32 {
-        self.seat.plan.mesh().extent(self.axis)
+    fn own(&self) -> u32 {
+        self.coord.index(self.axis)
     }
 
     /// The coordinate at `index` along the axis.
     fn at(&self, index: u32) -> MeshCoord {
-        self.seat.coord.with(self.axis, index)
+        self.coord.with(self.axis, index)
     }
 
     fn peers(&self) -> impl Iterator<Item = u32> + use<> {
         let own = self.own();
-        (0..self.extent()).filter(move |&peer| peer != own)
+        (0..self.extent).filter(move |&peer| peer != own)
     }
 
     fn send<'b>(&self, peer: u32, payload: &'b Tensor) -> LocalBoxFuture<'b, Result<()>>
     where
         'a: 'b,
     {
-        let seat = self.seat;
-        let key = ExchangeKey::new(seat.pass, self.entry, seat.coord, self.at(peer));
-        seat.exchange.send(key, payload)
+        let key = ExchangeKey::new(self.pass, self.entry, self.coord, self.at(peer));
+        self.exchange.send(key, payload)
     }
 
     /// Hand `payload` to every peer. An axis of one coordinate has no peer, and nothing is read
@@ -249,9 +281,8 @@ impl<'a> Lane<'a> {
     where
         'a: 'b,
     {
-        let seat = self.seat;
-        let key = ExchangeKey::new(seat.pass, self.entry, self.at(peer), seat.coord);
-        seat.exchange.receive(key, self.landing(dims))
+        let key = ExchangeKey::new(self.pass, self.entry, self.at(peer), self.coord);
+        self.exchange.receive(key, self.landing(dims))
     }
 
     fn landing<'b>(&self, dims: &'b [usize]) -> Landing<'b>
@@ -261,7 +292,7 @@ impl<'a> Lane<'a> {
         Landing {
             dtype: self.dtype,
             dims,
-            device: &self.seat.device,
+            device: self.device,
         }
     }
 
@@ -269,7 +300,7 @@ impl<'a> Lane<'a> {
     async fn sum(&self, mine: &Tensor, dims: &[usize]) -> Result<Tensor> {
         let own = self.own();
         let mut sum = None;
-        for index in 0..self.extent() {
+        for index in 0..self.extent {
             let term = if index == own {
                 mine.clone()
             } else {
@@ -284,8 +315,8 @@ impl<'a> Lane<'a> {
     /// axis in ascending index order, with `mine` as this coordinate's.
     async fn collect(&self, mine: &Tensor, from: &ValueLabel) -> Result<Tensor> {
         let own = self.own();
-        let mut held = Vec::with_capacity(self.extent() as usize);
-        for index in 0..self.extent() {
+        let mut held = Vec::with_capacity(self.extent as usize);
+        for index in 0..self.extent {
             held.push(if index == own {
                 mine.clone()
             } else {

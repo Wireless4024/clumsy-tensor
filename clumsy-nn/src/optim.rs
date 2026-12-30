@@ -19,6 +19,11 @@ use anyhow::{
     Context,
     ensure,
 };
+use clumsy_tensor::mesh::{
+    MeshCoord,
+    SemanticPlan,
+    World,
+};
 pub use clumsy_tensor::optim::{
     AdamWConfig,
     SgdConfig,
@@ -163,6 +168,8 @@ enum Moments {
 }
 struct Slot {
     variable: NamedVar,
+    /// Input and owned ranges when the named parameter itself is replicated.
+    shard: Option<(usize, Held)>,
     moments: Moments,
     master: Option<TensorMut>,
     record_index: usize,
@@ -355,17 +362,61 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
 
     /// Build the local part of a mesh optimizer. A compute-only seat may own
     /// no updates: it keeps the schedule and committed step, but no moments.
-    pub async fn for_seat(
+    pub fn for_seat(
         parameters: Parameters,
         config: AdamWConfig<T>,
         schedules: StepSchedules<T>,
         options: AdamWOptions,
         variables: VarBuilder,
+    ) -> impl Future<Output = Result<Self>> {
+        Self::build(parameters, config, schedules, options, variables, None)
+    }
+
+    /// Build a seat's optimizer from the training row. A ZeRO-2 weight stays
+    /// in the model; only its update ranges get moments. Use [`MomentPolicy::Dense`]
+    /// and [`MasterWeights::Parameter`] for these weights. Each cut needs an
+    /// active updater. Step through [`crate::mesh::Trainer`] so that every
+    /// replica receives the committed ranges.
+    pub fn for_mesh(
+        parameters: Parameters,
+        config: AdamWConfig<T>,
+        schedules: StepSchedules<T>,
+        options: AdamWOptions,
+        variables: VarBuilder,
+        plan: &SemanticPlan,
+        coord: MeshCoord,
+    ) -> impl Future<Output = Result<Self>> {
+        Self::build(parameters, config, schedules, options, variables, Some((plan, coord)))
+    }
+
+    async fn build(
+        parameters: Parameters,
+        config: AdamWConfig<T>,
+        schedules: StepSchedules<T>,
+        options: AdamWOptions,
+        variables: VarBuilder,
+        mesh: Option<(&SemanticPlan, MeshCoord)>,
     ) -> Result<Self> {
         reject_capture()?;
         config.validate()?;
         schedules.validate()?;
         parameters.validate()?;
+        let mut shards = BTreeMap::new();
+        if let Some((plan, coord)) = mesh {
+            plan.mesh().check(coord)?;
+            for input in 0..plan.inputs() {
+                if let Some(shard) = plan.update_shard(input)
+                    && shard.layout.holds(coord)
+                {
+                    let name = &*plan.binding(input).unwrap().name;
+                    ensure!(
+                        parameters.get(name)?.options().enabled,
+                        "no updater for {name} at {coord}"
+                    );
+                    shards.insert(name, (input, crate::mesh::held(&shard, coord)?));
+                }
+            }
+        }
         ensure!(
             variables.dtype() == T::DTYPE,
             "AdamW state builder must match working dtype {:?}",
@@ -413,7 +464,12 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
                 } else {
                     None
                 };
-                active.push((bindings.len(), variable, blocks));
+                let shard = shards.remove(p.name());
+                ensure!(
+                    shard.is_none() || (!encoded && options.master_weights == MasterWeights::Parameter),
+                    "a replicated weight with a sharded update needs dense AdamW moments and no master copy"
+                );
+                active.push((bindings.len(), variable, blocks, shard));
             }
             let (first, second) = if encoded {
                 ("first_codes", "second_codes")
@@ -505,7 +561,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
         // the incomplete marker instead of silently initializing a partial resume.
         variables.set_metadata(STATE, &record)?;
         let mut slots = Vec::with_capacity(active.len());
-        for (record_index, variable, blocks) in active {
+        for (record_index, variable, blocks, shard) in active {
             let buffer = async |suffix: &str, dtype: DType, shape: &[usize], held: Option<&Held>| {
                 let name = moment(variable.name(), suffix);
                 let buffer = variables
@@ -517,8 +573,9 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
                 }
                 anyhow::Ok(buffer)
             };
-            let shape: Box<[_]> = variable.tensor().layout().dims().collect();
-            let dense = |suffix| buffer(suffix, T::DTYPE, &shape, variable.held());
+            let held = shard.as_ref().map(|(_, held)| held).or(variable.held());
+            let shape = held.map_or_else(|| variable.tensor().layout().dims().collect(), Held::dims);
+            let dense = |suffix| buffer(suffix, T::DTYPE, &shape, held);
             let moments = match &bindings[record_index].moment_format {
                 MomentFormat::Dense => Moments::Dense {
                     first: dense("first_moment").await?,
@@ -554,6 +611,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
             };
             slots.push(Slot {
                 variable: variable.clone(),
+                shard,
                 moments,
                 master,
                 record_index,
@@ -809,7 +867,24 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
                 batch.updates[position] = Some(self.prepare(&batch, position, &value).await?);
             }
         }
-        self.commit(batch).await
+        self.commit(batch, None).await
+    }
+
+    pub(crate) fn check_shard(&self, name: &str, plan: &SemanticPlan, coord: MeshCoord, input: usize) -> Result<()> {
+        let asked = plan
+            .update_shard(input)
+            .map(|label| crate::mesh::held(&label, coord))
+            .transpose()?;
+        let held = self
+            .slots
+            .binary_search_by(|slot| slot.variable.name().cmp(name))
+            .ok()
+            .and_then(|i| self.slots[i].shard.as_ref());
+        ensure!(
+            held.map(|(i, h)| (*i, h)) == asked.as_ref().map(|h| (input, h)),
+            "optimizer and plan disagree about the update ranges of {name} at {coord}"
+        );
+        Ok(())
     }
 
     pub(crate) fn prepare_step(&self, controls: StepControls<T>) -> Result<PreparedStep<T>> {
@@ -853,7 +928,10 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
                 .is_none_or(|dtype| dtype == value.dtype()),
             "AdamW input gradient dtype differs from its declared policy"
         );
-        let held: Vec<usize> = slot.variable.tensor().layout().dims().collect();
+        let held = slot
+            .shard
+            .as_ref()
+            .map_or_else(|| slot.variable.tensor().layout().dims().collect(), |(_, h)| h.dims());
         crate::store::validate(
             value,
             &crate::Request {
@@ -872,20 +950,6 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
                 "AdamW gradient aliases writable optimizer state"
             );
         }
-        let value = match &slot.moments {
-            Moments::Dense { .. } => clumsy_tensor::optim::prepare_gradient::<T>(slot.variable.tensor(), value).await?,
-            Moments::Bnb8(_) => {
-                clumsy_tensor::no_grad(async {
-                    let value = if matches!(value.dtype(), DType::F32 | DType::BF16) {
-                        value.detach()
-                    } else {
-                        value.detach().to_dtype(DType::F32).await?
-                    };
-                    value.contiguous().await
-                })
-                .await?
-            }
-        };
         let index = slot.record_index;
         let count = record.updates[index]
             .checked_add(1)
@@ -893,28 +957,49 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
         let mut config = record.config;
         config.learning_rate = controls.learning_rate;
         config.weight_decay = self.bindings[index].policy.decay.resolve_typed(controls.weight_decay)?;
-        let update = match &slot.moments {
+        match &slot.moments {
             Moments::Dense { first, second } => {
                 let update = AdamWUpdate::new(&config, count)?;
                 let parameter = slot.variable.mutable();
+                if slot.shard.is_some() {
+                    let value = update.prepare_shard(&parameter, first, second, value).await?;
+                    return Ok((value, Prepared::Dense(update)));
+                }
+                let value = clumsy_tensor::optim::prepare_gradient::<T>(slot.variable.tensor(), value).await?;
                 if slot.master.is_some() {
                     clumsy_tensor::optim::validate_dense_state::<T>(&parameter, &[first, second], &value)?;
                 }
                 update.validate(slot.master.as_ref().unwrap_or(&parameter), first, second, &value)?;
-                Prepared::Dense(update)
+                Ok((value, Prepared::Dense(update)))
             }
             Moments::Bnb8(moments) => {
+                let value = clumsy_tensor::no_grad(async {
+                    let value = if matches!(value.dtype(), DType::F32 | DType::BF16) {
+                        value.detach()
+                    } else {
+                        value.detach().to_dtype(DType::F32).await?
+                    };
+                    value.contiguous().await
+                })
+                .await?;
                 let update = Bnb8AdamWUpdate::new(&config, count)?;
                 update.validate(&slot.variable.mutable(), slot.master.as_ref(), moments, &value)?;
-                Prepared::Bnb8(update)
+                Ok((value, Prepared::Bnb8(update)))
             }
-        };
-        Ok((value, update))
+        }
     }
 
     // Even a seat with no updates advances its clock on a committed window.
-    pub(crate) async fn commit(&mut self, batch: PreparedStep<T>) -> Result<usize> {
+    pub(crate) async fn commit(
+        &mut self,
+        batch: PreparedStep<T>,
+        mesh: Option<(&World, &SemanticPlan, MeshCoord, u64)>,
+    ) -> Result<usize> {
         reject_capture()?;
+        ensure!(
+            mesh.is_some() || self.slots.iter().all(|slot| slot.shard.is_none()),
+            "sharded updates of replicated weights require a mesh Trainer"
+        );
         let PreparedStep {
             mut record,
             controls,
@@ -946,7 +1031,13 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
                 };
                 match (update, &mut slot.moments) {
                     (Prepared::Dense(update), Moments::Dense { first, second }) => {
-                        if let Some(master) = &mut slot.master {
+                        if let Some((input, _)) = slot.shard {
+                            let (world, plan, coord, pass) = mesh.expect("checked before mutation");
+                            let mut part = plan.pack_update(input, coord, slot.variable.tensor()).await?;
+                            update.apply(&mut part, first, second, gradient).await?;
+                            let whole = world.gather_update(pass, plan, coord, input, &part).await?;
+                            slot.variable.mutable().set(&whole).await?;
+                        } else if let Some(master) = &mut slot.master {
                             update.apply(master, first, second, gradient).await?;
                             clumsy_tensor::no_grad(async {
                                 slot.variable
@@ -1017,7 +1108,7 @@ async fn spilled_view_leaves_room_for_an_exact_fit() -> Result<()> {
     adam.stage(&mut step, "small", &small, &mut budget).await?;
     assert_eq!(step.gradient_bytes(), GradientBytes { host: 8, gpu: 8 });
     assert_eq!(adam.step_count()?, 0);
-    assert_eq!(adam.commit(step).await?, 2);
+    assert_eq!(adam.commit(step, None).await?, 2);
     // With beta1 zero the first moment records the exact gradient applied.
     for (name, expected) in [("view", [2f32, 3.]), ("small", [4., 5.])] {
         let first = adam.moments(name)?.0.to_device(&Device::Cpu).await?;

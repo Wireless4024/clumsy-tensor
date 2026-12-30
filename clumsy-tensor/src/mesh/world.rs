@@ -34,6 +34,7 @@ use sha2::{
 use super::cohort::{
     CohortExchange,
     Decided,
+    Partition,
 };
 use super::{
     Exchange,
@@ -45,11 +46,13 @@ use super::{
     Refusal,
     Seating,
     SemanticPlan,
+    transit,
 };
 use crate::{
     Device,
     Error,
     Result,
+    Tensor,
 };
 
 enum Carrier {
@@ -312,6 +315,36 @@ impl World {
             Carrier::Alone(exchange) => exchange.clone(),
             Carrier::Among(exchange) => exchange.clone(),
         }
+    }
+
+    /// After a commit, gather each stepped range of a replicated parameter.
+    /// Call in the same order at all owners, before the next window.
+    /// In-process replay uses the recorded window number as its pass.
+    pub async fn gather_update(
+        &self,
+        pass: u64,
+        plan: &SemanticPlan,
+        coord: MeshCoord,
+        input: usize,
+        part: &Tensor,
+    ) -> Result<Tensor> {
+        let Some(shard) = plan.update_shard(input) else {
+            anyhow::bail!("input {input} has no sharded update");
+        };
+        anyhow::ensure!(
+            plan.mesh() == self.mesh
+                && self.mesh.contains(coord)
+                && shard.local_dims(coord).is_some_and(|dims| *dims == *part.shape())
+                && shard.format == part.format(),
+            "wrong update shard for input {input} at {coord}"
+        );
+        let entry = u32::try_from(plan.entries().len() + input)?;
+        if let Some(cohort) = self.carrier.cohort().filter(|c| c.several()) {
+            return cohort
+                .partition(pass, entry, coord, Partition::Publish, &shard, part)
+                .await;
+        }
+        transit::gather_update(self.exchange().as_ref(), pass, entry, coord, &shard, part).await
     }
 
     /// Check that every process of this World follows `plan`. A member that derived another
