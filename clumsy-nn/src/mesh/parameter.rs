@@ -97,15 +97,13 @@ impl Parameter {
         input
             .check()
             .map_err(|fault| anyhow::anyhow!("invalid placement of {}: {fault:?}", placed.parameter.name))?;
-        let updates = input
-            .binding
-            .as_ref()
-            .unwrap()
-            .update_shard(&placed.storage)
-            .unwrap_or(&placed.storage);
-        for axis in MeshAxis::ALL {
-            ensure!(
-                !input.tracked || updates.mesh().extent(axis) == 1 || updates.spread(axis) != Some(&Spread::Replica),
+        // Explicit bindings can train independent copies. A placed parameter
+        // requires a single updater even when it steps storage directly.
+        if input.tracked
+            && let Some(axis) = placed.storage.replicated_axis()
+            && input.binding.as_ref().unwrap().update_shard(&placed.storage).is_none()
+        {
+            anyhow::bail!(
                 "{} would have more than one updater along {axis}",
                 placed.parameter.name
             );

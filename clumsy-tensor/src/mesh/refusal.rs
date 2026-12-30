@@ -88,6 +88,8 @@ pub enum InputFault {
     Placement,
     /// A named input would have an empty shard in storage, gradient or compute.
     EmptyShard(MeshAxis),
+    /// A sharded update would have more than one owner along this axis.
+    ReplicatedUpdate(MeshAxis),
     /// It lives on another mesh than the region.
     OtherMesh,
     /// One of its piece maps does not cut the tensor axis it names.

@@ -96,9 +96,9 @@ pub struct InputBinding {
 }
 
 impl InputBinding {
-    /// For a replicated parameter, the cut that gives each range one owner
-    /// for both gradient and optimizer state. Only the replica cut differs
-    /// from storage. A pin on another axis may still feed compute by broadcast.
+    /// For a checked, replicated parameter, the cut that owns the gradient and
+    /// optimizer state. Only the replica cut differs from storage. A pin on
+    /// another axis may still feed compute by broadcast.
     pub fn update_shard(&self, storage: &MeshLayout) -> Option<&MeshLayout> {
         let axis = MeshAxis::Replica;
         let gradient = self.gradient.as_ref()?;

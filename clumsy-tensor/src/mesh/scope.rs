@@ -162,6 +162,14 @@ impl Declared {
                 }
                 from = to;
             }
+            // A cut owns the update, not just an intermediate reduction. A
+            // broadcast may replicate its compute view but not its owners.
+            if let Some(axis) = binding
+                .update_shard(&label.layout)
+                .and_then(MeshLayout::replicated_axis)
+            {
+                return Err(InputFault::ReplicatedUpdate(axis));
+            }
         }
         Ok(())
     }
