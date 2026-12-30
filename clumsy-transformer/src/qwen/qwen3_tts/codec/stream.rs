@@ -14,6 +14,7 @@
 // Changes: request-owned causal history, compact F32 chunks, interruption state
 // and checked memory planning over the same decoder operations.
 
+use super::super::SAMPLES_PER_FRAME;
 use super::{
     Codes,
     Decoder,
@@ -90,7 +91,7 @@ impl Decoder {
             "codec stream capacity exceeds model context"
         );
         c.stream_state_bytes(batch)?;
-        bytes(4, &[batch, capacity, 1920])?;
+        bytes(4, &[batch, capacity, SAMPLES_PER_FRAME])?;
         Ok(DecodeStream {
             decoder: self,
             state: State::new(c),
@@ -262,7 +263,7 @@ impl DecoderConfig {
             bytes(4, &[batch, frames, t.intermediate_size, 3])?,
             bytes(4, &[batch, keys, t.num_attention_heads, t.head_dim, 6])?,
             bytes(4, &[batch, frames, keys, t.num_attention_heads, 3])?,
-            bytes(4, &[batch, frames, 1920])?,
+            bytes(4, &[batch, frames, SAMPLES_PER_FRAME])?,
         ])
     }
     /// Conservative transient host payload for gathered IDs, rotary inputs and

@@ -4,6 +4,8 @@ use super::*;
 use clumsy_transformer::qwen::qwen3_tts::{
     ModelIdentity,
     PreparedSpeaker,
+    SAMPLE_RATE,
+    SAMPLES_PER_FRAME,
     Voice,
     generator::ModelKind,
 };
@@ -165,7 +167,7 @@ fn prepare_job(action: Action, body: &[u8], config: &Configured, controller: &Co
             // A new validated design replaces the one retained preview. Releasing
             // it before reservation also permits regeneration at capacity one.
             controller.speech.extra.preview.borrow_mut().take();
-            let bytes = 56 + generation.max_frames as u64 * 1920 * 4;
+            let bytes = crate::synthesize::wav_bytes(generation.max_frames) as u64;
             let output = controller.output_budget.reserve(bytes)?;
             Ok(Job::Design {
                 request,
@@ -218,7 +220,7 @@ fn prepare_job(action: Action, body: &[u8], config: &Configured, controller: &Co
             // reference frontend have accepted this request.
             config
                 .synthesizer
-                .validate_reference(&samples, 24_000)
+                .validate_reference(&samples, SAMPLE_RATE)
                 .map_err(|error| ApiError::invalid("preview_id", format!("{error:#}")))?;
             Ok(Job::Save {
                 request,
@@ -304,7 +306,7 @@ impl Job {
                 // admission exactly once. The WAV is already in output_budget.
                 let speaker = config
                     .synthesizer
-                    .prepare_speaker_checked(&samples, 24_000, device, options, || cancelled(cancel))
+                    .prepare_speaker_checked(&samples, SAMPLE_RATE, device, options, || cancelled(cancel))
                     .await
                     .map_err(|error| ApiError::execution(error, &state.job, None, config.settings.phase_memory))?;
                 Ok(Prepared::Save {
@@ -335,10 +337,10 @@ impl Prepared {
                 output,
             } => {
                 state.phase("encoding");
-                if speech.sample_rate != 24_000
+                if speech.sample_rate != SAMPLE_RATE
                     || speech.frames == 0
                     || speech.frames > config.settings.max_frames
-                    || speech.frames.checked_mul(1920) != Some(speech.samples.len())
+                    || speech.frames.checked_mul(SAMPLES_PER_FRAME) != Some(speech.samples.len())
                 {
                     return Err(ApiError::internal("invalid native voice preview extent"));
                 }
@@ -386,7 +388,7 @@ impl Prepared {
                     preparation_version: speech_profiles::PREPARATION_VERSION,
                     embedding_size: speaker.values().len(),
                     embedding_dtype: "F32".into(),
-                    sample_rate: 24_000,
+                    sample_rate: SAMPLE_RATE,
                     channels: 1,
                     samples: preview.samples,
                 };
@@ -446,7 +448,7 @@ async fn run(
                     job["finish_reason"] = preview.finish.into();
                     job["frames"] = preview.frames.into();
                     job["samples"] = preview.samples.into();
-                    job["sample_rate"] = 24_000.into();
+                    job["sample_rate"] = SAMPLE_RATE.into();
                     job["seed"] = preview.seed.to_string().into();
                 }
                 Ok(Completed::Save(voice)) => {
@@ -468,7 +470,7 @@ async fn run(
             .header("x-request-id", response_id.as_ref())
             .header("x-clumsy-preview-id", preview.id.as_str())
             .header("x-clumsy-finish-reason", preview.finish)
-            .header("x-clumsy-sample-rate", "24000")
+            .header("x-clumsy-sample-rate", SAMPLE_RATE)
             .header("x-clumsy-seed", preview.seed.to_string())
             .body(ResponseBody::full(preview.wav.clone()))
             .map_err(ApiError::internal),
@@ -483,35 +485,19 @@ fn decode_preview(preview: &Preview) -> anyhow::Result<Vec<f32>> {
     ensure!(
         preview.frames > 0
             && preview.frames <= Synthesizer::MAX_FRAMES
-            && preview.frames.checked_mul(1920) == Some(preview.samples),
+            && preview.frames.checked_mul(SAMPLES_PER_FRAME) == Some(preview.samples),
         "preview has an invalid frame/sample extent"
     );
-    let data = preview
-        .samples
-        .checked_mul(4)
-        .context("preview sample extent overflow")?;
-    ensure!(bytes.len() == data + 56, "preview WAV length changed");
-    let u16_at = |offset: usize| u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap());
-    let u32_at = |offset: usize| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
     ensure!(
-        &bytes[..4] == b"RIFF"
-            && u32_at(4) as usize == data + 48
-            && &bytes[8..16] == b"WAVEfmt "
-            && u32_at(16) == 16
-            && u16_at(20) == 3
-            && u16_at(22) == 1
-            && u32_at(24) == 24_000
-            && u32_at(28) == 96_000
-            && u16_at(32) == 4
-            && u16_at(34) == 32
-            && &bytes[36..40] == b"fact"
-            && u32_at(40) == 4
-            && u32_at(44) as usize == preview.samples
-            && &bytes[48..52] == b"data"
-            && u32_at(52) as usize == data,
+        bytes.len() == crate::synthesize::wav_bytes(preview.frames),
+        "preview WAV length changed"
+    );
+    let header = crate::synthesize::wav_header(preview.samples);
+    ensure!(
+        bytes.starts_with(&header),
         "preview WAV is not the retained mono 24 kHz IEEE F32 encoding"
     );
-    Ok(bytes[56..]
+    Ok(bytes[header.len()..]
         .as_chunks::<4>()
         .0
         .iter()

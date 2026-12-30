@@ -1,8 +1,15 @@
 //! Editable speech profiles and immutable, model-bound named voices.
 //! Checkpoint files remain in their source/cache; voices live beside speech.json.
 use super::*;
+use crate::synthesize::MAX_WAV_BYTES;
 use clumsy_nn::resource::MemoryPolicy;
-use clumsy_transformer::qwen::qwen3_tts::ModelIdentity;
+use clumsy_transformer::qwen::qwen3_tts::{
+    ModelIdentity,
+    PreparedSpeaker,
+    SAMPLE_RATE,
+    Synthesizer,
+    generator::GenerationOptions,
+};
 use profiles::{
     media as common,
     store::{
@@ -23,8 +30,6 @@ pub(super) const VOICE_FORMAT: &str = "clumsy.inference.voice.v1";
 pub(super) const PREPARATION_VERSION: u32 = 1;
 pub(super) const MAX_TEXT_BYTES: usize = 16 * 1024;
 pub(super) const MAX_DESCRIPTION_BYTES: usize = 4096;
-pub(super) const MAX_VOICE_WAV_BYTES: usize = 56 + 300 * 1920 * 4;
-pub(super) const MAX_VOICE_PROMPT_BYTES: usize = 64 * 1024;
 const MAX_METADATA_BYTES: usize = 64 * 1024;
 const MAX_PROFILES: usize = 128;
 pub(super) const MAX_VOICES: usize = 64;
@@ -51,7 +56,7 @@ pub(super) struct Settings {
     #[schemars(extend("x-null" = super::schema::null_clear()))]
     pub cache_dir: Option<PathBuf>,
     pub offline: bool,
-    #[schemars(range(min = 1, max = 300))]
+    #[schemars(range(min = 1, max = Synthesizer::MAX_FRAMES))]
     pub max_frames: usize,
     #[schemars(range(min = 1, max = MAX_TEXT_BYTES), extend("x-unit" = "bytes"))]
     pub max_text_bytes: usize,
@@ -74,7 +79,7 @@ impl Default for Settings {
             device: "cpu".into(),
             cache_dir: None,
             offline: false,
-            max_frames: 125,
+            max_frames: GenerationOptions::default().max_frames,
             max_text_bytes: MAX_TEXT_BYTES,
             weight_budget: u64::MAX,
             workspace_bytes: 0,
@@ -118,10 +123,15 @@ impl Settings {
         common::limits(
             self.workspace_bytes,
             &self.phase_memory,
-            (1..=300).contains(&self.max_frames)
+            (1..=Synthesizer::MAX_FRAMES).contains(&self.max_frames)
                 && (1..=MAX_TEXT_BYTES).contains(&self.max_text_bytes)
                 && self.weight_budget > 0,
-            || "speech requires 1–300 frames, 1–16384 text bytes and a positive weight budget".into(),
+            || {
+                format!(
+                    "speech requires 1–{} frames, 1–{MAX_TEXT_BYTES} text bytes and a positive weight budget",
+                    Synthesizer::MAX_FRAMES
+                )
+            },
         )
         .map_err(|e| anyhow::anyhow!(e.message))
     }
@@ -256,8 +266,8 @@ impl Profile {
             metadata.base == *expected_base,
             "saved voice Base source or revision does not match the configured model"
         );
-        let reference_wav = read_bounded(&directory.join("reference.wav"), MAX_VOICE_WAV_BYTES)?;
-        let prompt = read_bounded(&directory.join("prompt.safetensors"), MAX_VOICE_PROMPT_BYTES)?;
+        let reference_wav = read_bounded(&directory.join("reference.wav"), MAX_WAV_BYTES)?;
+        let prompt = read_bounded(&directory.join("prompt.safetensors"), PreparedSpeaker::MAX_FILE_BYTES)?;
         validate_assets(&metadata, &reference_wav, &prompt)?;
         Ok(SavedVoice { metadata, prompt })
     }
@@ -362,11 +372,13 @@ impl VoiceMetadata {
             "unsupported voice preparation version"
         );
         ensure!(
-            (1..=8192).contains(&self.embedding_size) && self.embedding_dtype == "F32",
+            (1..=PreparedSpeaker::MAX_DIMENSION).contains(&self.embedding_size) && self.embedding_dtype == "F32",
             "saved voice requires a bounded F32 speaker embedding"
         );
         ensure!(
-            self.sample_rate == 24_000 && self.channels == 1 && (1..=300 * 1920).contains(&self.samples),
+            self.sample_rate == SAMPLE_RATE
+                && self.channels == 1
+                && (1..=Synthesizer::MAX_SAMPLES).contains(&self.samples),
             "saved reference must be bounded mono 24 kHz audio"
         );
         Ok(())
@@ -386,13 +398,13 @@ fn read_voice_metadata(directory: &Path) -> Result<VoiceMetadata> {
         directory.file_name().and_then(|name| name.to_str()) == Some(metadata.id.as_str()),
         "saved voice ID does not match its directory"
     );
-    let wav_bytes = bounded_file_size(&directory.join("reference.wav"), MAX_VOICE_WAV_BYTES)?;
+    let wav_bytes = bounded_file_size(&directory.join("reference.wav"), MAX_WAV_BYTES)?;
     ensure!(
         wav_bytes >= 12 && metadata.samples.checked_mul(4).is_some_and(|bytes| bytes <= wav_bytes),
         "saved reference extent does not fit its WAV file"
     );
     ensure!(
-        bounded_file_size(&directory.join("prompt.safetensors"), MAX_VOICE_PROMPT_BYTES)? > 0,
+        bounded_file_size(&directory.join("prompt.safetensors"), PreparedSpeaker::MAX_FILE_BYTES)? > 0,
         "saved voice prompt is empty"
     );
     Ok(metadata)
@@ -400,13 +412,13 @@ fn read_voice_metadata(directory: &Path) -> Result<VoiceMetadata> {
 fn validate_assets(metadata: &VoiceMetadata, reference_wav: &[u8], prompt: &[u8]) -> Result<()> {
     ensure!(
         reference_wav.len() >= 12
-            && reference_wav.len() <= MAX_VOICE_WAV_BYTES
+            && reference_wav.len() <= MAX_WAV_BYTES
             && reference_wav.starts_with(b"RIFF")
             && &reference_wav[8..12] == b"WAVE",
         "saved reference must contain bounded WAV bytes"
     );
     ensure!(
-        !prompt.is_empty() && prompt.len() <= MAX_VOICE_PROMPT_BYTES,
+        !prompt.is_empty() && prompt.len() <= PreparedSpeaker::MAX_FILE_BYTES,
         "prepared voice exceeds its byte limit"
     );
     // Native PreparedSpeaker validates the safetensors key, F32 dtype, finite

@@ -58,7 +58,7 @@ impl Default for GenerationOptions {
     fn default() -> Self {
         Self {
             max_frames: 125,
-            repetition_penalty: 1.05,
+            repetition_penalty: Self::DEFAULT_REPETITION_PENALTY as f32,
             talker: CodeSelection::default(),
             predictor: CodeSelection::default(),
             seed: None,
@@ -66,6 +66,9 @@ impl Default for GenerationOptions {
     }
 }
 impl GenerationOptions {
+    /// Keep the published decimal value when reporting defaults; generation uses F32.
+    pub const DEFAULT_REPETITION_PENALTY: f64 = 1.05;
+
     pub(crate) fn validate(&self, context: usize) -> Result<()> {
         GreedyOptions {
             max_frames: self.max_frames,
@@ -88,9 +91,10 @@ pub struct GreedyOptions {
 }
 impl Default for GreedyOptions {
     fn default() -> Self {
+        let generation = GenerationOptions::default();
         Self {
-            max_frames: 125,
-            repetition_penalty: 1.05,
+            max_frames: generation.max_frames,
+            repetition_penalty: generation.repetition_penalty,
         }
     }
 }

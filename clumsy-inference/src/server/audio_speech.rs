@@ -31,12 +31,13 @@ mod enabled {
         RequestSettings,
         Settings,
     };
-    use std::num::NonZeroUsize;
     use std::path::Path;
     mod voices;
     use clumsy_transformer::ResidentOptions;
     use clumsy_transformer::qwen::qwen3_tts::{
         PreparedSpeaker,
+        SAMPLE_RATE,
+        SAMPLES_PER_FRAME,
         StreamingOptions,
         Synthesis,
         SynthesisOptions,
@@ -134,18 +135,20 @@ mod enabled {
             }
             let mut languages = vec!["auto"];
             languages.extend(config.codec_language_id.keys().map(String::as_str));
-            json!({"task":"audio_speech", "formats":["wav","pcm"], "sample_rate":24000,
+            let frame_seconds = SAMPLES_PER_FRAME as f64 / f64::from(SAMPLE_RATE);
+            json!({"task":"audio_speech", "formats":["wav","pcm"], "sample_rate":SAMPLE_RATE,
                 "channels":1, "native_dtype":"f32", "encodings":{"wav":"ieee_f32le","pcm":"pcm_s16le"}, "streaming":true,
                 "streaming_format":"pcm_s16le", "stream_formats":["audio","sse"],
                 "streaming_response_formats":["pcm"], "default_chunk_frames":StreamingOptions::default().chunk_frames,
                 "max_chunk_frames":StreamingOptions::MAX_CHUNK_FRAMES,
-                "max_frames":self.settings.max_frames, "max_duration_seconds":self.settings.max_frames as f64 * 0.08,
+                "max_frames":self.settings.max_frames, "max_duration_seconds":self.settings.max_frames as f64 * frame_seconds,
                 "voices":voices, "languages":languages,
                 "model_type":self.synthesizer.config().tts_model_type,
                 "voice_design":self.designer.is_some(), "saved_voice_mode":"x_vector_only",
                 "identity":self.synthesizer.identity(),
                 "designer_identity":self.designer.as_ref().map(Synthesizer::identity),
-                "sampling":{"temperature":0.9,"top_k":50,"top_p":1.0,"repetition_penalty":1.05,
+                "sampling":{"temperature":CodeSelection::DEFAULT_TEMPERATURE,"top_k":CodeSelection::DEFAULT_TOP_K,
+                    "top_p":CodeSelection::DEFAULT_TOP_P,"repetition_penalty":GenerationOptions::DEFAULT_REPETITION_PENALTY,
                     "independent_predictor":true,"native_seed_replay":true}})
         }
     }
@@ -318,19 +321,20 @@ mod enabled {
     }
     impl Default for Controls {
         fn default() -> Self {
+            let defaults = GenerationOptions::default();
             Self {
                 language: "english".into(),
                 max_frames: None,
-                repetition_penalty: 1.05,
-                do_sample: true,
-                temperature: 0.9,
-                top_k: 50,
-                top_p: 1.,
-                predictor_do_sample: true,
-                predictor_temperature: 0.9,
-                predictor_top_k: 50,
-                predictor_top_p: 1.,
-                seed: None,
+                repetition_penalty: defaults.repetition_penalty,
+                do_sample: matches!(defaults.talker, CodeSelection::Sample { .. }),
+                temperature: CodeSelection::DEFAULT_TEMPERATURE,
+                top_k: CodeSelection::DEFAULT_TOP_K,
+                top_p: CodeSelection::DEFAULT_TOP_P,
+                predictor_do_sample: matches!(defaults.predictor, CodeSelection::Sample { .. }),
+                predictor_temperature: CodeSelection::DEFAULT_TEMPERATURE,
+                predictor_top_k: CodeSelection::DEFAULT_TOP_K,
+                predictor_top_p: CodeSelection::DEFAULT_TOP_P,
+                seed: defaults.seed,
                 chunk_frames: None,
             }
         }
@@ -360,7 +364,9 @@ mod enabled {
                 "wav" => Ok(None),
                 "pcm" => {
                     let options = StreamingOptions {
-                        chunk_frames: controls.chunk_frames.unwrap_or(4),
+                        chunk_frames: controls
+                            .chunk_frames
+                            .unwrap_or(StreamingOptions::default().chunk_frames),
                     };
                     options
                         .validate()
@@ -409,24 +415,13 @@ mod enabled {
                 max_frames,
                 repetition_penalty: c.repetition_penalty,
                 seed: c.seed,
-                talker: if c.do_sample {
-                    CodeSelection::Sample {
-                        temperature: c.temperature,
-                        top_k: NonZeroUsize::new(c.top_k),
-                        top_p: c.top_p,
-                    }
-                } else {
-                    CodeSelection::Greedy
-                },
-                predictor: if c.predictor_do_sample {
-                    CodeSelection::Sample {
-                        temperature: c.predictor_temperature,
-                        top_k: NonZeroUsize::new(c.predictor_top_k),
-                        top_p: c.predictor_top_p,
-                    }
-                } else {
-                    CodeSelection::Greedy
-                },
+                talker: CodeSelection::from_controls(c.do_sample, c.temperature, c.top_k, c.top_p),
+                predictor: CodeSelection::from_controls(
+                    c.predictor_do_sample,
+                    c.predictor_temperature,
+                    c.predictor_top_k,
+                    c.predictor_top_p,
+                ),
             })
         }
     }
@@ -483,7 +478,7 @@ mod enabled {
             .map_err(|e| ApiError::invalid("input", format!("{e:#}")))?;
         let output_bytes = streaming
             .as_ref()
-            .map_or(56 + generation.max_frames as u64 * 1920 * 4, |options| {
+            .map_or(crate::synthesize::wav_bytes(generation.max_frames) as u64, |options| {
                 stream::reservation_bytes(options.chunk_frames)
             });
         let output = controller.output_budget.reserve(output_bytes)?;
@@ -622,7 +617,7 @@ mod enabled {
                 job["finish_reason"] = speech.finish.into();
                 job["frames"] = speech.frames.into();
                 job["samples"] = speech.samples.into();
-                job["sample_rate"] = 24_000.into();
+                job["sample_rate"] = SAMPLE_RATE.into();
                 job["seed"] = speech.seed.to_string().into();
             }
             // Close the delta queue before publishing the terminal result. A
@@ -639,7 +634,7 @@ mod enabled {
                 };
                 return transport::stream_headers(content_type, "no-store")
                     .header("x-request-id", response_id.as_ref())
-                    .header("x-clumsy-sample-rate", "24000")
+                    .header("x-clumsy-sample-rate", SAMPLE_RATE)
                     .header("x-clumsy-audio-format", "pcm_s16le")
                     .body(ResponseBody::speech(body))
                     .map_err(ApiError::internal);
@@ -652,7 +647,7 @@ mod enabled {
             .header("cache-control", "no-store")
             .header("x-request-id", response_id.as_ref())
             .header("x-clumsy-finish-reason", result.finish)
-            .header("x-clumsy-sample-rate", "24000")
+            .header("x-clumsy-sample-rate", SAMPLE_RATE)
             .header("x-clumsy-seed", result.seed.to_string())
             .body(ResponseBody::full(result.bytes.expect("offline speech WAV")))
             .map_err(ApiError::internal)
@@ -708,6 +703,23 @@ mod enabled {
             assert!(controller.speech.busy());
             drop(operation);
             assert!(!controller.speech.busy());
+            Ok(())
+        }
+
+        #[test]
+        fn wire_defaults_respect_the_profile_and_independent_predictor() -> Result<()> {
+            let mut settings = Settings::default();
+            assert_eq!(settings.max_frames, 125);
+            settings.max_frames = 23;
+            let request: SpeechRequest = serde_json::from_value(json!({
+                "model":settings.model, "input":"Hello", "voice":"ryan", "clumsy":{"do_sample":false}
+            }))?;
+            let options = request.options(&settings, request.controls.as_ref().unwrap())?;
+            assert_eq!((options.max_frames, options.repetition_penalty), (23, 1.05));
+            assert_eq!(options.talker, CodeSelection::Greedy);
+            assert!(
+                matches!(options.predictor, CodeSelection::Sample { temperature: 0.9, top_k: Some(k), top_p: 1.0 } if k.get() == 50)
+            );
             Ok(())
         }
 

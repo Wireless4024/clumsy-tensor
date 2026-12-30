@@ -1,9 +1,25 @@
 //! Native-rate speech output shared by the CLI and HTTP adapter.
 use clap::Args;
 use clumsy_tensor::DeviceSelector;
+#[cfg(any(feature = "audio-io", test))]
+use clumsy_transformer::qwen::qwen3_tts::SAMPLE_RATE;
+use clumsy_transformer::qwen::qwen3_tts::{
+    SAMPLES_PER_FRAME,
+    Synthesizer,
+    generator::{
+        CodeSelection,
+        GenerationOptions,
+    },
+};
 use std::path::PathBuf;
 
-pub(crate) const MAX_WAV_BYTES: usize = 56 + clumsy_transformer::qwen::qwen3_tts::Synthesizer::MAX_FRAMES * 1920 * 4;
+const WAV_HEADER_BYTES: usize = 56;
+pub(crate) const MAX_WAV_BYTES: usize = wav_bytes(Synthesizer::MAX_FRAMES);
+
+/// Reserve a mono F32 WAV for an admitted frame limit, including the fact chunk.
+pub(crate) const fn wav_bytes(frames: usize) -> usize {
+    WAV_HEADER_BYTES + frames * SAMPLES_PER_FRAME * size_of::<f32>()
+}
 
 #[derive(Args)]
 pub(crate) struct Options {
@@ -27,9 +43,9 @@ pub(crate) struct Options {
     #[arg(long)]
     offline: bool,
     /// Complete audio frames; each frame is 0.08 seconds. Maximum 300.
-    #[arg(long, default_value_t = 125)]
+    #[arg(long, default_value_t = GenerationOptions::default().max_frames)]
     max_frames: usize,
-    #[arg(long, default_value_t = 1.05)]
+    #[arg(long, default_value_t = GenerationOptions::default().repetition_penalty)]
     repetition_penalty: f32,
     /// Use greedy selection for both semantic and residual codes.
     #[arg(long)]
@@ -38,17 +54,17 @@ pub(crate) struct Options {
     talker_greedy: bool,
     #[arg(long)]
     predictor_greedy: bool,
-    #[arg(long, default_value_t = 0.9)]
+    #[arg(long, default_value_t = CodeSelection::DEFAULT_TEMPERATURE)]
     temperature: f64,
-    #[arg(long, default_value_t = 50)]
+    #[arg(long, default_value_t = CodeSelection::DEFAULT_TOP_K)]
     top_k: usize,
-    #[arg(long, default_value_t = 1.0)]
+    #[arg(long, default_value_t = CodeSelection::DEFAULT_TOP_P)]
     top_p: f64,
-    #[arg(long, default_value_t = 0.9)]
+    #[arg(long, default_value_t = CodeSelection::DEFAULT_TEMPERATURE)]
     predictor_temperature: f64,
-    #[arg(long, default_value_t = 50)]
+    #[arg(long, default_value_t = CodeSelection::DEFAULT_TOP_K)]
     predictor_top_k: usize,
-    #[arg(long, default_value_t = 1.0)]
+    #[arg(long, default_value_t = CodeSelection::DEFAULT_TOP_P)]
     predictor_top_p: f64,
     /// Replays native sampling with the same logits/options; not PyTorch RNG.
     #[arg(long)]
@@ -56,6 +72,29 @@ pub(crate) struct Options {
     /// New WAV file. Existing files are never overwritten.
     #[arg(long)]
     output: PathBuf,
+}
+
+#[cfg(feature = "audio-io")]
+impl Options {
+    fn generation(&self) -> GenerationOptions {
+        GenerationOptions {
+            max_frames: self.max_frames,
+            repetition_penalty: self.repetition_penalty,
+            talker: CodeSelection::from_controls(
+                !(self.greedy || self.talker_greedy),
+                self.temperature,
+                self.top_k,
+                self.top_p,
+            ),
+            predictor: CodeSelection::from_controls(
+                !(self.greedy || self.predictor_greedy),
+                self.predictor_temperature,
+                self.predictor_top_k,
+                self.predictor_top_p,
+            ),
+            seed: self.seed,
+        }
+    }
 }
 
 #[cfg(feature = "audio-io")]
@@ -69,20 +108,16 @@ pub(crate) async fn run(options: Options) -> anyhow::Result<()> {
         PretrainedOptions,
         qwen::qwen3_tts::{
             SynthesisOptions,
-            Synthesizer,
-            generator::{
-                CodeSelection,
-                GenerationOptions,
-            },
+            Voice,
         },
     };
     use std::io::Write;
-    use std::num::NonZeroUsize;
     ensure!(
         !options.output.exists(),
         "output file already exists: {}",
         options.output.display()
     );
+    let generation = options.generation();
     let synthesizer = Synthesizer::resolve(
         &options.model,
         PretrainedOptions {
@@ -94,32 +129,9 @@ pub(crate) async fn run(options: Options) -> anyhow::Result<()> {
         },
     )
     .await?;
-    let generation = GenerationOptions {
-        max_frames: options.max_frames,
-        repetition_penalty: options.repetition_penalty,
-        talker: if options.greedy || options.talker_greedy {
-            CodeSelection::Greedy
-        } else {
-            CodeSelection::Sample {
-                temperature: options.temperature,
-                top_k: NonZeroUsize::new(options.top_k),
-                top_p: options.top_p,
-            }
-        },
-        predictor: if options.greedy || options.predictor_greedy {
-            CodeSelection::Greedy
-        } else {
-            CodeSelection::Sample {
-                temperature: options.predictor_temperature,
-                top_k: NonZeroUsize::new(options.predictor_top_k),
-                top_p: options.predictor_top_p,
-            }
-        },
-        seed: options.seed,
-    };
     synthesizer.validate_request(
         &options.text,
-        clumsy_transformer::qwen::qwen3_tts::Voice::Preset(&options.voice),
+        Voice::Preset(&options.voice),
         &options.language,
         &generation,
     )?;
@@ -128,7 +140,7 @@ pub(crate) async fn run(options: Options) -> anyhow::Result<()> {
     let result = synthesizer
         .synthesize(
             &options.text,
-            clumsy_transformer::qwen::qwen3_tts::Voice::Preset(&options.voice),
+            Voice::Preset(&options.voice),
             &options.language,
             device.clone(),
             SynthesisOptions {
@@ -166,40 +178,47 @@ pub(crate) fn finish_reason(reason: clumsy_transformer::qwen::qwen3_tts::generat
     }
 }
 
+/// The exact native format doubles as the signature for retained voice previews.
+/// Both callers bound the sample count by the synthesis limit first.
+#[cfg(any(feature = "audio-io", test))]
+pub(crate) fn wav_header(samples: usize) -> [u8; WAV_HEADER_BYTES] {
+    let data = (samples * size_of::<f32>()) as u32;
+    let mut header = [0; WAV_HEADER_BYTES];
+    header[..4].copy_from_slice(b"RIFF");
+    header[4..8].copy_from_slice(&(data + WAV_HEADER_BYTES as u32 - 8).to_le_bytes());
+    header[8..16].copy_from_slice(b"WAVEfmt ");
+    header[16..20].copy_from_slice(&16u32.to_le_bytes());
+    header[20..22].copy_from_slice(&3u16.to_le_bytes());
+    header[22..24].copy_from_slice(&1u16.to_le_bytes());
+    header[24..28].copy_from_slice(&SAMPLE_RATE.to_le_bytes());
+    header[28..32].copy_from_slice(&(SAMPLE_RATE * 4).to_le_bytes());
+    header[32..34].copy_from_slice(&4u16.to_le_bytes());
+    header[34..36].copy_from_slice(&32u16.to_le_bytes());
+    header[36..40].copy_from_slice(b"fact");
+    header[40..44].copy_from_slice(&4u32.to_le_bytes());
+    header[44..48].copy_from_slice(&(samples as u32).to_le_bytes());
+    header[48..52].copy_from_slice(b"data");
+    header[52..56].copy_from_slice(&data.to_le_bytes());
+    header
+}
+
 /// IEEE F32 mono WAV preserves every native sample and its 24-kHz clock. The
 /// fact chunk records frame count for the non-integer PCM format. No resampling,
 /// amplitude normalization or lossy sample-format conversion occurs here.
 #[cfg(any(feature = "audio-io", test))]
 pub(crate) fn encode_wav(samples: &[f32], sample_rate: u32) -> anyhow::Result<Vec<u8>> {
-    use anyhow::{
-        Context,
-        ensure,
-    };
+    use anyhow::ensure;
     ensure!(
-        sample_rate == 24_000 && !samples.is_empty() && samples.len() <= 300 * 1920,
-        "speech WAV requires 1..=576000 native 24000-Hz samples"
+        sample_rate == SAMPLE_RATE && (1..=Synthesizer::MAX_SAMPLES).contains(&samples.len()),
+        "speech WAV requires 1..={} native {SAMPLE_RATE}-Hz samples",
+        Synthesizer::MAX_SAMPLES
     );
     ensure!(
         samples.iter().all(|sample| sample.is_finite() && sample.abs() <= 1.),
         "speech WAV samples must be finite normalized F32"
     );
-    let data = u32::try_from(samples.len().checked_mul(4).context("speech WAV extent overflow")?)?;
-    let mut bytes = Vec::with_capacity(data as usize + 56);
-    bytes.extend_from_slice(b"RIFF");
-    bytes.extend_from_slice(&(data + 48).to_le_bytes());
-    bytes.extend_from_slice(b"WAVEfmt ");
-    bytes.extend_from_slice(&16u32.to_le_bytes());
-    bytes.extend_from_slice(&3u16.to_le_bytes());
-    bytes.extend_from_slice(&1u16.to_le_bytes());
-    bytes.extend_from_slice(&sample_rate.to_le_bytes());
-    bytes.extend_from_slice(&(sample_rate * 4).to_le_bytes());
-    bytes.extend_from_slice(&4u16.to_le_bytes());
-    bytes.extend_from_slice(&32u16.to_le_bytes());
-    bytes.extend_from_slice(b"fact");
-    bytes.extend_from_slice(&4u32.to_le_bytes());
-    bytes.extend_from_slice(&(samples.len() as u32).to_le_bytes());
-    bytes.extend_from_slice(b"data");
-    bytes.extend_from_slice(&data.to_le_bytes());
+    let mut bytes = Vec::with_capacity(WAV_HEADER_BYTES + size_of_val(samples));
+    bytes.extend_from_slice(&wav_header(samples.len()));
     for sample in samples {
         bytes.extend_from_slice(&sample.to_le_bytes());
     }
@@ -209,6 +228,42 @@ pub(crate) fn encode_wav(samples: &[f32], sample_rate: u32) -> anyhow::Result<Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "audio-io")]
+    #[test]
+    fn cli_keeps_stage_defaults_and_greedy_overrides() -> anyhow::Result<()> {
+        use clap::Parser;
+        let parse = |extra: &[&str]| -> anyhow::Result<GenerationOptions> {
+            let args = [
+                "clumsy-inference",
+                "synthesize",
+                "--model",
+                "voice",
+                "--text",
+                "Hi",
+                "--output",
+                "sample.wav",
+            ];
+            let cli = crate::Cli::try_parse_from(args.into_iter().chain(extra.iter().copied()))?;
+            let crate::Command::Synthesize(options) = cli.command else {
+                unreachable!()
+            };
+            Ok(options.generation())
+        };
+        let defaults = parse(&[])?;
+        assert_eq!((defaults.max_frames, defaults.repetition_penalty), (125, 1.05));
+        assert_eq!(defaults.talker, CodeSelection::default());
+        assert_eq!(defaults.predictor, defaults.talker);
+        let split = parse(&["--predictor-greedy", "--top-k", "0"])?;
+        assert!(matches!(split.talker, CodeSelection::Sample { top_k: None, .. }));
+        assert_eq!(split.predictor, CodeSelection::Greedy);
+        let greedy = parse(&["--greedy"])?;
+        assert_eq!(
+            (greedy.talker, greedy.predictor),
+            (CodeSelection::Greedy, CodeSelection::Greedy)
+        );
+        Ok(())
+    }
+
     #[test]
     fn waveform_keeps_native_bits_and_whisper_owns_resampling() -> anyhow::Result<()> {
         let samples: Vec<_> = (0..1920).map(|i| ((i as f32) * 0.073).sin() * 0.5).collect();

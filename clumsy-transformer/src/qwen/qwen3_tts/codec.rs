@@ -242,7 +242,10 @@ impl Decoder {
             codes.values.iter().all(|&id| (id as usize) < c.codebook_size),
             "codec ID is outside its codebook"
         );
-        bytes(4, &[codes.batch, codes.frames, 1920, c.decoder_dim / 16])?;
+        bytes(
+            4,
+            &[codes.batch, codes.frames, super::SAMPLES_PER_FRAME, c.decoder_dim / 16],
+        )?;
         bytes(
             4,
             &[

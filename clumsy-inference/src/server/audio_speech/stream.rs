@@ -4,8 +4,11 @@ use super::super::*;
 use super::SpeechResult;
 use base64::Engine;
 use clumsy_transformer::qwen::qwen3_tts::{
+    SAMPLE_RATE,
+    SAMPLES_PER_FRAME,
     SynthesisChunk,
     SynthesisSummary,
+    Synthesizer,
 };
 use std::{
     future::Future,
@@ -24,7 +27,7 @@ const EVENT_ENVELOPE: usize = 1024;
 const META_BYTES: usize = 8192;
 
 fn pcm_bytes(chunk_frames: usize) -> usize {
-    chunk_frames * 1920 * 2
+    chunk_frames * SAMPLES_PER_FRAME * size_of::<i16>()
 }
 fn event_bytes(chunk_frames: usize) -> usize {
     pcm_bytes(chunk_frames).div_ceil(3) * 4 + EVENT_ENVELOPE
@@ -53,9 +56,9 @@ impl Producer {
     }
 
     pub(super) fn check_summary(&self, summary: &SynthesisSummary) -> Result<(), ApiError> {
-        if summary.sample_rate != 24_000
+        if summary.sample_rate != SAMPLE_RATE
             || summary.frames == 0
-            || summary.frames.checked_mul(1920) != Some(self.sample_offset)
+            || summary.frames.checked_mul(SAMPLES_PER_FRAME) != Some(self.sample_offset)
             || summary.samples != self.sample_offset
             || self.seed != Some(summary.seed)
         {
@@ -67,12 +70,12 @@ impl Producer {
     }
 
     pub(super) async fn send(&mut self, chunk: SynthesisChunk) -> Result<(), ApiError> {
-        let samples = chunk.frames.checked_mul(1920);
+        let samples = chunk.frames.checked_mul(SAMPLES_PER_FRAME);
         if chunk.frames == 0
             || chunk.frames > self.chunk_frames
             || samples != Some(chunk.samples.len())
-            || chunk.samples.capacity() > self.chunk_frames * 1920
-            || chunk.sample_rate != 24_000
+            || chunk.samples.capacity() > self.chunk_frames * SAMPLES_PER_FRAME
+            || chunk.sample_rate != SAMPLE_RATE
             || chunk.sample_offset != self.sample_offset
             || self.seed.is_some_and(|seed| seed != chunk.seed)
             || !chunk
@@ -85,7 +88,7 @@ impl Producer {
         let next_offset = self
             .sample_offset
             .checked_add(chunk.samples.len())
-            .filter(|&samples| samples <= 300 * 1920)
+            .filter(|&samples| samples <= Synthesizer::MAX_SAMPLES)
             .ok_or_else(|| ApiError::internal("speech stream sample extent overflow"))?;
         let seed = chunk.seed;
         clumsy_runtime::time::timeout(self.stall_timeout, async {

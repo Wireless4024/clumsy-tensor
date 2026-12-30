@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 // Changes: typed Rust metadata, checked dimensions and explicit supported policy.
+use super::super::{
+    SAMPLE_RATE,
+    SAMPLES_PER_FRAME,
+};
 use anyhow::{
     Context,
     ensure,
@@ -94,8 +98,8 @@ impl Config {
             "unsupported 12 Hz codec upsampling geometry"
         );
         ensure!(
-            self.output_sample_rate == 24_000 && self.decode_upsample_rate == 1920,
-            "the selected codec emits native 24000 Hz audio with 1920 samples per frame"
+            self.output_sample_rate == SAMPLE_RATE && self.decode_upsample_rate == SAMPLES_PER_FRAME,
+            "the selected codec emits native {SAMPLE_RATE} Hz audio with {SAMPLES_PER_FRAME} samples per frame"
         );
         super::super::ROPE.runs(c.rope.rope_type)
     }

@@ -2,6 +2,7 @@
 use super::{
     ModelIdentity,
     PreparedSpeaker,
+    SAMPLES_PER_FRAME,
     Voice,
     codec,
     generator,
@@ -37,10 +38,6 @@ use std::path::{
     Path,
     PathBuf,
 };
-
-/// Both synthesis modes retain a 300-frame request bound. Every frame is 1,920
-/// samples, so this represents 24 seconds at the codec's native 24 kHz rate.
-pub const MAX_FRAMES: usize = 300;
 
 #[derive(Clone, Debug, Default)]
 pub struct SynthesisOptions {
@@ -136,7 +133,9 @@ pub struct Synthesizer {
     adapter: Option<super::adapter::PresetAdapter>,
 }
 impl Synthesizer {
-    pub const MAX_FRAMES: usize = MAX_FRAMES;
+    /// Both modes allow at most 24 seconds of native audio per request.
+    pub const MAX_FRAMES: usize = 300;
+    pub const MAX_SAMPLES: usize = Self::MAX_FRAMES * SAMPLES_PER_FRAME;
 
     /// Resolve a local bundle/weight file or a Hub repository containing the
     /// root Qwen3-TTS model and its nested `speech_tokenizer` decoder. Hub
@@ -277,7 +276,7 @@ impl Synthesizer {
         self.codec_config.output_sample_rate
     }
     pub fn max_frames(&self) -> usize {
-        MAX_FRAMES.min(self.codec_config.decoder_config.transformer.max_position_embeddings)
+        Self::MAX_FRAMES.min(self.codec_config.decoder_config.transformer.max_position_embeddings)
     }
 
     /// Validate native-rate reference samples before acquiring an execution device.
@@ -466,7 +465,7 @@ impl Synthesizer {
         check()?;
         let codes = generated.codec_codes()?;
         let decoder_work = decoder_work(&self.codec_config, generated.frames.len())?;
-        let waveform_bytes = bytes(4, &[generated.frames.len(), 1920])?;
+        let waveform_bytes = bytes(4, &[generated.frames.len(), SAMPLES_PER_FRAME])?;
         let decoder = codec::Decoder::from_archive_admitted(
             self.codec_config.clone(),
             self.decoder.fork(),
@@ -493,7 +492,7 @@ impl Synthesizer {
             let waveform = waveform.to_device(&Device::Cpu).await?.contiguous().await?;
             let samples = waveform.as_slice::<f32>()?.to_vec();
             ensure!(
-                samples.len() == generated.frames.len() * 1920
+                samples.len() == generated.frames.len() * SAMPLES_PER_FRAME
                     && samples.iter().all(|sample| sample.is_finite() && sample.abs() <= 1.),
                 "TTS waveform contract changed"
             );
@@ -665,7 +664,7 @@ impl Synthesizer {
                         + usize::from(generated.finish_reason == generator::FinishReason::Eos),
                     sample_rate: self.sample_rate(),
                     frames: emitted,
-                    samples: emitted * 1920,
+                    samples: emitted * SAMPLES_PER_FRAME,
                     finish_reason: generated.finish_reason,
                     seed: generated.seed,
                 })
@@ -710,7 +709,8 @@ async fn emit_chunk(
     let host = waveform.to_device(&Device::Cpu).await?.contiguous().await?;
     let samples = host.as_slice::<f32>()?.to_vec();
     ensure!(
-        samples.len() == frames.len() * 1920 && samples.iter().all(|sample| sample.is_finite() && sample.abs() <= 1.),
+        samples.len() == frames.len() * SAMPLES_PER_FRAME
+            && samples.iter().all(|sample| sample.is_finite() && sample.abs() <= 1.),
         "TTS streaming waveform contract changed"
     );
     // The sink receives exactly the codec's F32 values, with no resampling,
@@ -721,7 +721,7 @@ async fn emit_chunk(
     emit(SynthesisChunk {
         samples,
         sample_rate,
-        sample_offset: start * 1920,
+        sample_offset: start * SAMPLES_PER_FRAME,
         frames: frames.len(),
         seed,
     })
@@ -845,7 +845,7 @@ fn admit_streaming(
         options,
         work,
         staging,
-        bytes(4, &[chunk_frames, 1920])?,
+        bytes(4, &[chunk_frames, SAMPLES_PER_FRAME])?,
     )?;
     let report = bundle.evaluate(&phases, &live, options.load.phase_memory, |selector| {
         decoder.resource_capacity(selector)
@@ -1053,7 +1053,7 @@ fn decoder_work(config: &codec::Config, frames: usize) -> Result<u64> {
         bytes(4, &[frames, t.intermediate_size, 3])?,
         bytes(4, &[frames, t.num_attention_heads, t.head_dim, 6])?,
         bytes(4, &[frames, frames, t.num_attention_heads, 3])?,
-        bytes(4, &[frames, 1920])?,
+        bytes(4, &[frames, SAMPLES_PER_FRAME])?,
     ])
 }
 

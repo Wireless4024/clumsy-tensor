@@ -36,14 +36,32 @@ pub enum CodeSelection {
 }
 impl Default for CodeSelection {
     fn default() -> Self {
-        Self::Sample {
-            temperature: 0.9,
-            top_k: NonZeroUsize::new(50),
-            top_p: 1.0,
-        }
+        Self::from_controls(
+            true,
+            Self::DEFAULT_TEMPERATURE,
+            Self::DEFAULT_TOP_K,
+            Self::DEFAULT_TOP_P,
+        )
     }
 }
 impl CodeSelection {
+    pub const DEFAULT_TEMPERATURE: f64 = 0.9;
+    pub const DEFAULT_TOP_K: usize = 50;
+    pub const DEFAULT_TOP_P: f64 = 1.;
+
+    /// Greedy selection ignores sampling controls. A zero top-k removes only the cutoff.
+    pub const fn from_controls(do_sample: bool, temperature: f64, top_k: usize, top_p: f64) -> Self {
+        if do_sample {
+            Self::Sample {
+                temperature,
+                top_k: NonZeroUsize::new(top_k),
+                top_p,
+            }
+        } else {
+            Self::Greedy
+        }
+    }
+
     pub(crate) fn validate(self) -> Result<()> {
         if let Self::Sample { temperature, top_p, .. } = self {
             ensure!(
