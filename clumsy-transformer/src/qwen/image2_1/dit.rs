@@ -19,6 +19,7 @@
 // reference images, adjacent-pair real RoPE, owned target-only velocity, and
 // request-local bounded prefix caching using existing SDPA operators.
 use super::source::ComponentSource;
+use crate::image::product as extent;
 use crate::rotary::Rotary;
 use crate::weights::Bf16Linear;
 use crate::weights::Bf16RmsNorm;
@@ -139,13 +140,6 @@ impl Config {
         );
         Ok(())
     }
-}
-fn extent(shape: &[usize]) -> Result<usize> {
-    shape
-        .iter()
-        .try_fold(1usize, |n, &v| n.checked_mul(v))
-        .filter(|&n| n <= isize::MAX as usize)
-        .context("Image 2.1 tensor extent overflow")
 }
 
 struct Inputs {
@@ -601,8 +595,7 @@ impl Transformer {
         ensure!(latents.layout().rank() == 3, "Image 2.1 expects a CHW grid");
         let shape = latents.shape();
         ensure!(
-            shape[0] == self.config.in_channels
-                && shape[1..].iter().all(|&n| n > 0 && n <= 2048 && n.is_multiple_of(2)),
+            shape[0] == self.config.in_channels && Config::latent_rows([shape[1], shape[2]]).is_some(),
             "Image 2.1 requires matching channels and positive even latent sides at most 2048"
         );
         extent(&[shape[1], shape[2], self.config.hidden_size()?, 4])?;

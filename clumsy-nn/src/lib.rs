@@ -243,7 +243,6 @@ pub use var_builder::{
 
 pub use adaptation::{
     LoraBinding,
-    LoraConfig,
     LoraPlan,
 };
 pub use batch::BatchBuffer;
@@ -278,6 +277,7 @@ pub use linear::{
     with_linear_init,
 };
 pub use lora::{
+    LoraConfig,
     LoraFactors,
     LoraState,
 };

@@ -218,6 +218,19 @@ async fn placed_block(slices: u32) -> Result<(Vec<Vec<f64>>, Box<[mesh::Seat<f64
         let refused = bind();
         assert_eq!(exit_status(&refused), 78, "{refused:#}");
         assert!(refused.to_string().contains("wrong ranges of gate"), "{refused:#}");
+
+        let aliased = VarStore::for_training()?;
+        aliased.insert_parameter("shared", TensorMut::from_slice(&[0f64; 10], &[5, 2])?)?;
+        aliased.alias("gate", "shared")?;
+        let coord = MeshCoord::ORIGIN;
+        let refused = mesh::inputs::<[_; 5]>(&plan, coord, &aliased, |_| Ok(None)).unwrap_err();
+        assert_eq!(exit_status(&refused), 78, "{refused:#}");
+        assert!(
+            refused
+                .to_string()
+                .contains(&format!("input 2 at {coord}: gate is not a canonical name")),
+            "{refused:#}"
+        );
     }
     let mut trainer = mesh::Trainer::new(&world, seats, &samples, 0, mesh::Position::default())?;
     world.start().await?;
@@ -425,9 +438,14 @@ async fn placement_of_whole_inputs_preserves_bnb8_and_optimizer_exclusions() -> 
     parameters.exclude_names(&["scale"])?;
     let state = VarStore::new();
     let adam = AdamW::new_typed(parameters, config(), builder::<f32>(&state)).await?;
-    let bad = mesh::inputs::<[_; 5]>(&unknown, MeshCoord::ORIGIN, &model, |_| Ok(None)).unwrap_err();
+    let coord = MeshCoord::ORIGIN;
+    let bad = mesh::inputs::<[_; 5]>(&unknown, coord, &model, |_| Ok(None)).unwrap_err();
     assert_eq!(exit_status(&bad), 78, "{bad:#}");
-    assert!(bad.to_string().contains("missing"), "{bad:#}");
+    assert!(
+        bad.to_string()
+            .contains(&format!("input 1 at {coord}: unknown parameter missing")),
+        "{bad:#}"
+    );
     let seat = mesh::Seat::new(MeshCoord::ORIGIN, model, state, adam)?;
     let mut trainer = mesh::Trainer::new(&world, vec![seat], &labels[0], 0, mesh::Position::default())?;
     world.start().await?;

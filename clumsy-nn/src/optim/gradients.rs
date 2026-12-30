@@ -95,8 +95,7 @@ pub async fn clip_grad_norm<'a>(
     gradients.check_valid()?;
     parameters.validate()?;
     let mut values = HashMap::new();
-    let mut squared_norm = 0.0f64;
-    let mut wide_norm = 0.0f64;
+    let mut norm = Norm::default();
     for parameter in parameters.iter().filter(|p| p.options().enabled) {
         // The norm is of whole values. A holder of a part has its part of the sum only, and
         // would scale by another factor than the holders of the other parts.
@@ -110,16 +109,24 @@ pub async fn clip_grad_norm<'a>(
             continue;
         };
         ensure!(
-            matches!(gradient.dtype(), DType::F32 | DType::F64 | DType::BF16),
+            scannable(gradient.dtype()),
             "gradient norm clipping does not support {:?} gradients for {}",
             gradient.dtype(),
             parameter.name()
         );
         let gradient = gradient.detach();
-        accumulate_norm(&gradient, parameter.name(), &mut squared_norm, &mut wide_norm).await?;
+        ensure!(
+            scan(&gradient, Some(&mut norm)).await?,
+            "nonfinite gradient for {}",
+            parameter.name()
+        );
         // GradStore only returns a gradient for a tracked identity.
         values.insert(tensor.id().expect("gradient has a tracked parameter"), gradient);
     }
+    let Norm {
+        squared: squared_norm,
+        wide: wide_norm,
+    } = norm;
     let norm = if wide_norm == 0.0 {
         squared_norm.sqrt()
     } else {
@@ -162,96 +169,90 @@ async fn scalar(value: &Tensor) -> Result<f64> {
     Ok(value.as_slice::<f64>()?[0])
 }
 
+pub(super) fn scannable(dtype: DType) -> bool {
+    matches!(dtype, DType::F32 | DType::F64 | DType::BF16)
+}
+
 /// Whether every element of `value`, an F32, F64 or BF16 tensor, is finite. A value on a card
 /// is reduced there, and scalars alone are read back.
 pub(crate) async fn all_finite(value: &Tensor) -> Result<bool> {
     ensure!(
-        matches!(value.dtype(), DType::F32 | DType::F64 | DType::BF16),
+        scannable(value.dtype()),
         "a {:?} value has no finite check",
         value.dtype()
     );
-    let value = value.detach();
-    if matches!(value.device(), DeviceRef::Cpu) {
-        let dense = value.contiguous().await?;
-        return Ok(match dense.dtype() {
-            DType::F32 => dense.as_slice::<f32>()?.iter().all(|value| value.is_finite()),
-            DType::BF16 => dense.as_slice::<BF16>()?.iter().all(|value| value.to_f32().is_finite()),
-            _ => dense.as_slice::<f64>()?.iter().all(|value| value.is_finite()),
-        });
-    }
-    if value.numel() == 0 {
-        return Ok(true);
-    }
-    if value.dtype() != DType::F64 {
-        // Every finite F32 or BF16 square, and their sum, fits F64.
-        return Ok(scalar(&reduction::sum_squares_f64(&value).await?).await?.is_finite());
-    }
-    let scale_tensor = value.abs().await?.max(.., false).await?;
-    let scale = scalar(&scale_tensor).await?;
-    if !scale.is_finite() {
-        return Ok(false);
-    }
-    // A maximum may pass over a NaN. A sum of the values, scaled so that their squares cannot
-    // overflow, does not.
-    let scaled = if scale == 0.0 {
-        value.clone()
-    } else {
-        value.div(&scale_tensor).await?
-    };
-    Ok(scalar(&scaled.sqr().await?.sum(.., false).await?).await?.is_finite())
+    scan(&value.detach(), None).await
 }
 
-async fn accumulate_norm(gradient: &Tensor, name: &str, squared_norm: &mut f64, wide_norm: &mut f64) -> Result<()> {
+#[derive(Default)]
+struct Norm {
+    squared: f64,
+    wide: f64,
+}
+
+// A veto needs only the finite predicate, not a norm (which can overflow
+// for finite F64 values). Clipping accumulates directly into the global
+// totals in element order, without rounding a separate sum per CPU tensor.
+async fn scan(gradient: &Tensor, mut norm: Option<&mut Norm>) -> Result<bool> {
+    if gradient.numel() == 0 {
+        return Ok(true);
+    }
     if matches!(gradient.device(), DeviceRef::Cpu) {
         let dense = gradient.contiguous().await?;
-        match dense.dtype() {
-            DType::F32 => {
-                for &value in dense.as_slice::<f32>()?.iter() {
-                    ensure!(value.is_finite(), "nonfinite gradient for {name}");
-                    *squared_norm += f64::from(value).powi(2);
-                }
+        let mut narrow = |value: f32| {
+            if !value.is_finite() {
+                return false;
             }
-            DType::BF16 => {
-                for &value in dense.as_slice::<BF16>()?.iter() {
-                    let value = value.to_f32();
-                    ensure!(value.is_finite(), "nonfinite gradient for {name}");
-                    *squared_norm += f64::from(value).powi(2);
-                }
+            if let Some(n) = &mut norm {
+                n.squared += f64::from(value).powi(2);
             }
-            DType::F64 => {
-                for &value in dense.as_slice::<f64>()?.iter() {
-                    ensure!(value.is_finite(), "nonfinite gradient for {name}");
-                    *wide_norm = wide_norm.hypot(value);
+            true
+        };
+        return Ok(match dense.dtype() {
+            DType::F32 => dense.as_slice::<f32>()?.iter().copied().all(narrow),
+            DType::BF16 => dense.as_slice::<BF16>()?.iter().all(|v| narrow(v.to_f32())),
+            DType::F64 => dense.as_slice::<f64>()?.iter().all(|&value| {
+                if !value.is_finite() {
+                    return false;
                 }
-            }
+                if let Some(n) = &mut norm {
+                    n.wide = n.wide.hypot(value);
+                }
+                true
+            }),
             _ => unreachable!("validated gradient dtype"),
-        }
-    } else if gradient.numel() != 0 {
-        if gradient.dtype() == DType::F64 {
-            let scale_tensor = gradient.abs().await?.max(.., false).await?;
-            let scale = scalar(&scale_tensor).await?;
-            ensure!(scale.is_finite(), "nonfinite gradient for {name}");
-            // Even an implementation of max that ignores NaNs must not let a
-            // [0, NaN] gradient pass through the zero-norm case.
-            let normalized = if scale == 0.0 {
-                gradient.clone()
-            } else {
-                // Full tensor division avoids a rounded scalar reciprocal,
-                // which can overflow for a finite subnormal scale.
-                gradient.div(&scale_tensor).await?
-            };
-            let sum = scalar(&normalized.sqr().await?.sum(.., false).await?).await?;
-            ensure!(sum.is_finite(), "nonfinite gradient for {name}");
-            *wide_norm = wide_norm.hypot(scale * sum.sqrt());
-        } else {
-            // Every finite F32/BF16 square and its possible tensor-wide sum
-            // fits F64, so only the final scalar needs host inspection.
-            let sum = scalar(&reduction::sum_squares_f64(gradient).await?).await?;
-            ensure!(sum.is_finite(), "nonfinite gradient for {name}");
-            *squared_norm += sum;
-        }
+        });
     }
-    Ok(())
+    let sum = if gradient.dtype() == DType::F64 {
+        let scale_tensor = gradient.abs().await?.max(.., false).await?;
+        let scale = scalar(&scale_tensor).await?;
+        if !scale.is_finite() {
+            return Ok(false);
+        }
+        // Even an implementation of max that ignores NaNs must not let a
+        // [0, NaN] gradient pass through the zero-norm case.
+        let normalized = if scale == 0.0 {
+            gradient.clone()
+        } else {
+            // Full tensor division avoids a rounded scalar reciprocal,
+            // which can overflow for a finite subnormal scale.
+            gradient.div(&scale_tensor).await?
+        };
+        let sum = scalar(&normalized.sqr().await?.sum(.., false).await?).await?;
+        if let Some(n) = norm {
+            n.wide = n.wide.hypot(scale * sum.sqrt());
+        }
+        sum
+    } else {
+        // Every finite F32/BF16 square and its possible tensor-wide sum
+        // fits F64, so only the final scalar needs host inspection.
+        let sum = scalar(&reduction::sum_squares_f64(gradient).await?).await?;
+        if let Some(n) = norm {
+            n.squared += sum;
+        }
+        sum
+    };
+    Ok(sum.is_finite())
 }
 
 #[cfg(test)]

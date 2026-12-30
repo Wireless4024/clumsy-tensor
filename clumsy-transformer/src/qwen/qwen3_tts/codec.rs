@@ -215,15 +215,24 @@ impl Decoder {
 
     /// Return F32 `[batch, 1, frames * 1920]` on the model's device, clamped to
     /// [-1,1]. No resampling, persistent KV state or audio history is retained.
-    pub async fn decode(&self, codes: &Codes) -> Result<Tensor> {
-        self.decode_observed(codes, |_, _| {}).await
+    pub fn decode(&self, codes: &Codes) -> impl Future<Output = Result<Tensor>> {
+        self.decode_observed(codes, |_, _| {})
     }
     /// Observation tensors retain their full batch axes. Keeping clones extends
     /// allocation lifetimes and can use substantially more memory than decoding.
-    pub async fn decode_observed(&self, codes: &Codes, mut observe: impl FnMut(&str, &Tensor)) -> Result<Tensor> {
+    pub async fn decode_observed(&self, codes: &Codes, observe: impl FnMut(&str, &Tensor)) -> Result<Tensor> {
         self.validate_codes(codes)?;
+        self.execute(codes, None, observe, || Ok(())).await
+    }
+    async fn execute(
+        &self,
+        codes: &Codes,
+        state: Option<&mut stream::State>,
+        mut observe: impl FnMut(&str, &Tensor),
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<Tensor> {
         let execution = self.placement.prepare_execution(&self.device).await?;
-        let result = self.decode_inner(codes, &mut observe).await;
+        let result = self.decode_inner(codes, state, &mut observe, &mut check).await;
         execution.finish().await?;
         result
     }
@@ -242,7 +251,10 @@ impl Decoder {
             codes.values.iter().all(|&id| (id as usize) < c.codebook_size),
             "codec ID is outside its codebook"
         );
-        bytes(4, &[codes.batch, codes.frames, 1920, c.decoder_dim / 16])?;
+        bytes(
+            4,
+            &[codes.batch, codes.frames, super::SAMPLES_PER_FRAME, c.decoder_dim / 16],
+        )?;
         bytes(
             4,
             &[
@@ -254,34 +266,77 @@ impl Decoder {
         )?;
         Ok(())
     }
-    async fn decode_inner(&self, codes: &Codes, observe: &mut impl FnMut(&str, &Tensor)) -> Result<Tensor> {
+    // Whole utterances and chunks run the same stages. Only the stream carries
+    // causal history across calls; the two stride-sized kernels need none.
+    async fn decode_inner(
+        &self,
+        codes: &Codes,
+        mut state: Option<&mut stream::State>,
+        observe: &mut impl FnMut(&str, &Tensor),
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Tensor> {
         let x = self.quantizer.forward(codes, &self.device, observe).await?;
         observe("quantizer", &x);
-        let x = self.pre_conv.forward(&x).await?;
+        check()?;
+        let x = self
+            .pre_conv
+            .forward_with_history(&x, state.as_deref_mut().map(|s| &mut s.pre_conv))
+            .await?;
         observe("pre_conv", &x);
+        check()?;
         let mut x = self
             .transformer
-            .forward(&x.transpose(1, 2)?.contiguous().await?, observe)
+            .forward(
+                &x.transpose(1, 2)?.contiguous().await?,
+                state.as_ref().map_or(0, |s| s.position),
+                state.as_deref_mut().map(|s| &mut s.transformer),
+                observe,
+            )
             .await?
             .transpose(1, 2)?
             .contiguous()
             .await?;
+        check()?;
         for (i, (conv, next)) in self.upsample.iter().enumerate() {
             x = conv.forward(&x).await?;
             observe(&format!("upsample.{i}.0"), &x);
-            x = next.forward(&x, &format!("upsample.{i}.1"), observe).await?;
+            x = next
+                .forward(
+                    &x,
+                    state.as_deref_mut().map(|s| &mut s.upsample[i]),
+                    &format!("upsample.{i}.1"),
+                    observe,
+                )
+                .await?;
+            check()?;
         }
-        x = self.input.forward(&x).await?;
+        x = self
+            .input
+            .forward_with_history(&x, state.as_deref_mut().map(|s| &mut s.input))
+            .await?;
         observe("decoder.0", &x);
+        check()?;
         for (i, block) in self.blocks.iter().enumerate() {
-            x = block.forward(&x, &format!("decoder.{}", i + 1), observe).await?;
+            x = block
+                .forward(
+                    &x,
+                    state.as_deref_mut().map(|s| &mut s.blocks[i]),
+                    &format!("decoder.{}", i + 1),
+                    observe,
+                )
+                .await?;
+            check()?;
         }
         x = self.activation.forward(&x).await?;
         observe("decoder.5", &x);
-        x = self.output.forward(&x).await?;
+        x = self
+            .output
+            .forward_with_history(&x, state.map(|s| &mut s.output))
+            .await?;
         observe("decoder.6", &x);
         x = x.apply(Clamp::new(-1f32, 1f32)?).await?;
         observe("waveform", &x);
+        check()?;
         Ok(x)
     }
 }

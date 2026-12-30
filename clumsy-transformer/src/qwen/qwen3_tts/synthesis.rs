@@ -2,6 +2,7 @@
 use super::{
     ModelIdentity,
     PreparedSpeaker,
+    SAMPLES_PER_FRAME,
     Voice,
     codec,
     generator,
@@ -12,6 +13,11 @@ use crate::pretrained::{
     LocalRoot,
     RootCheckpoint,
 };
+use crate::progress::LoadStage;
+use crate::speech::{
+    Residency,
+    SpeechWork,
+};
 use anyhow::{
     Context,
     ensure,
@@ -19,7 +25,6 @@ use anyhow::{
 use clumsy_nn::{
     DType,
     Device,
-    Placement,
     Result,
     Sidecar,
     SourceArchive,
@@ -38,10 +43,6 @@ use std::path::{
     PathBuf,
 };
 
-/// Both synthesis modes retain a 300-frame request bound. Every frame is 1,920
-/// samples, so this represents 24 seconds at the codec's native 24 kHz rate.
-pub const MAX_FRAMES: usize = 300;
-
 #[derive(Clone, Debug, Default)]
 pub struct SynthesisOptions {
     pub generation: generator::GenerationOptions,
@@ -52,6 +53,35 @@ pub struct SynthesisOptions {
     /// tensors. This does not purport to bound driver overhead or process RSS.
     pub workspace_bytes: u64,
 }
+impl SynthesisOptions {
+    fn validate_memory(&self) -> Result<()> {
+        self.load.phase_memory.validate()?;
+        crate::speech::validate_workspace(self.workspace_bytes)
+    }
+}
+
+/// Complete, normalized mono F32 frames at the codec's fixed [`super::SAMPLE_RATE`].
+/// Samples cannot be mutated independently of the validated frame extent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Waveform(Box<[f32]>);
+impl Waveform {
+    /// Copy a native codec readback only if it matches the requested frame count.
+    pub fn new(samples: &[f32], frames: usize) -> Result<Self> {
+        ensure!(
+            (1..=Synthesizer::MAX_FRAMES).contains(&frames)
+                && samples.len() == frames * SAMPLES_PER_FRAME
+                && samples.iter().all(|sample| sample.is_finite() && sample.abs() <= 1.),
+            "TTS waveform contract changed"
+        );
+        Ok(Self(samples.into()))
+    }
+    pub fn samples(&self) -> &[f32] {
+        &self.0
+    }
+    pub fn frames(&self) -> usize {
+        self.0.len() / SAMPLES_PER_FRAME
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Synthesis {
@@ -59,10 +89,7 @@ pub struct Synthesis {
     pub input_tokens: usize,
     /// Generated codec IDs across all codebooks, including a predicted EOS.
     pub output_tokens: usize,
-    /// Finite mono F32 samples in [-1,1], at the codec's original sample rate.
-    pub samples: Vec<f32>,
-    pub sample_rate: u32,
-    pub frames: usize,
+    pub waveform: Waveform,
     pub finish_reason: generator::FinishReason,
     /// The native request seed, including the resolved seed when none was supplied.
     pub seed: u64,
@@ -97,11 +124,9 @@ impl StreamingOptions {
 /// these samples; retaining them after its callback requires caller admission.
 #[derive(Clone, Debug)]
 pub struct SynthesisChunk {
-    pub samples: Vec<f32>,
-    pub sample_rate: u32,
+    pub waveform: Waveform,
     /// Sample index of this chunk's first value in the complete utterance.
     pub sample_offset: usize,
-    pub frames: usize,
     pub seed: u64,
 }
 
@@ -136,7 +161,9 @@ pub struct Synthesizer {
     adapter: Option<super::adapter::PresetAdapter>,
 }
 impl Synthesizer {
-    pub const MAX_FRAMES: usize = MAX_FRAMES;
+    /// Both modes allow at most 24 seconds of native audio per request.
+    pub const MAX_FRAMES: usize = 300;
+    pub const MAX_SAMPLES: usize = Self::MAX_FRAMES * SAMPLES_PER_FRAME;
 
     /// Resolve a local bundle/weight file or a Hub repository containing the
     /// root Qwen3-TTS model and its nested `speech_tokenizer` decoder. Hub
@@ -190,7 +217,11 @@ impl Synthesizer {
             }
         };
         let decoder = SourceArchive::open(codec_path).await?;
-        native_source(&generator, "talker.", DType::BF16)?;
+        ensure!(
+            generator.is_file_backed(),
+            "TTS requires captured file-backed safetensors"
+        );
+        generator::Model::validate_source(&generator, generator::SourcePolicy::Synthesis)?;
         codec::Decoder::validate_source(&decoder)?;
         if config.tts_model_type == generator::ModelKind::Base {
             let speaker = &config.speaker_encoder_config;
@@ -223,10 +254,12 @@ impl Synthesizer {
 
     async fn load_generator(
         &self,
-        device: Device,
-        mut options: crate::ResidentOptions,
-        admit: impl FnOnce(&Placement) -> Result<()>,
+        device: &Device,
+        request: &SynthesisOptions,
+        plan: &GenerationPlan,
+        phase: &str,
     ) -> Result<generator::Model> {
+        let mut options = request.load.clone();
         let mut policy = crate::model::ComponentWeights::default();
         if let Some(adapter) = &self.adapter {
             options.retained_host_bytes = add(&[options.retained_host_bytes, adapter.host_bytes])?;
@@ -252,10 +285,18 @@ impl Synthesizer {
         let mut model = generator::Model::from_archive_admitted(
             self.config.clone(),
             self.generator.fork(),
-            device,
+            device.clone(),
             options,
             policy,
-            admit,
+            |placement| {
+                SpeechWork::Synthesis {
+                    residency: Residency::Single(phase),
+                    work: plan.work,
+                    output: 0,
+                    upload: plan.upload,
+                }
+                .admit(placement, device, &request.load, request.workspace_bytes)
+            },
         )
         .await?;
         model.preset_rows = self.adapter.as_ref().map(|adapter| adapter.rows.clone());
@@ -277,7 +318,7 @@ impl Synthesizer {
         self.codec_config.output_sample_rate
     }
     pub fn max_frames(&self) -> usize {
-        MAX_FRAMES.min(self.codec_config.decoder_config.transformer.max_position_embeddings)
+        Self::MAX_FRAMES.min(self.codec_config.decoder_config.transformer.max_position_embeddings)
     }
 
     /// Validate native-rate reference samples before acquiring an execution device.
@@ -308,11 +349,7 @@ impl Synthesizer {
     ) -> Result<PreparedSpeaker> {
         self.validate_reference(samples, sample_rate)?;
         check()?;
-        options.load.phase_memory.validate()?;
-        ensure!(
-            options.workspace_bytes <= isize::MAX as u64,
-            "TTS workspace exceeds addressable extent"
-        );
+        options.validate_memory()?;
         let config = &self.config.speaker_encoder_config;
         let work = config.working_bytes(samples.len())?;
         options.load.retained_host_bytes = add(&[options.load.retained_host_bytes, bytes(4, &[samples.len()])?])?;
@@ -323,19 +360,17 @@ impl Synthesizer {
             options.load.clone(),
             Default::default(),
             |placement| {
-                admit(
-                    placement,
-                    &device,
-                    &options,
-                    "tts_speaker",
+                SpeechWork::Synthesis {
+                    residency: Residency::Single("tts_speaker"),
                     work,
-                    bytes(4, &[config.enc_dim])?,
-                    config.upload_bytes(samples.len())?,
-                )
+                    output: bytes(4, &[config.enc_dim])?,
+                    upload: config.upload_bytes(samples.len())?,
+                }
+                .admit(placement, &device, &options.load, options.workspace_bytes)
             },
         )
         .await?;
-        stage(&options, crate::progress::LoadStage::TtsSpeaker);
+        options.load.stage(LoadStage::TtsSpeaker);
         let result = async {
             check()?;
             let waveform = Tensor::from_slice_on(samples, &[samples.len()], &device).await?;
@@ -388,7 +423,7 @@ impl Synthesizer {
             Vec::new()
         };
         if let Voice::Speaker(speaker) = voice {
-            speaker.validate(&self.identity, self.config.talker_config.stack.backbone.hidden_size)?;
+            speaker.model().check_base(&self.identity)?;
         }
         let positions =
             generator::prompt_plan(&self.config, &tokens, generator_voice(voice, &instructions), language)?.positions;
@@ -400,6 +435,59 @@ impl Synthesizer {
             "TTS frame limit does not fit after the text prompt"
         );
         Ok((tokens, instructions, positions, capacity))
+    }
+
+    fn plan_generation(
+        &self,
+        text: &str,
+        voice: Voice<'_>,
+        language: &str,
+        device: &Device,
+        options: &mut SynthesisOptions,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<GenerationPlan> {
+        let (tokens, instructions, positions, capacity) = self.prepare(text, voice, language, &options.generation)?;
+        options.validate_memory()?;
+        check()?;
+        let frames = options.generation.max_frames;
+        let talker = &self.config.talker_config.stack.backbone;
+        let predictor = &self.config.talker_config.code_predictor_config.backbone;
+        let angles = bytes(4, &[positions, talker.head_dim / 2])?;
+        let predictor_angles = bytes(4, &[2, predictor.head_dim / 2])?;
+        let upload = [
+            angles,
+            predictor_angles,
+            bytes(8, &[positions])?,
+            bytes(4, &[capacity.div_ceil(16)])?,
+            4 * 3072,
+            bytes(4, &[talker.hidden_size])?,
+        ]
+        .into_iter()
+        .max()
+        .unwrap();
+        let rotary_host = add(&[angles, bytes(4, &[talker.head_dim / 2])?])?
+            .max(add(&[predictor_angles, bytes(4, &[predictor.head_dim / 2])?])?);
+        options.load.retained_host_bytes = add(&[
+            options.load.retained_host_bytes,
+            text.len() as u64,
+            voice_host_bytes(voice, instructions.len())?,
+            bytes(8, &[tokens.len()])?,
+            bytes(8, &[frames, 16])?,
+            // Score row, sorted scores/probabilities and usize ordering indices,
+            // or the two rows overlapping during readback and Vec creation.
+            bytes(24, &[3072])?,
+            // Host batch vectors, writer-set and paged block-table allowance.
+            bytes(128, &[positions])?,
+            bytes(16, &[capacity.div_ceil(16)])?,
+            rotary_host,
+        ])?;
+        Ok(GenerationPlan {
+            tokens: tokens.into(),
+            instructions: instructions.into(),
+            positions,
+            work: generator_work(&self.config, positions, capacity, device)?,
+            upload,
+        })
     }
 
     /// Synthesize without resampling. An application cancelling this future
@@ -425,37 +513,12 @@ impl Synthesizer {
         mut options: SynthesisOptions,
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<Synthesis> {
-        let (tokens, instructions, positions, capacity) = self.prepare(text, voice, language, &options.generation)?;
-        options.load.phase_memory.validate()?;
-        ensure!(
-            options.workspace_bytes <= isize::MAX as u64,
-            "TTS workspace exceeds addressable extent"
-        );
-        check()?;
-        let frames = options.generation.max_frames;
-        let mut memory = generation_memory(&self.config, &tokens, positions, capacity, frames, text, &device)?;
-        memory.host = add(&[memory.host, voice_host_bytes(voice, instructions.len())?])?;
-        memory.upload = memory
-            .upload
-            .max(bytes(4, &[self.config.talker_config.stack.backbone.hidden_size])?);
-        let voice = generator_voice(voice, &instructions);
-        options.load.retained_host_bytes = add(&[options.load.retained_host_bytes, memory.host])?;
-        let model = self
-            .load_generator(device.clone(), options.load.clone(), |placement| {
-                admit(
-                    placement,
-                    &device,
-                    &options,
-                    "tts_generation",
-                    memory.work,
-                    0,
-                    memory.upload,
-                )
-            })
-            .await?;
-        stage(&options, crate::progress::LoadStage::TtsGeneration);
+        let plan = self.plan_generation(text, voice, language, &device, &mut options, &mut check)?;
+        let voice = generator_voice(voice, &plan.instructions);
+        let model = self.load_generator(&device, &options, &plan, "tts_generation").await?;
+        options.load.stage(LoadStage::TtsGeneration);
         let generated = model
-            .generate_checked(&tokens, voice, language, options.generation.clone(), &mut check)
+            .generate_checked(&plan.tokens, voice, language, options.generation.clone(), &mut check)
             .await;
         // The result is host-owned; no generator or request cache overlaps the
         // decoder's loading/admission phase, including on failure.
@@ -464,9 +527,10 @@ impl Synthesizer {
         cleanup?;
         let generated = generated?;
         check()?;
-        let codes = generated.codec_codes()?;
-        let decoder_work = decoder_work(&self.codec_config, generated.frames.len())?;
-        let waveform_bytes = bytes(4, &[generated.frames.len(), 1920])?;
+        let codes = codec::Codes::from_frames(&generated.frames)?;
+        let frames = generated.frames.len();
+        let decoder_work = self.codec_config.decoder_config.work_bytes(1, frames, frames)?;
+        let waveform_bytes = bytes(4, &[frames, SAMPLES_PER_FRAME])?;
         let decoder = codec::Decoder::from_archive_admitted(
             self.codec_config.clone(),
             self.decoder.fork(),
@@ -474,37 +538,26 @@ impl Synthesizer {
             options.load.clone(),
             Default::default(),
             |placement| {
-                admit(
-                    placement,
-                    &device,
-                    &options,
-                    "tts_waveform",
-                    decoder_work,
-                    waveform_bytes,
-                    0,
-                )
+                SpeechWork::Synthesis {
+                    residency: Residency::Single("tts_waveform"),
+                    work: decoder_work,
+                    output: waveform_bytes,
+                    upload: 0,
+                }
+                .admit(placement, &device, &options.load, options.workspace_bytes)
             },
         )
         .await?;
-        stage(&options, crate::progress::LoadStage::TtsWaveform);
+        options.load.stage(LoadStage::TtsWaveform);
         let result = async {
             check()?;
             let waveform = decoder.decode(&codes).await?;
-            let waveform = waveform.to_device(&Device::Cpu).await?.contiguous().await?;
-            let samples = waveform.as_slice::<f32>()?.to_vec();
-            ensure!(
-                samples.len() == generated.frames.len() * 1920
-                    && samples.iter().all(|sample| sample.is_finite() && sample.abs() <= 1.),
-                "TTS waveform contract changed"
-            );
+            let waveform = read_waveform(waveform, frames).await?;
             check()?;
             Ok(Synthesis {
-                input_tokens: positions,
-                output_tokens: generated.frames.len() * 16
-                    + usize::from(generated.finish_reason == generator::FinishReason::Eos),
-                samples,
-                sample_rate: self.sample_rate(),
-                frames: generated.frames.len(),
+                input_tokens: plan.positions,
+                output_tokens: generated.output_tokens(),
+                waveform,
                 finish_reason: generated.finish_reason,
                 seed: generated.seed,
             })
@@ -514,7 +567,7 @@ impl Synthesizer {
         drop(decoder);
         cleanup?;
         if result.is_ok() {
-            stage(&options, crate::progress::LoadStage::Completed);
+            options.load.stage(LoadStage::Completed);
         }
         result
     }
@@ -557,41 +610,20 @@ impl Synthesizer {
         mut emit: impl AsyncFnMut(SynthesisChunk) -> Result<()>,
     ) -> Result<SynthesisSummary> {
         streaming.validate()?;
-        let (tokens, instructions, positions, capacity) = self.prepare(text, voice, language, &options.generation)?;
-        options.load.phase_memory.validate()?;
-        ensure!(
-            options.workspace_bytes <= isize::MAX as u64,
-            "TTS workspace exceeds addressable extent"
-        );
-        check()?;
+        let plan = self.plan_generation(text, voice, language, &device, &mut options, &mut check)?;
+        let voice = generator_voice(voice, &plan.instructions);
         let frames = options.generation.max_frames;
         let chunk_frames = streaming.chunk_frames.min(frames);
-        let mut memory = generation_memory(&self.config, &tokens, positions, capacity, frames, text, &device)?;
-        memory.host = add(&[memory.host, voice_host_bytes(voice, instructions.len())?])?;
-        memory.upload = memory
-            .upload
-            .max(bytes(4, &[self.config.talker_config.stack.backbone.hidden_size])?);
-        let voice = generator_voice(voice, &instructions);
+        let codec = &self.codec_config.decoder_config;
         options.load.retained_host_bytes = add(&[
             options.load.retained_host_bytes,
-            memory.host,
             // Book-major host IDs, per-codebook gather IDs and codec rotary/mask
             // construction coexist with the retained generated frame prefix.
             bytes(8, &[chunk_frames, 16])?,
-            self.codec_config.decoder_config.stream_host_bytes(1, chunk_frames)?,
+            codec.stream_host_bytes(1, chunk_frames)?,
         ])?;
         let model = self
-            .load_generator(device.clone(), options.load.clone(), |placement| {
-                admit(
-                    placement,
-                    &device,
-                    &options,
-                    "tts_streaming/generator_loading",
-                    memory.work,
-                    0,
-                    memory.upload,
-                )
-            })
+            .load_generator(&device, &options, &plan, "tts_streaming/generator_loading")
             .await?;
         let result = async {
             check()?;
@@ -602,70 +634,60 @@ impl Synthesizer {
                 options.load.clone(),
                 Default::default(),
                 |placement| {
-                    admit_streaming(
-                        model.placement(),
-                        placement,
-                        &device,
-                        &options,
-                        &self.codec_config,
-                        &memory,
-                        chunk_frames,
-                    )
+                    let work = add(&[
+                        plan.work,
+                        codec.stream_state_bytes(1)?,
+                        codec.stream_work_bytes(1, chunk_frames)?,
+                    ])?;
+                    SpeechWork::Synthesis {
+                        residency: Residency::Streaming(&model.placement().resource_bundle()?),
+                        work,
+                        output: bytes(4, &[chunk_frames, SAMPLES_PER_FRAME])?,
+                        upload: plan.upload.max(codec.stream_upload_bytes(1, chunk_frames)?),
+                    }
+                    .admit(placement, &device, &options.load, options.workspace_bytes)
                 },
             )
             .await?;
-            stage(&options, crate::progress::LoadStage::TtsStreaming);
+            options.load.stage(LoadStage::TtsStreaming);
             let mut stream = decoder.stream(1, frames)?;
             let check = std::cell::RefCell::new(&mut check);
-            let mut emitted = 0;
             let result = async {
                 let generated = model
                     .generate_frames_checked(
-                        &tokens,
+                        &plan.tokens,
                         voice,
                         language,
                         options.generation.clone(),
                         || (check.borrow_mut())(),
                         async |prefix, seed| {
-                            if prefix.len() - emitted == chunk_frames || prefix.len() == frames {
-                                emit_chunk(
-                                    &mut stream,
-                                    &prefix[emitted..],
-                                    emitted,
-                                    seed,
-                                    self.sample_rate(),
-                                    || (check.borrow_mut())(),
-                                    &mut emit,
-                                )
-                                .await?;
-                                emitted = prefix.len();
+                            if prefix.len() - stream.position() == chunk_frames || prefix.len() == frames {
+                                emit_chunk(&mut stream, prefix, seed, || (check.borrow_mut())(), &mut emit).await?;
                             }
                             Ok(())
                         },
                     )
                     .await?;
-                if emitted != generated.frames.len() {
+                // EOS can leave a partial chunk after the last complete prefix.
+                if stream.position() < generated.frames.len() {
                     emit_chunk(
                         &mut stream,
-                        &generated.frames[emitted..],
-                        emitted,
+                        &generated.frames,
                         generated.seed,
-                        self.sample_rate(),
                         || (check.borrow_mut())(),
                         &mut emit,
                     )
                     .await?;
-                    emitted = generated.frames.len();
                 }
+                let emitted = generated.frames.len();
                 ensure!(stream.position() == emitted, "TTS streaming codec position changed");
                 (check.borrow_mut())()?;
                 Ok(SynthesisSummary {
-                    input_tokens: positions,
-                    output_tokens: generated.frames.len() * 16
-                        + usize::from(generated.finish_reason == generator::FinishReason::Eos),
+                    input_tokens: plan.positions,
+                    output_tokens: generated.output_tokens(),
                     sample_rate: self.sample_rate(),
                     frames: emitted,
-                    samples: emitted * 1920,
+                    samples: emitted * SAMPLES_PER_FRAME,
                     finish_reason: generated.finish_reason,
                     seed: generated.seed,
                 })
@@ -684,55 +706,46 @@ impl Synthesizer {
         drop(model);
         cleanup?;
         if result.is_ok() {
-            stage(&options, crate::progress::LoadStage::Completed);
+            options.load.stage(LoadStage::Completed);
         }
         result
     }
 }
 
+// Return the codec's native F32 samples. Drop the device and readback tensors
+// before transferring ownership to the caller or streaming sink.
+async fn read_waveform(waveform: Tensor, frames: usize) -> Result<Waveform> {
+    let host = waveform.to_device(&Device::Cpu).await?.contiguous().await?;
+    Waveform::new(&host.as_slice::<f32>()?, frames)
+}
+
 async fn emit_chunk(
     decoder: &mut codec::DecodeStream<'_>,
-    frames: &[generator::CodeFrame],
-    start: usize,
+    prefix: &[generator::CodeFrame],
     seed: u64,
-    sample_rate: u32,
     mut check: impl FnMut() -> Result<()>,
     emit: &mut impl AsyncFnMut(SynthesisChunk) -> Result<()>,
 ) -> Result<()> {
     check()?;
-    let mut values = Vec::new();
-    values.try_reserve_exact(frames.len().checked_mul(16).context("TTS code extent overflow")?)?;
-    for book in 0..16 {
-        values.extend(frames.iter().map(|frame| frame.codes()[book]));
-    }
-    let codes = codec::Codes::new(1, 16, frames.len(), values)?;
+    let start = decoder.position();
+    let frames = &prefix[start..];
+    let codes = codec::Codes::from_frames(frames)?;
     let waveform = decoder.decode_checked(&codes, &mut check).await?;
-    let host = waveform.to_device(&Device::Cpu).await?.contiguous().await?;
-    let samples = host.as_slice::<f32>()?.to_vec();
-    ensure!(
-        samples.len() == frames.len() * 1920 && samples.iter().all(|sample| sample.is_finite() && sample.abs() <= 1.),
-        "TTS streaming waveform contract changed"
-    );
-    // The sink receives exactly the codec's F32 values, with no resampling,
-    // normalization or integer conversion. Release readback backing first.
-    drop(host);
-    drop(waveform);
+    let waveform = read_waveform(waveform, frames.len()).await?;
     check()?;
     emit(SynthesisChunk {
-        samples,
-        sample_rate,
-        sample_offset: start * 1920,
-        frames: frames.len(),
+        waveform,
+        sample_offset: start * SAMPLES_PER_FRAME,
         seed,
     })
     .await
 }
 
-fn generator_voice<'a>(voice: Voice<'a>, instructions: &'a [U24]) -> generator::Voice<'a> {
+fn generator_voice<'a>(voice: Voice<'a>, instructions: &'a [U24]) -> generator::TokenizedVoice<'a> {
     match voice {
-        Voice::Preset(name) => generator::Voice::Preset(name),
-        Voice::Design(_) => generator::Voice::Design(instructions),
-        Voice::Speaker(value) => generator::Voice::Speaker(value),
+        Voice::Preset(name) => Voice::Preset(name),
+        Voice::Design(_) => Voice::Design(instructions),
+        Voice::Speaker(value) => Voice::Speaker(value),
     }
 }
 fn voice_host_bytes(voice: Voice<'_>, instructions: usize) -> Result<u64> {
@@ -743,217 +756,14 @@ fn voice_host_bytes(voice: Voice<'_>, instructions: usize) -> Result<u64> {
     }
 }
 
-fn native_source(source: &SourceArchive<'_>, prefix: &str, dtype: DType) -> Result<()> {
-    ensure!(
-        source.is_file_backed() && !source.is_gguf(),
-        "TTS requires captured file-backed safetensors"
-    );
-    let mut count = 0;
-    for (name, tensor) in source.tensors() {
-        if name.starts_with(prefix) {
-            ensure!(
-                tensor.tensor_dtype()? == dtype,
-                "TTS tensor {name} must retain native {dtype:?} storage"
-            );
-            count += 1;
-        }
-    }
-    ensure!(count > 0, "TTS archive has no {prefix} tensors");
-    Ok(())
-}
-fn stage(options: &SynthesisOptions, name: crate::progress::LoadStage) {
-    if let Some(progress) = &options.load.progress {
-        progress.stage(name);
-    }
-}
-
-struct GenerationMemory {
-    host: u64,
-    work: u64,
-    upload: u64,
-}
-fn generation_memory(
-    config: &generator::Config,
-    tokens: &[U24],
+struct GenerationPlan {
+    tokens: Box<[U24]>,
+    instructions: Box<[U24]>,
     positions: usize,
-    capacity: usize,
-    frames: usize,
-    text: &str,
-    device: &Device,
-) -> Result<GenerationMemory> {
-    let talker = &config.talker_config.stack.backbone;
-    let predictor = &config.talker_config.code_predictor_config.backbone;
-    let angles = bytes(4, &[positions, talker.head_dim / 2])?;
-    let predictor_angles = bytes(4, &[2, predictor.head_dim / 2])?;
-    let upload = [
-        angles,
-        predictor_angles,
-        bytes(8, &[positions])?,
-        bytes(4, &[capacity.div_ceil(16)])?,
-        4 * 3072,
-    ]
-    .into_iter()
-    .max()
-    .unwrap();
-    let rotary_host = add(&[angles, bytes(4, &[talker.head_dim / 2])?])?
-        .max(add(&[predictor_angles, bytes(4, &[predictor.head_dim / 2])?])?);
-    let host = add(&[
-        text.len() as u64,
-        bytes(8, &[tokens.len()])?,
-        bytes(8, &[frames, 16])?,
-        // Score row, sorted scores/probabilities and usize ordering indices,
-        // or the two rows overlapping during readback and Vec creation.
-        bytes(24, &[3072])?,
-        // Host batch vectors, writer-set and paged block-table allowance.
-        bytes(128, &[positions])?,
-        bytes(16, &[capacity.div_ceil(16)])?,
-        rotary_host,
-    ])?;
-    Ok(GenerationMemory {
-        host,
-        work: generator_work(config, positions, capacity, device)?,
-        upload,
-    })
-}
-
-fn admit_streaming(
-    generator: &Placement,
-    decoder: &Placement,
-    device: &Device,
-    options: &SynthesisOptions,
-    config: &codec::Config,
-    generation: &GenerationMemory,
-    chunk_frames: usize,
-) -> Result<()> {
-    let c = &config.decoder_config;
-    let work = add(&[
-        generation.work,
-        c.stream_state_bytes(1)?,
-        c.stream_work_bytes(1, chunk_frames)?,
-    ])?;
-    let upload = generation.upload.max(c.stream_upload_bytes(1, chunk_frames)?);
-    let staging = add(&[
-        // Both components use the same cloned execution owner and therefore
-        // share its retained transfer cache. Do not charge that cache twice.
-        decoder.transfer_staging_bytes(device)?,
-        if matches!(device, Device::Cpu) { 0 } else { upload },
-    ])?;
-    let (bundle, phases, live) = streaming_plan(
-        &generator.resource_bundle()?,
-        &decoder.resource_bundle()?,
-        device,
-        options,
-        work,
-        staging,
-        bytes(4, &[chunk_frames, 1920])?,
-    )?;
-    let report = bundle.evaluate(&phases, &live, options.load.phase_memory, |selector| {
-        decoder.resource_capacity(selector)
-    })?;
-    if let Some(progress) = &options.load.progress {
-        progress.memory(bundle, report.clone());
-    }
-    report.require()
-}
-
-fn streaming_plan(
-    generator: &Bundle,
-    decoder: &Bundle,
-    device: &Device,
-    options: &SynthesisOptions,
     work: u64,
-    staging: u64,
-    waveform: u64,
-) -> Result<(Bundle, Vec<Phase>, Vec<usize>)> {
-    let mut bundle = Bundle::default();
-    bundle.append("generator/", generator)?;
-    // Placement bundles contain resident weights in device arenas (including
-    // the CPU arena), and loading scratch in host arenas. Only the completed
-    // generator's weights are already allocated at this second load boundary.
-    let mut live: Vec<_> = generator
-        .all_backings()
-        .filter(|&id| matches!(generator.backings[id].arena, Arena::Device { .. }))
-        .collect();
-    bundle.append("codec/", decoder)?;
-    let host = bundle.backing(
-        "request/retained_host",
-        Arena::Host { pinned: false },
-        options.load.retained_host_bytes,
-    );
-    live.push(host);
-    let staging = bundle.backing("request/transfer_staging", Arena::Host { pinned: true }, staging);
-    let work = bundle.backing("request/known_working_tensors", Arena::on(device)?, work);
-    let extra = bundle.backing("request/extra_workspace", Arena::on(device)?, options.workspace_bytes);
-    bundle.component("request", [host, staging, work, extra])?;
-    let phases = output_phases(&mut bundle, "tts_streaming", !matches!(device, Device::Cpu), waveform)?;
-    Ok((bundle, phases, live))
-}
-
-fn admit(
-    placement: &Placement,
-    device: &Device,
-    options: &SynthesisOptions,
-    name: &str,
-    work: u64,
-    waveform: u64,
     upload: u64,
-) -> Result<()> {
-    let mut bundle = placement.resource_bundle()?;
-    let host = bundle.backing(
-        "request/retained_host",
-        Arena::Host { pinned: false },
-        options.load.retained_host_bytes,
-    );
-    let staging = bundle.backing(
-        "request/weight_staging",
-        Arena::Host { pinned: true },
-        add(&[
-            placement.transfer_staging_bytes(device)?,
-            // Awaited request uploads/readbacks serialize temporary slots.
-            // Large rotary tables exceed the retained slot; small logit copies
-            // can also fall back when both retained slots are occupied.
-            if !matches!(device, Device::Cpu) { upload } else { 0 },
-        ])?,
-    );
-    let work = bundle.backing("request/known_working_tensors", Arena::on(device)?, work);
-    let extra = bundle.backing("request/extra_workspace", Arena::on(device)?, options.workspace_bytes);
-    bundle.component("request", [host, staging, work, extra])?;
-    let phases = output_phases(&mut bundle, name, !matches!(device, Device::Cpu), waveform)?;
-    let report = bundle.evaluate(&phases, &[host], options.load.phase_memory, |selector| {
-        placement.resource_capacity(selector)
-    })?;
-    if let Some(progress) = &options.load.progress {
-        progress.memory(bundle, report.clone());
-    }
-    report.require()
 }
 
-fn output_phases(bundle: &mut Bundle, name: &str, native: bool, waveform: u64) -> Result<Vec<Phase>> {
-    let common: Vec<_> = bundle.all_components().collect();
-    if waveform == 0 {
-        return Ok(vec![Phase::new(name, common)]);
-    }
-    // On CPU the waveform tensor is already in known_working_tensors. Native
-    // readback additionally owns a CPU destination and potentially temporary
-    // pinned storage. That slot is released before the sample Vec is allocated.
-    let destination = bundle.backing(
-        "request/pcm_destination",
-        Arena::Host { pinned: false },
-        if native { waveform } else { 0 },
-    );
-    let temporary = bundle.backing(
-        "request/pcm_transfer",
-        Arena::Host { pinned: true },
-        if native { waveform } else { 0 },
-    );
-    let samples = bundle.backing("request/pcm_samples", Arena::Host { pinned: false }, waveform);
-    let readback = bundle.component("request/pcm_readback", [destination, temporary])?;
-    let output = bundle.component("request/pcm_output", [destination, samples])?;
-    Ok(vec![
-        Phase::new(format!("{name}/readback"), common.iter().copied().chain([readback])),
-        Phase::new(format!("{name}/output"), common.into_iter().chain([output])),
-    ])
-}
 fn stack_work(c: &generator::StackConfig, rows: usize, capacity: usize, sms: usize) -> Result<u64> {
     // Conservative explicit backing for a layer's hidden/projection/MLP/rotary
     // tensors and FA2 output/split workspace. BF16 storage is charged at F32 width
@@ -1036,31 +846,35 @@ fn generator_work(c: &generator::Config, rows: usize, capacity: usize, device: &
         stack_work(p, 2, 16, sms)?,
     ])
 }
-fn decoder_work(config: &codec::Config, frames: usize) -> Result<u64> {
-    let c = &config.decoder_config;
-    let t = &c.transformer;
-    let mut time = frames.checked_mul(4).context("TTS decoder extent overflow")?;
-    let mut convolution = bytes(4, &[time + 64, c.latent_dim, 16])?;
-    for (index, &rate) in c.upsample_rates.iter().enumerate() {
-        time = time.checked_mul(rate).context("TTS decoder extent overflow")?;
-        convolution = convolution.max(bytes(4, &[time + 64, c.decoder_dim >> (index + 1), 16])?);
-    }
-    add(&[
-        convolution,
-        bytes(4, &[c.codebook_size, c.codebook_dim])?,
-        bytes(4, &[frames, c.codebook_dim, 6])?,
-        bytes(4, &[frames, t.hidden_size, 10])?,
-        bytes(4, &[frames, t.intermediate_size, 3])?,
-        bytes(4, &[frames, t.num_attention_heads, t.head_dim, 6])?,
-        bytes(4, &[frames, frames, t.num_attention_heads, 3])?,
-        bytes(4, &[frames, 1920])?,
-    ])
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clumsy_nn::resource::MemoryPolicy;
+
+    #[clumsy_compute_macros::test]
+    async fn waveform_readback_preserves_native_bits_and_checks_each_chunk() -> Result<()> {
+        let mut samples = [0f32; SAMPLES_PER_FRAME];
+        samples[..4].copy_from_slice(&[-1., -0., 0.125, 1.]);
+        let waveform = Tensor::from_slice_on(&samples, &[1, 1, samples.len()], &Device::Cpu).await?;
+        assert!(read_waveform(waveform.clone(), 2).await.is_err());
+        let pcm = read_waveform(waveform, 1).await?;
+        assert_eq!(pcm.frames(), 1);
+        assert!(
+            pcm.samples()
+                .iter()
+                .zip(&samples)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        assert!(Waveform::new(&[], 0).is_err());
+        assert!(Waveform::new(&samples, usize::MAX).is_err());
+        for invalid in [f32::NAN, 1.01, -1.01] {
+            samples[SAMPLES_PER_FRAME - 1] = invalid;
+            let waveform = Tensor::from_slice_on(&samples, &[1, 1, samples.len()], &Device::Cpu).await?;
+            assert!(read_waveform(waveform, 1).await.is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn attention_workspace_refuses_zero_kv_heads_without_a_loaded_model() -> Result<()> {
         let c = serde_json::from_value(serde_json::json!({
@@ -1069,96 +883,6 @@ mod tests {
             "head_dim":16, "max_position_embeddings":32, "rms_norm_eps":1e-6
         }))?;
         assert!(attention_work(&c, 1, 16, 1).is_err());
-        Ok(())
-    }
-    #[test]
-    fn streaming_admission_counts_both_models_and_retained_output() -> Result<()> {
-        let mut generator = Bundle::default();
-        let weight = generator.backing("weight/0", Arena::on(&Device::Cpu)?, 1000);
-        generator.component("weights/model", [weight])?;
-        let loading = generator.backing("loading/source", Arena::Host { pinned: false }, 17);
-        generator.component("loading", [loading])?;
-        let mut decoder = Bundle::default();
-        let weight = decoder.backing("weight/0", Arena::on(&Device::Cpu)?, 2000);
-        decoder.component("weights/model", [weight])?;
-        let loading = decoder.backing("loading/source", Arena::Host { pinned: false }, 19);
-        decoder.component("loading", [loading])?;
-        let mut options = SynthesisOptions {
-            load: crate::ResidentOptions {
-                retained_host_bytes: 50,
-                ..Default::default()
-            },
-            workspace_bytes: 7,
-            ..Default::default()
-        };
-        let (bundle, phases, live) = streaming_plan(&generator, &decoder, &Device::Cpu, &options, 300, 11, 100)?;
-        let policy = MemoryPolicy {
-            host_bytes: Some(3504),
-            pinned_bytes: Some(11),
-            ..Default::default()
-        };
-        let report = bundle.evaluate(&phases, &live, policy, |_| Ok(None))?;
-        assert!(report.accepted);
-        // Generator+codec weights, both loading bounds, request work, caller
-        // retention, shared transfer staging, extra workspace and one PCM Vec.
-        assert_eq!(report.peak_host_bytes, 3504);
-        assert_eq!(report.peak_pinned_bytes, 11);
-        assert_eq!(report.phases[1].additional_host_bytes, 2454);
-        // The already loaded generator is retained in the total, but is not
-        // charged as a second allocation against current device availability.
-        assert_eq!(report.peaks[0].backing_bytes, 3307);
-        assert_eq!(report.peaks[0].additional_bytes, 2307);
-        for policy in [
-            MemoryPolicy {
-                host_bytes: Some(3503),
-                ..policy
-            },
-            MemoryPolicy {
-                pinned_bytes: Some(10),
-                ..policy
-            },
-        ] {
-            assert!(!bundle.evaluate(&phases, &live, policy, |_| Ok(None))?.accepted);
-        }
-        options.load.retained_host_bytes += 1;
-        let (bundle, phases, live) = streaming_plan(&generator, &decoder, &Device::Cpu, &options, 300, 11, 100)?;
-        assert!(!bundle.evaluate(&phases, &live, policy, |_| Ok(None))?.accepted);
-        Ok(())
-    }
-
-    #[test]
-    fn waveform_readback_and_publish_have_distinct_peaks() -> Result<()> {
-        let waveform = 300 * 1920 * 4;
-        let mut bundle = Bundle::default();
-        let phases = output_phases(&mut bundle, "tts", true, waveform)?;
-        let policy = MemoryPolicy {
-            host_bytes: Some(2 * waveform),
-            pinned_bytes: Some(waveform),
-            ..Default::default()
-        };
-        let report = bundle.evaluate(&phases, &[], policy, |_| Ok(None))?;
-        assert!(report.accepted);
-        assert_eq!(report.peak_host_bytes, 4_608_000);
-        assert_eq!(report.peak_pinned_bytes, 2_304_000);
-        for policy in [
-            MemoryPolicy {
-                host_bytes: Some(2 * waveform - 1),
-                ..policy
-            },
-            MemoryPolicy {
-                pinned_bytes: Some(waveform - 1),
-                ..policy
-            },
-        ] {
-            assert!(!bundle.evaluate(&phases, &[], policy, |_| Ok(None))?.accepted);
-        }
-        let mut cpu = Bundle::default();
-        let pcm = cpu.backing("waveform", Arena::on(&Device::Cpu)?, waveform);
-        cpu.component("decoder", [pcm])?;
-        let phases = output_phases(&mut cpu, "tts", false, waveform)?;
-        let report = cpu.evaluate(&phases, &[], policy, |_| Ok(None))?;
-        assert_eq!(report.peak_host_bytes, 2 * waveform);
-        assert_eq!(report.peak_pinned_bytes, 0);
         Ok(())
     }
 }

@@ -10,13 +10,19 @@ use clumsy_transformer::qwen::qwen3_embedding::{
     Model,
     WeightSource,
 };
+use profiles::{
+    media as common,
+    store::{
+        self,
+        Payload,
+    },
+};
 use std::path::Path;
 
 const EMBEDDING_BODY_LIMIT: usize = 8 * 1024 * 1024;
 const MAX_BATCH: usize = 2048;
 // Wire backing, decoded strings, parser escape scratch and bounded metadata.
 pub(super) const INGRESS_BYTES: usize = 4 * EMBEDDING_BODY_LIMIT + MAX_BATCH * std::mem::size_of::<String>() + 4096;
-const PROFILE_FORMAT: &str = "clumsy.embedding.v1";
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -45,54 +51,39 @@ impl Default for Settings {
 }
 impl Settings {
     fn validate(&self) -> Result<DeviceSelector, ApiError> {
-        if self.source.trim().is_empty()
-            || self.source.len() > pretrained::MAX_SOURCE_BYTES
-            || !pretrained::is_revision(&self.revision)
-        {
+        if !common::source(&self.source) || !pretrained::is_revision(&self.revision) {
             return Err(ApiError::invalid(
                 "source",
                 "provide a checkpoint directory or Hub ID and revision",
             ));
         }
-        if self.model.trim().is_empty() || self.model.len() > 128 {
-            return Err(ApiError::invalid("model", "embedding alias must contain 1–128 bytes"));
-        }
-        if !(1..=MAX_BATCH).contains(&self.max_batch)
-            || self.max_input_tokens == Some(0)
-            || self.weight_budget == 0
-            || self.workspace_bytes > isize::MAX as u64
-        {
-            return Err(ApiError::invalid(
-                "configuration",
-                "positive memory/token limits and max_batch in 1–2048 are required",
-            ));
-        }
-        self.phase_memory
-            .validate()
-            .map_err(|e| ApiError::invalid("phase_memory", e.to_string()))?;
-        parse_device(&self.device).and_then(compiled_device)
+        common::alias(&self.model, "embedding")?;
+        common::limits(
+            self.workspace_bytes,
+            &self.phase_memory,
+            (1..=MAX_BATCH).contains(&self.max_batch) && self.max_input_tokens != Some(0) && self.weight_budget > 0,
+            || "positive memory/token limits and max_batch in 1–2048 are required".into(),
+        )?;
+        common::parse_compiled_device(&self.device)
     }
-    fn paths(&self) -> Vec<PathBuf> {
-        let mut paths = Vec::new();
-        let source = Path::new(&self.source);
-        if source.is_absolute() || source.exists() {
-            paths.push(source.to_owned());
-        }
-        if let Some(WeightSource::Local(path)) = &self.weights {
-            paths.push(path.clone());
-        }
-        if let Some(directory) = &self.adapter {
-            paths.push(directory.clone());
-            paths.push(directory.join(clumsy_nn::peft::CONFIG));
-            paths.push(directory.join(clumsy_nn::peft::WEIGHTS));
-        }
-        if let Some(WeightSource::Hub { repository, .. }) = &self.weights
-            && let Some(cache) = profiles::models::effective_cache_dir(repository, self.cache_dir.as_deref())
-        {
-            paths.push(cache);
-        }
-        if let Some(cache) = profiles::models::effective_cache_dir(&self.source, self.cache_dir.as_deref()) {
-            paths.push(cache);
+}
+impl Payload for Settings {
+    const KIND: store::Kind = store::Kind::Embedding;
+    const FORMAT: &str = "clumsy.embedding.v1";
+    const FILE: &str = "embedding.json";
+    type Recipe = ();
+    fn paths(&self) -> common::Paths<'_> {
+        let mut paths = common::Paths::default();
+        paths.source(&self.source, self.cache_dir.as_deref());
+        paths.adapter(self.adapter.as_deref());
+        match &self.weights {
+            Some(WeightSource::Local(path)) => paths.add(path.as_path()),
+            Some(WeightSource::Hub { repository, .. }) if self.cache_dir.is_none() => {
+                if let Some(cache) = profiles::models::effective_cache_dir(repository, None) {
+                    paths.add(cache);
+                }
+            }
+            _ => (),
         }
         paths
     }
@@ -108,42 +99,13 @@ struct Configuration {
 fn default_profile() -> String {
     "qwen3-embedding".into()
 }
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Saved {
-    format: String,
-    settings: Settings,
-}
-fn resolve(root: Option<&Path>, request: Configuration) -> Result<(String, Option<PathBuf>, Settings)> {
-    let id = request.profile;
-    ensure!(
-        id.len() <= 80
-            && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
-        "invalid embedding profile ID"
-    );
-    let directory = root.map(|root| root.join("embeddings").join(&id));
-    let saved = directory
-        .as_ref()
-        .map(|p| profiles::read_optional(&p.join("embedding.json")))
-        .transpose()?
-        .flatten();
-    let settings = if let Some(saved) = saved {
-        let saved: Saved = serde_json::from_str(&saved)?;
-        ensure!(saved.format == PROFILE_FORMAT, "unsupported embedding profile format");
-        saved.settings
-    } else {
-        Settings::default()
-    };
-    let mut settings = serde_json::to_value(settings)?;
-    settings.as_object_mut().unwrap().extend(request.overrides);
-    let settings: Settings = serde_json::from_value(settings)?;
-    if let Some(directory) = &directory {
-        for path in settings.paths() {
-            profiles::ensure_separate_profile(directory, &path)?;
-        }
+fn resolve(root: Option<&Path>, request: Configuration) -> Result<store::Profile<Settings>> {
+    let mut profile = store::Profile::open(root, request.profile, Settings::default)?;
+    profile.merge(request.overrides)?;
+    if let Some(directory) = &profile.directory {
+        profile.guard_directory(directory)?;
     }
-    Ok((id, directory, settings))
+    Ok(profile)
 }
 pub(super) struct Configured {
     settings: Settings,
@@ -200,7 +162,7 @@ impl lane::Configuration for Configured {
         &self.settings
     }
     fn references_storage(&self, storage: &Path) -> Result<bool> {
-        profiles::models::paths_reference_storage(storage, self.settings.paths().iter().map(PathBuf::as_path))
+        self.settings.paths().references(storage)
     }
     fn capabilities(&self) -> Value {
         json!({"chat":false,"embeddings":true,
@@ -314,8 +276,9 @@ pub(super) async fn configure(
     let request: Configuration =
         serde_json::from_slice(&body(request).await?).map_err(|e| ApiError::invalid("body", e.to_string()))?;
     controller.can_change()?;
-    let (profile, directory, settings) = resolve(controller.profiles_root.as_deref(), request)
+    let profile = resolve(controller.profiles_root.as_deref(), request)
         .map_err(|e| ApiError::invalid("profile", format!("{e:#}")))?;
+    let settings = &profile.requested.settings;
     let selector = settings.validate()?;
     permit.enqueue(controller)?;
     permit.wait_turn().await?;
@@ -387,27 +350,18 @@ pub(super) async fn configure(
             result = retirement => result?,
         }
     }
-    if let Some(directory) = &directory {
-        std::fs::create_dir_all(directory).map_err(ApiError::internal)?;
-        let saved = Saved {
-            format: PROFILE_FORMAT.into(),
-            settings: settings.clone(),
-        };
-        profiles::write_atomic(
-            &directory.join("embedding.json"),
-            &(serde_json::to_string_pretty(&saved).map_err(ApiError::internal)? + "\n"),
-        )
-        .map_err(ApiError::internal)?;
+    if profile.directory.is_some() {
+        profile.persist(true).map_err(ApiError::internal)?;
     }
     controller.embeddings.replace_configuration(Some(Configured {
-        settings,
+        settings: profile.requested.settings,
         selector,
         embedder,
     }));
     drop(operation);
     let mut status = controller.embeddings.status();
-    status["profile"] = profile.into();
-    status["profile_directory"] = json!(directory);
+    status["profile"] = Value::String(profile.id.into());
+    status["profile_directory"] = json!(profile.directory);
     Ok(json_response(StatusCode::OK, status))
 }
 pub(super) async fn clear(controller: &Controller) -> Result<Response<ResponseBody>, ApiError> {
@@ -1166,21 +1120,15 @@ mod tests {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()),
         ));
         let request = |value| serde_json::from_value::<Configuration>(value);
-        let (_, profile, settings) = resolve(
+        let profile = resolve(
             Some(&directory.0),
             request(json!({"profile":"bf16", "overrides":{
             "weights":null,"source":"/example/qwen3-embedding","max_batch":3,"max_input_tokens":512}}))?,
         )?;
-        let profile = profile.unwrap();
-        std::fs::create_dir_all(&profile)?;
-        profiles::write_atomic(
-            &profile.join("embedding.json"),
-            &serde_json::to_string(&Saved {
-                format: PROFILE_FORMAT.into(),
-                settings,
-            })?,
-        )?;
-        let (_, _, reopened) = resolve(Some(&directory.0), request(json!({"profile":"bf16"}))?)?;
+        profile.persist(true)?;
+        let reopened = resolve(Some(&directory.0), request(json!({"profile":"bf16"}))?)?
+            .requested
+            .settings;
         assert!(reopened.weights.is_none());
         assert_eq!(reopened.source, "/example/qwen3-embedding");
         assert_eq!(reopened.max_batch, 3);

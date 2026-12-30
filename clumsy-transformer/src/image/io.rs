@@ -1,4 +1,4 @@
-//! Optional host-side decoding at the RGB8 boundary, independent of tensor backends.
+//! Optional host-side decoding, independent of tensor backends.
 use super::{
     RgbImage,
     product,
@@ -29,7 +29,7 @@ use std::{
 /// Admission limits for encoded input and individual decoded pixel buffers.
 ///
 /// These are not peak-memory reservations: encoded bytes, decoder scratch,
-/// orientation/RGB conversion copies and allocator overhead can coexist. The
+/// orientation/channel conversion copies and allocator overhead can coexist. The
 /// decoder also receives `max_decoded_bytes` as its best-effort allocation limit.
 #[derive(Clone, Copy, Debug)]
 pub struct DecodeOptions {
@@ -92,6 +92,95 @@ fn webp_input(bytes: &[u8]) -> Result<(&[u8], Orientation)> {
     Ok((&bytes[..end], orientation))
 }
 
+/// Admission failures callers can distinguish from codec errors with `downcast_ref`.
+#[derive(Debug)]
+pub enum DecodeError {
+    UnsupportedFormat,
+    FormatMismatch,
+    UnsupportedPrecision,
+    OutputLimit(&'static str),
+}
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedFormat => f.write_str("image-io supports PNG, JPEG and WebP"),
+            Self::FormatMismatch => f.write_str("image format does not match the expected format"),
+            Self::UnsupportedPrecision => f.write_str("image-io requires 8-bit pixels"),
+            Self::OutputLimit(name) => write!(f, "{name} image exceeds byte limit"),
+        }
+    }
+}
+impl std::error::Error for DecodeError {}
+
+impl DecodeOptions {
+    /// Like [`RgbImage::decode`], but retain alpha (opaque when absent). When
+    /// supplied, the expected format must match the signature before decoding.
+    /// Both the decoder output and the converted RGBA8 buffer must fit the limit.
+    pub fn decode_rgba8(self, bytes: &[u8], expected: Option<ImageFormat>) -> Result<image::RgbaImage> {
+        Ok(self.oriented(bytes, expected, 4)?.into_rgba8())
+    }
+
+    fn oriented(self, bytes: &[u8], expected: Option<ImageFormat>, channels: usize) -> Result<DynamicImage> {
+        self.validate()?;
+        ensure!(
+            bytes.len() <= self.max_encoded_bytes,
+            "encoded image exceeds byte limit"
+        );
+        let format = image::guess_format(bytes).context("unrecognized image format")?;
+        ensure!(
+            matches!(format, ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP),
+            DecodeError::UnsupportedFormat
+        );
+        ensure!(
+            expected.is_none_or(|value| value == format),
+            DecodeError::FormatMismatch
+        );
+        let (bytes, webp_orientation) = if format == ImageFormat::WebP {
+            let (bytes, orientation) = webp_input(bytes)?;
+            (bytes, Some(orientation))
+        } else {
+            (bytes, None)
+        };
+        let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(self.max_dimension);
+        limits.max_image_height = Some(self.max_dimension);
+        limits.max_alloc = Some(self.max_decoded_bytes as u64);
+        reader.limits(limits);
+        let mut decoder = reader.into_decoder().context("invalid image header")?;
+        let (width, height) = decoder.dimensions();
+        ensure!(
+            width > 0 && height > 0 && width <= self.max_dimension && height <= self.max_dimension,
+            "image dimensions exceed limit"
+        );
+        ensure!(
+            matches!(
+                decoder.color_type(),
+                ColorType::L8 | ColorType::La8 | ColorType::Rgb8 | ColorType::Rgba8
+            ),
+            DecodeError::UnsupportedPrecision
+        );
+        // into_decoder/from_decoder does not reserve total_bytes as reader.decode
+        // does. Check it explicitly before asking DynamicImage to allocate pixels.
+        ensure!(
+            decoder.total_bytes() <= self.max_decoded_bytes as u64,
+            "decoded image exceeds byte limit"
+        );
+        ensure!(
+            product(&[height as usize, width as usize, channels])? <= self.max_decoded_bytes,
+            DecodeError::OutputLimit(if channels == 3 { "RGB8" } else { "RGBA8" })
+        );
+        let orientation = match webp_orientation {
+            Some(orientation) => orientation,
+            None => decoder.orientation().context("invalid image orientation metadata")?,
+        };
+        let mut decoded = DynamicImage::from_decoder(decoder).context("image decoding failed")?;
+        decoded.apply_orientation(orientation);
+        Ok(decoded)
+    }
+}
+
 impl RgbImage {
     /// Decode PNG, JPEG or WebP on the calling thread, apply EXIF orientation,
     /// then convert to interleaved RGB8. Grayscale expands to three channels;
@@ -105,58 +194,7 @@ impl RgbImage {
     /// Header dimensions and both decoder-output/RGB byte sizes are checked
     /// before pixel allocation; see [`DecodeOptions`] for memory exclusions.
     pub fn decode(bytes: &[u8], options: DecodeOptions) -> Result<Self> {
-        options.validate()?;
-        ensure!(
-            bytes.len() <= options.max_encoded_bytes,
-            "encoded image exceeds byte limit"
-        );
-        let format = image::guess_format(bytes).context("unrecognized image format")?;
-        ensure!(
-            matches!(format, ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP),
-            "image-io supports PNG, JPEG and WebP"
-        );
-        let (bytes, webp_orientation) = if format == ImageFormat::WebP {
-            let (bytes, orientation) = webp_input(bytes)?;
-            (bytes, Some(orientation))
-        } else {
-            (bytes, None)
-        };
-        let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
-        let mut limits = Limits::default();
-        limits.max_image_width = Some(options.max_dimension);
-        limits.max_image_height = Some(options.max_dimension);
-        limits.max_alloc = Some(options.max_decoded_bytes as u64);
-        reader.limits(limits);
-        let mut decoder = reader.into_decoder().context("invalid image header")?;
-        let (width, height) = decoder.dimensions();
-        ensure!(
-            width > 0 && height > 0 && width <= options.max_dimension && height <= options.max_dimension,
-            "image dimensions exceed limit"
-        );
-        ensure!(
-            matches!(
-                decoder.color_type(),
-                ColorType::L8 | ColorType::La8 | ColorType::Rgb8 | ColorType::Rgba8
-            ),
-            "image-io requires 8-bit pixels"
-        );
-        // into_decoder/from_decoder does not reserve total_bytes as reader.decode
-        // does. Check it explicitly before asking DynamicImage to allocate pixels.
-        ensure!(
-            decoder.total_bytes() <= options.max_decoded_bytes as u64,
-            "decoded image exceeds byte limit"
-        );
-        ensure!(
-            product(&[height as usize, width as usize, 3])? <= options.max_decoded_bytes,
-            "RGB8 image exceeds byte limit"
-        );
-        let orientation = match webp_orientation {
-            Some(orientation) => orientation,
-            None => decoder.orientation().context("invalid image orientation metadata")?,
-        };
-        let mut decoded = DynamicImage::from_decoder(decoder).context("image decoding failed")?;
-        decoded.apply_orientation(orientation);
-        let rgb = decoded.into_rgb8();
+        let rgb = options.oriented(bytes, None, 3)?.into_rgb8();
         Self::new([rgb.height() as usize, rgb.width() as usize], rgb.into_raw())
     }
 

@@ -26,6 +26,7 @@ use clumsy_transformer::qwen::qwen3_tts::codec::{
     Decoder,
     LoadOptions,
 };
+use clumsy_transformer::qwen::qwen3_tts::generator::CodeFrame;
 use serde::Deserialize;
 use std::{
     collections::{
@@ -104,8 +105,22 @@ fn codes_check_shape_without_allocating_device_memory() -> Result<()> {
     Ok(())
 }
 #[test]
+fn generated_chunk_uses_only_new_frames_in_codebook_order() -> Result<()> {
+    let frames = [
+        CodeFrame::new([0; 16])?,
+        CodeFrame::new(std::array::from_fn(|i| i as u32))?,
+        CodeFrame::new(std::array::from_fn(|i| i as u32 + 16))?,
+    ];
+    let chunk = Codes::from_frames(&frames[1..])?;
+    assert_eq!(chunk.shape(), [1, 16, 2]);
+    let expected: [[u32; 2]; 16] = std::array::from_fn(|book| [book as u32, book as u32 + 16]);
+    assert_eq!(chunk.values(), expected.as_flattened());
+    assert!(Codes::from_frames(&[]).is_err());
+    Ok(())
+}
+#[test]
 fn stream_planning_is_bounded_by_chunk_and_model_geometry() -> Result<()> {
-    let c = Config::from_json(small_config())?.decoder_config;
+    let mut c = Config::from_json(small_config())?.decoder_config;
     let state = c.stream_state_bytes(1)?;
     assert_eq!(state, 12_976);
     assert_eq!(c.stream_state_bytes(2)?, state * 2);
@@ -120,6 +135,9 @@ fn stream_planning_is_bounded_by_chunk_and_model_geometry() -> Result<()> {
         c.stream_work_bytes(1, c.transformer.max_position_embeddings + 1)
             .is_err()
     );
+    // With no past keys, chunk work is whole-decoder work plus replacement tails.
+    c.transformer.sliding_window = 1;
+    assert_eq!(c.stream_work_bytes(1, 4)?, 1_037_056 + c.stream_state_bytes(1)?);
     Ok(())
 }
 #[clumsy_compute_macros::test]

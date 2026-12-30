@@ -200,90 +200,29 @@ pub(crate) struct Serve {
     listen: SocketAddr,
     #[arg(long)]
     served_model_name: Option<String>,
-    /// Managed phase limits as JSON: host_bytes, pinned_bytes, device_headroom_bytes.
-    /// Omission inherits saved limits; '{}' resets them. Byte counts, resident loading only.
-    #[arg(long, value_parser = configuration::parse_phase_memory)]
-    phase_memory: Option<clumsy_nn::resource::MemoryPolicy>,
-    /// Workload tuning as JSON: mode off/observe/prepare/bypass, effort plans/parameters,
-    /// max_cases, max_tokens and max_lanes. Omission inherits saved settings.
-    #[arg(long, value_parser = tuning::Options::parse)]
-    tuning: Option<tuning::Options>,
-    #[arg(long, default_value_t = configuration::LoadOptions::default().device)]
-    device: DeviceSelector,
+    #[command(flatten)]
+    load: configuration::LoadFlags,
     /// Pack immutable weights into compact blocks up to this size in MiB.
     /// Larger tensors stay dedicated; zero keeps individual allocations.
-    #[arg(long,default_value_t=configuration::LoadOptions::default().weight_block_mib,value_parser=clap::value_parser!(u64).range(..=(isize::MAX as u64/(1024*1024))))]
+    #[arg(long, default_value_t = configuration::LoadOptions::default().weight_block_mib,
+        value_parser = clap::value_parser!(u64).range(..=configuration::MAX_MIB))]
     weight_block_mib: u64,
     /// Group-prefix placement; overrides CLUMSY_PLACEMENT when supplied.
     #[arg(long)]
     placement: Option<String>,
     /// Stream weights within this device-weight limit; excludes KV/activations.
-    #[arg(long,value_parser=clap::value_parser!(u64).range(1..=(isize::MAX as u64/(1024*1024))))]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=configuration::MAX_MIB))]
     weight_budget_mib: Option<u64>,
     /// Reusable device weight slots, each filled with consecutive fitting layers.
-    #[arg(long,default_value_t=configuration::LoadOptions::default().weight_slots,value_parser=clap::value_parser!(u32).range(2..=1024))]
+    #[arg(long, default_value_t = configuration::MIN_SLOTS, value_parser = clap::value_parser!(u32)
+        .range(i64::from(configuration::MIN_SLOTS)..=i64::from(configuration::MAX_SLOTS)))]
     weight_slots: u32,
     /// Retain compact pinned source weights within this host limit.
-    #[arg(long,value_parser=clap::value_parser!(u64).range(1..=(isize::MAX as u64/(1024*1024))),conflicts_with="disk_weights")]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=configuration::MAX_MIB), conflicts_with = "disk_weights")]
     host_weight_budget_mib: Option<u64>,
     /// Stream from checkpoint files using bounded staging, without host retention.
     #[arg(long)]
     disk_weights: bool,
-    /// Attention KV format: bf16, fp8, q8_0 or turboquant:K:V. Omit for the model/build default.
-    #[arg(long)]
-    kv_format: Option<KvFormat>,
-    /// Shared persistent KV/recurrent bytes; omit for automatic lanes × context sizing.
-    #[arg(long)]
-    max_cache_bytes: Option<u64>,
-    /// Retained host payload; disk mode uses this independently for prepared inputs.
-    #[arg(long)]
-    max_host_bytes: Option<u64>,
-    /// Managed KV directory; used only with --cache-mode disk.
-    #[arg(long)]
-    disk_cache_dir: Option<PathBuf>,
-    /// Managed disk payload budget; required with --cache-mode disk.
-    #[arg(long)]
-    max_disk_bytes: Option<u64>,
-    /// Managed payload file limit; Unix admission also leaves process headroom.
-    #[arg(long, default_value_t = configuration::LoadOptions::default().max_disk_files)]
-    max_disk_files: usize,
-    #[arg(long, default_value_t = configuration::LoadOptions::default().cache_mode)]
-    cache_mode: clumsy_transformer::decoder::CacheMode,
-    /// Host preservation: pressure, or bounded early backup of idle contexts.
-    #[arg(long, default_value_t = configuration::LoadOptions::default().host_backup_policy)]
-    host_backup_policy: clumsy_transformer::decoder::HostBackupPolicy,
-    /// Aggregate tokens per model step, including decode tokens.
-    #[arg(long, default_value_t = configuration::LoadOptions::default().max_batch_tokens)]
-    max_batch_tokens: usize,
-    /// Maximum prompt tokens waiting in the generator queue.
-    #[arg(long, default_value_t = configuration::LoadOptions::default().max_queued_tokens)]
-    max_queued_tokens: usize,
-    /// Context limit; defaults to the smaller of 4096 and the model's limit.
-    #[arg(long)]
-    max_seq_len: Option<u32>,
-    /// Handover output allowance; prompt/template overhead is reserved separately.
-    #[arg(long, default_value_t = configuration::LoadOptions::default().compaction_max_tokens)]
-    compaction_max_tokens: u32,
-    #[arg(long, default_value_t = configuration::LoadOptions::default().lanes)]
-    lanes: u32,
-    #[arg(long, default_value_t = configuration::LoadOptions::default().prefill_chunk_size)]
-    prefill_chunk_size: std::num::NonZeroUsize,
-    /// Drafter for a lone greedy request: auto uses the draft model when one is named, else the
-    /// checkpoint's MTP head when available. FP8 KV or off-device KV backing disables automatic
-    /// drafting and rejects explicit drafters and draft models.
-    #[arg(long, value_enum, default_value_t = configuration::SpecType::Auto)]
-    spec_type: configuration::SpecType,
-    /// Most tokens the drafter proposes per round, 1 to 16 [default: 4 for a DSpark draft model, 2
-    /// for a Qwen3.5 MTP head or a Gemma 4 assistant]. A SmolLM3 MTP head always proposes 1.
-    #[arg(long = "spec-draft-n-max")]
-    spec_draft_n_max: Option<usize>,
-    /// Local draft model: a DSpark draft model directory, or a dense checkpoint whose MTP head drafts
-    /// for a model that carries none, such as a GGUF file; an empty value removes a saved one.
-    #[arg(
-        long = "spec-draft-model",
-        value_parser = clap::builder::TypedValueParser::map(clap::builder::OsStringValueParser::new(), PathBuf::from)
-    )]
-    spec_draft_model: Option<PathBuf>,
     /// Includes body readers, preprocessing, compaction, queued and running work.
     #[arg(long, default_value_t = 16)]
     max_pending_requests: usize,
@@ -317,12 +256,12 @@ impl Serve {
             StreamingOverrides,
             StreamingSource,
         };
-        let explicit = |name: &str| matches.value_source(name) == Some(clap::parser::ValueSource::CommandLine);
+        let explicit = |name| configuration::explicit(matches, name);
         let source = if self.disk_weights {
             Some(StreamingSource::Disk)
         } else {
             self.host_weight_budget_mib
-                .map(|budget_mib| StreamingSource::Pinned { budget_mib })
+                .map(|host_budget_mib| StreamingSource::Pinned { host_budget_mib })
         };
         Some(LoadRequest {
             registered: false,
@@ -336,30 +275,6 @@ impl Serve {
             served_model_name: self.served_model_name.clone(),
             generation: None,
             overrides: Overrides {
-                tuning: self.tuning.map(Some),
-                phase_memory: self.phase_memory.map(Some),
-                device: explicit("device").then_some(self.device),
-                max_seq_len: explicit("max_seq_len").then_some(self.max_seq_len),
-                kv_format: explicit("kv_format").then_some(self.kv_format),
-                max_cache_bytes: explicit("max_cache_bytes").then_some(self.max_cache_bytes),
-                max_host_bytes: explicit("max_host_bytes").then_some(self.max_host_bytes),
-                disk_cache_dir: explicit("disk_cache_dir").then_some(self.disk_cache_dir.clone()),
-                max_disk_bytes: explicit("max_disk_bytes").then_some(self.max_disk_bytes),
-                max_disk_files: explicit("max_disk_files").then_some(self.max_disk_files),
-                cache_mode: explicit("cache_mode").then_some(self.cache_mode),
-                host_backup_policy: explicit("host_backup_policy").then_some(self.host_backup_policy),
-                max_batch_tokens: explicit("max_batch_tokens").then_some(self.max_batch_tokens),
-                max_queued_tokens: explicit("max_queued_tokens").then_some(self.max_queued_tokens),
-                lanes: explicit("lanes").then_some(self.lanes),
-                prefill_chunk_size: explicit("prefill_chunk_size").then_some(self.prefill_chunk_size),
-                spec_type: explicit("spec_type").then_some(self.spec_type),
-                spec_draft_n_max: self.spec_draft_n_max,
-                spec_draft_model: explicit("spec_draft_model").then(|| {
-                    self.spec_draft_model
-                        .clone()
-                        .filter(|path| !path.as_os_str().is_empty())
-                }),
-                compaction_max_tokens: explicit("compaction_max_tokens").then_some(self.compaction_max_tokens),
                 revision: explicit("revision").then(|| self.revision.clone()),
                 subfolder: explicit("subfolder").then(|| self.subfolder.clone()),
                 weight_block_mib: explicit("weight_block_mib").then_some(self.weight_block_mib),
@@ -367,12 +282,12 @@ impl Serve {
                     .placement
                     .clone()
                     .map(|value| Some(PlacementOverride::Inline(value))),
-                weight_streaming: StreamingOverrides {
+                weight_streaming: StreamingOverrides::Cli {
                     budget_mib: self.weight_budget_mib,
                     slots: explicit("weight_slots").then_some(self.weight_slots),
                     source,
-                    ..Default::default()
                 },
+                ..Overrides::from_cli(&self.load, matches)
             },
         })
     }
@@ -753,7 +668,6 @@ struct Service {
     phase: Cell<ModelState>,
     configuration: RefCell<Value>,
     model: String,
-    cache_dir: Option<PathBuf>,
     /// Immutable paths retained by this load, including models selected via aliases.
     source_paths: Box<[PathBuf]>,
     accepts_images: bool,
@@ -803,9 +717,8 @@ impl Service {
             phase: Cell::new(ModelState::Loading),
             configuration: RefCell::new(configuration),
             model: options.served_id(),
-            cache_dir: source.and_then(|source| source.cache_dir.clone()),
             source_paths: source
-                .map(|source| lifecycle::source_paths(source, options))
+                .map(|source| source.storage_paths(Some(options)))
                 .unwrap_or_default(),
             accepts_images: options.images,
             cache_mode: options.cache_mode,
@@ -980,8 +893,9 @@ pub(crate) async fn run(options: Serve, matches: &clap::ArgMatches) -> Result<()
     );
     ensure!(!options.no_http || options.model.is_some(), "--no-http requires MODEL");
     ensure!(
-        (1..=65536).contains(&options.max_pending_requests),
-        "request capacity must be between 1 and 65536"
+        (1..=configuration::MAX_REQUESTS).contains(&options.max_pending_requests),
+        "request capacity must be between 1 and {}",
+        configuration::MAX_REQUESTS
     );
     ensure!(
         !options.save_profile || options.model.is_some(),
@@ -1195,15 +1109,22 @@ async fn load_text_model(
                 .await?;
             if service.tuning.active() {
                 let identity = selection.request()?;
+                // Preserve the workload key, including the slot default when streaming is off.
+                let (budget, slots, host, disk) = match options.streaming {
+                    None => (None, configuration::MIN_SLOTS, None, false),
+                    Some(configuration::Streaming::Disk { budget_mib, slots }) => (Some(budget_mib), slots, None, true),
+                    Some(configuration::Streaming::Pinned { budget_mib, slots, host_budget_mib }) =>
+                        (Some(budget_mib), slots, Some(host_budget_mib), false),
+                };
                 let mut workload = json!({
                     "source": identity.model, "revision": resolved_revision,
                     "subfolder": selection.subfolder(),
                     "metadata": plan.source_metadata()?,
                     "kv_format": kv_format.to_string(), "images": options.images,
-                    "weight_budget_mib": options.weight_budget_mib,
-                    "weight_slots": options.weight_slots,
-                    "host_weight_budget_mib": options.host_weight_budget_mib,
-                    "disk_weights": options.disk_weights,
+                    "weight_budget_mib": budget,
+                    "weight_slots": slots,
+                    "host_weight_budget_mib": host,
+                    "disk_weights": disk,
                 });
                 // Adapted projections run more operations than their base, so the adapter
                 // belongs to the identity. Without one the key is absent and the identity

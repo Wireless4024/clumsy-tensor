@@ -21,10 +21,7 @@
 //! Tracing decides nothing: no deadline, order or liveness reads a span.
 
 use std::{
-    cell::{
-        Cell,
-        RefCell,
-    },
+    cell::Cell,
     collections::VecDeque,
     fmt::{
         self,
@@ -35,12 +32,14 @@ use std::{
         File,
         OpenOptions,
     },
+    future::poll_fn,
     io::{
         self,
         BufWriter,
         Write,
     },
     path::Path,
+    pin::pin,
     sync::{
         Mutex,
         PoisonError,
@@ -352,69 +351,69 @@ pub fn pass_span(name: &'static str, pass: u64) -> Span {
     }
 }
 
-/// How what a span stands for ended, as the span says it: `ended` is the error, for what
-/// failed, and nothing for what was dropped before it ended.
-fn how(ended: Option<Option<Box<str>>>) -> String {
-    match ended {
-        Some(None) => "done".to_owned(),
-        Some(Some(error)) => format!("failed: {error}"),
-        None => "dropped".to_owned(),
+/// Poll a fallible operation under its local parent span. A success records
+/// `came_to` properties. Every exit records `ended`: `done`, `failed: …`, or
+/// `dropped`, even when the future is dropped before the first poll.
+pub fn under_span<T, E: fmt::Display>(
+    span: Span,
+    future: impl Future<Output = Result<T, E>>,
+    came_to: impl FnOnce(&T) -> Vec<(&'static str, String)>,
+) -> impl Future<Output = Result<T, E>> {
+    let step = Step::new(span);
+    async move {
+        let mut future = pin!(future);
+        let result = poll_fn(|context| {
+            let _parent = step.span.set_local_parent();
+            future.as_mut().poll(context)
+        })
+        .await;
+        if let Ok(value) = &result {
+            step.span.add_properties(|| came_to(value));
+        }
+        step.ended(&result);
+        result
     }
 }
 
-/// The announcement of a pass to every peer, which its span says once it has ended or was
-/// dropped.
-pub(super) struct Announcing {
+/// One outcome guard for announcements, windows, exchanges and local steps.
+pub(super) struct Step {
     span: Span,
-    ended: RefCell<Option<Option<Box<str>>>>,
+    finished: Cell<bool>,
 }
 
-impl Announcing {
-    /// The announcement of the pass `pass` with a note of `bytes` bytes, which begins now.
-    /// From here on the pass is under its span in this process as well.
-    pub fn begin(pass: u64, bytes: usize) -> Self {
-        let span = span("gang.announce").with_properties(|| [("pass", pass.to_string()), ("bytes", bytes.to_string())]);
-        announced(pass, SpanContext::from_span(&span));
+impl Step {
+    fn new(span: Span) -> Self {
         Self {
             span,
-            ended: RefCell::default(),
+            finished: Cell::new(false),
         }
     }
 
-    /// The span, as the announcement carries it to a peer.
-    pub fn above(&self) -> Above {
-        SpanContext::from_span(&self.span).map_or(Above::NONE, Above::of)
+    pub fn ended<T, E: fmt::Display>(&self, result: &Result<T, E>) {
+        self.span.add_property(|| {
+            (
+                "ended",
+                match result {
+                    Ok(_) => "done".to_owned(),
+                    Err(error) => format!("failed: {error:#}"),
+                },
+            )
+        });
+        self.finished.set(true);
     }
 
-    /// The announcement ended as `ended`.
-    pub fn ended(&self, ended: &io::Result<()>) {
-        let failed = ended.as_ref().err().map(|error| error.to_string().into());
-        *self.ended.borrow_mut() = Some(failed);
+    /// The announcement of the pass `pass` with a note of `bytes` bytes, which begins now.
+    /// From here on the pass is under its span in this process as well.
+    pub fn announcing(pass: u64, bytes: usize) -> Self {
+        let span = span("gang.announce").with_properties(|| [("pass", pass.to_string()), ("bytes", bytes.to_string())]);
+        announced(pass, SpanContext::from_span(&span));
+        Self::new(span)
     }
-}
 
-impl Drop for Announcing {
-    fn drop(&mut self) {
-        let ended = how(self.ended.take());
-        self.span.add_properties(|| [("ended", ended)]);
-    }
-}
-
-/// The opening of a window, from when its gangs are sealed until
-/// the publisher has handed it to the gangs in its own slot and to the other members of its
-/// hub, or has lost the ones it could not reach. Its span says how that ended once it has,
-/// or that it was dropped.
-pub(super) struct Opening {
-    span: Span,
-    /// How the opening ended, once it has: the error, for one that failed.
-    ended: RefCell<Option<Option<Box<str>>>>,
-}
-
-impl Opening {
     /// The opening of `window`, which takes the gangs `back` into the cohort and begins now.
     /// From here on what this process does of the window, under the window's number as a
     /// [pass](pass_span), is under its span.
-    pub fn begin(window: &Window, back: &[Member]) -> Self {
+    pub fn opening(window: &Window, back: &[Member]) -> Self {
         let span = span("gang.window").with_properties(|| {
             [
                 ("window", window.number.to_string()),
@@ -429,47 +428,17 @@ impl Opening {
             span.add_property(|| ("taken_back", gangs.join(",")));
         }
         announced(window.number, SpanContext::from_span(&span));
-        Self {
-            span,
-            ended: RefCell::default(),
-        }
+        Self::new(span)
     }
 
-    /// The span, as the window carries it to the gangs it is sealed with.
+    /// The span as carried to the peers in an announcement or window.
     pub fn above(&self) -> Above {
         SpanContext::from_span(&self.span).map_or(Above::NONE, Above::of)
     }
 
-    /// The opening ended as `ended`.
-    pub fn ended(&self, ended: &io::Result<()>) {
-        let failed = ended.as_ref().err().map(|error| error.to_string().into());
-        *self.ended.borrow_mut() = Some(failed);
-    }
-}
-
-impl Drop for Opening {
-    fn drop(&mut self) {
-        let ended = how(self.ended.take());
-        self.span.add_properties(|| [("ended", ended)]);
-    }
-}
-
-/// One step a member takes with the other gangs of its job: it gathers them or calls its
-/// hub, or it reports on a window, decides it or waits for the decision. The span of the
-/// step says how it ended once it has, or that it was dropped.
-pub(super) struct Step {
-    span: Span,
-    /// How the step ended, once it has: the error, for one that failed.
-    ended: Option<Option<Box<str>>>,
-}
-
-impl Step {
     /// The step `name` of joining the other gangs of the job, which begins now.
     pub fn joining(name: &'static str) -> Self {
-        Self {
-            span: span(name),
-            ended: None,
-        }
+        Self::new(span(name))
     }
 
     /// The step `name` of closing `window`, which begins now, under the span the window was
@@ -481,7 +450,7 @@ impl Step {
                 ("generation", window.generation.to_string()),
             ]
         });
-        Self { span, ended: None }
+        Self::new(span)
     }
 
     /// The member found `finding` in the window itself.
@@ -501,15 +470,15 @@ impl Step {
     }
 
     /// Take the step `step`, and say how it ended.
-    pub async fn over<T>(mut self, step: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    pub async fn over<T>(self, step: impl Future<Output = io::Result<T>>) -> io::Result<T> {
         let ended = step.await;
-        self.ended = Some(ended.as_ref().err().map(|error| error.to_string().into()));
+        self.ended(&ended);
         ended
     }
 
     /// Take the step `step`, which ends with the decision on the window, and say the verdict
     /// and how many bytes the note on it has.
-    pub async fn decided(mut self, step: impl Future<Output = io::Result<Outcome>>) -> io::Result<Outcome> {
+    pub async fn decided(self, step: impl Future<Output = io::Result<Outcome>>) -> io::Result<Outcome> {
         let decided = step.await;
         if let Ok(decided) = &decided {
             let verdict = match decided.verdict {
@@ -523,29 +492,28 @@ impl Step {
             ];
             self.span.add_properties(|| said);
         }
-        self.ended = Some(decided.as_ref().err().map(|error| error.to_string().into()));
+        self.ended(&decided);
         decided
     }
 }
 
 impl Drop for Step {
     fn drop(&mut self) {
-        let ended = how(self.ended.take());
-        self.span.add_properties(|| [("ended", ended)]);
+        if !self.finished.get() {
+            self.span.add_property(|| ("ended", "dropped"));
+        }
     }
 }
 
 /// What one exchange with a peer over a route did, which its span says once the exchange has
 /// ended or was dropped.
 pub(super) struct Exchange {
-    span: Span,
+    step: Step,
     began: Instant,
     /// How long the exchange waited for its turn, once it has it.
     turn: Cell<Option<Duration>>,
     waited: Cell<Duration>,
     moved: Cell<usize>,
-    /// How the exchange ended, once it has: the error, for one that failed.
-    ended: RefCell<Option<Option<Box<str>>>>,
 }
 
 impl Exchange {
@@ -569,12 +537,11 @@ impl Exchange {
             ]
         });
         Self {
-            span,
+            step: Step::new(span),
             began: Instant::now(),
             turn: Cell::default(),
             waited: Cell::default(),
             moved: Cell::default(),
-            ended: RefCell::default(),
         }
     }
 
@@ -603,22 +570,19 @@ impl Exchange {
 
     /// The exchange ended as `ended`.
     pub fn ended<T>(&self, ended: &io::Result<T>) {
-        let failed = ended.as_ref().err().map(|error| error.to_string().into());
-        *self.ended.borrow_mut() = Some(failed);
+        self.step.ended(ended);
     }
 }
 
 impl Drop for Exchange {
     fn drop(&mut self) {
-        let ended = how(self.ended.take());
         // An exchange that is dropped before its turn waited for it until now.
         let turn = self.turn.get().unwrap_or_else(|| self.began.elapsed());
-        self.span.add_properties(|| {
+        self.step.span.add_properties(|| {
             [
                 ("moved", self.moved.get().to_string()),
                 ("turn_ns", turn.as_nanos().to_string()),
                 ("wait_ns", self.waited.get().as_nanos().to_string()),
-                ("ended", ended),
             ]
         });
     }

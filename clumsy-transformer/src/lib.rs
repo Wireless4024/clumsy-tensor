@@ -29,15 +29,19 @@ pub mod pretrained;
 pub mod progress;
 pub mod qwen;
 pub mod rotary;
+mod selection;
 pub mod smollm;
+mod speech;
 pub mod text_config;
 pub mod training;
+pub mod transcription;
 mod vision;
 mod weights;
 pub mod whisper;
 pub use audio::{
     MAX_SAMPLES as MAX_AUDIO_SAMPLES,
     SAMPLE_RATE as AUDIO_SAMPLE_RATE,
+    mel_filters,
 };
 pub use clumsy_nn::{
     SamplingHints,

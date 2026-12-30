@@ -197,7 +197,8 @@ impl Execution {
             .checked_add(self.text.as_ref().map_or(0, |text| text.host_cache_bytes()))
             .ok_or_else(|| ApiError::internal("retained checkpoint extent overflow"))?;
         let progress = self.state().progress.borrow().clone();
-        self.on_device(selector, DeviceWork::Audio, async |device| {
+        let runtime = clumsy_runtime::Runtime::new().map_err(ApiError::internal)?;
+        self.on_device(runtime, selector, DeviceWork::Audio, async |device| {
             work(device, retained, progress).await
         })
         .await
@@ -205,11 +206,11 @@ impl Execution {
     #[cfg(any(feature = "audio-io", feature = "image-io"))]
     pub async fn on_device<T>(
         &self,
+        mut runtime: clumsy_runtime::Runtime,
         selector: DeviceSelector,
         kind: DeviceWork,
         work: impl AsyncFnOnce(Device) -> Result<T, ApiError>,
     ) -> Result<T, ApiError> {
-        let mut runtime = clumsy_runtime::Runtime::new().map_err(ApiError::internal)?;
         let device = selector.open_with_env_images().map_err(ApiError::internal)?;
         let result = self
             .operation

@@ -1,14 +1,11 @@
 //! Per-request token selection over a vocabulary row. Greedy requests stay on the
 //! decoder's strict device argmax path; positive temperature enables sampling.
+use crate::selection;
 use anyhow::{
     Result,
     ensure,
 };
 use clumsy_compute::rng::PhiloxRng;
-use std::hash::{
-    BuildHasher,
-    RandomState,
-};
 
 /// Temperature zero is greedy regardless of `top_p` or seed. Positive temperature
 /// samples from the smallest descending-probability prefix reaching `top_p`.
@@ -60,7 +57,7 @@ impl Sampling {
     pub(super) fn sampler(self) -> Option<Sampler> {
         (self.temperature > 0.).then(|| Sampler {
             options: self,
-            rng: PhiloxRng::new(self.seed.unwrap_or_else(|| RandomState::new().hash_one(0u64))),
+            rng: PhiloxRng::new(selection::resolve_seed(self.seed)),
         })
     }
 }
@@ -104,18 +101,13 @@ impl Sampler {
                     delta / t
                 };
                 let weight = scaled.exp();
-                (weight > 0.).then_some((i as u32, weight))
+                (weight > 0.).then_some((i, weight))
             })
             .collect();
         let mut total: f64 = weights.iter().map(|&(_, w)| w).sum();
         if self.options.top_p < 1. {
             // Distinct logits may round to the same weight; rank by the logits themselves.
-            weights.sort_unstable_by(|&(a, _), &(b, _)| {
-                logits[b as usize]
-                    .partial_cmp(&logits[a as usize])
-                    .unwrap()
-                    .then(a.cmp(&b))
-            });
+            weights.sort_unstable_by(|&(a, _), &(b, _)| logits[b].partial_cmp(&logits[a]).unwrap().then(a.cmp(&b)));
             let threshold = self.options.top_p * total;
             total = 0.;
             for (i, &(_, w)) in weights.iter().enumerate() {
@@ -126,16 +118,7 @@ impl Sampler {
                 }
             }
         }
-        let draw = self.rng.uniform_f64() * total;
-        let mut sum = 0.;
-        for &(token, weight) in &weights {
-            sum += weight;
-            if draw < sum {
-                return Ok(token);
-            }
-        }
-        // Multiplication can round a draw up to total.
-        Ok(weights.last().unwrap().0)
+        selection::inverse_cdf(weights, total, self.rng.uniform_f64())
     }
 }
 
@@ -152,15 +135,15 @@ mod tests {
         assert!(Sampling::default().sampler().is_none());
         assert!(draws(1., 0.49).into_iter().all(|id| id == 3));
         let nucleus = draws(1., 0.8);
-        assert!(nucleus.contains(&2) && nucleus.contains(&3));
+        assert_eq!(nucleus[..12], [2, 3, 2, 3, 2, 2, 2, 3, 3, 3, 3, 3]);
         assert!(nucleus.iter().all(|id| [2, 3].contains(id)));
         let full = draws(1., 1.);
+        assert_eq!(full[..12], [3, 1, 3, 3, 3, 3, 3, 3, 2, 2, 2, 1]);
         for (id, expected) in [(0, 0_i32), (1, 167), (2, 333), (3, 500)] {
             let observed = full.iter().filter(|&&x| x == id).count() as i32;
             assert!((observed - expected).abs() <= 60);
         }
         assert!(draws(0.001, 1.).into_iter().all(|id| id == 3));
-        assert_eq!(full, draws(1., 1.));
     }
 
     #[test]

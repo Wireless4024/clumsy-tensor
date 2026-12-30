@@ -1,4 +1,4 @@
-//! Validated ordered-reference layout shared by admission, attention and RoPE.
+//! Latent grids and ordered-reference layout shared by admission, attention and RoPE.
 // Layout adapted from Hugging Face Diffusers
 // d9586a3dc62cce5091bdb7cff981d725f4a6dfe5, transformer_qwenimage21.py.
 // Copyright 2026 Qwen-Image Team, The HuggingFace Team. All rights reserved.
@@ -13,15 +13,26 @@
 // limitations under the License.
 // Changes: checked ordered-reference host metadata and existing SDPA segments.
 use super::{
+    Config,
     Result,
     Tensor,
-    extent,
 };
 use anyhow::{
     Context,
     ensure,
 };
 use std::ops::Range;
+
+impl Config {
+    /// The DiT rotary table bounds both target and reference grids. The shift
+    /// schedule counts the raster rows, not the downsampled image-pad slots.
+    pub(in crate::qwen::image2_1) fn latent_rows([height, width]: [usize; 2]) -> Option<usize> {
+        [height, width]
+            .into_iter()
+            .all(|n| n > 0 && n <= 2048 && n.is_multiple_of(2))
+            .then(|| height * width)
+    }
+}
 
 /// One normalized BF16 reference latent grid and its image-pad slots in the
 /// unpadded, system-trimmed VLM conditioning. The contiguous slot range contains
@@ -75,11 +86,8 @@ impl PrefixLayout {
                 previous_slot <= slots.start && slots.start < slots.end && slots.end <= conditioning_rows,
                 "Image 2.1 reference slots must be ordered nonempty disjoint ranges inside conditioning"
             );
-            ensure!(
-                geometry.iter().all(|&n| n > 0 && n <= 2048 && n.is_multiple_of(2)),
-                "Image 2.1 reference sides must be positive even values at most 2048"
-            );
-            let reference_rows = extent(geometry)?;
+            let reference_rows = Config::latent_rows(*geometry)
+                .context("Image 2.1 reference sides must be positive even values at most 2048")?;
             ensure!(
                 slots.len() == reference_rows / 4,
                 "Image 2.1 requires one reference slot per four latent rows"

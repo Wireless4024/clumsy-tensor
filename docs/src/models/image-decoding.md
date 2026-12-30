@@ -34,10 +34,10 @@ and `from_archive` entry points mirror the decoder's component ownership. An
 encoder-only prepared artifact is separate from a decoder-only artifact.
 
 ```rust,ignore
-use clumsy_transformer::qwen::image2_1::vae::{Encoder, EncodeOptions};
+use clumsy_transformer::qwen::image2_1::vae::{Encoder, AttentionOptions};
 
 let encoder = Encoder::load(complete_bf16_vae_directory, device).await?;
-let reference_latents = encoder.encode_with_options(&rgba_f32, EncodeOptions {
+let reference_latents = encoder.encode_with_options(&rgba_f32, AttentionOptions {
     max_attention_score_bytes: 64 * 1024 * 1024,
 }).await?;
 drop(encoder);
@@ -52,7 +52,7 @@ posterior mean after the full quantization projection, then applies BF16
 channel mean/std normalization. The owned BF16 output has shape
 `[64,H/16,W/16]`. There is no posterior sampling, implicit resize or alpha
 compositing. The original encoder attention has one head of width 768;
-`EncodeOptions` bounds individual F32 score tensors using the same query
+`AttentionOptions` bounds individual F32 score tensors using the same query
 chunking policy as decoding.
 
 ## Train on a still-image reconstruction
@@ -127,13 +127,13 @@ alter the shared RMSNorm kernel. See the
 for operation order and supported configuration.
 
 The original middle attention has one noncausal head of width 1152. Every query
-attends to the complete spatial key sequence. `DecodeOptions` bounds each F32
+attends to the complete spatial key sequence. `AttentionOptions` bounds each F32
 score allocation, using query chunks when needed:
 
 ```rust,ignore
-use clumsy_transformer::qwen::image2_1::vae::DecodeOptions;
+use clumsy_transformer::qwen::image2_1::vae::AttentionOptions;
 
-let rgba = decoder.decode_with_options(&normalized_latents, DecodeOptions {
+let rgba = decoder.decode_with_options(&normalized_latents, AttentionOptions {
     max_attention_score_bytes: 64 * 1024 * 1024,
 }).await?;
 ```

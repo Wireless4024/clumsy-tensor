@@ -117,10 +117,7 @@ pub async fn layer_norm(hidden_size: usize, eps: f64, variables: VarBuilder) -> 
                     "bias",
                     crate::WeightOptions::Parameter {
                         init: Init::Zeros,
-                        policy: Some(crate::ParameterPolicy {
-                            decay: crate::ParameterDecay::Disabled,
-                            ..Default::default()
-                        }),
+                        policy: Some(crate::ParameterPolicy::bias()),
                     },
                 )
                 .await?;

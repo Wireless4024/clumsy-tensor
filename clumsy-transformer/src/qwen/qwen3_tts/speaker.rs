@@ -246,8 +246,8 @@ impl Encoder {
     /// Pure shape/owner/extent validation. Validate host samples for finiteness
     /// before upload when an application must reject before device acquisition.
     pub fn validate_waveform(&self, waveform: &Tensor, sample_rate: u32) -> Result<usize> {
-        self.frontend.validate_waveform(waveform, sample_rate)?;
-        self.config.validate_samples(waveform.numel(), sample_rate)
+        let frames = self.frontend.validate_waveform(waveform, sample_rate)?;
+        self.config.validate_frames(frames)
     }
     /// Native embedding `[enc_dim]`, with no L2 normalization or speaker-token
     /// lookup. The caller binds its serialized representation to this Base model.
@@ -260,12 +260,12 @@ impl Encoder {
         sample_rate: u32,
         mut observe: impl FnMut(&str, &Tensor),
     ) -> Result<Tensor> {
-        self.validate_waveform(waveform, sample_rate)?;
+        let frames = self.validate_waveform(waveform, sample_rate)?;
         let execution = self.placement.prepare_execution(&self.device).await?;
         let result = async {
             let features = self
                 .frontend
-                .extract_observed(waveform, sample_rate, &mut observe)
+                .extract_validated(waveform, frames, &mut observe)
                 .await?
                 .to_dtype(self.dtype)
                 .await?;

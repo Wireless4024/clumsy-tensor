@@ -3,6 +3,7 @@ use crate::{
     DType,
     Device,
     LinearConfig,
+    LoraConfig,
     LoraState,
     ModelSpec,
     ModuleRegistry,
@@ -18,7 +19,6 @@ use anyhow::{
     Context,
     ensure,
 };
-use clumsy_compute::ops::UMul;
 use serde::{
     Deserialize,
     Serialize,
@@ -31,27 +31,6 @@ use std::{
     },
     rc::Rc,
 };
-
-/// Exact construction scopes, including an empty string for a root Linear.
-/// Fresh startup calls the supplied initializer for A; B is always zero.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LoraConfig {
-    pub targets: Vec<String>,
-    pub rank: usize,
-    pub alpha: f64,
-}
-impl LoraConfig {
-    pub fn check(&self) -> Result<()> {
-        ensure!(!self.targets.is_empty(), "LoRA targets must not be empty");
-        ensure!(
-            self.targets.iter().collect::<BTreeSet<_>>().len() == self.targets.len(),
-            "duplicate LoRA target scope"
-        );
-        crate::lora::scaling(self.rank, self.alpha)?;
-        Ok(())
-    }
-}
 
 /// Resolved canonical names, not suffix guesses or process-local tensor IDs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -133,16 +112,10 @@ impl LoraPlan {
         let state: BTreeMap<_, _> = self.state.iter().map(|info| (info.name.as_ref(), info)).collect();
         ensure!(state.len() == self.state.len(), "duplicate retained model state");
         let mut adapters = BTreeSet::new();
+        let scale = self.config.scaling()?;
         for layer in &self.layers {
-            ensure!(
-                layer.linear.in_features > 0 && layer.linear.out_features > 0,
-                "LoRA target {} has an empty feature dimension",
-                layer.scope
-            );
-            ensure!(
-                layer.scale == crate::lora::scaling(self.config.rank, self.config.alpha)?,
-                "LoRA scaling record mismatch"
-            );
+            crate::lora::check_dimensions(&layer.scope, layer.linear.in_features, layer.linear.out_features)?;
+            ensure!(layer.scale == scale, "LoRA scaling record mismatch");
             ensure!(layer.linear.bias == layer.bias.is_some(), "LoRA bias record mismatch");
             for (name, shape) in
                 std::iter::once((&layer.weight, vec![layer.linear.out_features, layer.linear.in_features]))
@@ -246,10 +219,10 @@ impl LoraPlan {
             );
         }
         for layer in &self.layers {
-            for (name, shape) in [
-                (&layer.a, vec![self.config.rank, layer.linear.in_features]),
-                (&layer.b, vec![layer.linear.out_features, self.config.rank]),
-            ] {
+            let shapes = self
+                .config
+                .factor_shapes(layer.linear.in_features, layer.linear.out_features);
+            for (name, shape) in [&layer.a, &layer.b].into_iter().zip(shapes) {
                 ensure!(
                     state.iter().any(|info| info.name == *name
                         && info.role == Role::Parameter
@@ -360,20 +333,9 @@ impl LoraPlan {
         for info in &self.state {
             let value = source.get(&info.name)?;
             let value = if let Some(layer) = self.layers.iter().find(|layer| layer.weight == info.name) {
-                let a = source.get(&layer.a)?.detach();
-                let b = source.get(&layer.b)?.detach();
-                let delta = b.matmul(&a, None).await?.apply(UMul(layer.scale as f32)).await?;
-                let merged = value.detach().add_same_shape(&delta).await?;
-                ensure!(
-                    merged
-                        .to_device(&Device::Cpu)
-                        .await?
-                        .as_slice::<f32>()?
-                        .iter()
-                        .all(|value| value.is_finite()),
-                    "non-finite merged weight {}",
-                    info.name
-                );
+                let state = LoraState::new(source.get(&layer.a)?, source.get(&layer.b)?, layer.scale);
+                let (merged, _) = state.merge_weight(value, info).await?;
+                crate::lora::check_merged_weight(&info.name, &merged.to_device(&Device::Cpu).await?)?;
                 merged
             } else {
                 value.detach()
@@ -466,17 +428,20 @@ impl BuildContext {
         Ok(())
     }
     pub(crate) fn linear(&self, config: &LinearConfig, variables: &VarBuilder) -> Result<Option<LoraState>> {
-        if !self.config.targets.iter().any(|target| target == variables.prefix()) {
+        let mut report = self
+            .report
+            .try_borrow_mut()
+            .context("LoRA construction report is borrowed")?;
+        let scope = variables.prefix();
+        let Some(entry) = self
+            .config
+            .declare(&mut report.layers, scope, config.in_features, config.out_features)?
+        else {
             return Ok(None);
-        }
+        };
         ensure!(
             variables.dtype() == DType::F32,
-            "automatic LoRA target {} requires F32",
-            variables.prefix()
-        );
-        ensure!(
-            config.in_features > 0 && config.out_features > 0,
-            "LoRA target has an empty feature dimension"
+            "automatic LoRA target {scope} requires F32"
         );
         let resolve_factor = |name: &str| -> Result<Rc<str>> {
             let name = variables.resolve(name)?;
@@ -490,8 +455,9 @@ impl BuildContext {
                 Ok(name)
             }
         };
-        let binding = LoraBinding {
-            scope: variables.prefix().into(),
+        let [a, b] = LoraConfig::FACTOR_SUFFIXES;
+        let binding = entry.insert(LoraBinding {
+            scope: scope.into(),
             linear: config.clone(),
             weight: self.store.canonical_name(&variables.resolve("weight")?)?,
             bias: if config.bias {
@@ -499,26 +465,15 @@ impl BuildContext {
             } else {
                 None
             },
-            a: resolve_factor("lora.a.weight")?,
-            b: resolve_factor("lora.b.weight")?,
-            scale: crate::lora::scaling(self.config.rank, self.config.alpha)?,
-        };
-        let mut report = self
-            .report
-            .try_borrow_mut()
-            .context("LoRA construction report is borrowed")?;
-        ensure!(
-            !report.layers.contains_key(&binding.scope),
-            "LoRA scope {:?} was constructed more than once",
-            binding.scope
-        );
-        report.layers.insert(binding.scope.clone(), binding.clone());
-        drop(report);
+            a: resolve_factor(a)?,
+            b: resolve_factor(b)?,
+            scale: self.config.scaling()?,
+        });
         let Some(expected) = &self.expected else {
             return Ok(None);
         };
         ensure!(
-            expected.layers.iter().any(|saved| saved == &binding),
+            expected.layers.contains(binding),
             "LoRA binding changed at scope {:?}",
             binding.scope
         );
@@ -537,12 +492,7 @@ impl BuildContext {
             .report
             .try_borrow()
             .context("LoRA construction report is mutably borrowed")?;
-        for target in &self.config.targets {
-            ensure!(
-                report.layers.contains_key(target),
-                "unmatched LoRA target scope {target:?}"
-            );
-        }
+        self.config.check_constructed(&report.layers)?;
         let names: BTreeSet<_> = report
             .uses
             .keys()
@@ -626,36 +576,39 @@ pub(crate) async fn prepare(
     drop(context);
     let store = plan.training_store(&source)?;
     for layer in &plan.layers {
-        let shape = [plan.config.rank, layer.linear.in_features];
-        let request = Request {
-            name: &layer.a,
-            shape: &shape,
-            dtype: DType::F32,
-            device: &device,
-            role: Role::Parameter,
-            policy: None,
-        };
-        let a = init_a(&request)
-            .await
-            .with_context(|| format!("initialize LoRA A at scope {:?}", layer.scope))?;
-        crate::store::validate(a.as_tensor(), &request)?;
-        ensure!(
-            !a.requires_grad(),
-            "LoRA initializer must return a fresh untracked owner"
-        );
-        {
-            let host = a.to_device(&Device::Cpu).await?;
-            let values = host.as_slice::<f32>()?;
+        let initialize = async |shape: &[usize]| {
+            let request = Request {
+                name: &layer.a,
+                shape,
+                dtype: DType::F32,
+                device: &device,
+                role: Role::Parameter,
+                policy: None,
+            };
+            let a = init_a(&request)
+                .await
+                .with_context(|| format!("initialize LoRA A at scope {:?}", layer.scope))?;
+            crate::store::validate(a.as_tensor(), &request)?;
             ensure!(
-                values.iter().all(|value| value.is_finite()) && values.iter().any(|value| *value != 0.),
-                "LoRA A initializer must be finite and nonzero"
+                !a.requires_grad(),
+                "LoRA initializer must return a fresh untracked owner"
             );
-        }
+            {
+                let host = a.to_device(&Device::Cpu).await?;
+                let values = host.as_slice::<f32>()?;
+                ensure!(
+                    values.iter().all(|value| value.is_finite()) && values.iter().any(|value| *value != 0.),
+                    "LoRA A initializer must be finite and nonzero"
+                );
+            }
+            Ok(a)
+        };
+        let (a, b) = plan
+            .config
+            .fresh_factors(layer.linear.in_features, layer.linear.out_features, &device, initialize)
+            .await?;
         store.insert_parameter(&layer.a, a)?;
-        store.insert_parameter(
-            &layer.b,
-            TensorMut::full(0f32, &[layer.linear.out_features, plan.config.rank], &device).await?,
-        )?;
+        store.insert_parameter(&layer.b, b)?;
     }
     plan.check_store(&store)?;
     spec.lora = Some(plan);

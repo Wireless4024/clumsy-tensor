@@ -32,6 +32,36 @@ use std::{
 
 pub(crate) const IMAGE_METADATA_KEY: &str = "clumsy.image.v1";
 
+/// Both renderers validate the placeholder count and admit the expanded
+/// length before allocating. Only bare templates need extra delimiters.
+pub(crate) fn expand_placeholders(
+    rendered: &[U24],
+    image: u32,
+    mut rows: impl ExactSizeIterator<Item = usize>,
+    length: usize,
+    insert: Option<[U24; 2]>,
+) -> (Vec<U24>, Vec<Range<usize>>) {
+    let mut tokens = Vec::with_capacity(length);
+    let mut spans = Vec::with_capacity(rows.len());
+    for &token in rendered {
+        if token.get() != image {
+            tokens.push(token);
+            continue;
+        }
+        if let Some([start, _]) = insert {
+            tokens.push(start);
+        }
+        let start = tokens.len();
+        tokens.resize(start + rows.next().expect("validated image placeholder count"), token);
+        spans.push(start..tokens.len());
+        if let Some([_, end]) = insert {
+            tokens.push(end);
+        }
+    }
+    debug_assert_eq!(tokens.len(), length);
+    (tokens, spans)
+}
+
 /// Exact processor configuration, retained independently of runtime limits.
 /// A Gemma asset includes its complete outer processor document.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -195,6 +225,97 @@ pub(crate) struct ImageTokens {
     pub end_text: &'static str,
     pub template_has_wrappers: bool,
 }
+impl ImageTokens {
+    fn expand(
+        &self,
+        rendered: &[U24],
+        rows: impl ExactSizeIterator<Item = usize> + Clone,
+        limit: usize,
+    ) -> Result<(Vec<U24>, Vec<Range<usize>>)> {
+        let (mut placeholders, mut starts, mut ends) = (0, 0, 0);
+        let mut missing_wrapper = false;
+        for (index, token) in rendered.iter().enumerate() {
+            let id = token.get();
+            if id == self.image {
+                placeholders += 1;
+                if self.template_has_wrappers {
+                    missing_wrapper |= index == 0
+                        || rendered[index - 1].get() != self.start
+                        || rendered.get(index + 1).is_none_or(|next| next.get() != self.end);
+                }
+            } else {
+                ensure!(
+                    (id as usize) < self.vocab_size,
+                    "non-image token is outside the decoder vocabulary"
+                );
+                starts += usize::from(id == self.start);
+                ends += usize::from(id == self.end);
+            }
+        }
+        ensure!(
+            placeholders == rows.len(),
+            "rendered image placeholder count must equal supplied images"
+        );
+        let wrappers = if self.template_has_wrappers { placeholders } else { 0 };
+        ensure!(
+            starts == wrappers && ends == wrappers,
+            "rendered image wrappers do not match checkpoint template"
+        );
+        let mut length = rendered.len() - placeholders;
+        for count in rows.clone() {
+            length = length.checked_add(count).context("expanded image prompt overflow")?;
+            if !self.template_has_wrappers {
+                length = length.checked_add(2).context("expanded image prompt overflow")?;
+            }
+        }
+        if length == 0 || length > limit {
+            return Err(ImageContextLimit {
+                required_tokens: length,
+                limit,
+            }
+            .into());
+        }
+        let insert = if self.template_has_wrappers {
+            ensure!(!missing_wrapper, "image placeholder is missing checkpoint wrappers");
+            None
+        } else {
+            Some([U24::new(self.start), U24::new(self.end)])
+        };
+        Ok(expand_placeholders(rendered, self.image, rows, length, insert))
+    }
+}
+
+#[test]
+fn expanded_image_spans_exclude_supplied_and_inserted_delimiters() {
+    let [text, start, image, end] = [1, 2, 5, 4].map(U24::new);
+    let bare = [text, image, text, image];
+    let wrapped = [text, start, image, end, text, start, image, end];
+    let ids = ImageTokens {
+        vocab_size: 5,
+        image: image.get(),
+        start: start.get(),
+        end: end.get(),
+        image_text: "<image>",
+        start_text: "<start>",
+        end_text: "<end>",
+        template_has_wrappers: true,
+    };
+    let bare_ids = ImageTokens {
+        template_has_wrappers: false,
+        ..ids
+    };
+    for (rendered, ids) in [(&bare[..], &bare_ids), (&wrapped[..], &ids)] {
+        let (tokens, spans) = ids.expand(rendered, [2, 1].into_iter(), 9).unwrap();
+        assert_eq!(tokens, [text, start, image, image, end, text, start, image, end]);
+        assert_eq!(spans, [2..4, 7..8]);
+    }
+    let misplaced = [start, text, image, end, text, start, image, end];
+    let error = ids.expand(&misplaced, [2, 1].into_iter(), 9).unwrap_err();
+    assert_eq!(error.to_string(), "image placeholder is missing checkpoint wrappers");
+    let error = ids.expand(&wrapped, [2, 1].into_iter(), 8).unwrap_err();
+    let limit = error.downcast_ref::<ImageContextLimit>().unwrap();
+    assert_eq!((limit.required_tokens, limit.limit), (9, 8));
+}
 
 pub(crate) trait ImageBackend {
     fn max_context_tokens(&self) -> usize;
@@ -289,67 +410,9 @@ impl<B: ImageBackend + 'static> ImageInput for ImageModel<B> {
             limits.max_patch_rows
         );
         geometry.admit(limits.max_output_bytes)?;
-        let ids = &self.tokens;
-        ensure!(
-            rendered_tokens
-                .iter()
-                .all(|token| token.get() == ids.image || (token.get() as usize) < ids.vocab_size),
-            "non-image token is outside the decoder vocabulary"
-        );
-        ensure!(
-            rendered_tokens.iter().filter(|token| token.get() == ids.image).count() == sizes.len(),
-            "rendered image placeholder count must equal supplied images"
-        );
-        let wrappers = if ids.template_has_wrappers { sizes.len() } else { 0 };
-        for id in [ids.start, ids.end] {
-            ensure!(
-                rendered_tokens.iter().filter(|token| token.get() == id).count() == wrappers,
-                "rendered image wrappers do not match checkpoint template"
-            );
-        }
-        let mut length = rendered_tokens.len();
-        for image in &geometry.images {
-            length = length
-                .checked_add(image.visual_rows - 1)
-                .context("expanded image prompt overflow")?;
-            if !ids.template_has_wrappers {
-                length = length.checked_add(2).context("expanded image prompt overflow")?;
-            }
-        }
         let limit = limits.max_context_tokens.min(self.backend.max_context_tokens());
-        if length == 0 || length > limit {
-            return Err(ImageContextLimit {
-                required_tokens: length,
-                limit,
-            }
-            .into());
-        }
-        let mut tokens = Vec::with_capacity(length);
-        let mut spans = Vec::with_capacity(sizes.len());
-        for (index, &token) in rendered_tokens.iter().enumerate() {
-            if token.get() != ids.image {
-                tokens.push(token);
-                continue;
-            }
-            if ids.template_has_wrappers {
-                ensure!(
-                    index > 0
-                        && rendered_tokens[index - 1].get() == ids.start
-                        && rendered_tokens
-                            .get(index + 1)
-                            .is_some_and(|token| token.get() == ids.end),
-                    "image placeholder is missing checkpoint wrappers"
-                );
-            } else {
-                tokens.push(U24::checked(ids.start).context("invalid image start token ID")?);
-            }
-            let start = tokens.len();
-            tokens.resize(start + geometry.images[spans.len()].visual_rows, token);
-            spans.push(start..tokens.len());
-            if !ids.template_has_wrappers {
-                tokens.push(U24::checked(ids.end).context("invalid image end token ID")?);
-            }
-        }
+        let rows = geometry.images.iter().map(|image| image.visual_rows);
+        let (tokens, spans) = self.tokens.expand(&rendered_tokens, rows, limit)?;
         Ok(ImagePromptPlan {
             tokens,
             spans,

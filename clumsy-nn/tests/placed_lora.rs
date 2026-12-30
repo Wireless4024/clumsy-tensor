@@ -116,6 +116,45 @@ async fn ordinary_linear_shares_factors_and_preserves_base_storage() -> Result<(
 }
 
 #[clumsy_compute_macros::test]
+async fn root_linear_round_trips_unprefixed_factors() -> Result<()> {
+    let root = async || -> Result<(Placement, Linear)> {
+        let placement = configured(&readout()?, "", 2 * 32 * 4 + FACTOR_BYTES).await?;
+        let builder = placement
+            .builder(DType::F32)?
+            .with_bindings(&std::collections::BTreeMap::from([(
+                "weight".into(),
+                "encoder.readout.weight".into(),
+            )]))?;
+        let layer = linear_b(32, 2, false, builder).await?;
+        placement.resolve(None)?;
+        Ok((placement, layer))
+    };
+    let (placement, layer) = root().await?;
+    let config = placement.lora_config().unwrap();
+    let store = placement.materialize_training().await?;
+    let saved = LoraFactors::from_parameters(&config, &store.parameters()).await?;
+    let (loaded, restored) = root().await?;
+    loaded.set_lora_factors(saved)?;
+    loaded.materialize_frozen_lora().await?;
+    let original = layer.adapter().unwrap();
+    let frozen = restored.adapter().unwrap();
+    for (name, source, copy) in [
+        ("lora.a.weight", original.a(), frozen.a()),
+        ("lora.b.weight", original.b(), frozen.b()),
+    ] {
+        assert_eq!(store.get(name)?.id(), source.id());
+        assert_eq!(storage(source).await?, storage(copy).await?);
+    }
+    let bundle = loaded.resource_bundle()?;
+    let backing = bundle.backings.iter().find(|b| b.name == "adapter/cpu").unwrap();
+    assert_eq!(
+        backing.members.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+        ["lora.a.weight", "lora.b.weight"]
+    );
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn resolve_rejects_unknown_scope_and_base_only_budget_before_loading() -> Result<()> {
     let dense = Tensor::from_slice(&[0.5f32; 64], &[2, 32])?;
     for (target, budget, diagnostic) in [("readout", 1024, "readout"), (SCOPE, 256, "budget")] {
@@ -457,6 +496,46 @@ async fn merged_export_adds_the_update_to_a_dense_base() -> Result<()> {
         );
         assert_eq!(rounding == 0., dtype == DType::F32);
         println!("{dtype:?}: rounding / update = {:?}", measured.rounding_ratio());
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn merged_export_checks_finiteness_after_dense_rounding_and_before_packing() -> Result<()> {
+    let base = weights()?;
+    let directory = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("overflow-{}", std::process::id()));
+    // MAX * 1 stays finite in F32 but rounds to infinity in BF16. MAX * 2
+    // overflows in F32 and must not reach the block encoder.
+    for (base, b) in [
+        (base.to_dtype(DType::BF16).await?, 1f32),
+        #[cfg(feature = "ggml")]
+        (
+            clumsy_tensor::quantized::quantize::<clumsy_compute::encoding::Q8_0>(&base).await?,
+            2.,
+        ),
+    ] {
+        let (placement, _layer) = declare(&base, SCOPE, 1 << 20).await?;
+        placement.resolve(None)?;
+        let store = placement.materialize_training().await?;
+        let [a_name, b_name] = LoraConfig::factor_names(SCOPE);
+        store.get_mutable(&a_name)?.fill(f32::MAX).await?;
+        store.get_mutable(&b_name)?.fill(b).await?;
+        let error = placement
+            .export(
+                &directory,
+                ExportRequest::Merge {
+                    options: ExportOptions::default(),
+                    metadata: &Default::default(),
+                },
+            )
+            .await
+            .expect_err("a non-finite weight cannot be exported");
+        let error = format!("{error:#}");
+        assert!(
+            error.contains(&format!("non-finite merged weight {SCOPE}.weight")),
+            "{error}"
+        );
+        std::fs::remove_dir(directory.as_path())?;
     }
     Ok(())
 }

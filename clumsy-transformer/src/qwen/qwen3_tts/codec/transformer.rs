@@ -104,19 +104,7 @@ impl Transformer {
             layers,
         })
     }
-    pub(super) async fn forward(&self, input: &Tensor, observe: &mut impl FnMut(&str, &Tensor)) -> Result<Tensor> {
-        self.forward_inner(input, 0, None, observe).await
-    }
-    pub(super) async fn forward_stream(
-        &self,
-        input: &Tensor,
-        position: usize,
-        state: &mut TransformerState,
-        observe: &mut impl FnMut(&str, &Tensor),
-    ) -> Result<Tensor> {
-        self.forward_inner(input, position, Some(state), observe).await
-    }
-    async fn forward_inner(
+    pub(super) async fn forward(
         &self,
         input: &Tensor,
         position: usize,
@@ -126,11 +114,7 @@ impl Transformer {
         let batch = input.layout().dim(0);
         let frames = input.layout().dim(1);
         let c = &self.config;
-        let history = if state.is_some() {
-            position.min(c.sliding_window - 1)
-        } else {
-            0
-        };
+        let history = position.min(c.sliding_window - 1);
         let keys = history + frames;
         let rotary =
             Rotary::head_major(&self.frequencies.inverse, position, frames, &input.device().to_owned()).await?;

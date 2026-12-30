@@ -36,7 +36,7 @@ instead of a Base speaker prompt. See the [Cantonese speech profile example](../
 ```rust,ignore
 use clumsy_nn::Device;
 use clumsy_transformer::{PretrainedOptions, qwen::qwen3_tts::{
-    SynthesisOptions, Synthesizer, Voice, generator::GenerationOptions,
+    SAMPLES_PER_FRAME, SynthesisOptions, Synthesizer, Voice, generator::GenerationOptions,
 }};
 
 // Run inside the application's Clumsy runtime.
@@ -49,8 +49,8 @@ let speech = source.synthesize("Hello, this is a speech test.", Voice::Preset("r
         ..Default::default()
     }).await?;
 device.synchronize().await?;
-assert_eq!(speech.sample_rate, 24_000);
-assert_eq!(speech.samples.len(), speech.frames * 1920);
+assert_eq!(source.sample_rate(), 24_000);
+assert_eq!(speech.waveform.samples().len(), speech.waveform.frames() * SAMPLES_PER_FRAME);
 ```
 
 The synthesizer validates the actual tokenized prompt, stock speaker, language,
@@ -77,8 +77,9 @@ encoding and the 25 Hz diffusion codec remain separate capabilities.
 top-k 50 and top-p 1. In Rust, `CodeSelection::Sample` takes `Option<NonZeroUsize>`
 for top-k: `None` skips that cutoff. The CLI and speech API use `0` for `None`.
 Semantic repetition defaults to 1.05. `CodeSelection::Greedy`
-skips sampling warpers; `GreedyOptions` and `generate_greedy` provide the fixed
-selection reference path. Sampling processors operate in F32, with score-threshold
+skips sampling warpers for one stage. Pass `GenerationOptions::greedy(max_frames)`
+to `generate` for greedy selection at both stages and a reported seed of zero.
+Sampling processors operate in F32, with score-threshold
 top-k retaining ties and ascending cumulative top-p. A split top-p tie retains
 lower token IDs, including equal signed zeros. Native Philox streams provide
 same-seed replay for identical logits/options; PyTorch multinomial sequences
@@ -131,6 +132,8 @@ Use the known first-code loss above. Export with
 and reopen the file with `Model::load_with_options(file, device, Default::default())` beside the original `config.json`.
 This generator-only artifact keeps the conditioning tables and code predictor
 dense; it does not package a tokenizer, speaker encoder, or waveform decoder.
+`Synthesizer::resolve` requires a dense BF16 talker, including the semantic head,
+even when the tokenizer and decoder are available beside a packed export.
 
 ## Training the Base speaker encoder
 
@@ -180,8 +183,10 @@ exactly. This check does not establish voice quality or full-checkpoint parity.
 `generator::Config` reads the checkpoint's `ModelKind::{CustomVoice,VoiceDesign,Base}`.
 The synthesizer checks the prompt controls for that kind when it resolves the bundle,
 before accepting requests. `qwen3_tts::Voice` selects a stock preset,
-a textual design description or a `PreparedSpeaker`. A Base prompt cannot be
-used with a CustomVoice checkpoint. VoiceDesign embeds the complete user-role
+a textual design description or a `PreparedSpeaker`. For the standalone generator,
+use `generator::TokenizedVoice` with the complete wrapped instruction IDs instead of
+the description. A Base prompt cannot be used with a CustomVoice checkpoint.
+VoiceDesign embeds the complete user-role
 description before the assistant-role spoken text and omits a preset speaker.
 The 1.7B model's learned predictor projection maps the talker's 2048-wide rows to
 its 1024-wide predictor; residual code embeddings retain the talker width.
@@ -198,7 +203,8 @@ The first reusable-voice workflow has two independent model sources:
    24 kHz samples. The native ECAPA speaker encoder loads and releases in its own
    admitted phase, without running the speech-tokenizer encoder.
 3. Persist `PreparedSpeaker::to_safetensors()` and the model identity together
-   with reference WAV and design metadata. Load with `from_safetensors`, then
+   with reference WAV and design metadata. The identity comes from the sidecar,
+   not the tensor bytes. Pass that identity and the expected width to `from_safetensors`, then
    call ordinary synthesis using `Voice::Speaker(&prompt)` and new text.
 
 `PreparedSpeaker` contains one bounded, finite host embedding. Its F32 file
@@ -210,8 +216,9 @@ modification-time generation; keep their files immutable while open. These
 metadata checks detect common local replacements without certifying file content.
 
 Speaker extraction accepts 1,280–576,000 samples for the stock Base encoder.
-Its frontend is separate from ASR: 24 kHz, FFT 1024, hop 256, 128 Slaney bands,
-explicit reflection, magnitude and natural-log compression. Checkpoint weights
+Its frontend uses 24 kHz, FFT 1024, hop 256, 128 Slaney bands, explicit reflection,
+magnitude and natural-log compression. Unlike ASR, it rounds the triangular
+filter weights to F32 **before** area normalization. Checkpoint weights
 retain their native dtype. The shared speaker convolution follows the reference
 backend's bias boundary: CPU adds bias in F32 before narrowing; CUDA materializes
 the native convolution output before adding its native-dtype bias.
@@ -232,8 +239,10 @@ accepts **1–16**. Four frames contain 7,680 native samples, or 320 ms of audio
 this duration is not a wall-clock latency guarantee. The final chunk may be
 shorter. A complete sixteen-codebook frame is the smallest publishable unit.
 
-Each `SynthesisChunk` owns new F32 samples, their sample rate and absolute sample
-offset, frame count and resolved native seed. The sink is awaited before more
+Each `SynthesisChunk` owns a `Waveform`, an absolute sample offset and the resolved
+native seed. As for offline synthesis, `chunk.waveform.samples()` borrows the
+immutable mono F32 samples at 24 kHz and `chunk.waveform.frames()` returns the
+number of complete codec frames. The sink is awaited before more
 generation proceeds, so the caller can apply backpressure. It must consume or
 bound retained chunks itself. A sink error stops generation and returns an error.
 `SynthesisSummary` reports the final frame/sample totals, seed and EOS/length
@@ -269,6 +278,7 @@ from the text Auto/TokenModel runtime.
 | --- | --- |
 | `Config::from_json` | Reads waveform decoder settings without constructing the model. Sliding-window settings are grouped in Rust under `decoder_config.transformer` but remain flat in the checkpoint's `decoder_config`. |
 | `Codes::new` | Host-owned contiguous `[batch,quantizers,frames]` IDs, nonempty axes and checked storage extent |
+| `Codes::from_frames` | Converts a nonempty slice of generated `CodeFrame`s (the whole utterance or just the new chunk) to `[1,16,frames]` codebook order. |
 | `Decoder::load_with_options` | Local tokenizer directory or safetensors/index with adjacent `config.json`. Use `codec::LoadOptions` for full F32 training, LoRA or a saved inference adapter. |
 | `Decoder::decode` | F32 `[batch,1,frames*1920]`, clamped to `[-1,1]`, on the model's device |
 | `Decoder::output_sample_rate` | Native 24,000 Hz; no output resampling |

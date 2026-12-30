@@ -455,15 +455,16 @@ mod enabled {
             assert_eq!(code, 200, "{result}");
             result
         };
-        let status = configure(&asr_configuration(2));
-        let capabilities = &status["capabilities"];
+        let mut capabilities = configure(&asr_configuration(2))["capabilities"].take();
         assert_eq!(capabilities["architecture"], "qwen3_asr");
         assert_eq!(capabilities["dtype"], "bf16");
         assert_eq!(capabilities["cached_decoding"], true);
         assert_eq!(capabilities["language_detection"], true);
         assert!(capabilities["languages"].as_array().unwrap().contains(&json!("th")));
         let (_, models) = server.request("GET", "/v1/models", "");
-        assert_eq!(&models["data"][0]["capabilities"], capabilities);
+        // Discovery also identifies media aliases as unavailable for chat.
+        capabilities["chat"] = false.into();
+        assert_eq!(models["data"][0]["capabilities"], capabilities);
         let wav = wav_at_rate(2401, true, 24000);
         let oversized_prompt = vec![b'a'; 4097];
         for controls in [

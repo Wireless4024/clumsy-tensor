@@ -32,6 +32,10 @@ pub(crate) fn decode_audio(bytes: &[u8]) -> anyhow::Result<DecodedAudio> {
     }
 }
 
+pub(crate) fn is_wave(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE")
+}
+
 /// Decode mono RIFF/WAVE and normalize 8–48 kHz input to 16 kHz.
 /// Unknown chunks are skipped within the same bounded RIFF extent. Duplicate
 /// format/data chunks, inconsistent rates/extents and unsupported codecs fail.
@@ -42,10 +46,7 @@ pub(crate) fn decode_wav(bytes: &[u8]) -> anyhow::Result<DecodedAudio> {
         ensure,
     };
     ensure!(bytes.len() <= MAX_AUDIO_BYTES, "WAV exceeds the bounded upload size");
-    ensure!(
-        bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE",
-        "audio must be a little-endian RIFF/WAVE file"
-    );
+    ensure!(is_wave(bytes), "audio must be a little-endian RIFF/WAVE file");
     let u16_at = |data: &[u8], offset| u16::from_le_bytes(data[offset..offset + 2].try_into().unwrap());
     let u32_at = |data: &[u8], offset| u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
     ensure!(

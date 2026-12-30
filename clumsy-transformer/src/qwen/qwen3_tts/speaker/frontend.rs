@@ -13,20 +13,17 @@
 // limitations under the License.
 // Changes: checked single-waveform native Tensor composition, supplied coefficient
 // support and observation boundaries; no Python runtime or resampling.
+use crate::audio::{
+    LogMelFrontend,
+    Slaney,
+};
 use anyhow::ensure;
 use clumsy_compute::ops::Clamp;
 use clumsy_nn::{
-    DType,
     Device,
     DeviceRef,
     Result,
     Tensor,
-    spectral::{
-        self,
-        PadMode,
-        RfftPlan,
-        StftConfig,
-    },
 };
 
 pub const SAMPLE_RATE: u32 = 24_000;
@@ -37,9 +34,7 @@ pub const PADDING: usize = (N_FFT - HOP_LENGTH) / 2;
 pub const MAX_SAMPLES: usize = SAMPLE_RATE as usize * 24;
 
 pub struct Frontend {
-    filters: Tensor,
-    window: Tensor,
-    transform: RfftPlan,
+    core: LogMelFrontend,
 }
 impl Frontend {
     /// Standard librosa 0.11.0 Slaney coefficients used by the pinned donor.
@@ -52,32 +47,16 @@ impl Frontend {
     /// Supplied F32 `[128,513]` coefficients permit independent frontend fixtures.
     pub async fn new(filters: Tensor) -> Result<Self> {
         ensure!(
-            filters.shape() == [MEL_BINS, N_FFT / 2 + 1]
-                && filters.dtype() == DType::F32
-                && filters.quantization().is_none()
-                && !filters.requires_grad(),
-            "speaker mel coefficients must be forward-only dense F32 [128,513]"
+            filters.shape() == [MEL_BINS, N_FFT / 2 + 1],
+            "speaker mel coefficients must have shape [128,513]"
         );
-        let low = filters.min(.., false).await?.to_device(&Device::Cpu).await?;
-        let high = filters.max(.., false).await?.to_device(&Device::Cpu).await?;
-        let (low, high) = (low.as_slice::<f32>()?[0], high.as_slice::<f32>()?[0]);
-        ensure!(
-            low.is_finite() && high.is_finite() && low >= 0.0 && high > 0.0,
-            "speaker mel coefficients must be finite, nonnegative and nonzero"
-        );
-        let device = filters.device().to_owned();
         Ok(Self {
-            filters: filters.contiguous().await?,
             // The donor constructs its Hann constant on CPU before transfer.
-            window: spectral::hann_window(N_FFT, true, &Device::Cpu)
-                .await?
-                .to_device(&device)
-                .await?,
-            transform: RfftPlan::new(N_FFT, &device).await?,
+            core: LogMelFrontend::from_filters(filters, N_FFT, &Device::Cpu).await?,
         })
     }
     pub fn device(&self) -> DeviceRef<'_> {
-        self.filters.device()
+        self.core.device()
     }
     /// Validate just the frontend boundary without allocations. Encoder TDNN
     /// padding imposes its additional minimum through Config::validate_samples.
@@ -90,18 +69,11 @@ impl Frontend {
         Ok(samples / HOP_LENGTH)
     }
     pub fn validate_waveform(&self, waveform: &Tensor, sample_rate: u32) -> Result<usize> {
-        ensure!(
-            waveform.rank() == 1
-                && waveform.dtype() == DType::F32
-                && waveform.quantization().is_none()
-                && !waveform.requires_grad()
-                && waveform.device().same_device(&self.device()),
-            "speaker waveform must be a local, forward-only dense F32 sample vector"
-        );
+        self.core.validate_waveform(waveform)?;
         Self::validate_samples(waveform.numel(), sample_rate)
     }
-    pub async fn extract(&self, waveform: &Tensor, sample_rate: u32) -> Result<Tensor> {
-        self.extract_observed(waveform, sample_rate, |_, _| {}).await
+    pub fn extract(&self, waveform: &Tensor, sample_rate: u32) -> impl Future<Output = Result<Tensor>> {
+        self.extract_observed(waveform, sample_rate, |_, _| {})
     }
     /// Return F32 `[1,frames,128]`. No normalization, tail padding, last-frame
     /// removal or ASR dynamic-range compression is applied.
@@ -112,6 +84,15 @@ impl Frontend {
         mut observe: impl FnMut(&str, &Tensor),
     ) -> Result<Tensor> {
         let frames = self.validate_waveform(waveform, sample_rate)?;
+        self.extract_validated(waveform, frames, &mut observe).await
+    }
+
+    pub(super) async fn extract_validated(
+        &self,
+        waveform: &Tensor,
+        frames: usize,
+        observe: &mut impl FnMut(&str, &Tensor),
+    ) -> Result<Tensor> {
         let low = waveform.min(.., false).await?.to_device(&Device::Cpu).await?;
         let high = waveform.max(.., false).await?.to_device(&Device::Cpu).await?;
         ensure!(
@@ -120,20 +101,9 @@ impl Frontend {
         );
         let audio = super::layers::reflect(&waveform.unsqueeze(0)?, 1, [PADDING, PADDING]).await?;
         observe("frontend.reflect_pad", &audio);
-        observe("frontend.window", &self.window);
-        observe("frontend.mel_filters", &self.filters);
-        let stft = self
-            .transform
-            .stft(
-                &audio,
-                &self.window,
-                StftConfig {
-                    hop_length: HOP_LENGTH,
-                    center: false,
-                    pad_mode: PadMode::Reflect,
-                },
-            )
-            .await?;
+        observe("frontend.window", &self.core.window);
+        observe("frontend.mel_filters", &self.core.mel_filters);
+        let stft = self.core.stft(&audio, HOP_LENGTH, false).await?;
         let real = stft.narrow(3, 0, 1)?.squeeze(3)?;
         let imaginary = stft.narrow(3, 1, 1)?.squeeze(3)?;
         observe("frontend.stft_real", &real);
@@ -150,7 +120,7 @@ impl Frontend {
             .sqrt()
             .await?;
         observe("frontend.magnitude", &magnitude);
-        let mel = self.filters.unsqueeze(0)?.matmul(&magnitude, None).await?;
+        let mel = self.core.mel_filters.unsqueeze(0)?.matmul(&magnitude, None).await?;
         observe("frontend.mel", &mel);
         let log = mel.apply(Clamp::new(1e-5f32, f32::INFINITY)?).await?.log().await?;
         observe("frontend.log_mel", &log);
@@ -164,61 +134,7 @@ impl Frontend {
     }
 }
 
-// Slaney coefficient construction adapted from librosa 0.11.0,
-// filters.py::mel and core/convert.py::{hz_to_mel,mel_to_hz,mel_frequencies,fft_frequencies}.
-// Copyright (c) 2013--2023, librosa development team.
-//
-// Permission to use, copy, modify, and/or distribute this software for any
-// purpose with or without fee is hereby granted, provided that the above
-// copyright notice and this permission notice appear in all copies.
-//
-// THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
-// WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
-// MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
-// ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
-// WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
-// ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
-// OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-//
-// Changes: fixed checked 24 kHz/1024/128 geometry, no NumPy dependency, and
-// explicit F32 assignment before Slaney area normalization as in the donor.
 /// F32 row-major `[128,513]` Slaney bank. Host-only deterministic coefficients.
 pub fn mel_filters() -> Vec<f32> {
-    let linear_step = 200.0f64 / 3.0;
-    let minimum_log_mel = 1000.0 / linear_step;
-    let log_step = 6.4f64.ln() / 27.0;
-    let maximum = minimum_log_mel + 12.0f64.ln() / log_step;
-    let step = maximum / (MEL_BINS + 1) as f64;
-    let frequencies = (0..MEL_BINS + 2)
-        .map(|index| {
-            let mel = if index == MEL_BINS + 1 {
-                maximum
-            } else {
-                index as f64 * step
-            };
-            if mel >= minimum_log_mel {
-                1000.0 * (log_step * (mel - minimum_log_mel)).exp()
-            } else {
-                linear_step * mel
-            }
-        })
-        .collect::<Vec<_>>();
-    // np.fft.rfftfreq uses 1 / (n * d), with d = 1 / sample_rate.
-    let fft_step = 1.0 / (N_FFT as f64 * (1.0 / SAMPLE_RATE as f64));
-    let bins = N_FFT / 2 + 1;
-    let mut filters = vec![0.0f32; MEL_BINS * bins];
-    for row in 0..MEL_BINS {
-        let lower = frequencies[row];
-        let center = frequencies[row + 1];
-        let upper = frequencies[row + 2];
-        let normalization = 2.0 / (upper - lower);
-        for bin in 0..bins {
-            let frequency = bin as f64 * fft_step;
-            let down = -(lower - frequency) / (center - lower);
-            let up = (upper - frequency) / (upper - center);
-            let triangle = down.min(up).max(0.0) as f32;
-            filters[row * bins + bin] = (triangle as f64 * normalization) as f32;
-        }
-    }
-    filters
+    Slaney::Librosa.filters(SAMPLE_RATE as usize, N_FFT, MEL_BINS)
 }

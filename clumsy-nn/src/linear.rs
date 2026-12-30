@@ -333,10 +333,7 @@ async fn bind_linear(config: LinearConfig, variables: VarBuilder) -> Result<Line
                     "bias",
                     crate::WeightOptions::Parameter {
                         init: bias_init,
-                        policy: Some(crate::ParameterPolicy {
-                            decay: crate::ParameterDecay::Disabled,
-                            ..Default::default()
-                        }),
+                        policy: Some(crate::ParameterPolicy::bias()),
                     },
                 )
                 .await?,

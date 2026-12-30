@@ -128,100 +128,263 @@ pub(super) enum SpecType {
     DraftDspark,
 }
 
-/// Missing fields inherit. Null resets context, KV, placement, streaming, tuning and
-/// phase policy; nonnullable scalar overrides reject it rather than silently inherit.
-#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
-#[serde(default, deny_unknown_fields)]
-pub(super) struct Overrides {
-    #[serde(deserialize_with = "provided")]
-    #[schemars(title = "Workload tuning", extend("x-widget" = "json", "x-null" = super::schema::null_default()))]
-    pub tuning: Option<Option<TuningOptions>>,
-    #[serde(deserialize_with = "provided")]
-    #[schemars(title = "Phase memory", extend("x-widget" = "json", "x-null" = super::schema::null_default()))]
-    pub phase_memory: Option<Option<clumsy_nn::resource::MemoryPolicy>>,
-    #[serde(deserialize_with = "text::provided")]
-    #[schemars(schema_with = "super::schema::device")]
-    pub device: Option<DeviceSelector>,
-    #[serde(deserialize_with = "provided")]
-    #[schemars(range(min = 2), title = "Context capacity", extend("x-null" = super::schema::null_automatic(), "x-automatic" = "default_max_seq_len"))]
-    pub max_seq_len: Option<Option<u32>>,
-    #[serde(deserialize_with = "text::nullable")]
-    #[schemars(schema_with = "super::schema::kv", extend("x-null" = super::schema::null_automatic()))]
-    pub kv_format: Option<Option<KvFormat>>,
-    /// Shared encoded KV and recurrent backing; null selects automatic sizing.
-    #[serde(deserialize_with = "provided")]
-    #[schemars(range(min = 1), title = "Resident cache bytes", extend("x-null" = super::schema::null_automatic()))]
-    pub max_cache_bytes: Option<Option<u64>>,
-    /// Host snapshot payload; null uses the text/image default. Zero disables copies.
-    #[serde(deserialize_with = "provided")]
-    #[schemars(title = "Host cache bytes", extend("x-null" = super::schema::null_automatic()))]
-    pub max_host_bytes: Option<Option<u64>>,
-    #[serde(deserialize_with = "provided")]
-    #[schemars(title = "Disk cache directory", extend("x-null" = super::schema::null_clear()))]
-    pub disk_cache_dir: Option<Option<PathBuf>>,
-    /// Disk cache mode requires a positive payload limit. Null clears this limit.
-    #[serde(deserialize_with = "provided")]
-    #[schemars(range(min = 1), title = "Disk cache payload bytes", extend("x-null" = super::schema::null_clear()))]
-    pub max_disk_bytes: Option<Option<u64>>,
-    #[serde(deserialize_with = "provided")]
-    #[schemars(with = "usize", range(min = 1), title = "Disk cache payload files")]
-    pub max_disk_files: Option<usize>,
-    #[serde(deserialize_with = "text::provided")]
-    #[schemars(schema_with = "super::schema::cache_mode")]
-    pub cache_mode: Option<CacheMode>,
-    #[serde(deserialize_with = "text::provided")]
-    #[schemars(schema_with = "super::schema::host_backup_policy")]
-    pub host_backup_policy: Option<HostBackupPolicy>,
-    #[serde(deserialize_with = "provided")]
-    #[schemars(with = "usize", range(min = 1))]
-    pub max_batch_tokens: Option<usize>,
-    #[serde(deserialize_with = "provided")]
-    #[schemars(with = "usize", range(min = 1))]
-    pub max_queued_tokens: Option<usize>,
-    #[serde(deserialize_with = "provided")]
-    #[schemars(with = "u32", range(min = 1))]
-    pub lanes: Option<u32>,
-    #[serde(deserialize_with = "provided")]
-    #[schemars(with = "usize", range(min = 1))]
-    pub prefill_chunk_size: Option<std::num::NonZeroUsize>,
-    #[serde(deserialize_with = "provided")]
-    #[schemars(schema_with = "super::schema::spec_type")]
-    pub spec_type: Option<SpecType>,
-    /// Most tokens the drafter proposes per round. Unset, a DSpark draft model
-    /// proposes 4 (at most its block size), a Qwen3.5 MTP head or a Gemma 4
-    /// assistant 2; a SmolLM3 MTP head always proposes 1.
-    #[serde(deserialize_with = "provided")]
-    #[schemars(
-        with = "usize",
-        range(min = 1, max = clumsy_transformer::DraftOptions::MAX_TOKENS),
-        title = "Draft tokens per round"
+pub(super) const MAX_REQUESTS: usize = 65536;
+pub(super) const MAX_MIB: u64 = isize::MAX as u64 / (1024 * 1024);
+pub(super) const MIN_SLOTS: u32 = 2;
+pub(super) const MAX_SLOTS: u32 = 1024;
+
+// One declaration per persisted knob. CLI attributes precede the field;
+// schema attributes describe the JSON override, not the on-disk snapshot.
+// Missing overrides always inherit. Reset policies accept null as Default;
+// value fields reject null, clear fields accept it. Count is optional in
+// storage but cannot be cleared by JSON. Only the draft path uses CLI "".
+macro_rules! load_policy {
+    (
+        reset { $( $(#[$policy_arg:meta])* $policy:ident: $policy_ty:ty; $(#[$policy_json:meta])* , )* }
+        fields: $( $(#[$arg:meta])* $field:ident:
+            $(value $value:ty = $default:expr;)? $(clear $clear:ty;)? $(count $count:ty;)?
+            $(cli_filter($filter:expr))?
+            input($parser:literal) $(#[$json:meta])* $(stored($stored:meta))? , )*
+    ) => {
+        #[derive(clap::Args)]
+        pub(super) struct LoadFlags {
+            $( $(#[$policy_arg])* $policy: Option<$policy_ty>, )*
+            $(
+                $(#[$arg])*
+                #[arg(long)]
+                $(#[arg(default_value_t = $default)])?
+                $field: $($value)? $(Option<$clear>)? $(Option<$count>)?,
+            )*
+        }
+
+        #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+        #[serde(default, deny_unknown_fields)]
+        pub(super) struct Overrides {
+            $( #[serde(deserialize_with = "provided")] $(#[$policy_json])* pub $policy: Option<Option<$policy_ty>>, )*
+            $(
+                #[serde(deserialize_with = $parser)]
+                $(#[$json])*
+                pub $field: Option<$($value)? $(Option<$clear>)? $($count)?>,
+            )*
+            #[serde(deserialize_with = "provided")]
+            #[schemars(with = "String", length(min = 1))]
+            pub revision: Option<String>,
+            #[serde(deserialize_with = "provided")]
+            #[schemars(with = "String")]
+            pub subfolder: Option<String>,
+            /// Compact weight blocks in whole MiB, or zero to disable packing.
+            /// For fixed or fractional-MiB blocks, see placement.weight_blocks instead.
+            #[serde(deserialize_with = "provided")]
+            #[schemars(with = "u64", range(max = MAX_MIB), extend("x-unit" = "MiB"))]
+            pub weight_block_mib: Option<u64>,
+            #[serde(deserialize_with = "provided")]
+            #[schemars(extend("x-widget" = "json", "x-null" = super::schema::null_default()))]
+            pub placement: Option<Option<PlacementOverride>>,
+            #[schemars(with = "Option<Streaming>", extend("x-widget" = "json", "x-null" = super::schema::null_clear()))]
+            pub weight_streaming: StreamingOverrides,
+        }
+
+        /// Merged intent, before model-dependent context/KV resolution.
+        #[derive(Debug)]
+        pub(super) struct LoadOptions {
+            pub default_id: String,
+            pub images: bool,
+            pub served_model_name: Option<String>,
+            $( pub $policy: $policy_ty, )*
+            $( pub $field: $($value)? $(Option<$clear>)? $(Option<$count>)?, )*
+            pub weight_block_mib: u64,
+            pub streaming: Option<Streaming>,
+        }
+        impl Default for LoadOptions {
+            fn default() -> Self {
+                Self {
+                    default_id: String::new(), images: false, served_model_name: None,
+                    $( $policy: Default::default(), )*
+                    $( $field: $($default)? $(Option::<$clear>::None)? $(Option::<$count>::None)?, )*
+                    weight_block_mib: ModelLoadOptions::default().weight_block_bytes.unwrap_or(0) / (1024 * 1024),
+                    streaming: None,
+                }
+            }
+        }
+
+        #[derive(Clone, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub(super) struct Settings {
+            $( #[serde(default)] pub $policy: $policy_ty, )*
+            pub format: Box<str>,
+            pub source: Option<super::profiles::Source>,
+            $( $(#[$stored])* pub $field: Option<$($value)? $($clear)? $($count)?>, )*
+            pub weight_streaming: Option<Streaming>,
+        }
+        impl Settings {
+            pub fn from_options(options: &LoadOptions, source: super::profiles::Source) -> Self {
+                Self {
+                    format: super::profiles::FORMAT.into(), source: Some(source),
+                    $( $policy: options.$policy, )*
+                    $( $field: options.$field.to_owned().into(), )*
+                    weight_streaming: options.streaming,
+                }
+            }
+            pub fn apply(&self, options: &mut LoadOptions) {
+                $( options.$policy = self.$policy; )*
+                $( if let Some(value) = &self.$field { options.$field = value.to_owned().into(); } )*
+                options.streaming = self.weight_streaming;
+            }
+        }
+        impl Overrides {
+            pub fn from_cli(flags: &LoadFlags, matches: &clap::ArgMatches) -> Self {
+                Self {
+                    $( $policy: flags.$policy.map(Some), )*
+                    $( $field: load_policy!(@cli flags matches $field $(count $count)? $(filter($filter))?), )*
+                    ..Self::default()
+                }
+            }
+            pub fn apply(&self, options: &mut LoadOptions) -> Result<()> {
+                $( if let Some(value) = self.$policy { options.$policy = value.unwrap_or_default(); } )*
+                $( if let Some(value) = &self.$field { options.$field = value.to_owned().into(); } )*
+                if let Some(value) = self.weight_block_mib { options.weight_block_mib = value; }
+                options.streaming = self.weight_streaming.merge(options.streaming)?;
+                Ok(())
+            }
+        }
+    };
+    (@cli $flags:ident $m:ident $f:ident count $count:ty) => { $flags.$f };
+    (@cli $flags:ident $m:ident $f:ident $(filter($filter:expr))?) => {
+        explicit($m, stringify!($f)).then(|| $flags.$f.to_owned()$(.filter($filter))?)
+    };
+}
+
+pub(super) fn explicit(matches: &clap::ArgMatches, name: &str) -> bool {
+    matches.value_source(name) == Some(clap::parser::ValueSource::CommandLine)
+}
+
+load_policy! {
+    reset {
+        /// Workload tuning as JSON: mode off/observe/prepare/bypass, effort plans/parameters,
+        /// max_cases, max_tokens and max_lanes. Omission inherits saved settings.
+        #[arg(long, value_parser = TuningOptions::parse)]
+        tuning: TuningOptions;
+            #[schemars(title = "Workload tuning", extend("x-widget" = "json", "x-null" = super::schema::null_default()))],
+
+        /// Managed phase limits as JSON: host_bytes, pinned_bytes, device_headroom_bytes.
+        /// Omission inherits saved limits; '{}' resets them. Byte counts, resident loading only.
+        #[arg(long, value_parser = parse_phase_memory)]
+        phase_memory: clumsy_nn::resource::MemoryPolicy;
+            #[schemars(title = "Phase memory", extend("x-widget" = "json", "x-null" = super::schema::null_default()))],
+    }
+
+    fields:
+    device: value DeviceSelector = DeviceSelector::Cpu;
+        input("text::provided")
+        #[schemars(schema_with = "super::schema::device")]
+        stored(serde(default, with = "text")),
+
+    /// Context limit; defaults to the smaller of 4096 and the model's limit.
+    max_seq_len: clear u32;
+        input("provided")
+        #[schemars(range(min = 2), title = "Context capacity", extend("x-null" = super::schema::null_automatic(), "x-automatic" = "default_max_seq_len"))],
+
+    /// Attention KV format: bf16, fp8, q8_0 or turboquant:K:V. Omit for the model/build default.
+    kv_format: clear KvFormat;
+        input("text::nullable")
+        #[schemars(schema_with = "super::schema::kv", extend("x-null" = super::schema::null_automatic()))]
+        stored(serde(default, with = "text")),
+
+    /// Shared persistent KV/recurrent bytes; omit for automatic lanes × context sizing.
+    max_cache_bytes: clear u64;
+        input("provided")
+        /// Shared encoded KV and recurrent backing; null selects automatic sizing.
+        #[schemars(range(min = 1), title = "Resident cache bytes", extend("x-null" = super::schema::null_automatic()))],
+
+    /// Retained host payload; disk mode uses this independently for prepared inputs.
+    max_host_bytes: clear u64;
+        input("provided")
+        /// Host snapshot payload; null uses the text/image default. Zero disables copies.
+        #[schemars(title = "Host cache bytes", extend("x-null" = super::schema::null_automatic()))],
+
+    /// Managed KV directory; used only with --cache-mode disk.
+    disk_cache_dir: clear PathBuf;
+        input("provided")
+        #[schemars(title = "Disk cache directory", extend("x-null" = super::schema::null_clear()))],
+
+    /// Managed disk payload budget; required with --cache-mode disk.
+    max_disk_bytes: clear u64;
+        input("provided")
+        /// Disk cache mode requires a positive payload limit. Null clears this limit.
+        #[schemars(range(min = 1), title = "Disk cache payload bytes", extend("x-null" = super::schema::null_clear()))],
+
+    /// Managed payload file limit; Unix admission also leaves process headroom.
+    max_disk_files: value usize = clumsy_transformer::decoder::DiskCacheConfig::DEFAULT_CAPACITY_FILES;
+        input("provided")
+        #[schemars(with = "usize", range(min = 1), title = "Disk cache payload files")],
+
+    cache_mode: value CacheMode = CacheMode::Host;
+        input("text::provided")
+        #[schemars(schema_with = "super::schema::cache_mode")],
+
+    /// Host preservation: pressure, or bounded early backup of idle contexts.
+    host_backup_policy: value HostBackupPolicy = HostBackupPolicy::Early;
+        input("text::provided")
+        #[schemars(schema_with = "super::schema::host_backup_policy")],
+
+    /// Aggregate tokens per model step, including decode tokens.
+    max_batch_tokens: value usize = GenerationLimits::default().max_batch_tokens;
+        input("provided")
+        #[schemars(with = "usize", range(min = 1))],
+
+    /// Maximum prompt tokens waiting in the generator queue.
+    max_queued_tokens: value usize = GenerationLimits::default().max_queued_tokens;
+        input("provided")
+        #[schemars(with = "usize", range(min = 1))],
+
+    lanes: value u32 = 1;
+        input("provided")
+        #[schemars(with = "u32", range(min = 1))],
+
+    prefill_chunk_size: value std::num::NonZeroUsize = std::num::NonZeroUsize::new(512).unwrap();
+        input("provided")
+        #[schemars(with = "usize", range(min = 1))],
+
+    /// Drafter for a lone greedy request: auto uses the draft model when one is named, else the
+    /// checkpoint's MTP head when available. FP8 KV or off-device KV backing disables automatic
+    /// drafting and rejects explicit drafters and draft models.
+    #[arg(value_enum)]
+    spec_type: value SpecType = SpecType::Auto;
+        input("provided")
+        #[schemars(schema_with = "super::schema::spec_type")],
+
+    /// Most tokens the drafter proposes per round, 1 to 16 [default: 4 for a DSpark draft model, 2
+    /// for a Qwen3.5 MTP head or a Gemma 4 assistant]. A SmolLM3 MTP head always proposes 1.
+    spec_draft_n_max: count usize;
+        input("provided")
+        /// Most tokens the drafter proposes per round. Unset, a DSpark draft model
+        /// proposes 4 (at most its block size), a Qwen3.5 MTP head or a Gemma 4
+        /// assistant 2; a SmolLM3 MTP head always proposes 1.
+        #[schemars(
+            with = "usize",
+            range(min = 1, max = clumsy_transformer::DraftOptions::MAX_TOKENS),
+            title = "Draft tokens per round"
+        )],
+
+    /// Local draft model: a DSpark draft model directory, or a dense checkpoint whose MTP head drafts
+    /// for a model that carries none, such as a GGUF file; an empty value removes a saved one.
+    #[arg(
+        value_parser = clap::builder::TypedValueParser::map(clap::builder::OsStringValueParser::new(), PathBuf::from)
     )]
-    pub spec_draft_n_max: Option<usize>,
-    /// Local draft model: a DSpark draft model directory, or a dense
-    /// safetensors file, index or directory whose MTP head drafts for a model
-    /// that carries none, such as a GGUF file. Null removes it.
-    #[serde(deserialize_with = "provided")]
-    #[schemars(title = "Draft model", extend("x-null" = super::schema::null_clear(), "x-widget" = "source", "x-source-scope" = "local"))]
-    pub spec_draft_model: Option<Option<PathBuf>>,
-    #[serde(deserialize_with = "provided")]
-    #[schemars(with = "u32", range(min = 1))]
-    pub compaction_max_tokens: Option<u32>,
-    #[serde(deserialize_with = "provided")]
-    #[schemars(with = "String", length(min = 1))]
-    pub revision: Option<String>,
-    #[serde(deserialize_with = "provided")]
-    #[schemars(with = "String")]
-    pub subfolder: Option<String>,
-    /// Compact weight blocks in whole MiB, or zero to disable packing.
-    /// For fixed or fractional-MiB blocks, see placement.weight_blocks instead.
-    #[serde(deserialize_with = "provided")]
-    #[schemars(with = "u64", range(max = isize::MAX as u64 / (1024 * 1024)), extend("x-unit" = "MiB"))]
-    pub weight_block_mib: Option<u64>,
-    #[serde(deserialize_with = "provided")]
-    #[schemars(extend("x-widget" = "json", "x-null" = super::schema::null_default()))]
-    pub placement: Option<Option<PlacementOverride>>,
-    #[schemars(with = "Option<Streaming>", extend("x-widget" = "json", "x-null" = super::schema::null_clear()))]
-    pub weight_streaming: StreamingOverrides,
+    spec_draft_model: clear PathBuf;
+        cli_filter(|path| !path.as_os_str().is_empty())
+        input("provided")
+        /// Local draft model: a DSpark draft model directory, or a dense
+        /// safetensors file, index or directory whose MTP head drafts for a model
+        /// that carries none, such as a GGUF file. Null removes it.
+        #[schemars(title = "Draft model", extend("x-null" = super::schema::null_clear(), "x-widget" = "source", "x-source-scope" = "local"))],
+
+    // Leave room in the automatic 4096-token context for template overhead and turns.
+    /// Handover output allowance; prompt/template overhead is reserved separately.
+    compaction_max_tokens: value u32 = 1024;
+        input("provided")
+        #[schemars(with = "u32", range(min = 1))],
+
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -233,56 +396,46 @@ pub(super) enum PlacementOverride {
 
 /// Stored and JSON-request streaming policies use one tagged source choice.
 /// CLI flags can override its budget, slots or source independently.
-#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Streaming {
     Disk {
-        #[schemars(range(min = 1, max = isize::MAX as u64 / (1024 * 1024)))]
+        #[schemars(range(min = 1, max = MAX_MIB))]
         budget_mib: u64,
-        #[schemars(range(min = 2, max = 1024))]
+        #[schemars(range(min = MIN_SLOTS, max = MAX_SLOTS))]
         slots: u32,
     },
     Pinned {
-        #[schemars(range(min = 1, max = isize::MAX as u64 / (1024 * 1024)))]
+        #[schemars(range(min = 1, max = MAX_MIB))]
         budget_mib: u64,
-        #[schemars(range(min = 2, max = 1024))]
+        #[schemars(range(min = MIN_SLOTS, max = MAX_SLOTS))]
         slots: u32,
-        #[schemars(range(min = 1, max = isize::MAX as u64 / (1024 * 1024)))]
+        #[schemars(range(min = 1, max = MAX_MIB))]
         host_budget_mib: u64,
     },
 }
 
 #[derive(Debug, Default)]
-pub(super) struct StreamingOverrides {
-    pub reset: bool,
-    pub budget_mib: Option<u64>,
-    pub slots: Option<u32>,
-    pub source: Option<StreamingSource>,
+pub(super) enum StreamingOverrides {
+    #[default]
+    Inherit,
+    Replace(Option<Streaming>),
+    Cli {
+        budget_mib: Option<u64>,
+        slots: Option<u32>,
+        source: Option<StreamingSource>,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum StreamingSource {
     Disk,
-    Pinned { budget_mib: u64 },
+    Pinned { host_budget_mib: u64 },
 }
 
 impl<'de> Deserialize<'de> for StreamingOverrides {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        Ok(match Option::<Streaming>::deserialize(deserializer)? {
-            None => Self {
-                reset: true,
-                ..Self::default()
-            },
-            Some(policy) => {
-                let (budget, slots, source) = policy.parts();
-                Self {
-                    reset: false,
-                    budget_mib: Some(budget),
-                    slots: Some(slots),
-                    source: Some(source),
-                }
-            }
-        })
+        Option::<Streaming>::deserialize(deserializer).map(Self::Replace)
     }
 }
 
@@ -294,179 +447,46 @@ impl Streaming {
                 budget_mib,
                 slots,
                 host_budget_mib,
-            } => (
+            } => (budget_mib, slots, StreamingSource::Pinned { host_budget_mib }),
+        }
+    }
+}
+
+impl StreamingOverrides {
+    fn merge(&self, saved: Option<Streaming>) -> Result<Option<Streaming>> {
+        let (budget, slots, source) = match *self {
+            Self::Inherit => return Ok(saved),
+            Self::Replace(policy) => return Ok(policy),
+            Self::Cli {
                 budget_mib,
                 slots,
-                StreamingSource::Pinned {
-                    budget_mib: host_budget_mib,
-                },
-            ),
-        }
-    }
-
-    pub(super) fn apply(&self, options: &mut LoadOptions) {
-        let (budget, slots, source) = self.parts();
-        options.weight_budget_mib = Some(budget);
-        options.weight_slots = slots;
-        options.set_weight_source(source);
-    }
-}
-
-impl Overrides {
-    pub(super) fn apply(&self, options: &mut LoadOptions) {
-        if let Some(value) = self.tuning {
-            options.tuning = value.unwrap_or_default();
-        }
-        if let Some(value) = self.phase_memory {
-            options.phase_memory = value.unwrap_or_default();
-        }
-        if let Some(value) = self.device {
-            options.device = value;
-        }
-        if let Some(value) = self.max_seq_len {
-            options.max_seq_len = value;
-        }
-        if let Some(value) = self.kv_format {
-            options.kv_format = value;
-        }
-        if let Some(value) = self.max_cache_bytes {
-            options.max_cache_bytes = value;
-        }
-        if let Some(value) = self.max_host_bytes {
-            options.max_host_bytes = value;
-        }
-        if let Some(value) = &self.disk_cache_dir {
-            options.disk_cache_dir = value.clone();
-        }
-        if let Some(value) = self.max_disk_bytes {
-            options.max_disk_bytes = value;
-        }
-        if let Some(value) = self.max_disk_files {
-            options.max_disk_files = value;
-        }
-        if let Some(value) = self.cache_mode {
-            options.cache_mode = value;
-        }
-        if let Some(value) = self.host_backup_policy {
-            options.host_backup_policy = value;
-        }
-        if let Some(value) = self.max_batch_tokens {
-            options.max_batch_tokens = value;
-        }
-        if let Some(value) = self.max_queued_tokens {
-            options.max_queued_tokens = value;
-        }
-        if let Some(value) = self.lanes {
-            options.lanes = value;
-        }
-        if let Some(value) = self.prefill_chunk_size {
-            options.prefill_chunk_size = value;
-        }
-        if let Some(value) = self.spec_type {
-            options.spec_type = value;
-        }
-        if let Some(value) = self.spec_draft_n_max {
-            options.spec_draft_n_max = Some(value);
-        }
-        if let Some(value) = &self.spec_draft_model {
-            options.spec_draft_model = value.clone();
-        }
-        if let Some(value) = self.compaction_max_tokens {
-            options.compaction_max_tokens = value;
-        }
-        if let Some(value) = self.weight_block_mib {
-            options.weight_block_mib = value;
-        }
-        let streaming = &self.weight_streaming;
-        if streaming.reset {
-            options.weight_budget_mib = None;
-            options.weight_slots = 2;
-            options.disk_weights = false;
-            options.host_weight_budget_mib = None;
-        }
-        if let Some(value) = streaming.budget_mib {
-            options.weight_budget_mib = Some(value);
-        }
-        if let Some(value) = streaming.slots {
-            options.weight_slots = value;
-        }
-        if let Some(value) = streaming.source {
-            options.set_weight_source(value);
-        }
-    }
-}
-
-/// Merged intent, before model-dependent context/KV resolution. These defaults
-/// also supply the CLI's help/default values; parsing alone never selects which
-/// saved fields an invocation overrides.
-#[derive(Debug)]
-pub(super) struct LoadOptions {
-    pub tuning: TuningOptions,
-    pub phase_memory: clumsy_nn::resource::MemoryPolicy,
-    pub default_id: String,
-    pub images: bool,
-    pub served_model_name: Option<String>,
-    pub device: DeviceSelector,
-    pub max_seq_len: Option<u32>,
-    pub kv_format: Option<KvFormat>,
-    pub max_cache_bytes: Option<u64>,
-    pub max_host_bytes: Option<u64>,
-    pub disk_cache_dir: Option<PathBuf>,
-    pub max_disk_bytes: Option<u64>,
-    pub max_disk_files: usize,
-    pub cache_mode: CacheMode,
-    pub host_backup_policy: HostBackupPolicy,
-    pub max_batch_tokens: usize,
-    pub max_queued_tokens: usize,
-    pub lanes: u32,
-    pub prefill_chunk_size: std::num::NonZeroUsize,
-    pub spec_type: SpecType,
-    /// `None` leaves the count to the drafter, as
-    /// [`clumsy_transformer::DraftOptions::max_tokens`] describes.
-    pub spec_draft_n_max: Option<usize>,
-    pub spec_draft_model: Option<PathBuf>,
-    pub compaction_max_tokens: u32,
-    pub weight_block_mib: u64,
-    pub weight_budget_mib: Option<u64>,
-    pub weight_slots: u32,
-    pub host_weight_budget_mib: Option<u64>,
-    pub disk_weights: bool,
-}
-
-impl Default for LoadOptions {
-    fn default() -> Self {
-        Self {
-            tuning: Default::default(),
-            phase_memory: Default::default(),
-            default_id: String::new(),
-            images: false,
-            served_model_name: None,
-            device: DeviceSelector::Cpu,
-            max_seq_len: None,
-            kv_format: None,
-            max_cache_bytes: None,
-            max_host_bytes: None,
-            disk_cache_dir: None,
-            max_disk_bytes: None,
-            max_disk_files: clumsy_transformer::decoder::DiskCacheConfig::DEFAULT_CAPACITY_FILES,
-            cache_mode: CacheMode::Host,
-            host_backup_policy: HostBackupPolicy::Early,
-            max_batch_tokens: GenerationLimits::default().max_batch_tokens,
-            max_queued_tokens: GenerationLimits::default().max_queued_tokens,
-            lanes: 1,
-            prefill_chunk_size: std::num::NonZeroUsize::new(512).unwrap(),
-            spec_type: SpecType::Auto,
-            spec_draft_n_max: None,
-            spec_draft_model: None,
-            // Leave room for template overhead and normal turns at the automatic
-            // 4096-token context. The tokenizer still decides compaction support.
-            compaction_max_tokens: 1024,
-            weight_block_mib: ModelLoadOptions::default().weight_block_bytes.unwrap_or(0) / (1024 * 1024),
-            weight_budget_mib: None,
-            weight_slots: 2,
-            host_weight_budget_mib: None,
-            disk_weights: false,
-        }
+                source,
+            } => (budget_mib, slots, source),
+        };
+        let saved = saved.map(|policy| policy.parts());
+        let Some(budget_mib) = budget.or(saved.map(|(budget, _, _)| budget)) else {
+            ensure!(
+                slots.is_none(),
+                "explicit weight slots require a weight budget from the profile or request"
+            );
+            ensure!(
+                source.is_none(),
+                "weight slots and source retention require a weight budget"
+            );
+            return Ok(None);
+        };
+        let slots = slots.or(saved.map(|(_, slots, _)| slots)).unwrap_or(MIN_SLOTS);
+        let source = source.or(saved.map(|(_, _, source)| source)).context(
+            "pinned streaming requires --host-weight-budget-mib; use --disk-weights for bounded disk staging",
+        )?;
+        Ok(Some(match source {
+            StreamingSource::Disk => Streaming::Disk { budget_mib, slots },
+            StreamingSource::Pinned { host_budget_mib } => Streaming::Pinned {
+                budget_mib,
+                slots,
+                host_budget_mib,
+            },
+        }))
     }
 }
 
@@ -515,20 +535,7 @@ impl LoadOptions {
         self.served_model_name.as_ref().unwrap_or(&self.default_id).clone()
     }
 
-    fn set_weight_source(&mut self, source: StreamingSource) {
-        match source {
-            StreamingSource::Disk => {
-                self.disk_weights = true;
-                self.host_weight_budget_mib = None;
-            }
-            StreamingSource::Pinned { budget_mib } => {
-                self.disk_weights = false;
-                self.host_weight_budget_mib = Some(budget_mib);
-            }
-        }
-    }
-
-    pub(super) fn validate(&self, overrides: &Overrides) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         self.tuning.validate()?;
         self.phase_memory.validate()?;
         ensure!(self.max_disk_files > 0, "disk cache file budget must be positive");
@@ -542,7 +549,7 @@ impl LoadOptions {
             "disk cache mode requires disk_cache_dir and positive max_disk_bytes"
         );
         ensure!(
-            self.phase_memory == Default::default() || self.weight_budget_mib.is_none(),
+            self.phase_memory == Default::default() || self.streaming.is_none(),
             "phase memory policy requires resident inference loading"
         );
         validate_model_id(&self.served_id())?;
@@ -592,12 +599,8 @@ impl LoadOptions {
             "context capacity must be at least two"
         );
         ensure!(
-            self.weight_block_mib <= isize::MAX as u64 / (1024 * 1024),
+            self.weight_block_mib <= MAX_MIB,
             "weight block size must be addressable in MiB"
-        );
-        ensure!(
-            overrides.weight_streaming.slots.is_none() || self.weight_budget_mib.is_some(),
-            "explicit weight slots require a weight budget from the profile or request"
         );
         self.weight_streaming()?;
         Ok(())
@@ -605,51 +608,35 @@ impl LoadOptions {
 
     pub(super) fn validate_capacity(&self, capacity: usize) -> Result<()> {
         ensure!(
-            capacity >= self.lanes as usize && capacity <= 65536,
-            "request capacity must cover the lane count and be at most 65536"
+            capacity >= self.lanes as usize && capacity <= MAX_REQUESTS,
+            "request capacity must cover the lane count and be at most {MAX_REQUESTS}"
         );
         Ok(())
     }
 
     pub(super) fn weight_streaming(&self) -> Result<Option<WeightStreaming>> {
+        let Some(policy) = self.streaming else { return Ok(None) };
+        let (budget_mib, slots, source) = policy.parts();
         ensure!(
-            (2..=1024).contains(&self.weight_slots),
-            "weight slots must be in 2..=1024"
+            (MIN_SLOTS..=MAX_SLOTS).contains(&slots),
+            "weight slots must be in {MIN_SLOTS}..={MAX_SLOTS}"
         );
-        ensure!(
-            !self.disk_weights || self.host_weight_budget_mib.is_none(),
-            "select either disk weights or a host weight budget, not both"
-        );
-        for budget in [self.weight_budget_mib, self.host_weight_budget_mib]
-            .into_iter()
-            .flatten()
-        {
+        let bytes = |mib: u64| -> Result<u64> {
             ensure!(
-                budget > 0 && budget <= isize::MAX as u64 / (1024 * 1024),
+                (1..=MAX_MIB).contains(&mib),
                 "weight budgets must be positive addressable sizes in MiB"
             );
-        }
-        let Some(bytes) = self.weight_budget_mib else {
-            ensure!(
-                !self.disk_weights && self.host_weight_budget_mib.is_none() && self.weight_slots == 2,
-                "weight slots and source retention require a weight budget"
-            );
-            return Ok(None);
-        };
-        let source = if self.disk_weights {
-            WeightSource::Disk
-        } else {
-            WeightSource::Pinned {
-                budget: self.host_weight_budget_mib.context(
-                    "pinned streaming requires --host-weight-budget-mib; use --disk-weights for bounded disk staging",
-                )? * 1024
-                    * 1024,
-            }
+            Ok(mib * 1024 * 1024)
         };
         Ok(Some(WeightStreaming {
-            budget_bytes: bytes * 1024 * 1024,
-            slots: self.weight_slots as usize,
-            source,
+            budget_bytes: bytes(budget_mib)?,
+            slots: slots as usize,
+            source: match source {
+                StreamingSource::Disk => WeightSource::Disk,
+                StreamingSource::Pinned { host_budget_mib } => WeightSource::Pinned {
+                    budget: bytes(host_budget_mib)?,
+                },
+            },
         }))
     }
 }
@@ -800,11 +787,9 @@ mod tests {
         };
         assert_eq!(counted(None).drafting().max_tokens, None);
         assert_eq!(counted(Some(3)).drafting().max_tokens, Some(3));
-        counted(None).validate(&Overrides::default()).unwrap();
-        assert!(counted(Some(0)).validate(&Overrides::default()).is_err());
-        let strict = |cache_mode, max_host_bytes| {
-            options(SpecType::DraftMtp, cache_mode, max_host_bytes).validate(&Overrides::default())
-        };
+        counted(None).validate().unwrap();
+        assert!(counted(Some(0)).validate().is_err());
+        let strict = |cache_mode, max_host_bytes| options(SpecType::DraftMtp, cache_mode, max_host_bytes).validate();
         strict(CacheMode::Resident, None).unwrap();
         strict(CacheMode::Host, Some(0)).unwrap();
         let error = strict(CacheMode::Host, None).unwrap_err().to_string();
@@ -815,14 +800,14 @@ mod tests {
             ..options(spec_type, CacheMode::Resident, None)
         };
         let automatic = fp8(SpecType::Auto, false);
-        automatic.validate(&Overrides::default()).unwrap();
+        automatic.validate().unwrap();
         assert_eq!(automatic.drafting().drafter, Drafter::None);
         for load in [
             fp8(SpecType::DraftMtp, false),
             fp8(SpecType::DraftDspark, true),
             fp8(SpecType::Auto, true),
         ] {
-            let error = load.validate(&Overrides::default()).unwrap_err().to_string();
+            let error = load.validate().unwrap_err().to_string();
             assert!(error.contains("FP8"), "{error}");
         }
         let disk = LoadOptions {
@@ -830,13 +815,13 @@ mod tests {
             max_disk_bytes: Some(1 << 20),
             ..options(SpecType::DraftMtp, CacheMode::Disk, Some(0))
         };
-        let error = disk.validate(&Overrides::default()).unwrap_err().to_string();
+        let error = disk.validate().unwrap_err().to_string();
         assert!(error.contains("draft-mtp"), "{error}");
         LoadOptions {
             spec_type: SpecType::Auto,
             ..disk
         }
-        .validate(&Overrides::default())
+        .validate()
         .unwrap();
         // A draft model is a request to draft, so it needs a drafter and a generator that can.
         let attached = |spec_type, cache_mode| {
@@ -844,7 +829,7 @@ mod tests {
                 spec_draft_model: Some("head".into()),
                 ..options(spec_type, cache_mode, None)
             }
-            .validate(&Overrides::default())
+            .validate()
         };
         attached(SpecType::Auto, CacheMode::Resident).unwrap();
         attached(SpecType::DraftMtp, CacheMode::Resident).unwrap();
@@ -856,7 +841,7 @@ mod tests {
         // DSpark names its draft model and drafts under the same KV rule.
         assert!(
             options(SpecType::DraftDspark, CacheMode::Resident, None)
-                .validate(&Overrides::default())
+                .validate()
                 .unwrap_err()
                 .to_string()
                 .contains("spec_draft_model")
@@ -897,7 +882,7 @@ mod tests {
                 tuning: stored,
                 ..LoadOptions::default()
             };
-            overrides.apply(&mut options);
+            overrides.apply(&mut options)?;
             assert_eq!(options.tuning, expected);
         }
         Ok(())
@@ -918,12 +903,12 @@ mod tests {
                 served_model_name: Some(id.clone()),
                 ..Default::default()
             };
-            assert!(aliased.validate(&Overrides::default()).is_err(), "alias {id:?}");
+            assert!(aliased.validate().is_err(), "alias {id:?}");
             let implicit = LoadOptions {
                 default_id: id.clone(),
                 ..Default::default()
             };
-            assert!(implicit.validate(&Overrides::default()).is_err(), "source ID {id:?}");
+            assert!(implicit.validate().is_err(), "source ID {id:?}");
         }
         for id in [
             "ordinary model name".into(),
@@ -934,7 +919,7 @@ mod tests {
                 default_id: id,
                 ..Default::default()
             }
-            .validate(&Overrides::default())?;
+            .validate()?;
         }
         // The alias supplies public identity; the source remains a loader input.
         LoadOptions {
@@ -942,7 +927,7 @@ mod tests {
             served_model_name: Some("valid-alias".into()),
             ..Default::default()
         }
-        .validate(&Overrides::default())?;
+        .validate()?;
         Ok(())
     }
 }

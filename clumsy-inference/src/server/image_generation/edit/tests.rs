@@ -233,12 +233,15 @@ fn decoding_preserves_rgba_and_rejects_mismatched_mime_paths_and_high_bit_depth(
     .map_err(|error| anyhow::anyhow!(error.message))?;
     assert_eq!(reference.size(), [32, 32]);
     assert_eq!(reference.rgba(), &rgba);
-    assert!(
+    // A mismatched declaration must fail even before a truncated header is read.
+    assert_eq!(
         decode(&Upload {
-            bytes,
+            bytes: bytes[..8].to_vec(),
             declared_format: Some(ImageFormat::Jpeg)
         })
-        .is_err()
+        .unwrap_err()
+        .to_string(),
+        "image bytes do not match the part Content-Type"
     );
     for bytes in [b"/tmp/reference.png".as_slice(), b"https://example.test/reference.png"] {
         assert!(
@@ -250,14 +253,14 @@ fn decoding_preserves_rgba_and_rejects_mismatched_mime_paths_and_high_bit_depth(
         );
     }
     let bytes = png([1, 1], image::ExtendedColorType::L16, &[0, 0]);
-    assert!(
+    assert_eq!(
         decode(&Upload {
             bytes,
             declared_format: None
         })
         .unwrap_err()
-        .to_string()
-        .contains("8-bit")
+        .to_string(),
+        "image edits require 8-bit pixels"
     );
     Ok(())
 }
@@ -270,7 +273,7 @@ fn decoding_checks_the_rgba_extent_before_conversion() {
         declared_format: None,
     })
     .unwrap_err();
-    assert!(error.to_string().contains("RGBA8 image exceeds"), "{error:#}");
+    assert_eq!(error.to_string(), "RGBA8 image exceeds 32 MiB limit");
     let bytes = png(
         [1, MAX_SOURCE_SIDE + 1],
         image::ExtendedColorType::L8,
@@ -298,14 +301,4 @@ fn native_resolution_png_remains_an_admissible_edit_source() -> Result<()> {
     assert_eq!(actual, size);
     assert_eq!(rgba, pixels);
     Ok(())
-}
-
-#[test]
-fn webp_metadata_uses_only_checked_borrowed_top_level_payloads() {
-    let mut bytes = b"RIFF\x0c\0\0\0WEBPEXIF\xff\xff\xff\xff".to_vec();
-    assert!(webp_input(&bytes).is_err());
-    bytes[4..8].copy_from_slice(&13u32.to_le_bytes());
-    bytes[16..20].copy_from_slice(&1u32.to_le_bytes());
-    bytes.push(0);
-    assert!(webp_input(&bytes).is_err(), "odd chunks require RIFF padding");
 }

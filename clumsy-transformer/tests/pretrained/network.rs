@@ -646,14 +646,13 @@ fn serve(
 }
 
 #[clumsy_compute_macros::test]
-#[ignore = "generated Whisper serving checkpoint"]
 async fn recognition_dispatch_keeps_the_configuration_and_its_snapshot() -> Result<()> {
     use clumsy_transformer::{
         pretrained::RootCheckpoint,
-        whisper::Transcriber,
+        transcription::Recognizer,
     };
     let directory = Directory::new()?;
-    let source = fixture("whisper-serving");
+    let source = recognition::whisper()?;
     let hub = MockHub::with_files(
         [
             "config.json",
@@ -664,7 +663,7 @@ async fn recognition_dispatch_keeps_the_configuration_and_its_snapshot() -> Resu
             "model.safetensors",
         ]
         .into_iter()
-        .map(|name| Ok((name.to_owned(), fs::read(source.join(name))?)))
+        .map(|name| Ok((name.to_owned(), fs::read(source.0.join(name))?)))
         .collect::<Result<_>>()?,
     )?;
     hub.mode.store(3, Ordering::SeqCst); // Move main after the config lookup.
@@ -685,7 +684,8 @@ async fn recognition_dispatch_keeps_the_configuration_and_its_snapshot() -> Resu
     // A second reader would now have to fetch config.json again or fail.
     let cache = clumsy_transformer::pretrained::HubCache::model(&directory.0, id);
     fs::remove_file(cache.snapshots.join(COMMIT).join("config.json"))?;
-    Transcriber::from_checkpoint(checkpoint).await?;
+    let recognizer = Recognizer::from_checkpoint(checkpoint).await?;
+    assert_eq!(recognizer.capabilities().architecture, "whisper");
     let requests = hub.requests.lock().unwrap();
     let rest = &requests[before..];
     assert!(rest.iter().any(|(_, path)| path.ends_with("/model.safetensors")));

@@ -14,6 +14,16 @@ pub struct ModelIdentity {
     pub source: String,
     pub revision: String,
 }
+impl ModelIdentity {
+    /// Saved voices bind to both the Base source and its resolved generation.
+    pub fn check_base(&self, expected: &Self) -> Result<()> {
+        ensure!(
+            self == expected,
+            "saved voice belongs to a different Base source or revision"
+        );
+        Ok(())
+    }
+}
 
 /// The executed x-vector-only prompt. F32 storage preserves every native BF16
 /// speaker value exactly and is narrowed to the talker's BF16 at conditioning.
@@ -21,7 +31,7 @@ pub struct ModelIdentity {
 #[derive(Clone, Debug)]
 pub struct PreparedSpeaker {
     model: ModelIdentity,
-    values: Vec<f32>,
+    values: Box<[f32]>,
 }
 impl PreparedSpeaker {
     pub const MAX_DIMENSION: usize = 8192;
@@ -40,7 +50,10 @@ impl PreparedSpeaker {
             values.iter().all(|v| v.is_finite()),
             "speaker prompt contains nonfinite values"
         );
-        Ok(Self { model, values })
+        Ok(Self {
+            model,
+            values: values.into_boxed_slice(),
+        })
     }
     pub fn model(&self) -> &ModelIdentity {
         &self.model
@@ -48,11 +61,7 @@ impl PreparedSpeaker {
     pub fn values(&self) -> &[f32] {
         &self.values
     }
-    pub fn validate(&self, model: &ModelIdentity, width: usize) -> Result<()> {
-        ensure!(
-            &self.model == model,
-            "saved voice belongs to a different Base source or revision"
-        );
+    pub fn validate_width(&self, width: usize) -> Result<()> {
         ensure!(
             self.values.len() == width,
             "speaker prompt width disagrees with Base model"
@@ -88,10 +97,11 @@ impl PreparedSpeaker {
 }
 
 /// Select the conditioning supported by the configured checkpoint family.
+/// The synthesizer takes a description; the generator takes its wrapped token IDs.
 #[derive(Clone, Copy, Debug)]
-pub enum Voice<'a> {
+pub enum Voice<'a, Design = &'a str> {
     Preset(&'a str),
-    Design(&'a str),
+    Design(Design),
     Speaker(&'a PreparedSpeaker),
 }
 
@@ -108,12 +118,12 @@ mod tests {
         let bytes = voice.to_safetensors()?;
         let loaded = PreparedSpeaker::from_safetensors(&bytes, identity.clone(), 2)?;
         assert_eq!(loaded.values(), voice.values());
-        loaded.validate(&identity, 2)?;
+        loaded.model().check_base(&identity)?;
         let other = ModelIdentity {
             revision: "revision-b".into(),
             ..identity.clone()
         };
-        assert!(loaded.validate(&other, 2).is_err());
+        assert!(loaded.model().check_base(&other).is_err());
         assert!(PreparedSpeaker::from_safetensors(&bytes, identity.clone(), 3).is_err());
         let header = br#"{"speaker_embedding":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},"__metadata__":{},"__metadata__":{}}"#;
         let mut duplicate = (header.len() as u64).to_le_bytes().to_vec();

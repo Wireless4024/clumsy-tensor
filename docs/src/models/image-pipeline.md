@@ -41,6 +41,14 @@ constructor: forking owned bytes would copy a complete payload before phase
 admission. Standalone component APIs retain their existing in-memory support.
 Other caller-owned host backing belongs in `ResidentOptions::retained_host_bytes`.
 
+For a single request, call `sources.prepare_request(prompt, references, options)`
+before opening a device. Pass an empty vector for generation. The returned
+`PreparedRequest` keeps the checkpoints, tokenized prompt and ordered reference
+pixels together. Use `request.latent_shape([height, width])?` to size your BF16
+noise, then `request.run_observed(device, loading, adapter, noise, observe).await?`.
+Pass `None` without a denoiser adapter. Preparation distinguishes configuration,
+image and prompt errors; execution reuses the token IDs and visual plan.
+
 `Pipeline::new` rejects unsupported component modes and checks that the text
 feature widths and latent channels match. For reference images, it also checks
 the DeepStack count against the text layers and the image token against the

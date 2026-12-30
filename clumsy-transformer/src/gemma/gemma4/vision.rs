@@ -54,10 +54,7 @@ use serde::{
     Deserialize,
     Serialize,
 };
-use std::{
-    collections::BTreeMap,
-    path::Path,
-};
+use std::collections::BTreeMap;
 
 /// Settings shared by the vision blocks. `head_dim` is explicit: the attention
 /// projection width is `num_attention_heads * head_dim`, not necessarily `hidden_size`.
@@ -202,16 +199,7 @@ pub struct VisionEncoder {
     projection: Linear,
 }
 impl VisionEncoder {
-    pub async fn load(directory: impl AsRef<Path>, device: Device) -> Result<Self> {
-        let directory = directory.as_ref();
-        let (config, weights) = crate::pretrained::open_sidecar_directory(directory, |json| {
-            let config = VisionConfig::from_json(json)?;
-            config.validate_processor(&ImageProcessor::load(directory)?)?;
-            Ok(config)
-        })
-        .await?;
-        Self::from_archive(config, weights, device, u64::MAX).await
-    }
+    vision::standalone_loader!(VisionConfig, ImageProcessor);
     pub async fn from_archive(
         config: VisionConfig,
         source: SourceArchive<'_>,
@@ -220,18 +208,9 @@ impl VisionEncoder {
     ) -> Result<Self> {
         ensure!(!source.is_gguf(), "Gemma vision requires safetensors weights");
         let constants = Self::constant_dtypes(&config, &source)?;
-        crate::ResidentOptions {
-            weight_budget,
-            ..Default::default()
-        }
-        .begin(clumsy_nn::LoadMode::Inference)?
-        .component("vision", source, &device)?
-        .load_with(
-            &Default::default(),
-            |_| Ok(()),
-            async |placement| Self::declare(config, placement, device, &constants).await,
-            async |model, _| Ok(model),
-        )
+        vision::load_inference(source, device, weight_budget, async |placement, device| {
+            Self::declare(config, placement, device, &constants).await
+        })
         .await
     }
     pub(super) fn constant_dtypes(
@@ -367,10 +346,7 @@ impl VisionEncoder {
         mut observe: impl FnMut(&str, &Tensor),
     ) -> Result<Vec<Tensor>> {
         self.validate_images(images)?;
-        let execution = self.placement.prepare_execution(&self.device).await?;
-        let result = self.encode_inner(images, &mut observe).await;
-        execution.finish().await?;
-        result
+        vision::execute(&self.placement, &self.device, self.encode_inner(images, &mut observe)).await
     }
     fn validate_images(&self, images: &PreparedImages) -> Result<()> {
         let c = &self.config;

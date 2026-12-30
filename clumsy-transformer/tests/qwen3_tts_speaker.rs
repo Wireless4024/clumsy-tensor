@@ -143,7 +143,8 @@ fn portable_prompt_keeps_native_values_and_rejects_wrong_bindings_or_payloads() 
         original.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
         "portable storage must not normalize, rescale or alter signed zero"
     );
-    decoded.validate(&identity, original.len())?;
+    decoded.model().check_base(&identity)?;
+    decoded.validate_width(original.len())?;
     for other in [
         ModelIdentity {
             source: "Qwen/OtherBase".into(),
@@ -154,9 +155,9 @@ fn portable_prompt_keeps_native_values_and_rejects_wrong_bindings_or_payloads() 
             ..identity.clone()
         },
     ] {
-        assert!(decoded.validate(&other, original.len()).is_err());
+        assert!(decoded.model().check_base(&other).is_err());
     }
-    assert!(decoded.validate(&identity, 1024).is_err());
+    assert!(decoded.validate_width(1024).is_err());
     assert!(PreparedSpeaker::from_safetensors(&encoded, identity.clone(), 1024).is_err());
     for values in [
         vec![],

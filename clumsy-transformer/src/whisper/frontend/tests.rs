@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::ensure;
 use clumsy_nn::SourceArchive;
 use clumsy_nn::{
     DType,
@@ -118,7 +119,7 @@ async fn reference(device: Device, backend: &str) -> Result<()> {
         "unexpected frontend fixture tolerance"
     );
     let mut archive = SourceArchive::open(fixture().join(reference.tensor_file)).await?;
-    let bank = Tensor::from_vec(crate::whisper::mel_filters(80)?, &[80, 201])?
+    let bank = Tensor::from_vec(crate::mel_filters(80)?, &[80, 201])?
         .to_device(&device)
         .await?;
     compare(

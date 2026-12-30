@@ -4,10 +4,8 @@ use clap::{
     ValueEnum,
 };
 use clumsy_tensor::DeviceSelector;
+use clumsy_transformer::transcription::TranscribeOptions;
 use std::path::PathBuf;
-
-#[cfg(feature = "audio-io")]
-pub(crate) mod backend;
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Output {
@@ -32,14 +30,14 @@ pub(crate) struct Options {
     cache_dir: Option<PathBuf>,
     #[arg(long)]
     offline: bool,
-    #[arg(long, default_value_t = 128)]
+    #[arg(long, default_value_t = TranscribeOptions::DEFAULT_MAX_NEW_TOKENS)]
     max_new_tokens: usize,
     /// Optional ISO language code or full name; Qwen3-ASR detects it when omitted.
     #[arg(long)]
-    language: Option<String>,
+    language: Option<Box<str>>,
     /// Qwen3-ASR context/hotwords, at most 4096 UTF-8 bytes.
     #[arg(long)]
-    prompt: Option<String>,
+    prompt: Option<Box<str>>,
     /// Text prints a length-stop notice to stderr; JSON includes finish_reason.
     #[arg(long, value_enum, default_value = "text")]
     output: Output,
@@ -55,13 +53,13 @@ pub(crate) async fn run(options: Options) -> anyhow::Result<()> {
         Context,
         ensure,
     };
-    use backend::{
-        Recognizer,
-        Request,
-    };
     use clumsy_transformer::{
         HubRuntime,
         PretrainedOptions,
+        transcription::{
+            FinishReason,
+            Recognizer,
+        },
     };
     use std::{
         fs::File,
@@ -91,25 +89,17 @@ pub(crate) async fn run(options: Options) -> anyhow::Result<()> {
         },
     )
     .await?;
-    transcriber.validate_request(
+    let request = transcriber.validate_request(
         audio.samples.len(),
-        options.max_new_tokens,
-        options.language.as_deref(),
-        options.prompt.as_deref(),
+        TranscribeOptions {
+            max_new_tokens: options.max_new_tokens,
+            language: options.language,
+            prompt: options.prompt,
+            ..Default::default()
+        },
     )?;
     let device = options.device.open().context("open transcription device")?;
-    let result = transcriber
-        .transcribe(
-            &audio.samples,
-            device.clone(),
-            Request {
-                max_new_tokens: options.max_new_tokens,
-                language: options.language,
-                prompt: options.prompt,
-                ..Default::default()
-            },
-        )
-        .await;
+    let result = request.transcribe(&audio.samples, device.clone()).await;
     // Drain accepted native work even when loading or transcription failed.
     crate::drain(device).await?;
     let mut result = result?;
@@ -118,7 +108,7 @@ pub(crate) async fn run(options: Options) -> anyhow::Result<()> {
         Output::Json => println!("{}", serde_json::to_string(&result)?),
         Output::Text => {
             println!("{}", result.text);
-            if result.finish_reason == "length" {
+            if result.finish_reason == FinishReason::Length {
                 eprintln!("Transcription stopped at the configured token limit (finish_reason=length).");
             }
         }

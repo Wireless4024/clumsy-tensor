@@ -184,15 +184,14 @@ partitions or exclusions to assign optimizers.
 Exclusion skips optimizer writes, decay and state allocation; it does not stop
 autograd. A selection also does not turn an inference tensor into a tracked leaf.
 [`ParameterOptions` and `ParameterDecay`][parameters] document local overrides,
-alias handling and exact decay multipliers. Linear biases disable decay by
-default; an explicit `Inherit` override can use global decay.
+alias handling and exact decay multipliers. `Linear` and `LayerNorm` biases
+disable decay by default; an explicit `Inherit` override can use global decay.
 
 ## Update and failure contracts
 
 A missing gradient skips that parameter. A present zero still performs an update.
-An all-missing call does not advance the schedule clock. The source API documents
-preflight validation and per-parameter counters: [AdamW][adamw], [SGD][sgd],
-[Muon][muon].
+An all-missing call does not advance the schedule clock. [AdamW][adamw],
+[SGD][sgd] and [Muon][muon] share [preflight checks and per-parameter counters][optimizer-state].
 
 A poisoned `GradStore` must be reset and its complete accumulation window rerun.
 Dense updates do not generally scan tensor values for finiteness. A backend
@@ -289,9 +288,8 @@ then load the saved configuration and schedules with a strict builder.
 
 Default AdamW constructors retain saved storage options; `new_with_options`
 requires an exact match. Live restore retains storage owners. The versioned
-binding, counter and incomplete-update checks are documented and enforced in
-[AdamW's state owner][adamw], with corresponding owners for [SGD][sgd] and
-[Muon][muon]. Old state schemas are not migrated.
+binding, counter and incomplete-update checks are enforced by the
+[shared optimizer state][optimizer-state]. Old state schemas are not migrated.
 
 See [model loading](../models/loading.md) and [LoRA training](lora.md) for checkpoint
 workflows. Cross-backend bitwise continuation and differentiation through mutable
@@ -373,7 +371,8 @@ and coefficient-cost batch size. Damping is part of this example configuration.
 optimizer composition; final PDE solution accuracy requires its own assessment.
 
 [train-linear]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/examples/train_linear.rs
-[adamw]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/src/optim.rs
+[optimizer-state]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/src/optim/state.rs
+[adamw]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/src/optim/adamw.rs
 [adamw-config]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/optim/src/scalar.rs
 [sgd]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/src/optim/sgd.rs
 [typed-updates]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/src/optim/typed.rs

@@ -25,11 +25,12 @@ use clumsy_tensor::operation::loss::{
     cross_entropy,
 };
 use clumsy_tensor::operation::shape;
+use clumsy_transformer::qwen::qwen3_tts::codec::Codes;
 use clumsy_transformer::qwen::qwen3_tts::generator::{
     CodeFrame,
     Config,
     FinishReason,
-    GreedyOptions,
+    GenerationOptions,
     LoadOptions,
     Model,
     TextProcessor,
@@ -398,7 +399,7 @@ fn preset_frame() -> Result<(PathBuf, Prompt, CodeFrame)> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires the seeded CustomVoice checkpoint and prompt/frame metadata"]
 async fn fixed_frame_adapters() -> Result<()> {
-    use clumsy_transformer::qwen::qwen3_tts::generator::Voice;
+    use clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice;
     let (path, prompt, frame) = preset_frame()?;
     let ids = prompt.tokens.iter().copied().map(U24::new).collect::<Vec<_>>();
     let device = Device::from_env()?;
@@ -406,7 +407,7 @@ async fn fixed_frame_adapters() -> Result<()> {
     for (scope, predictor) in [("talker.codec_head", false), ("talker.code_predictor.lm_head.0", true)] {
         let forward = async |model: &Model| {
             let condition = model
-                .condition(&ids, Voice::Preset(&prompt.speaker), &prompt.language)
+                .condition(&ids, TokenizedVoice::Preset(&prompt.speaker), &prompt.language)
                 .await?;
             let talker = model.forward_talker(condition.embeddings()).await?;
             let last = talker.hidden.layout().dim(0) - 1;
@@ -440,7 +441,7 @@ async fn fixed_frame_adapters() -> Result<()> {
 #[ignore = "requires the seeded CustomVoice checkpoint and prompt/frame metadata"]
 async fn fixed_frame_semantic_head_round_trips() -> Result<()> {
     use clumsy_tensor::QuantizedFormat::Q8_0;
-    use clumsy_transformer::qwen::qwen3_tts::generator::Voice;
+    use clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice;
     const HEAD: &str = "talker.codec_head.weight";
     let (path, prompt, frame) = preset_frame()?;
     let ids = prompt.tokens.iter().copied().map(U24::new).collect::<Vec<_>>();
@@ -448,7 +449,7 @@ async fn fixed_frame_semantic_head_round_trips() -> Result<()> {
     let target = Tensor::from_slice_on(&[U24::new(frame.codes()[0])], &[1], &device).await?;
     let forward = async |model: &Model| -> Result<(Vec<u8>, Tensor)> {
         let condition = model
-            .condition(&ids, Voice::Preset(&prompt.speaker), &prompt.language)
+            .condition(&ids, TokenizedVoice::Preset(&prompt.speaker), &prompt.language)
             .await?;
         let logits = model.forward_talker(condition.embeddings()).await?.logits;
         Ok((
@@ -583,7 +584,7 @@ async fn fixed_frame_semantic_head_round_trips() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires the seeded CustomVoice checkpoint and prompt/frame metadata"]
 async fn fixed_frame_talker_block_replay_matches_eager() -> Result<()> {
-    use clumsy_transformer::qwen::qwen3_tts::generator::Voice;
+    use clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice;
     let root = std::env::var_os("CLUMSY_TTS_TRAINING_FIXTURE")
         .map(PathBuf::from)
         .unwrap_or_else(|| fixtures::fixture("qwen3_tts_custom_voice"));
@@ -626,7 +627,7 @@ async fn fixed_frame_talker_block_replay_matches_eager() -> Result<()> {
         .await?;
         model.set_activation_checkpointing(replayed)?;
         let condition = model
-            .condition(&ids, Voice::Preset(&prompt.speaker), &prompt.language)
+            .condition(&ids, TokenizedVoice::Preset(&prompt.speaker), &prompt.language)
             .await?;
         let mut names = Vec::new();
         model
@@ -635,7 +636,7 @@ async fn fixed_frame_talker_block_replay_matches_eager() -> Result<()> {
         replay::observed(&names, "layers.0", &[], replayed)?;
         replay::trajectory(model.parameters()?, &device, async || {
             let condition = model
-                .condition(&ids, Voice::Preset(&prompt.speaker), &prompt.language)
+                .condition(&ids, TokenizedVoice::Preset(&prompt.speaker), &prompt.language)
                 .await?;
             let talker = model.forward_talker(condition.embeddings()).await?;
             let logits = talker.logits.narrow(0, talker.hidden.layout().dim(0) - 1, 1)?;
@@ -685,7 +686,7 @@ async fn fixed_frame_backward() -> Result<()> {
         .find(|p| p.name == "frame")
         .context("missing reference frame")?;
     let ids = prompt.tokens.iter().copied().map(U24::new).collect::<Vec<_>>();
-    let voice = clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset(&prompt.speaker);
+    let voice = clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice::Preset(&prompt.speaker);
     let condition = model.condition(&ids, voice, &prompt.language).await?;
     let talker = model.forward_talker(condition.embeddings()).await?;
     let last = talker.hidden.layout().dim(0) - 1;
@@ -920,7 +921,7 @@ async fn fixed_frame_overfit() -> Result<()> {
     let mut baseline = (0., 0.);
     const UPDATES: usize = 64;
     for step in 0..=UPDATES {
-        let voice = clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset(&prompt.speaker);
+        let voice = clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice::Preset(&prompt.speaker);
         let condition = model.condition(&ids, voice, &prompt.language).await?;
         let talker = model.forward_talker(condition.embeddings()).await?;
         let last = talker.hidden.layout().dim(0) - 1;
@@ -1059,7 +1060,7 @@ async fn check(root: &Path, checkpoint: &Path, device: Device, strict: bool, see
         let conditioning = model
             .condition(
                 &ids,
-                clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset(&prompt.speaker),
+                clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice::Preset(&prompt.speaker),
                 &prompt.language,
             )
             .await?;
@@ -1077,7 +1078,7 @@ async fn check(root: &Path, checkpoint: &Path, device: Device, strict: bool, see
             model
                 .condition(
                     &ids,
-                    clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset("missing"),
+                    clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice::Preset("missing"),
                     "english"
                 )
                 .await
@@ -1105,7 +1106,7 @@ async fn check(root: &Path, checkpoint: &Path, device: Device, strict: bool, see
             model
                 .condition(
                     &ids,
-                    clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset(&prompt.speaker),
+                    clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice::Preset(&prompt.speaker),
                     "missing"
                 )
                 .await
@@ -1366,14 +1367,11 @@ async fn generation(root: &Path, checkpoint: &Path, device: Device) -> Result<()
             .map(|&value| u32::try_from(value))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         ensure!(expected.len() == 32, "reference must contain two complete frames");
-        let options = GreedyOptions {
-            max_frames: 2,
-            ..Default::default()
-        };
+        let options = GenerationOptions::greedy(2);
         let actual = model
-            .generate_greedy(
+            .generate(
                 &ids,
-                clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset(&prompt.speaker),
+                clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice::Preset(&prompt.speaker),
                 &prompt.language,
                 options.clone(),
             )
@@ -1394,7 +1392,7 @@ async fn generation(root: &Path, checkpoint: &Path, device: Device) -> Result<()
             prompt.name
         );
         assert_eq!(actual.finish_reason, FinishReason::Length);
-        let codec = actual.codec_codes()?;
+        let codec = Codes::from_frames(&actual.frames)?;
         assert_eq!(codec.shape(), [1, 16, 2]);
         for book in 0..16 {
             assert_eq!(
@@ -1405,23 +1403,20 @@ async fn generation(root: &Path, checkpoint: &Path, device: Device) -> Result<()
         assert_eq!(model.placement().stats()?.active_leases, 0);
         if prompt.name == "prompt0" {
             let one = model
-                .generate_greedy(
+                .generate(
                     &ids,
-                    clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset(&prompt.speaker),
+                    clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice::Preset(&prompt.speaker),
                     &prompt.language,
-                    GreedyOptions {
-                        max_frames: 1,
-                        ..options.clone()
-                    },
+                    GenerationOptions::greedy(1),
                 )
                 .await?;
             assert_eq!(one.frames, actual.frames[..1]);
             assert_eq!(one.finish_reason, FinishReason::Length);
             let mut checkpoints = 0;
             let error = model
-                .generate_greedy_checked(
+                .generate_checked(
                     &ids,
-                    clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset(&prompt.speaker),
+                    clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice::Preset(&prompt.speaker),
                     &prompt.language,
                     options.clone(),
                     || {
@@ -1437,9 +1432,9 @@ async fn generation(root: &Path, checkpoint: &Path, device: Device) -> Result<()
             assert!(error.to_string().contains("injected cancellation"));
             assert_eq!(model.placement().stats()?.active_leases, 0);
             let retry = model
-                .generate_greedy(
+                .generate(
                     &ids,
-                    clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset(&prompt.speaker),
+                    clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice::Preset(&prompt.speaker),
                     &prompt.language,
                     options,
                 )
@@ -1451,14 +1446,11 @@ async fn generation(root: &Path, checkpoint: &Path, device: Device) -> Result<()
             assert_eq!(model.placement().stats()?.active_leases, 0);
             assert!(
                 model
-                    .generate_greedy(
+                    .generate(
                         &ids,
-                        clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset(&prompt.speaker),
+                        clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice::Preset(&prompt.speaker),
                         &prompt.language,
-                        GreedyOptions {
-                            max_frames: 0,
-                            ..Default::default()
-                        }
+                        GenerationOptions::greedy(0),
                     )
                     .await
                     .is_err()
@@ -1540,7 +1532,7 @@ async fn cuda_stock_utterance_first_divergence_diagnostic() -> Result<()> {
     let conditioning = model
         .condition(
             &tokens,
-            clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset("ryan"),
+            clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice::Preset("ryan"),
             "english",
         )
         .await?;

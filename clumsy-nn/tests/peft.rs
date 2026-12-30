@@ -55,7 +55,10 @@ async fn trained_linear_round_trips_through_peft() -> Result<()> {
     let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("adapter_config.json"))?)?;
     assert_eq!(metadata["target_modules"], "(?:readout)");
     assert!(peft::save(&dir, &config, &factors, None, None).await.is_err());
-    let (saved, weights) = peft::AdapterFile::open(&dir).await?.read().await?;
+    let file = peft::AdapterFile::open(&dir).await?;
+    file.validate_linear_shapes(|_| Ok((3, 2)))?;
+    assert!(file.validate_linear_shapes(|_| Ok((3, 4))).is_err());
+    let (saved, weights) = file.read().await?;
     assert_eq!(saved, config);
     let (frozen, layer) = construct(&saved).await?;
     frozen.set_lora_factors(weights)?;

@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 // Changes: typed Rust metadata, checked dimensions and explicit supported policy.
+use super::super::{
+    SAMPLE_RATE,
+    SAMPLES_PER_FRAME,
+    generator::CodeFrame,
+};
 use anyhow::{
     Context,
     ensure,
@@ -94,8 +99,8 @@ impl Config {
             "unsupported 12 Hz codec upsampling geometry"
         );
         ensure!(
-            self.output_sample_rate == 24_000 && self.decode_upsample_rate == 1920,
-            "the selected codec emits native 24000 Hz audio with 1920 samples per frame"
+            self.output_sample_rate == SAMPLE_RATE && self.decode_upsample_rate == SAMPLES_PER_FRAME,
+            "the selected codec emits native {SAMPLE_RATE} Hz audio with {SAMPLES_PER_FRAME} samples per frame"
         );
         super::super::ROPE.runs(c.rope.rope_type)
     }
@@ -109,7 +114,7 @@ pub struct Codes {
     pub(super) batch: usize,
     pub(super) quantizers: usize,
     pub(super) frames: usize,
-    pub(super) values: Vec<u32>,
+    pub(super) values: Box<[u32]>,
 }
 impl Codes {
     pub fn new(batch: usize, quantizers: usize, frames: usize, values: Vec<u32>) -> Result<Self> {
@@ -126,8 +131,17 @@ impl Codes {
             batch,
             quantizers,
             frames,
-            values,
+            values: values.into(),
         })
+    }
+    /// Transpose a complete utterance or a chunk of generated frames to `[1,16,frames]`.
+    pub fn from_frames(frames: &[CodeFrame]) -> Result<Self> {
+        let mut values = Vec::new();
+        values.try_reserve_exact(frames.len().checked_mul(16).context("TTS code extent overflow")?)?;
+        for book in 0..16 {
+            values.extend(frames.iter().map(|frame| frame.codes()[book]));
+        }
+        Self::new(1, 16, frames.len(), values)
     }
     pub fn shape(&self) -> [usize; 3] {
         [self.batch, self.quantizers, self.frames]

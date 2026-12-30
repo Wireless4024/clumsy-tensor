@@ -88,6 +88,13 @@ impl Default for ParameterPolicy {
     }
 }
 impl ParameterPolicy {
+    pub(crate) fn bias() -> Self {
+        Self {
+            decay: ParameterDecay::Disabled,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn validate(&self, shape: &[usize]) -> Result<()> {
         ensure!(
             self.geometry != ParameterGeometry::DenseMatrix || shape.len() == 2,

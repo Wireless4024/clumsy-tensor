@@ -45,8 +45,15 @@ fn rgba8_interleaves_finite_channels_only() -> Result<()> {
 }
 #[clumsy_compute_macros::test]
 async fn configuration_and_score_bounds() -> Result<()> {
+    use super::super::pipeline::latent_grid;
+
     let c = Config::from_json(config_json())?;
     assert_eq!(c.decoder_width(), 8);
+    assert_eq!(c.latent_shape([32, 48])?, [64, 2, 3]);
+    assert!(latent_grid(&c, [32, 48]).is_err());
+    assert_eq!(latent_grid(&c, [32, 64])?, ([64, 2, 4], 8));
+    assert!(c.latent_shape([32, 47]).is_err());
+    assert_eq!(c.decoded_pixels(6)?, 32 * 48);
     assert_eq!(Config::from_json(serde_json::to_value(&c)?)?, c);
     let mut fallback = config_json();
     fallback["decoder_base_dim"] = serde_json::Value::Null;
@@ -87,29 +94,29 @@ async fn configuration_and_score_bounds() -> Result<()> {
         .expect("unusable VAE");
         assert!(format!("{err:#}").contains(reason), "{key}: {err:#}");
     }
-    assert!(DecodeOptions::default().query_rows(0).is_err());
+    assert!(AttentionOptions::default().query_rows(0).is_err());
     assert!(
-        DecodeOptions {
+        AttentionOptions {
             max_attention_score_bytes: 31
         }
         .query_rows(8)
         .is_err()
     );
     assert_eq!(
-        DecodeOptions {
+        AttentionOptions {
             max_attention_score_bytes: 32
         }
         .query_rows(8)?,
         1
     );
     assert_eq!(
-        DecodeOptions {
+        AttentionOptions {
             max_attention_score_bytes: 96
         }
         .query_rows(8)?,
         3
     );
-    assert_eq!(DecodeOptions::default().query_rows(4096)?, 4096);
+    assert_eq!(AttentionOptions::default().query_rows(4096)?, 4096);
     Ok(())
 }
 pub(super) async fn values(x: &Tensor) -> Result<Vec<f32>> {
@@ -161,7 +168,7 @@ async fn decoder_reference(device: Device, backend: &str, strict: bool) -> Resul
         let latents = answers.load_tensor(&format!("{}.latents", case.name), &device).await?;
         let mut observed = Vec::new();
         let output = model
-            .decode_observed(&latents, DecodeOptions::default(), |name, x| {
+            .decode_observed(&latents, AttentionOptions::default(), |name, x| {
                 observed.push((name.to_owned(), x.clone()));
             })
             .await?;
@@ -251,7 +258,7 @@ async fn wide_attention(device: Device, backend: &str, strict: bool, strict_chun
         let input = input.reshape(&[1, 1152, shape[1], shape[2]])?;
         let mut observed = Vec::new();
         let output = model
-            .forward(&input, DecodeOptions::default(), &mut |name, x| {
+            .forward(&input, AttentionOptions::default(), &mut |name, x| {
                 observed.push((
                     if name.is_empty() {
                         "output".to_owned()
@@ -275,7 +282,7 @@ async fn wide_attention(device: Device, backend: &str, strict: bool, strict_chun
         let capped = model
             .forward(
                 &input,
-                DecodeOptions {
+                AttentionOptions {
                     max_attention_score_bytes: shape[1] * shape[2] * 4 * 4,
                 },
                 &mut |_, _| {},
@@ -302,7 +309,7 @@ async fn structure(device: Device) -> Result<()> {
     let repeated = model
         .decode_with_options(
             &input,
-            DecodeOptions {
+            AttentionOptions {
                 max_attention_score_bytes: 6 * 4,
             },
         )
@@ -329,7 +336,7 @@ async fn structure(device: Device) -> Result<()> {
         model
             .decode_with_options(
                 &input,
-                DecodeOptions {
+                AttentionOptions {
                     max_attention_score_bytes: 23
                 }
             )

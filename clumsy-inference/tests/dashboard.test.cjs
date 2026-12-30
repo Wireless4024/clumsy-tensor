@@ -31,6 +31,18 @@ function resolved(model, revision = "main") {
 }
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 
+test("device capability checks accept either GPU ordinal syntax", () => {
+  const manager = modelManager(async () => {});
+  manager.inspectionKey = manager.acquisitionKey();
+  manager.inspection = { capabilities: { build: { cuda: true, hip: false } } };
+  for (const device of ["hip", "hip(2)", " hip:2 "]) {
+    manager.formDraft.set(["overrides", "device"], device);
+    assert.match(manager.unsupportedReason, /does not include the selected backend/);
+  }
+  manager.formDraft.set(["overrides", "device"], "cuda:1");
+  assert.equal(manager.unsupportedReason, "");
+});
+
 test("status events preserve the snapshot and deliver request-start provenance to images", () => {
   const listeners = [], previousWindow = globalThis.window;
   globalThis.window = { addEventListener: (name, listener) => { if (name === "clumsy:status") listeners.push(listener); }, removeEventListener() {} };

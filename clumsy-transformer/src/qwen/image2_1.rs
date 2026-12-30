@@ -99,7 +99,9 @@ pub struct PromptProcessor {
 }
 impl PromptProcessor {
     pub fn load(directory: impl AsRef<Path>) -> Result<Self> {
-        let tokenizer = ChatTokenizer::load(directory)?;
+        Self::from_tokenizer(ChatTokenizer::load(directory)?)
+    }
+    fn from_tokenizer(tokenizer: ChatTokenizer) -> Result<Self> {
         let system = tokenizer.encode_system_prefix(SYSTEM)?;
         ensure!(
             !system.is_empty() && system == tokenizer.encode(&system_prompt())?,
@@ -198,19 +200,10 @@ impl PromptProcessor {
             .checked_add(total_rows - visual_rows.len())
             .context("reference prompt token count overflow")?;
         ensure!(expanded <= max_tokens, "conditioning prompt exceeds the context limit");
-        let mut expanded_tokens = Vec::with_capacity(expanded);
-        let mut image_ranges = Vec::with_capacity(visual_rows.len());
-        for token in tokens {
-            if token.get() == image_id {
-                let start = expanded_tokens.len();
-                expanded_tokens.extend(std::iter::repeat_n(token, visual_rows[image_ranges.len()]));
-                image_ranges.push(start..expanded_tokens.len());
-            } else {
-                expanded_tokens.push(token);
-            }
-        }
+        let (tokens, image_ranges) =
+            crate::image::expand_placeholders(&tokens, image_id, visual_rows.iter().copied(), expanded, None);
         Ok(Prompt {
-            tokens: expanded_tokens,
+            tokens,
             system_tokens: self.system.len(),
             image_ranges,
         })

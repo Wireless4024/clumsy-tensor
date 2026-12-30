@@ -67,6 +67,65 @@ impl ReferencePixels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_preflight_classifies_failures_and_preserves_ordered_visual_rows() -> Result<()> {
+        use super::super::{
+            PrepareError,
+            PromptProcessor,
+            vision,
+        };
+        use crate::chat::ChatTokenizer;
+        use serde_json::json;
+
+        // A word-level tokenizer is enough to exercise the real template and
+        // special-token expansion without a model or a downloaded vocabulary.
+        let media = ["<|image_pad|>", "<|video_pad|>", "<|vision_start|>", "<|vision_end|>"];
+        let added = media
+            .iter()
+            .enumerate()
+            .map(|(i, token)| {
+                json!({
+                    "id": i+1, "content": token, "single_word": false, "special": true,
+                    "normalized": false, "lstrip": false, "rstrip": false
+                })
+            })
+            .collect::<Vec<_>>();
+        let assets = serde_json::from_value(json!({
+            "format_version": 1,
+            "chat_template": "<|im_start|>system\n{{ messages[0].content[0].text }}<|im_end|>\n",
+            "tokenizer_json": json!({
+                "version": "1.0", "added_tokens": added, "pre_tokenizer": {"type":"WhitespaceSplit"},
+                "model": {"type":"WordLevel", "vocab":{"[UNK]":0}, "unk_token":"[UNK]"}
+            }).to_string()
+        }))?;
+        let processor = PromptProcessor::from_tokenizer(ChatTokenizer::from_assets(&assets)?)?;
+        let vision = vision::ImageProcessor {
+            patch_size: 16,
+            ..Default::default()
+        };
+        let reference = |h, w| ReferencePixels::new([h, w], vec![0; h * w * 4]);
+        let inputs = [reference(64, 64)?, reference(64, 96)?];
+        let plan = processor.prepare_prompt("edit", &inputs, 256, Some(&vision))?;
+        let spans = plan.prompt.image_ranges();
+        assert_eq!(spans.iter().map(|span| span.len()).collect::<Vec<_>>(), [4, 6]);
+        assert!(spans[0].end < spans[1].start);
+        assert!(processor.prepare_prompt("draw", &[], 256, None)?.images.is_none());
+        assert!(matches!(
+            processor.prepare_prompt("edit", &inputs, 256, None),
+            Err(PrepareError::Configuration(_))
+        ));
+        assert!(matches!(
+            processor.prepare_prompt("edit", &[reference(32, 32)?], 256, Some(&vision)),
+            Err(PrepareError::Image(_))
+        ));
+        assert!(matches!(
+            processor.prepare_prompt("edit", &inputs, plan.prompt.tokens().len() - 1, Some(&vision)),
+            Err(PrepareError::Prompt(_))
+        ));
+        Ok(())
+    }
+
     #[test]
     fn reference_geometry_and_alpha_are_explicit() -> Result<()> {
         assert!(ReferencePixels::new([0, 32], vec![]).is_err());

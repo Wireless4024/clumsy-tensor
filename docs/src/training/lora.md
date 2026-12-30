@@ -37,8 +37,10 @@ Ordinary placed `Linear` layers need no adapter-specific constructor. Call
 then `resolve` and `materialize_training().await?`. A missing target fails resolution.
 Placement reserves both F32 factors on the projection's device against its weight
 budget. B starts at zero, so the initial forward is the unchanged base. The
-returned store holds `<scope>.lora.a.weight` and `<scope>.lora.b.weight`, the
-same tensors used by forward. It is **not** a standalone model checkpoint.
+returned store holds the same tensors used by forward, under the names from
+`LoraConfig::factor_names(scope)`: `<scope>.lora.a.weight` and `<scope>.lora.b.weight`.
+For a root `Linear`, select `""` and use `lora.a.weight` and `lora.b.weight` without
+a leading dot. The store is **not** a standalone model checkpoint.
 
 A dense, unit-stride, ungrouped 1×1 convolution is a channel projection at
 each position and takes the same factors. The Qwen-Image VAE, the Qwen3-TTS
@@ -151,12 +153,7 @@ selection that trained them:
 
 ```rust,ignore
 let store = trained.training_state().expect("LoRA training load");
-let mut factors = LoraFactors::new();
-for target in &config.targets {
-    let a = store.get(&format!("{target}.lora.a.weight"))?;
-    let b = store.get(&format!("{target}.lora.b.weight"))?;
-    factors.insert(target, &a, &b).await?;
-}
+let factors = LoraFactors::from_parameters(&config, &store.parameters()).await?;
 let options = ModelLoadOptions {
     lora: Some(config),
     lora_factors: Some(factors),
@@ -166,7 +163,7 @@ let options = ModelLoadOptions {
 let model = AutoTransformerModel::load_with_options(path, device, options).await?;
 ```
 
-`insert` takes an F32 host copy of each factor, so the set is unaffected by
+`from_parameters` takes an F32 host copy of each factor, so the set is unaffected by
 further training. The factors must cover exactly the selected targets: a target without
 factors, factors for a scope that is not a target, a rank other than the
 configured one, or a shape that does not fit the projection fails the load

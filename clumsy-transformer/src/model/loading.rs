@@ -201,6 +201,12 @@ pub(crate) struct Component<'a> {
     pub placement: Placement,
 }
 impl ResidentOptions {
+    pub(crate) fn stage(&self, stage: crate::progress::LoadStage) {
+        if let Some(progress) = &self.progress {
+            progress.stage(stage);
+        }
+    }
+
     pub(crate) fn reset(&self) {
         if let Some(progress) = &self.progress {
             progress.clear_memory();
@@ -291,9 +297,7 @@ impl Component<'_> {
             .materialize_admitted(&placement, None, || Ok(Default::default()), admit)
             .await?;
         let result = finish(model, training).await?;
-        if let Some(progress) = &options.progress {
-            progress.stage(crate::progress::LoadStage::Ready);
-        }
+        options.stage(crate::progress::LoadStage::Ready);
         Ok(result)
     }
 }

@@ -153,7 +153,7 @@ impl Config {
         Ok(config)
     }
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.model_type == "whisper", "expected model_type=whisper");
+        ensure!(self.model_type == super::MODEL_TYPE, "expected model_type=whisper");
         ensure!(
             self.architectures.is_empty()
                 || self
@@ -359,7 +359,7 @@ impl Model {
             Some((layer, format)) => policy.qat(format!("model.decoder.layers.{layer}.encoder_attn.v_proj"), format)?,
             None => policy,
         };
-        load.component("whisper", source, &device)?
+        load.component(super::MODEL_TYPE, source, &device)?
             .load(
                 &policy,
                 admit,

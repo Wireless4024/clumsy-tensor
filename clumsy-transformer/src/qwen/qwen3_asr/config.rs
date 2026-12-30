@@ -137,7 +137,7 @@ impl Config {
         let a = &self.audio_config;
         let t = &self.text_config;
         ensure!(
-            self.model_type == "qwen3_asr" && a.model_type == "qwen3_asr_encoder" && t.model_type == "qwen3",
+            self.model_type == super::MODEL_TYPE && a.model_type == "qwen3_asr_encoder" && t.model_type == "qwen3",
             "unsupported Qwen3-ASR model types"
         );
         ensure!(

@@ -15,8 +15,8 @@
 // explicit output-byte admission, read-only patch grids and no Python dependency.
 use crate::image::{
     ImagePlan,
-    Normalize,
     RgbImage,
+    Transform,
     geometry,
     multiple,
     product,
@@ -52,13 +52,8 @@ pub struct ImageProcessor {
     pub patch_size: usize,
     pub pooling_kernel_size: usize,
     pub max_soft_tokens: usize,
-    pub do_resize: bool,
-    pub resample: u32,
-    pub do_rescale: bool,
-    pub rescale_factor: f64,
-    pub do_normalize: bool,
-    pub image_mean: [f32; 3],
-    pub image_std: [f32; 3],
+    #[serde(flatten)]
+    pub transform: Transform<false>,
 }
 impl Default for ImageProcessor {
     fn default() -> Self {
@@ -66,13 +61,7 @@ impl Default for ImageProcessor {
             patch_size: 16,
             pooling_kernel_size: 3,
             max_soft_tokens: 280,
-            do_resize: true,
-            resample: 3,
-            do_rescale: true,
-            rescale_factor: 1.0 / 255.0,
-            do_normalize: false,
-            image_mean: [0.0; 3],
-            image_std: [1.0; 3],
+            transform: Transform::default(),
         }
     }
 }
@@ -108,15 +97,6 @@ impl ImageProcessor {
         processor.validate()?;
         Ok(processor)
     }
-    fn normalization(&self) -> Normalize {
-        Normalize {
-            rescale: self.do_rescale,
-            scale: self.rescale_factor,
-            normalize: self.do_normalize,
-            mean: self.image_mean,
-            std: self.image_std,
-        }
-    }
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(
             self.patch_size > 0 && self.pooling_kernel_size > 0,
@@ -126,7 +106,6 @@ impl ImageProcessor {
             [70, 140, 280, 560, 1120].contains(&self.max_soft_tokens),
             "unsupported Gemma soft-token budget"
         );
-        crate::image::validate_interpolation(self.do_resize, self.resample)?;
         product(&[self.patch_size, self.pooling_kernel_size])?;
         product(&[
             self.max_soft_tokens,
@@ -137,13 +116,13 @@ impl ImageProcessor {
             3,
             4,
         ])?;
-        self.normalization().validate()
+        self.transform.validate()
     }
     fn max_patches(&self) -> Result<usize> {
         product(&[self.max_soft_tokens, self.pooling_kernel_size, self.pooling_kernel_size])
     }
     fn resized(&self, [height, width]: [usize; 2]) -> Result<[usize; 2]> {
-        if !self.do_resize {
+        if !self.transform.do_resize {
             return Ok([height, width]);
         }
         let target_pixels = product(&[self.max_patches()?, self.patch_size, self.patch_size])?;
@@ -197,12 +176,7 @@ impl ImageProcessor {
         let max_patches = plan.pixel_shape[1];
         for (image, geometry) in images.iter().zip(&plan.images) {
             let [h, w] = geometry.patch_grid;
-            let pixels = self
-                .normalization()
-                .prepare(image, geometry.resized_size, device)
-                .await?
-                .contiguous()
-                .await?;
+            let pixels = self.transform.prepare(image, geometry.resized_size, device).await?;
             let packed = pixels
                 .reshape(&[3, h, p, w, p])?
                 .permute(&[1, 3, 2, 4, 0])?

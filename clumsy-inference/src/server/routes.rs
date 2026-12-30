@@ -388,9 +388,9 @@ pub(super) async fn handle(
         LoadModel => local_api::load_model(request, &service).await,
         UnloadModel => local_api::unload_model(request, &service).await,
         ConfigureImages => handler!(images, image_generation::configure(request, &service).await),
-        ResolveImages => image_profiles::handle(request, &service, "resolve").await,
-        SaveImageDefaults => image_profiles::handle(request, &service, "save").await,
-        LoadImages => image_profiles::handle(request, &service, "load").await,
+        ResolveImages => image_profiles::handle(request, &service, profiles::store::Action::Resolve).await,
+        SaveImageDefaults => image_profiles::handle(request, &service, profiles::store::Action::Save).await,
+        LoadImages => image_profiles::handle(request, &service, profiles::store::Action::Load).await,
         DownloadPreset => presets::handle(request, &service, false).await,
         InspectPreset => presets::handle(request, &service, true).await,
         ClearImages => handler!(images, service.images.clear(&service)),
@@ -406,9 +406,18 @@ pub(super) async fn handle(
         ClearAudio => handler!(audio, service.audio.clear(&service)),
         CancelAudio => handler!(audio, service.audio.cancel(request, id.as_deref().unwrap()).await),
         TranscribeAudio => handler!(audio, audio_transcription::transcribe(request, &service, peer).await),
-        ConfigureSpeech => handler!(speech, audio_speech::configure(request, &service).await),
-        ResolveSpeech => handler!(speech, audio_speech::profile(request, &service, false).await),
-        SaveSpeechDefaults => handler!(speech, audio_speech::profile(request, &service, true).await),
+        ConfigureSpeech => handler!(
+            speech,
+            audio_speech::profile(request, &service, profiles::store::Action::Load).await
+        ),
+        ResolveSpeech => handler!(
+            speech,
+            audio_speech::profile(request, &service, profiles::store::Action::Resolve).await
+        ),
+        SaveSpeechDefaults => handler!(
+            speech,
+            audio_speech::profile(request, &service, profiles::store::Action::Save).await
+        ),
         SpeechProfiles => handler!(speech, audio_speech::list_profiles(&service)),
         SpeechVoices => handler!(speech, audio_speech::list_voices(&service)),
         DesignVoice => handler!(speech, audio_speech::design(request, &service, peer).await),

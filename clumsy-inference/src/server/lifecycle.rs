@@ -290,7 +290,7 @@ impl Controller {
     pub fn cache_in_use(&self, id: &str, cache: &std::path::Path) -> Result<bool> {
         if let Some(service) = self.default.borrow().as_ref()
             && service.phase.get() != ModelState::Retired
-            && (service.model == id || service.cache_dir.as_deref() == Some(cache))
+            && service.model == id
         {
             return Ok(true);
         }
@@ -300,14 +300,7 @@ impl Controller {
     pub fn storage_in_use(&self, storage: &Path) -> Result<bool> {
         if let Some(service) = self.default.borrow().as_ref()
             && service.phase.get() != ModelState::Retired
-            && profiles::models::paths_reference_storage(
-                storage,
-                service
-                    .source_paths
-                    .iter()
-                    .chain(service.cache_dir.iter())
-                    .map(PathBuf::as_path),
-            )?
+            && profiles::models::paths_reference_storage(storage, service.source_paths.iter().map(PathBuf::as_path))?
         {
             return Ok(true);
         }
@@ -617,25 +610,6 @@ impl Controller {
         }
         self.changed.notify_waiters();
     }
-}
-
-/// Preserve every local lookup path needed by a load. A resolved @alias can have
-/// a different served name and no cache override, so identity alone is not a
-/// storage-use test. Keep link paths for the storage owner's symlink checks.
-pub(super) fn source_paths(
-    source: &profiles::catalog::SourceRequest,
-    options: &configuration::LoadOptions,
-) -> Box<[PathBuf]> {
-    let mut paths = source.storage_paths();
-    for path in [&options.spec_draft_model, &options.disk_cache_dir]
-        .into_iter()
-        .flatten()
-    {
-        if path.is_absolute() {
-            paths.push(path.clone());
-        }
-    }
-    paths.into_boxed_slice()
 }
 
 struct OwnedInstance {

@@ -12,24 +12,18 @@
 // Modifications: bounded multipart upload, host decoding and explicit limits.
 //! Ordered ephemeral uploads. Filenames are never opened or retained.
 use super::*;
-use anyhow::{
-    Context,
-    ensure,
+use anyhow::ensure;
+use clumsy_transformer::{
+    image::{
+        DecodeError,
+        DecodeOptions,
+    },
+    qwen::image2_1::pipeline::{
+        MAX_REFERENCE_SIDE,
+        ReferencePixels,
+    },
 };
-use clumsy_transformer::qwen::image2_1::pipeline::{
-    MAX_REFERENCE_SIDE,
-    ReferencePixels,
-};
-use image::{
-    ColorType,
-    DynamicImage,
-    ImageDecoder,
-    ImageFormat,
-    ImageReader,
-    Limits,
-    metadata::Orientation,
-};
-use std::io::Cursor;
+use image::ImageFormat;
 
 mod resize;
 #[cfg(test)]
@@ -169,91 +163,19 @@ fn dimensions(source: [usize; 2], target_area: usize, max_pixels: usize) -> Resu
 }
 
 fn decode(upload: &Upload) -> Result<([usize; 2], Vec<u8>)> {
-    ensure!(
-        upload.bytes.len() <= MAX_ENCODED_BYTES,
-        "encoded image exceeds byte limit"
-    );
-    let format = image::guess_format(&upload.bytes).context("unrecognized image format")?;
-    ensure!(
-        matches!(format, ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP),
-        "image edits support PNG, JPEG and WebP"
-    );
-    ensure!(
-        upload.declared_format.is_none_or(|declared| declared == format),
-        "image bytes do not match the part Content-Type"
-    );
-    let (bytes, webp_orientation) = if format == ImageFormat::WebP {
-        let (bytes, orientation) = webp_input(&upload.bytes)?;
-        (bytes, Some(orientation))
-    } else {
-        (upload.bytes.as_slice(), None)
+    let options = DecodeOptions {
+        max_encoded_bytes: MAX_ENCODED_BYTES,
+        max_decoded_bytes: MAX_DECODED_BYTES,
+        max_dimension: MAX_SOURCE_SIDE,
     };
-    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_SOURCE_SIDE);
-    limits.max_image_height = Some(MAX_SOURCE_SIDE);
-    limits.max_alloc = Some(MAX_DECODED_BYTES as u64);
-    reader.limits(limits);
-    let mut decoder = reader.into_decoder().context("invalid image header")?;
-    let (width, height) = decoder.dimensions();
-    ensure!(
-        width > 0 && height > 0 && width <= MAX_SOURCE_SIDE && height <= MAX_SOURCE_SIDE,
-        "image dimensions exceed limit"
-    );
-    ensure!(
-        matches!(
-            decoder.color_type(),
-            ColorType::L8 | ColorType::La8 | ColorType::Rgb8 | ColorType::Rgba8
-        ),
-        "image edits require 8-bit pixels"
-    );
-    ensure!(
-        decoder.total_bytes() <= MAX_DECODED_BYTES as u64,
-        "decoded image exceeds byte limit"
-    );
-    ensure!(
-        (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|pixels| pixels.checked_mul(4))
-            .is_some_and(|bytes| bytes <= MAX_DECODED_BYTES),
-        "RGBA8 image exceeds 32 MiB limit"
-    );
-    let orientation = match webp_orientation {
-        Some(orientation) => orientation,
-        None => decoder.orientation().context("invalid image orientation metadata")?,
-    };
-    let mut decoded = DynamicImage::from_decoder(decoder).context("image decoding failed")?;
-    decoded.apply_orientation(orientation);
-    let rgba = decoded.into_rgba8();
+    let rgba = options
+        .decode_rgba8(&upload.bytes, upload.declared_format)
+        .map_err(|error| match error.downcast_ref::<DecodeError>() {
+            Some(DecodeError::UnsupportedFormat) => anyhow::anyhow!("image edits support PNG, JPEG and WebP"),
+            Some(DecodeError::FormatMismatch) => anyhow::anyhow!("image bytes do not match the part Content-Type"),
+            Some(DecodeError::UnsupportedPrecision) => anyhow::anyhow!("image edits require 8-bit pixels"),
+            Some(DecodeError::OutputLimit(_)) => anyhow::anyhow!("RGBA8 image exceeds 32 MiB limit"),
+            None => error,
+        })?;
     Ok(([rgba.height() as usize, rgba.width() as usize], rgba.into_raw()))
-}
-
-// Keep the existing image/io.rs WebP boundary: image-webp 0.2.4 can record
-// unchecked metadata ranges, including mistaken ANMF payload headers. Read
-// only checked, borrowed top-level EXIF instead of its allocating metadata API.
-fn webp_input(bytes: &[u8]) -> Result<(&[u8], Orientation)> {
-    ensure!(bytes.len() >= 12, "truncated WebP RIFF header");
-    let size = u32::from_le_bytes(bytes[4..8].try_into()?) as usize;
-    let end = size.checked_add(8).context("WebP RIFF extent overflow")?;
-    ensure!(end >= 12 && end <= bytes.len(), "invalid WebP RIFF extent");
-    let mut offset = 12usize;
-    let mut exif = None;
-    while offset < end {
-        let payload = offset.checked_add(8).context("WebP chunk header overflow")?;
-        ensure!(payload <= end, "truncated WebP chunk header");
-        let kind = &bytes[offset..offset + 4];
-        let size = u32::from_le_bytes(bytes[offset + 4..payload].try_into()?) as usize;
-        let payload_end = payload.checked_add(size).context("WebP chunk extent overflow")?;
-        offset = payload_end
-            .checked_add(size & 1)
-            .context("WebP chunk padding overflow")?;
-        ensure!(offset <= end, "WebP chunk exceeds RIFF extent");
-        if exif.is_none() && kind == b"EXIF" {
-            exif = Some(&bytes[payload..payload_end]);
-        }
-    }
-    let orientation = exif
-        .and_then(Orientation::from_exif_chunk)
-        .unwrap_or(Orientation::NoTransforms);
-    Ok((&bytes[..end], orientation))
 }

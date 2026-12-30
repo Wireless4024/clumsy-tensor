@@ -99,14 +99,20 @@ struct Catalog {
 }
 impl Catalog {
     fn read(directory: &Path) -> Result<Self> {
-        let Some(json) = read_optional(&directory.join(CATALOG_FILE))? else {
+        let Some(catalog) = read_versioned::<Self>(
+            &directory.join(CATALOG_FILE),
+            CATALOG_FORMAT,
+            |c| &c.format,
+            None,
+            |e| anyhow::Error::from(e).context("parse source catalog"),
+            |_| "unsupported source catalog format".into(),
+        )?
+        else {
             return Ok(Self {
                 format: CATALOG_FORMAT.into(),
                 sources: Vec::new(),
             });
         };
-        let catalog: Self = serde_json::from_str(&json).context("parse source catalog")?;
-        ensure!(catalog.format == CATALOG_FORMAT, "unsupported source catalog format");
         ensure!(
             catalog.sources.len() <= MAX_LOCATIONS,
             "source catalog exceeds {MAX_LOCATIONS} locations"
@@ -398,10 +404,7 @@ impl Selection {
         }
         catalog.sources.push(source);
         fs::create_dir_all(directory).context("create source catalog directory")?;
-        write_atomic(
-            &directory.join(CATALOG_FILE),
-            &(serde_json::to_string_pretty(&catalog)? + "\n"),
-        )
+        write_atomic(&directory.join(CATALOG_FILE), &pretty(&catalog)?)
     }
 }
 
@@ -431,7 +434,7 @@ pub(crate) fn discover(root: Option<&Path>) -> Result<Vec<Value>> {
     let mut result = Vec::new();
     let mut pending: Vec<_> = directories(root)?
         .into_iter()
-        .filter(|path| path.file_name().is_none_or(|name| name != models::MANAGED_DIRECTORY))
+        .filter(|path| path.file_name().is_none_or(|name| name != MANAGED_DIRECTORY))
         .rev()
         .map(|path| (path, 1))
         .collect();

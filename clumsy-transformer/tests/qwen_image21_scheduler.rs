@@ -83,6 +83,8 @@ fn fixed_checkpoint_keeps_its_sample_grid() -> Result<()> {
     assert_eq!(schedule.sigmas()[8], 0.);
     assert_eq!(schedule.timesteps()[7], samples[7] * 1000.);
     assert!(config.schedule(32, 32, 40).is_err());
+    assert!(config.schedule(32, 31, 8).is_err());
+    assert!(config.schedule(2048, 2, 8).is_ok());
     Ok(())
 }
 

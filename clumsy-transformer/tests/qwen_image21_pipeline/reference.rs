@@ -25,7 +25,7 @@ use clumsy_nn::{
 use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_transformer::qwen::image2_1::{
     scheduler::model_timestep,
-    vae::DecodeOptions,
+    vae::AttentionOptions,
 };
 use serde::Deserialize;
 
@@ -293,7 +293,7 @@ async fn check(device: Device, backend: &str, first: Sources, second: Sources, q
     .await?;
     let mut observed = Vec::new();
     let rgba = decoder
-        .decode_observed(&latents, DecodeOptions::default(), |name, tensor| {
+        .decode_observed(&latents, AttentionOptions::default(), |name, tensor| {
             if DECODE_KEYS.contains(&name) {
                 observed.push((name.to_owned(), tensor.clone()));
             }
@@ -311,7 +311,7 @@ async fn check(device: Device, backend: &str, first: Sources, second: Sources, q
     let expected_final = answers.load_tensor(&format!("samples.{STEPS}"), &device).await?;
     let mut observed = Vec::new();
     decoder
-        .decode_observed(&expected_final, DecodeOptions::default(), |name, tensor| {
+        .decode_observed(&expected_final, AttentionOptions::default(), |name, tensor| {
             if DECODE_KEYS.contains(&name) {
                 observed.push((name.to_owned(), tensor.clone()));
             }

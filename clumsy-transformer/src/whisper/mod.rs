@@ -6,6 +6,7 @@ pub mod frontend;
 mod model;
 mod transcription;
 
+pub(crate) const MODEL_TYPE: &str = "whisper";
 pub(crate) const DISCOVERY: crate::catalog::TaskFamily = crate::catalog::TaskFamily {
     description: crate::catalog::Description {
         id: "whisper",
@@ -19,13 +20,10 @@ pub(crate) const DISCOVERY: crate::catalog::TaskFamily = crate::catalog::TaskFam
         examples: &["openai/whisper-tiny.en"],
     },
     architectures: &[],
-    model_type: Some("whisper"),
+    model_type: Some(MODEL_TYPE),
 };
 
-pub use assets::{
-    ProcessorConfig,
-    mel_filters,
-};
+pub use assets::ProcessorConfig;
 pub use frontend::WhisperFrontend;
 pub use model::{
     Config,
@@ -33,8 +31,4 @@ pub use model::{
     Model,
     PreparedDecoder,
 };
-pub use transcription::{
-    TranscribeOptions,
-    Transcriber,
-    Transcription,
-};
+pub use transcription::Transcriber;

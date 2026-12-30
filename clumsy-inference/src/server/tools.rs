@@ -1245,7 +1245,13 @@ impl Service {
                 let binding = image_tool
                     .as_ref()
                     .ok_or_else(|| ApiError::internal("missing image tool binding"))?;
-                let prepared = binding.prepare(arguments.prompt.clone()).await?;
+                let prepared = binding
+                    .prepare(
+                        arguments.prompt.clone(),
+                        operation.permit.clone(),
+                        operation.cancel.clone(),
+                    )
+                    .await?;
                 self.artifacts.borrow().check_image_capacity()?;
                 operation.retention.reserve_image(&self.output_budget)?;
                 self.embeddings

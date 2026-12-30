@@ -14,15 +14,18 @@ use clumsy_nn::{
 use clumsy_transformer::{
     Logits,
     PretrainedOptions,
+    ResidentOptions,
+    mel_filters,
     progress::LoadProgress,
+    transcription::{
+        FinishReason,
+        Recognizer,
+        TranscribeOptions,
+    },
     whisper::{
-        LoadOptions,
         Model,
         ProcessorConfig,
-        TranscribeOptions,
-        Transcriber,
         WhisperFrontend,
-        mel_filters,
     },
 };
 use serde::Deserialize;
@@ -60,7 +63,7 @@ async fn expanding_decoder_is_rejected_before_weight_open() -> Result<()> {
     let mut config = std::fs::read(source.join("config.json"))?;
     config.resize(1024 * 1024 + 1, b' ');
     std::fs::write(&config_path, &config)?;
-    let error = Transcriber::resolve(temporary.0.to_str().unwrap(), PretrainedOptions::default())
+    let error = Recognizer::resolve(temporary.0.to_str().unwrap(), PretrainedOptions::default())
         .await
         .err()
         .context("oversized config was accepted")?;
@@ -76,7 +79,7 @@ async fn expanding_decoder_is_rejected_before_weight_open() -> Result<()> {
         tokenizer["decoder"] = decoder;
         std::fs::write(temporary.0.join("tokenizer.json"), serde_json::to_vec(&tokenizer)?)?;
         // No weight file is present: rejection must happen at decoder validation.
-        let error = match Transcriber::resolve(temporary.0.to_str().unwrap(), PretrainedOptions::default()).await {
+        let error = match Recognizer::resolve(temporary.0.to_str().unwrap(), PretrainedOptions::default()).await {
             Ok(_) => anyhow::bail!("expanding decoder was accepted"),
             Err(error) => error,
         };
@@ -140,20 +143,17 @@ async fn canonical_coefficients_match_hf() -> Result<()> {
 #[ignore = "requires the synthetic Whisper serving fixture"]
 async fn bounded_transcription_admission_and_retry() -> Result<()> {
     let source = fixtures::fixture("whisper-serving");
-    let transcriber = Transcriber::resolve(source.to_str().unwrap(), PretrainedOptions::default()).await?;
+    let transcriber = Recognizer::resolve(source.to_str().unwrap(), PretrainedOptions::default()).await?;
     let audio = [0f32; 160];
     let progress = LoadProgress::default();
     let denied = TranscribeOptions {
         max_new_tokens: 2,
-        load: LoadOptions {
-            resident: clumsy_transformer::ResidentOptions {
-                phase_memory: MemoryPolicy {
-                    host_bytes: Some(1),
-                    ..Default::default()
-                },
-                progress: Some(progress.clone()),
+        load: ResidentOptions {
+            phase_memory: MemoryPolicy {
+                host_bytes: Some(1),
                 ..Default::default()
             },
+            progress: Some(progress.clone()),
             ..Default::default()
         },
         ..Default::default()
@@ -165,11 +165,8 @@ async fn bounded_transcription_admission_and_retry() -> Result<()> {
     );
     let request = || TranscribeOptions {
         max_new_tokens: 2,
-        load: LoadOptions {
-            resident: clumsy_transformer::ResidentOptions {
-                progress: Some(progress.clone()),
-                ..Default::default()
-            },
+        load: ResidentOptions {
+            progress: Some(progress.clone()),
             ..Default::default()
         },
         ..Default::default()
@@ -199,9 +196,10 @@ async fn bounded_transcription_admission_and_retry() -> Result<()> {
             .is_err()
     );
     let first = transcriber.transcribe(&audio, Device::Cpu, request()).await?;
-    assert_eq!(first.tokens, [0, 0]);
-    assert_eq!(first.finish_reason, "length");
-    assert_eq!(first.text, "!!");
+    assert_eq!(&*first.tokens, &[0, 0]);
+    assert_eq!(first.finish_reason, FinishReason::Length);
+    assert_eq!(&*first.text, "!!");
+    assert_eq!(first.language.as_deref(), Some("English"));
     assert_eq!(first.duration_seconds, 0.01);
     let admitted = progress
         .snapshot()
@@ -220,15 +218,12 @@ async fn bounded_transcription_admission_and_retry() -> Result<()> {
             Device::Cpu,
             TranscribeOptions {
                 max_new_tokens: 2,
-                load: LoadOptions {
-                    resident: clumsy_transformer::ResidentOptions {
-                        phase_memory: MemoryPolicy {
-                            host_bytes: Some(admitted.peak_host_bytes - 1),
-                            ..Default::default()
-                        },
-                        progress: Some(phase_progress.clone()),
+                load: ResidentOptions {
+                    phase_memory: MemoryPolicy {
+                        host_bytes: Some(admitted.peak_host_bytes - 1),
                         ..Default::default()
                     },
+                    progress: Some(phase_progress.clone()),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -359,7 +354,7 @@ async fn trained(device: Device, backend: &str) -> Result<()> {
         "WHISPER_TRAINED_BOUNDARIES seconds={:.6}",
         started.elapsed().as_secs_f64()
     );
-    let transcriber = Transcriber::resolve(
+    let transcriber = Recognizer::resolve(
         checkpoint.to_str().context("checkpoint path is not UTF-8")?,
         PretrainedOptions::default(),
     )
@@ -381,9 +376,9 @@ async fn trained(device: Device, backend: &str) -> Result<()> {
         started.elapsed().as_secs_f64(),
         serde_json::to_string(&result)?
     );
-    assert_eq!(result.finish_reason, "stop");
-    assert_eq!(result.tokens, metadata.generated_tokens);
-    assert_eq!(result.text, metadata.text);
+    assert_eq!(result.finish_reason, FinishReason::Stop);
+    assert_eq!(&*result.tokens, metadata.generated_tokens);
+    assert_eq!(&*result.text, metadata.text);
     Ok(())
 }
 

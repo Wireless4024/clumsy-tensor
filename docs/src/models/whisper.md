@@ -22,8 +22,8 @@ for reproducible numerical qualification.
 | `Model::prepare_decoder` | Prepare the encoder keys and values once for repeated full-prefix inference on the same audio |
 | `Model::forward` | Combined encoder and teacher-forced full-prefix decoder |
 | `WhisperFrontend` | F32 mono waveform on its coefficient tensor's owner to F32 `[mel_bins,3000]` |
-| `Transcriber::resolve` | Local or Hub assets and captured file handles; no execution device or weight payload |
-| `Transcriber::transcribe` | Finite normalized mono16k samples to text, generated IDs, explicit stop reason and duration |
+| `transcription::Recognizer::resolve` | Select Whisper or Qwen3-ASR from checkpoint metadata and capture local or Hub assets without a device or resident weights |
+| `Recognizer::transcribe` | Finite normalized mono 16 kHz samples to text, language, generated IDs, stop reason and duration |
 
 The library waveform contract remains 16 kHz. The
 [CLI/HTTP adapter](../inference/audio-transcription.md#wav-contract) accepts
@@ -43,7 +43,8 @@ self-attention still evaluates the full token prefix at every step.
 To apply a local PEFT LoRA without merging it into the base, open it with
 `clumsy_nn::peft::AdapterFile::open(adapter_dir).await?` and pass the result in
 `whisper::LoadOptions { adapter: Some(adapter), ..Default::default() }`
-to `Model::load_with_options`. The directory contains `adapter_config.json` and
+to `Model::load_with_options`, or set `TranscribeOptions::adapter` for recognition.
+The directory contains `adapter_config.json` and
 `adapter_model.safetensors`. This inference option accepts decoder cross-attention
 value projections (`model.decoder.layers.N.encoder_attn.v_proj`); it rejects the
 whole adapter if any target is unsupported. Both ordinary and prepared decoding
@@ -54,7 +55,7 @@ For teacher-forced training, supply fixed mel features and the transcript
 without its final token to `Model::forward` with `Logits::All`. Take
 cross-entropy against the transcript without its first token. Shift once:
 each decoder row predicts the next token. This loss reaches both the audio
-encoder and the tied decoder embedding/output weight. `Transcriber` remains
+encoder and the tied decoder embedding/output weight. `Recognizer` remains
 inference-only; greedy token selection and waveform preprocessing are not
 part of this training path.
 
@@ -69,10 +70,10 @@ or an optimizer checkpoint.
 
 ```rust,ignore
 use clumsy_nn::Device;
-use clumsy_transformer::{PretrainedOptions, whisper::{Transcriber, TranscribeOptions}};
+use clumsy_transformer::{PretrainedOptions, transcription::{Recognizer, TranscribeOptions}};
 
 // Call inside the application's Clumsy runtime.
-let source = Transcriber::resolve("/models/whisper-tiny.en", PretrainedOptions::default()).await?;
+let source = Recognizer::resolve("/models/whisper-tiny.en", PretrainedOptions::default()).await?;
 let device = Device::Cpu;
 let result = clumsy_runtime::nested(async {
     source.transcribe(&mono_16khz_samples, device.clone(), TranscribeOptions {
@@ -85,7 +86,7 @@ device.synchronize().await?;
 let transcription = result?;
 ```
 
-`Transcriber` accepts 1–480,000 samples in `[-1,1]`. It supports an English-only
+`Recognizer` accepts 1–480,000 samples in `[-1,1]`. Whisper requires an English-only
 80-mel checkpoint with 3000 feature frames, no timestamps, and greedy single
 sequence output. The two-token prefix comes from the checkpoint's start and
 no-timestamps identities. Permanent and first-step suppression come from its
@@ -117,7 +118,8 @@ read. Encoder-input penalties do not act on audio features and are not read.
 The returned IDs exclude the control prefix and include EOS when reached.
 `finish_reason="stop"` means EOS; `"length"` explicitly identifies a partial
 result at the output bound. The bound must fit after the two control tokens;
-tiny.en therefore accepts at most 446 new tokens. Caller prompts, beam search,
+tiny.en therefore accepts at most 446 new tokens. Omit `language` or pass `en`
+or `English` (case-insensitive); the result reports `English`. Caller prompts, beam search,
 temperature sampling, multilingual tasks, timestamp output, long-audio seeking,
 alignment, quantized weights and token-history caching remain outside this boundary.
 
@@ -162,7 +164,7 @@ The final STFT frame is removed. Rounded complex magnitude is squared, multiplie
 by the Slaney mel bank, clamped to `1e-10`, transformed with log10 and floored
 at each recording's maximum minus eight. Features are `(log_mel + 4) / 4`.
 
-`mel_filters(80|128)` constructs the coefficients in F64 and narrows after
+`clumsy_transformer::mel_filters(80|128)` constructs the coefficients in F64 and narrows after
 normalization, matching the selected HF processor's construction. Older
 checkpoint JSON may contain a serialized table; the upstream processor
 regenerates it, and the native asset layer follows that behavior. The standalone
