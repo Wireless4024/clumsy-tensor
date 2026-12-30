@@ -203,6 +203,8 @@ impl SemanticPlan {
         self.inputs.get(input)?.as_ref()
     }
 
+    // Only the cohort of a job's gangs asks, and `wasm32` has none.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn named_view(&self, value: ValueId) -> bool {
         named_view(&self.inputs, &self.steps, value).is_some()
     }

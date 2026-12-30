@@ -1,37 +1,49 @@
 //! What the processes of a mesh program tell their stores, and how they train: the driver of
 //! their steps, the log of its windows, and the lineage it keeps its checkpoints in.
+//!
+//! The driver, its log and its lineage follow a gang, which `wasm32` does not have. What is built
+//! there is what a store is told: the [parameters](Parameter) of a mesh program and what a
+//! coordinate [holds](held) of a value.
 use crate::{
     Held,
     Result,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use anyhow::Error;
 use anyhow::{
-    Error,
     bail,
     ensure,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use clumsy_runtime::gang;
+#[cfg(not(target_arch = "wasm32"))]
+use clumsy_tensor::mesh::PieceMap;
 use clumsy_tensor::mesh::{
     MeshAxis,
     MeshCoord,
     MeshLayout,
-    PieceMap,
     Spread,
     ValueLabel,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
 mod lineage;
+#[cfg(not(target_arch = "wasm32"))]
 mod log;
 mod parameter;
 #[cfg(feature = "fastrace")]
 mod tracing;
+#[cfg(not(target_arch = "wasm32"))]
 mod train;
 
 /// A program error that another attempt would meet again. A launcher must not restart
 /// a gang for a configuration or binding mistake.
+#[cfg(not(target_arch = "wasm32"))]
 fn refused(reason: String) -> Error {
     gang::Refusal::new(reason).into()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn refusing<T>(made: Result<T>) -> Result<T> {
     made.map_err(|error| match error.is::<gang::Refusal>() {
         true => error,
@@ -40,10 +52,12 @@ fn refusing<T>(made: Result<T>) -> Result<T> {
 }
 
 pub use crate::optim::GradientBytes;
+#[cfg(not(target_arch = "wasm32"))]
 pub use lineage::{
     Checkpoint,
     Lineage,
 };
+#[cfg(not(target_arch = "wasm32"))]
 pub use log::{
     Checkpointed,
     Decision,
@@ -53,12 +67,14 @@ pub use log::{
     Record,
     path as log_path,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use parameter::inputs;
 pub use parameter::{
     LocalParameter,
     Parameter,
     PlacedParameter,
-    inputs,
 };
+#[cfg(not(target_arch = "wasm32"))]
 pub use train::{
     At,
     Saved,
@@ -72,6 +88,7 @@ pub use train::{
 /// each gang gets an equal weight. A member cannot override the job's split.
 /// Use the returned [`PieceMap`] on the input's sample axis before deriving the
 /// row; [`Trainer`] reads the counts from that same input.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn replica_samples(job: &gang::Bootstrap, samples: usize) -> Result<PieceMap> {
     let setting = job.job.get("shares");
     if let Some(local) = job.member.get("shares")

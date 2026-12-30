@@ -190,6 +190,8 @@ async fn exchanged(
     Ok(Some(result))
 }
 
+// Only a World gathers an update, and `wasm32` has none to enter.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) async fn gather_update(
     exchange: &dyn Exchange,
     pass: u64,
