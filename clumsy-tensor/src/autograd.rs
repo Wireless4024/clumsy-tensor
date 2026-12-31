@@ -108,10 +108,8 @@ pub(crate) use unary::prepare as unary_rule;
 pub(crate) use unary::record_adjacent as record_adjacent_coefficient;
 
 pub use crate::no_grad;
-pub(crate) use crate::recording::{
-    enabled as recording,
-    in_mode,
-};
+pub use crate::recording::enabled as recording;
+pub(crate) use crate::recording::in_mode;
 pub(crate) fn with_recording<F: core::future::Future>(work: F) -> impl core::future::Future<Output = F::Output> {
     in_mode(true, work)
 }

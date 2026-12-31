@@ -81,6 +81,7 @@ the seed independently of whether you need to differentiate the result:
 | `backward(&output, seed, BackwardMode::Recorded)` | Fresh store of derivative expressions, retaining primal and seed dependencies where supported. |
 | `gradients.accumulate(&output, seed)` | Add detached gradients to an existing `GradStore`. |
 | `no_grad(future).await` | Suppress operation recording while polling the scoped future, with nested and unwind-safe restoration. |
+| `clumsy_tensor::autograd::recording()` | Check the current recording policy, independently of a module's `train` flag or a tensor's `requires_grad()`. |
 
 Recording policy is shared with forward capture and defaults to enabled outside
 an explicit scope. `no_grad` scopes every poll of its future without leaking the
