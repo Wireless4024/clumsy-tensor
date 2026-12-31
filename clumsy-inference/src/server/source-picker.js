@@ -58,7 +58,7 @@ class SourcePicker {
     input.before(this.wrapper); this.wrapper.append(input);
     this.popup = document.createElement("div"); this.popup.className = "source-picker-popup"; this.popup.hidden = true;
     this.list = document.createElement("ul"); this.list.className = "source-picker-list"; this.list.id = input.id + "-suggestions";
-    this.list.setAttribute("role", "listbox"); this.list.setAttribute("aria-label", options.label || "Suggestions");
+    this.list.setAttribute("role", "listbox");
     this.status = document.createElement("p"); this.status.className = "source-picker-status"; this.status.setAttribute("role", "status");
     this.popup.append(this.list, this.status); this.wrapper.append(this.popup);
     input.autocomplete = "off"; input.setAttribute("role", "combobox"); input.setAttribute("aria-autocomplete", "list");
@@ -110,16 +110,18 @@ class SourcePicker {
     } else if (event.key === "Enter" && this.open && this.index >= 0) { event.preventDefault(); this.select(this.search.items[this.index]); }
   }
   render() {
+    const tr = this.options.tr || (text => text);
+    this.list.setAttribute("aria-label", tr(this.options.label || "Suggestions"));
     this.list.replaceChildren();
     for (const [index, item] of this.search.items.entries()) {
       const row = document.createElement("li"); row.id = `${this.list.id}-${index}`; row.setAttribute("role", "option");
       row.setAttribute("aria-selected", String(index === this.index)); row.setAttribute("aria-disabled", String(Boolean(item.disabled)));
       const name = document.createElement("strong"); name.textContent = item.label || item.value; row.append(name);
       if (item.description) { const description = document.createElement("span"); description.textContent = item.description; row.append(description); }
-      if (item.cached === true) { const cached = document.createElement("small"); cached.className = "source-cached"; cached.textContent = item.cache_status === "metadata" ? "Config cached" : "Cached"; row.append(cached); }
+      if (item.cached === true) { const cached = document.createElement("small"); cached.className = "source-cached"; cached.textContent = tr(item.cache_status === "metadata" ? "Config cached" : "Cached"); row.append(cached); }
       row.addEventListener("mousedown", event => event.preventDefault()); row.addEventListener("click", () => this.select(item)); this.list.append(row);
     }
-    this.status.textContent = this.search.searching ? "Finding suggestions…" : this.search.message;
+    this.status.textContent = tr(this.search.searching ? "Finding suggestions…" : this.search.message);
     this.status.hidden = !this.status.textContent;
     this.popup.hidden = !this.open || (!this.search.items.length && !this.status.textContent);
     this.input.setAttribute("aria-expanded", String(!this.popup.hidden));

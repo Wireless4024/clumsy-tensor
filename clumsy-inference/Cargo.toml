@@ -2,7 +2,7 @@
 name = "clumsy-inference"
 version.workspace = true
 edition.workspace = true
-license = "(MIT OR Apache-2.0) AND MIT AND MIT-CMU AND Apache-2.0 AND BSD-2-Clause"
+license = "(MIT OR Apache-2.0) AND MIT AND MIT-CMU AND Apache-2.0 AND BSD-2-Clause AND ISC"
 publish.workspace = true
 description = "Single-thread transformer serving and device/weight diagnostics"
 

@@ -439,7 +439,7 @@ or reference edit at a time. On a shared GPU the controller releases text
 for the image and reloads it on the next text request. Both image routes
 return one base64 RGBA PNG and share bounded seeds,
 steps, phase progress and cancellation through native cleanup. The Images
-dashboard generates from text; multipart `POST /v1/images/edits` and
+workspace generates from text and edits references. Studio, multipart `POST /v1/images/edits` and
 [Open WebUI's Images playground](openwebui.md#edit-reference-images) accept
 one through four ordered uploaded references, subject to combined resource limits.
 

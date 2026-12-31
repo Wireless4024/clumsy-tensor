@@ -114,9 +114,10 @@ class SchemaForm {
     if (fact?.allowed === false) throw new Error(fact.reason || "This model does not support the selected KV format.");
     return value;
   }
+  tr(text) { return this.options.tr?.(text) ?? text; }
   node(tag, text, className) {
     const node = document.createElement(tag);
-    if (text != null) node.textContent = text;
+    if (text != null) node.textContent = this.tr(text);
     if (className) node.className = className;
     return node;
   }
@@ -198,7 +199,7 @@ class SchemaForm {
     disclosure.id = this.prefix + "-advanced";
     const summary = this.node("summary", "Advanced settings");
     const custom = advanced.filter(field => !this.isInherited(this.draft.shape(field.raw), this.draft.get(field.path))).length;
-    if (custom) summary.append(this.node("span", custom + (custom === 1 ? " override" : " overrides"), "schema-override-count"));
+    if (custom) summary.append(this.node("span", custom + " " + this.tr(custom === 1 ? "override" : "overrides"), "schema-override-count"));
     disclosure.append(summary);
     const contents = this.node("div", null, "schema-advanced-fields");
     for (const field of advanced) this.field(contents, field.raw, field.path, field.required, false);
@@ -229,7 +230,7 @@ class SchemaForm {
       const controls = this.node("div", null, "schema-controls");
       const inherit = this.node("label", null, "schema-inherit");
       const control = this.node("input"); control.type = "checkbox"; control.id = `${id}-inherit`;
-      control.setAttribute("aria-label", `Use inherited value for ${title}`); control.disabled = disabled;
+      control.setAttribute("aria-label", this.tr("Use inherited value for {field}").replace("{field}", this.tr(title))); control.disabled = disabled;
       control.checked = mode === "inherit";
       if (mode !== "value") control.setAttribute("aria-describedby", `${id}-value-note`);
       const initial = (mode === "null" ? automaticValue ?? inherited : inheritedValue) ?? schema.default;
@@ -246,7 +247,7 @@ class SchemaForm {
         const action = mode === "null" ? "Set a value" : nullMeaning.action;
         const automatic = this.node("button", action, "button subtle small schema-automatic");
         automatic.type = "button"; automatic.id = `${id}-automatic`; automatic.disabled = disabled;
-        automatic.setAttribute("aria-label", `${action} for ${title}`);
+        automatic.setAttribute("aria-label", this.tr("{action} for {field}").replace("{action}", this.tr(action)).replace("{field}", this.tr(title)));
         automatic.addEventListener("click", () => {
           this.draft.set(path, mode === "null" ? fallback() : null);
           this.changed(); this.render();
@@ -268,7 +269,7 @@ class SchemaForm {
       const shown = this.isInherited(schema, explicit) ? inheritedValue : explicit === null ? automaticValue : explicit;
       if (type === "boolean") input.checked = Boolean(shown);
       else input.value = shown == null ? "" : json ? JSON.stringify(shown, null, 2) : String(shown);
-      if (shown == null) input.placeholder = mode === "null" ? nullMeaning?.placeholder || "Not set" : "Automatic or not set";
+      if (shown == null) input.placeholder = this.tr(mode === "null" ? nullMeaning?.placeholder || "Not set" : "Automatic or not set");
       if (schema.minimum != null) input.min = schema.minimum;
       if (schema.maximum != null) input.max = Math.min(schema.maximum, Number.MAX_SAFE_INTEGER);
       if (type === "number" || type === "integer") input.step = type === "integer" ? "1" : "any";
@@ -300,19 +301,22 @@ class SchemaForm {
         const request = device ? async query => (this.discovery?.devices || []).filter(item =>
           !query || [item.value, item.name, item.description].join(" ").toLowerCase().includes(query.toLowerCase()))
           : (query, signal, prefix) => (this.options.request || api)(sourceCompletionUrl(query, schema["x-source-scope"] || "all",
-            this.draft.get(["overrides", "revision"]) || this.draft.get(["overrides", "revision"], true) || "main", prefix), { signal });
-        this.pickers.push(new SourcePicker(input, request, { label: device ? "Available devices" : "Model sources", allOnFocus: device, delay: device ? 0 : 300,
+            path[0] === "adapter" ? this.draft.get(["adapter_revision"]) :
+              this.draft.get(["overrides", "revision"]) || this.draft.get(["overrides", "revision"], true), prefix), { signal });
+        this.pickers.push(new SourcePicker(input, request, { tr:this.options.tr, label: device ? "Available devices" : "Model sources", allOnFocus: device, delay: device ? 0 : 300,
           cooldownKey: query => sourceSearchKey(query, schema["x-source-scope"] || "all") }));
       }
-      if (schema["x-unit"]) wrapper.append(this.node("small", `Unit: ${schema["x-unit"]}. Values are preserved exactly.`, "footnote"));
+      if (schema["x-unit"]) wrapper.append(this.node("small", this.tr("Unit: {unit}. Values are preserved exactly.").replace("{unit}", schema["x-unit"]), "footnote"));
     }
     if (mode === "inherit" || mode === "null") {
       const display = inheritedValue == null ? "automatic or not set" : typeof inheritedValue === "boolean" ? (inheritedValue ? "on" : "off")
         : typeof inheritedValue === "object" ? "inherited settings" : inheritedValue === "" ? "an empty value" : String(inheritedValue);
-      let message = mode === "null" ? nullMeaning?.description || "Not set for this load."
-        : inherited == null && automaticValue != null ? `Inherited automatic value: ${display}.`
-        : typeof inheritedValue === "boolean" ? `Inherited value: ${display}.` : `Using ${display}.`;
-      if (mode === "inherit" && nullMeaning?.meaning === "inherit" && nullMeaning.description) message += ` ${nullMeaning.description}`;
+      const format = inherited == null && automaticValue != null ? "Inherited automatic value: {value}."
+        : typeof inheritedValue === "boolean" ? "Inherited value: {value}." : "Using {value}.";
+      const shown = typeof inheritedValue === "string" && inheritedValue !== "" ? display : this.tr(display);
+      let message = mode === "null" ? this.tr(nullMeaning?.description || "Not set for this load.")
+        : this.tr(format).replace("{value}", () => shown);
+      if (mode === "inherit" && nullMeaning?.meaning === "inherit" && nullMeaning.description) message += ` ${this.tr(nullMeaning.description)}`;
       const note = this.node("small", message, "schema-value-note");
       note.id = `${id}-value-note`; wrapper.append(note);
     }

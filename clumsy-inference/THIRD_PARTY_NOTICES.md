@@ -152,6 +152,16 @@ optional speech-fixture provenance is recorded in its
 [third-party notices](../clumsy-transformer/THIRD_PARTY_NOTICES.md).
 The extraction preserves the TorchAudio notice and license above.
 
+## Clumsy Studio artwork
+
+The inline SVG sprite in [Studio](src/server/studio/index.html) is from the
+Clumsy Studio design (Lucide, including icons derived from Feather). The
+[ISC and MIT notices](src/server/vendor/Lucide-LICENSE.txt) are also served
+at `/vendor/Lucide-LICENSE.txt` and linked from Help. Studio uses system fonts.
+
+The [sample lake image](src/server/studio/assets/lake.webp) was generated
+with ChatGPT and supplied with the Studio design.
+
 ## Embedded Alpine CSP build
 
 The dashboard includes the unmodified `dist/cdn.min.js` payload from

@@ -1,0 +1,74 @@
+/* Export and advanced loading both share the existing dialog and Studio tokens. */
+.eng-advanced, .eng-export {min-width:0}
+.eng-export > .line {flex-wrap:wrap}
+.eng-advanced > .search {margin-top:14px}
+.eng-advanced .eng-fieldset {padding:10px 12px;background:color-mix(in srgb,var(--bg) 52%,var(--surface));border:1px solid var(--line);border-radius:10px;margin-top:9px}
+.eng-advanced .eng-fieldset>summary {font-size:13px;font-weight:550;line-height:1.6}
+.eng-advanced .eng-fieldset[open]>summary {color:var(--ice)}
+.eng-field {padding-top:10px;margin-top:10px;border-top:1px solid var(--line);min-width:0}
+.eng-field-row,.eng-actions,.eng-pager,.eng-codec {display:flex;align-items:center;justify-content:space-between;gap:10px}
+.eng-actions {margin-top:16px;flex-wrap:wrap}
+.eng-actions .text-btn,.eng-actions .check,.eng-task.panel p,.eng-advanced .eng-custom .field {margin:0}
+.eng-actions .btn.compact {font-size:12.5px;min-height:35px}
+.eng-name {min-width:0;flex:1;overflow-wrap:anywhere}
+.eng-name b {display:block;color:var(--label);font-weight:530;font-size:12.5px}
+.eng-name small {display:block;color:var(--sub);font-size:12px}
+.eng-field-row select {flex:0 0 114px}
+.eng-custom {margin-top:8px;min-width:0}
+.eng-advanced .eng-custom .eng-actions {margin:8px 0}
+.eng-advanced .eng-field input,.eng-advanced .eng-field select {min-width:0;min-height:35px;padding:7px 9px;font-size:12.5px;border-radius:8px}
+.eng-advanced .field .eng-code,.eng-json {display:block;font:12px/1.55 ui-monospace,monospace;tab-size:2}
+.eng-advanced .field .eng-code {min-height:95px;resize:vertical}
+.eng-json {padding:12px;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg);color:var(--label);border-radius:8px;max-height:240px;overflow:auto}
+.eng-advanced .eng-inspector details {margin-top:10px;padding-top:9px}
+.eng-alert,.eng-good,.modal-body .eng-alert,.modal-body .eng-good {display:block;font-size:12.5px;line-height:1.6;overflow-wrap:anywhere;margin-top:11px}
+.eng-alert,.modal-body .eng-alert,.eng-task .tag.failed {color:#ffb1a9}
+.eng-good,.modal-body .eng-good,.eng-task .tag.completed {color:var(--green)}
+.eng-export .block {margin-top:17px}
+.eng-export .eng-grid,.eng-tools {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 14px}
+.eng-export .eng-three {grid-template-columns:repeat(3,minmax(0,1fr))}
+.eng-tier {margin-top:17px;border-top:1px solid var(--line);padding-top:5px}
+.eng-tier .field {margin-top:9px}
+.eng-codec {align-items:flex-start;font-size:12.5px;color:var(--sub);justify-content:flex-start;padding-top:10px}
+.eng-codec strong {flex:none;min-width:75px;color:var(--label);font-weight:530}
+.eng-export .ft-layers {overflow:auto;max-height:238px;padding:4px}
+.eng-export .ft-bulk [aria-pressed=true] {color:var(--ice)}
+.eng-estimate {background:var(--surface);border:1px solid var(--line);padding:15px;border-radius:11px;margin-top:18px}
+.eng-estimate strong {display:block;font-size:16px;line-height:1.55;letter-spacing:-.32px;font-weight:560}
+.eng-task .line {margin-bottom:6px}
+.eng-task.panel p {margin-top:12px;font-size:14px}
+.eng-task progress {margin:15px 0 5px}
+.eng-task h3 {overflow-wrap:anywhere;font-size:15px}
+.eng-task small {overflow-wrap:anywhere}
+.eng-plan {margin-top:16px}
+.eng-tools {grid-template-columns:minmax(0,1fr) 155px;margin-top:18px}
+.eng-pager {gap:4px}
+.eng-pager .icon-btn {width:33px;height:32px;border:1px solid var(--line)}
+.eng-pager .icon {width:15px;height:15px}
+.eng-scroll {max-width:100%;overflow:auto;max-height:485px;margin-top:13px;border:1px solid var(--line);border-radius:10px;scrollbar-gutter:stable}
+.eng-scroll table {width:100%;min-width:697px;border-collapse:separate;border-spacing:0;font-size:12px;color:var(--label);text-align:left;line-height:1.5}
+.eng-scroll td,.eng-scroll th {padding:11px 9px;border-bottom:1px solid var(--line);vertical-align:top}
+.eng-scroll th {position:sticky;top:0;z-index:1;background:var(--surface);color:var(--sub);font-weight:560}
+.eng-scroll td:first-child {min-width:171px;max-width:225px;font:11.5px/1.6 ui-monospace,monospace;overflow-wrap:anywhere}
+.eng-scroll td:last-child {min-width:124px;color:var(--sub)}
+.eng-scroll td b {font-weight:540}
+.eng-scroll tr:last-child td {border-bottom:0}
+.eng-scroll tbody tr:hover {background:var(--surface)}
+.eng-scroll .Encode {color:var(--ice)}
+.eng-scroll .Skip {color:var(--amber)}
+@media (max-width:620px),(min-width:761px) and (max-width:875px) {
+  .eng-export .eng-grid,.eng-tools {grid-template-columns:minmax(0,1fr);gap:10px}
+  .eng-export .eng-grid .field+.field {margin-top:4px}
+  .eng-estimate>div {display:flex;justify-content:space-between;align-items:center}
+  .eng-estimate strong {font-size:14px}
+  .eng-export .ft-segment button {font-size:12.5px;padding-inline:10px}
+  .eng-field-row {gap:6px}
+  .eng-advanced .eng-fieldset {padding:10px}
+}
+@media(max-width:390px){
+  .eng-field-row {flex-wrap:wrap}
+  .eng-name {flex-basis:100%}
+  .eng-field-row select {flex:1}
+  .eng-advanced .eng-actions .btn {flex-grow:1}
+  .eng-advanced .eng-actions .text-btn {margin-inline:auto}
+}

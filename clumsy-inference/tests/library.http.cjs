@@ -8,7 +8,6 @@ const http = require("node:http");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { once } = require("node:events");
-const { modelManager } = require("../src/server/manager.js");
 
 const workspace = path.resolve(__dirname, "../..");
 const root = fs.mkdtempSync(path.join(workspace, "target/library-http-"));
@@ -160,6 +159,7 @@ const mock = http.createServer(async (request, response) => {
         "Content-Length": file.bytes.length, "ETag": `"${file.oid}"`, "X-Repo-Commit": pinned });
       if (request.method === "GET" && file.delay) {
         response.write(file.bytes.subarray(0, 16));
+        file.started?.();
         const timer = setTimeout(() => response.end(file.bytes.subarray(16)), file.delay);
         response.once("close", () => clearTimeout(timer));
       } else response.end(request.method === "HEAD" ? undefined : file.bytes);
@@ -188,178 +188,88 @@ async function browserAcceptance(base, adapterPath) {
   const { chromium } = require(process.env.CLUMSY_PLAYWRIGHT || "playwright");
   const browser = await chromium.launch({ headless: true });
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
-  page.setDefaultTimeout(12000);
-  const errors = [], remote = [], inspections = [], additions = [];
-  page.on("pageerror", error => errors.push(error.message));
-  page.on("console", message => {
-    if (/Alpine|Content Security Policy|Refused to|invalid form control.*not focusable/i.test(message.text())) errors.push(message.text());
-  });
-  page.on("request", request => {
-    if (!request.url().startsWith(base) && !/^(?:data:|blob:)/.test(request.url())) remote.push(request.url());
-    if (request.method() !== "POST") return;
-    if (request.url() === `${base}/api/library/inspect`) inspections.push(request.postDataJSON());
-    if (request.url() === `${base}/api/library`) additions.push(request.postDataJSON());
-  });
-  const card = alias => page.locator(".library-card").filter({ has: page.getByRole("heading", { name: alias, exact: true }) });
-  const openAdd = async () => {
-    await page.locator("#management-tab").click(); await page.locator("#library-tab").click();
-    await page.locator("#library-panel .library-heading").getByRole("button", { name: "Add model", exact: true }).click();
-    assert.equal(await page.locator("#download-on-add").isChecked(), true);
+  const {studio, checkpoint} = require('./studio.cjs');
+  const {ready, button, nav, chat, dialog, input, errors, posts} = studio(page, base);
+  const chatRepo = repository('chat-fixture', checkpoint());
+  const weights = chatRepo.versions.get(commit).get('model.safetensors');
+  // Hold the first weight response open until Studio cancels the actual job.
+  const started = Promise.withResolvers();
+  weights.started = started.resolve;
+  weights.delay = 30000;
+  const wait = fn => page.waitForFunction(fn);
+  const advanced = async source => {
+    await nav('Model library');await button('Advanced source').click();
+    await input('libInput').fill(source);
   };
-  const cached = async alias => {
-    await page.waitForFunction(alias => {
-      const item = Alpine.$data(document.body).library.find(item => item.id === alias);
-      return item && Alpine.$data(document.body).libraryState(item) === "Cached";
-    }, alias);
-    assert.equal(await card(alias).locator(".badge").innerText(), "Cached");
-  };
+  const cached = id => page.waitForFunction(id => Alpine.$data(document.body).library.some(m => m.id === id && m.saved), id);
   try {
-    const response = await page.goto(base);
-    assert(!response.headers()["content-security-policy"].includes("unsafe-"));
-    await page.waitForFunction(() => window.Alpine && Alpine.$data(document.body).connected && !Alpine.$data(document.body).libraryLoading);
-    assert.equal(await page.locator("#library-tab").getAttribute("aria-selected"), "true");
-
-    await openAdd();
-    const searchStart = requests.length;
-    await page.locator("#model-source").pressSequentially("fixture/gui", { delay: 15 });
-    await page.locator("#model-source-suggestions").getByRole("option").filter({ hasText: "fixture/gui-choices" }).waitFor();
-    const searches = requests.slice(searchStart).filter(request => request.path === "/api/models");
-    assert.equal(searches.length, 1, "one typing pause makes one upstream repository search");
-    await page.locator("#model-source").press("ArrowDown"); await page.locator("#model-source").press("Enter");
-    assert.equal(await page.locator("#model-source").inputValue(), "fixture/gui-choices");
-    await page.locator("#model-alias").fill("gui-q8");
-    assert.equal(await page.locator("#add-model-submit").innerText(), "Review files");
-    await pause(350); await page.locator("#add-model-submit").click();
-    await page.locator(".file-inspector").waitFor({ state: "visible" });
-    assert.deepEqual(payloads(guiRepo.id), []);
-    assert.equal(await page.locator(".file-choice input:checked").count(), 0);
-    await page.locator(".file-groups button").filter({ hasText: "gui-Q8_0.gguf" }).click();
-    assert.equal(await page.locator("#source-entrypoint").inputValue(), "gui-Q8_0.gguf");
-    await page.locator("#file-search").fill("Q4");
-    assert.equal(await page.locator(".file-choice").count(), 1);
-    assert.equal(await page.locator(".file-choice input:checked").count(), 0, "filtering files preserves the hidden selected Q8 file");
-    await page.locator("#file-search").fill("");
-    assert.equal(await page.locator(".file-choice input:checked").count(), 1);
-    await page.setViewportSize({ width: 390, height: 844 });
-    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-    await page.screenshot({ path: path.join(root, "library-file-chooser-mobile.png"), fullPage: true });
-    await page.setViewportSize({ width: 1440, height: 1000 });
-    await page.screenshot({ path: path.join(root, "library-file-chooser.png"), fullPage: true });
-    await pause(350); await page.locator("#add-model-submit").click();
-    await page.getByRole("status").filter({ hasText: "Downloading: gui-q8" }).waitFor({ state: "visible" });
-    await page.screenshot({ path: path.join(root, "library-downloading.png"), fullPage: true });
-    await cached("gui-q8");
-    assert.deepEqual(additions.at(-1).files, ["gui-Q8_0.gguf"]);
-    assert.equal(additions.at(-1).entrypoint, "gui-Q8_0.gguf"); assert.equal(additions.at(-1).revision, commit);
-    assert.deepEqual(payloads(guiRepo.id), ["gui-Q8_0.gguf"]);
-
-    await openAdd();
-    await page.locator("#model-source").fill("fixture/gui-choices/");
-    const q4 = page.locator("#model-source-suggestions").getByRole("option").filter({ hasText: "gui-Q4_K_M.gguf" });
-    await q4.waitFor(); await q4.click();
-    assert.equal(await page.locator("#model-source").inputValue(), "fixture/gui-choices/gui-Q4_K_M.gguf");
-    await page.locator("#model-alias").fill("gui-exact");
-    assert.equal(await page.locator(".file-inspector").isVisible(), false);
-    assert.equal(await page.locator("#add-model-submit").innerText(), "Add and download");
-    const inspectionsBeforeExact = inspections.length;
-    await pause(350); await page.locator("#add-model-submit").click(); await cached("gui-exact");
-    assert.equal(inspections.length, inspectionsBeforeExact, "an exact GGUF skips the browser inspection step");
-    assert.deepEqual(payloads(guiRepo.id), ["gui-Q4_K_M.gguf", "gui-Q8_0.gguf"]);
-
-    for (const [alias, folder] of [["gui-encoder", "text_encoder"], ["gui-vae", "vae"]]) {
-      await openAdd(); await page.locator("#model-source").fill("fixture/components");
-      await page.locator("#model-alias").fill(alias);
-      await pause(350); await page.locator("#add-model-submit").click();
-      await page.locator(".file-inspector").waitFor({ state: "visible" });
-      await page.locator(".file-groups button").filter({ hasText: `${folder} checkpoint` }).click();
-      assert.equal(await page.locator("#source-entrypoint").inputValue(), folder);
-      assert.equal(await page.locator(".file-choice input:checked").count(), 2);
-      await pause(350); await page.locator("#add-model-submit").click(); await cached(alias);
-      assert.equal(additions.at(-1).entrypoint, folder);
-      assert(additions.at(-1).files.every(filename => filename.startsWith(folder + "/")));
+    await page.goto(base); await ready();
+    if (process.argv.includes('--browser-only')) {
+      await button('Download a model Browse Hugging Face.').click();
+    } else {
+      await button('Add model').click(); await dialog.getByText('Download a model', {exact:true}).click();
     }
-    await page.screenshot({ path: path.join(root, "library-cached.png"), fullPage: true });
-
-    await openAdd();
-    const input = page.locator("#model-source"), options = page.locator("#model-source-suggestions").getByRole("option");
-    await input.fill(`https://hf.co/fixture/components/tree/${commit}`);
-    await options.filter({ hasText: "text_encoder" }).click();
-    await options.filter({ hasText: "config.json" }).waitFor();
-    const folderUrl = await input.inputValue();
-    await input.pressSequentially("Mo");
-    await options.filter({ hasText: "model.safetensors" }).waitFor();
-    assert.equal(await options.count(), 1);
-    const ime = await page.context().newCDPSession(page);
-    await ime.send("Input.imeSetComposition", { text: "d", selectionStart: 1, selectionEnd: 1 });
-    await ime.send("Input.insertText", { text: "d" });
-    await ime.detach();
-    assert.equal(await input.inputValue(), folderUrl + "Mod");
-    await options.filter({ hasText: "model.safetensors" }).waitFor();
-    await options.click();
-    assert.equal(await input.inputValue(), `https://hf.co/models/fixture/components/blob/${commit}/text_encoder/model.safetensors`);
-    await input.fill(`https://hf.co/fixture/components/tree/${commit}`);
-    await options.filter({ hasText: "text_encoder" }).click();
-    await options.filter({ hasText: "config.json" }).waitFor();
-    const nextQuery = page.waitForResponse(response => response.url().startsWith(`${base}/api/sources/complete?`));
-    await input.fill(folderUrl + "nested");
-    const replaced = new URL((await nextQuery).url()).searchParams;
-    assert.equal(replaced.get("q"), folderUrl + "nested");
-    assert.equal(replaced.has("prefix"), false);
-    await page.locator("#add-model-dialog").getByRole("button", { name: "Cancel" }).click();
-    checks.push("selected URL folders support typed and composed prefixes; replacing the URL browses the new folder");
-
-    await openAdd();
-    await page.getByRole("button", { name: "Server path", exact: true }).click();
-    const noHubStart = requests.length;
-    await page.locator("#model-source").fill(path.join(root, "local-a"));
-    const directoryChoice = page.locator("#model-source-suggestions").getByRole("option")
-      .filter({ has: page.locator("strong").filter({ hasText: /^local-adapter$/ }) });
-    await directoryChoice.waitFor(); await directoryChoice.click();
-    await page.locator("#model-alias").fill("gui-local");
-    await page.locator("#add-model-submit").click();
-    await card("gui-local").waitFor(); assert.equal(await card("gui-local").locator(".badge").innerText(), "On server");
-    assert.equal(requests.length, noHubStart);
-    assert.equal(additions.at(-1).download, false);
-    assert.equal(additions.at(-1).source.replace(/\/$/, ""), adapterPath);
-    await page.locator("#model-tab").click();
-    await page.locator("#model-picker").fill("@gui-");
-    await page.locator("#model-picker-suggestions").getByRole("option").filter({ hasText: "gui-encoder" }).waitFor();
-    assert.match(await page.locator("#model-picker-suggestions").innerText(), /Cached|downloaded/);
-    await page.locator("#model-picker").press("Escape");
-
-    await page.locator("#families-tab").click();
-    await page.locator("#family-task").selectOption("speech"); await page.locator("#family-search").fill("qwen3");
-    assert.equal(await page.locator(".family-card").count(), 1);
-    assert.match(await page.locator(".family-card").innerText(), /Qwen3-TTS/);
-    assert.match(await page.locator(".family-card").innerText(), /VoiceDesign/);
-    await page.locator(".format-catalog > summary").click(); await page.locator("#format-search").fill("q8_0");
-    assert.equal(await page.locator(".format-table tbody tr").count(), 1);
-    assert.match(await page.locator(".format-table tbody").innerText(), /Available/);
-    await page.screenshot({ path: path.join(root, "library-family-formats.png"), fullPage: true });
-    await page.locator("#speech-tab").click();
-    await page.locator(".speech-role-grid article").filter({ hasText: "Design a voice" }).waitFor();
-    const beforeRoleAdds = additions.length;
-    await page.locator(".speech-role-grid").getByRole("button", { name: "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign", exact: true }).click();
-    assert.equal(await page.locator("#speech-overrides-designer_source").inputValue(), "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign");
-    await page.locator(".speech-role-grid").getByRole("button", { name: "Qwen/Qwen3-TTS-12Hz-0.6B-Base", exact: true }).click();
-    assert.equal(await page.locator("#speech-overrides-source").inputValue(), "Qwen/Qwen3-TTS-12Hz-0.6B-Base");
-    assert.equal(await page.locator("#speech-overrides-designer_source").inputValue(), "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign");
-    assert.equal(additions.length, beforeRoleAdds, "choosing a role changes the draft without acquiring files");
-    await page.screenshot({ path: path.join(root, "library-speech-roles.png"), fullPage: true });
-    assert.deepEqual(remote, [], "the served dashboard must only contact its own origin");
-    assert.deepEqual(errors, [], "the embedded bindings must run under the actual CSP");
-    checks.push("real Chromium Library review/select/download/cache, exact-file shortcut, component aliases and autocomplete");
-    checks.push("real Chromium searchable family/quantization catalog, speech-role fields and mobile chooser layout");
-    fs.writeFileSync(path.join(root, "browser-result.json"), JSON.stringify({ browser: browser.version(), inspections, additions, errors, remote }, null, 2));
+    await input('query').fill(chatRepo.id);
+    await button('Review source',dialog).click();
+    await input('alias').fill('gui-chat');
+    assert.deepEqual(payloads(chatRepo.id), []);
+    await pause(350);
+    await button('Download & load',dialog).click();
+    await page.getByText('Downloading model', {exact:true}).first().waitFor();
+    const timeout=setTimeout(()=>started.reject(new Error('No weight GET after submitting acquisition')),15000);
+    try { await started.promise; } finally { clearTimeout(timeout); }
+    await button('Cancel',page.locator('[x-ref=taskCard]')).click();
+    await nav('Downloads');
+    const current = page.locator('article').filter({hasText:'gui-chat'});
+    await current.getByText('Cancelled',{exact:true}).first().waitFor();
+    assert.equal(posts.some(p=>p.path==='/api/models/load'),false);
+    weights.delay=300;
+    await button('Retry',current).click();
+    await wait(() => Alpine.$data(document.body).server.ready);
+    await chat();
+    assert.equal(posts.find(p => p.path === '/api/models/load').body.model, '@gui-chat');
+    checks.push('Hub file review, cancel and retry, pinned acquisition, automatic load, streamed reply');
+    await nav('Runtime'); await button('Unload model').click();
+    await wait(() => !Alpine.$data(document.body).loaded);
+    await advanced('fixture/gui');
+    await page.locator('#advanced-source-suggestions').getByRole('option').filter({hasText:guiRepo.id}).waitFor();
+    await input('libInput').press('ArrowDown'); await input('libInput').press('Enter');
+    assert.equal(await input('libInput').inputValue(), guiRepo.id);
+    await pause(350);await button('Inspect',dialog).click();
+    await dialog.locator('button').filter({hasText:'gui-Q8_0.gguf'}).click();
+    await input('libDraft.query').fill('Q4');
+    assert.equal(await dialog.locator('.lib-file input:checked').count(), 0);
+    await input('libDraft.query').fill('');
+    assert.equal(await dialog.locator('.lib-file input:checked').count(), 1);
+    await page.setViewportSize({width:390,height:844});
+    assert(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth));
+    await page.screenshot({path:path.join(root,'files-mobile.png')});
+    await page.setViewportSize({width:1440,height:1000});
+    await input('libDraft.alias').fill('gui-q8');await input('libDraft.fetch').uncheck();
+    await pause(350);await button('Register alias',dialog).click();
+    await wait(() => Alpine.$data(document.body).library.some(m => m.id === 'gui-q8'));
+    assert.deepEqual(payloads(guiRepo.id), []);
+    assert.deepEqual(posts.findLast(p => p.path === '/api/library').body.files, ['gui-Q8_0.gguf']);
+    await pause(350); await button('Download missing files').click();await cached('gui-q8');
+    assert.deepEqual(payloads(guiRepo.id), ['gui-Q8_0.gguf']);
+    await advanced('fixture/components');await pause(350);await button('Inspect',dialog).click();
+    await dialog.locator('button').filter({hasText:'text_encoder checkpoint'}).click();
+    await input('libDraft.alias').fill('gui-encoder');
+    await pause(350);await dialog.locator('button.primary:visible').click();await cached('gui-encoder');
+    const body=posts.findLast(p => p.path === '/api/library').body;
+    assert.equal(body.entrypoint,'text_encoder');assert.equal(body.files.length,2);
+    await advanced(adapterPath);await button('Inspect',dialog).click();
+    await dialog.locator('[\\:value="libDraft.type"]').selectOption('adapter');
+    await input('libDraft.alias').fill('gui-local');await button('Register alias',dialog).click();await cached('gui-local');
+    await button('Build support').click();
+    await input('libQuery').fill('qwen3');
+    assert.match(await page.locator('body').innerText(), /Qwen3-TTS/);
+    assert.deepEqual(errors, []);
+    checks.push('keyboard source completion, mobile file chooser, register without download, subsets, component and local adapter registration');
   } catch (error) {
-    await page.screenshot({ path: path.join(root, "library-browser-failure.png"), fullPage: true });
-    fs.writeFileSync(path.join(root, "browser-failure.json"), JSON.stringify({ error: error.message, errors, remote, inspections, additions,
-      state: await page.evaluate(() => { const owner = window.Alpine?.$data(document.body); return owner && {
-        sourceInput: owner.sourceInput, addError: owner.addError, pending: owner.pending, tab: owner.tab,
-        selection: owner.selectedFiles, entrypoint: owner.sourceEntrypoint, libraryError: owner.libraryError
-      }; }) }, null, 2));
-    throw error;
-  } finally { await browser.close(); }
+    console.error(errors.slice(0,4), (await page.locator('body').innerText()).slice(-600),posts.slice(-3));
+    await page.screenshot({path:path.join(root,'library-browser-failure.png')});throw error;
+  } finally {await browser.close();}
 }
 
 async function main() {
@@ -442,7 +352,7 @@ async function main() {
     if (process.argv.includes("--browser-only")) {
       await browserAcceptance(base, localAdapter());
       const state = await api("/api/status");
-      assert.equal(state.instance_id, null); assert.equal(state.ready, false);
+      assert.equal(state.ready, false);
       assert.equal(state.downloads.jobs.some(job => ["running", "cancelling"].includes(job.state)), false);
       assert.deepEqual(mockErrors, []);
       const summary = { result: "passed", mode: "browser-only", root, checks, requests: requests.length };
@@ -538,22 +448,11 @@ async function main() {
     const nested = { alias: "nested", source: "fixture/nested", subfolder: "weights", files: ["weights/a.gguf"], entrypoint: "weights/a.gguf", download: false };
     await add(nested, 200);
     for (const location of ["blob/main/weights/a.gguf", "tree/main"]) {
-      const form = modelManager(async (url, options) => {
-        const body = JSON.parse(options.body);
-        if (url !== "/api/library") return api(url, body);
-        const rejected = await api(url, body, 409);
-        throw new Error(rejected.error.code);
-      });
-      form.aliasInput = nested.alias; form.aliasTouched = true; form.downloadNow = false;
-      form.sourceInput = `https://hf.co/${nested.source}/${location}`;
-      await pause(350); await form.addSource();
-      if (form.currentInspection) {
-        form.selectedFiles = nested.files; form.sourceEntrypoint = nested.entrypoint;
-        await form.addSource();
-      }
-      assert.equal(form.addError, "library_alias_exists", location);
+      const normalized = await api('/api/sources/normalize', {source:`https://hf.co/${nested.source}/${location}`});
+      const rejected = await add({...normalized,alias:nested.alias,download:false},409);
+      assert.equal(rejected.error.code, 'library_alias_exists');
     }
-    checks.push("dashboard exact and reviewed URL roots cannot replay a nested alias");
+    checks.push('exact and reviewed URL roots cannot replay a nested alias');
 
     const components = await inspect("fixture/components");
     assert.equal(components.requires_selection, true); assert.equal(components.groups.length, 2);
@@ -626,20 +525,16 @@ async function main() {
     fs.mkdirSync(shadow, { recursive: true });
     const bare = await add({ alias: "bare", source: standard.id, download: false }, 200);
     assert.equal(bare.entry.local_path, shadow);
-    const manager = modelManager((url, options) => api(url, options?.body && JSON.parse(options.body)));
-    manager.$refs = { addDialog: { close() {} } };
-    manager.sourceInput = `https://hf.co/${standard.id}/tree/main`;
-    manager.aliasInput = "pinned"; manager.aliasTouched = true;
-    await manager.addSource();
-    assert.equal(manager.currentInspection?.revision, commit, manager.addError);
+    const normalized = await api('/api/sources/normalize', {source:`https://hf.co/${standard.id}/tree/main`});
+    const manifest = await inspect(normalized.source, normalized);
+    assert.equal(manifest.revision,commit);
     standard.versions.set(laterCommit, new Map([["other.gguf", { bytes: Buffer.from("new revision"), oid: "c".repeat(40) }]]));
     standard.current = laterCommit;
-    await manager.addSource();
-    assert.equal(manager.addError, "");
-    const pinned = manager.library.find(item => item.id === "pinned");
+    const {entry:pinned} = await add({source:normalized.source,alias:'pinned',revision:manifest.revision,
+      files:manifest.selected_files,entrypoint:manifest.entrypoint,download:false},200);
     assert.equal(pinned.local_path, chat.local_path); assert.equal(pinned.revision, commit);
     assert.equal(pinned.requested_revision, commit);
-    checks.push("dashboard URL keeps its inspected pin despite a moving branch and a same-named local directory");
+    checks.push("URL keeps its inspected pin despite a moving branch and a same-named local directory");
     await inspect("fixture/invalid-index", {}, 400);
     assert.deepEqual(payloads("fixture/invalid-index"), []);
     await add({ alias: "bad-path", source: "fixture/variants", files: ["../escape.gguf"], entrypoint: "../escape.gguf", download: false }, 400);

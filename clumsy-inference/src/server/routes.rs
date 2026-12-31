@@ -3,13 +3,7 @@ use super::*;
 
 #[derive(Clone, Copy)]
 enum Endpoint {
-    Dashboard,
-    Styles,
-    ManagerStyles,
-    Script,
-    ManagerScript,
-    SchemaScript,
-    SourcePickerScript,
+    Asset(&'static str, &'static [u8]),
     Schemas,
     Discovery,
     Library,
@@ -25,8 +19,6 @@ enum Endpoint {
     GetExport,
     CancelExport,
     SourceCompletion,
-    Alpine,
-    Licenses,
     Status,
     ResolveModel,
     SaveDefaults,
@@ -100,14 +92,81 @@ impl Routes {
     pub fn new() -> Self {
         use Endpoint::*;
         let mut paths = matchit::Router::new();
+        // The binary owns the entire UI. Only these files are addressable.
+        macro_rules! assets {
+            ($directory:literal, $mime:literal, $($name:literal),+ $(,)?) => {
+                $(paths.insert(concat!("/", $name), vec![(Method::GET,
+                    Asset($mime, include_bytes!(concat!($directory, $name)))
+                )]).expect("unique Studio asset");)+
+            };
+        }
+        assets!(
+            "",
+            "text/javascript; charset=utf-8",
+            "vendor/alpine-csp-3.17.5.min.js",
+            "schema-form.js",
+            "source-picker.js"
+        );
+        assets!(
+            "",
+            "text/plain; charset=utf-8",
+            "vendor/licenses.txt",
+            "vendor/Lucide-LICENSE.txt"
+        );
+        assets!(
+            "studio/",
+            "text/css; charset=utf-8",
+            "style.css",
+            "studio.css",
+            "theme.css",
+            "core.css",
+            "library.css",
+            "engineering.css",
+            "placement.css",
+            "training.css",
+            "media.css"
+        );
+        assets!(
+            "studio/",
+            "text/javascript; charset=utf-8",
+            "app.js",
+            "studio.js",
+            "mark.js",
+            "theme.js",
+            "media.js",
+            "catalog.js",
+            "placement.js",
+            "training.js",
+            "library.js",
+            "engineering.js",
+            "operations.js",
+            "conversations.js",
+            "diagnostics.js",
+            "base-th.js",
+            "core-th.js",
+            "library-th.js",
+            "placement-th.js",
+            "engineering-th.js",
+            "media-th.js",
+            "training-th.js"
+        );
+        assets!(
+            "studio/",
+            "image/svg+xml",
+            "assets/Clumsy-logo.svg",
+            "assets/Clumsy-ready.svg",
+            "assets/Clumsy-smile.svg",
+            "assets/Clumsy-welcome.svg"
+        );
+        assets!("studio/", "image/webp", "assets/lake.webp");
         for (path, methods) in [
-            ("/", vec![(Method::GET, Dashboard)]),
-            ("/dashboard.css", vec![(Method::GET, Styles)]),
-            ("/manager.css", vec![(Method::GET, ManagerStyles)]),
-            ("/dashboard.js", vec![(Method::GET, Script)]),
-            ("/manager.js", vec![(Method::GET, ManagerScript)]),
-            ("/schema-form.js", vec![(Method::GET, SchemaScript)]),
-            ("/source-picker.js", vec![(Method::GET, SourcePickerScript)]),
+            (
+                "/",
+                vec![(
+                    Method::GET,
+                    Asset("text/html; charset=utf-8", include_bytes!("studio/index.html")),
+                )],
+            ),
             ("/api/configuration/schema", vec![(Method::GET, Schemas)]),
             ("/api/discovery", vec![(Method::GET, Discovery)]),
             (
@@ -127,8 +186,6 @@ impl Routes {
             ("/api/library/exports/{id}/cancel", vec![(Method::POST, CancelExport)]),
             ("/api/sources/normalize", vec![(Method::POST, NormalizeSource)]),
             ("/api/sources/complete", vec![(Method::GET, SourceCompletion)]),
-            ("/vendor/alpine-csp-3.17.5.min.js", vec![(Method::GET, Alpine)]),
-            ("/vendor/licenses.txt", vec![(Method::GET, Licenses)]),
             ("/health", vec![(Method::GET, Health)]),
             ("/api/status", vec![(Method::GET, Status)]),
             (
@@ -300,18 +357,7 @@ pub(super) async fn handle(
     let id = matched.params.get("id").map(str::to_owned);
     use Endpoint::*;
     match endpoint {
-        Dashboard => Ok(transport::static_response(
-            "text/html; charset=utf-8",
-            include_str!("dashboard.html"),
-        )),
-        Styles => Ok(transport::static_response(
-            "text/css; charset=utf-8",
-            include_str!("dashboard.css"),
-        )),
-        Script => Ok(transport::static_response(
-            "text/javascript; charset=utf-8",
-            include_str!("dashboard.js"),
-        )),
+        Asset(mime, bytes) => Ok(transport::static_response(mime, bytes)),
         Status => Ok(json_response(StatusCode::OK, service.status())),
         ListArtifacts => Ok(json_response(
             StatusCode::OK,
@@ -335,19 +381,7 @@ pub(super) async fn handle(
             service.changed.notify_waiters();
             Ok(json_response(StatusCode::OK, json!({"deleted":true})))
         }
-        ManagerScript => Ok(transport::static_response(
-            "text/javascript; charset=utf-8",
-            include_str!("manager.js"),
-        )),
-        SchemaScript => Ok(transport::static_response(
-            "text/javascript; charset=utf-8",
-            include_str!("schema-form.js"),
-        )),
         Schemas => Ok(schema::response()),
-        SourcePickerScript => Ok(transport::static_response(
-            "text/javascript; charset=utf-8",
-            include_str!("source-picker.js"),
-        )),
         Discovery => Ok(service.discovery.response()),
         Library => {
             let _permit = service.admit_transport()?;
@@ -371,18 +405,6 @@ pub(super) async fn handle(
             let _permit = service.admit_transport()?;
             source_completion::handle(request.uri().query(), &service, peer).await
         }
-        ManagerStyles => Ok(transport::static_response(
-            "text/css; charset=utf-8",
-            include_str!("manager.css"),
-        )),
-        Alpine => Ok(transport::static_response(
-            "text/javascript; charset=utf-8",
-            include_str!("vendor/alpine-csp-3.17.5.min.js"),
-        )),
-        Licenses => Ok(transport::static_response(
-            "text/plain; charset=utf-8",
-            include_str!("vendor/licenses.txt"),
-        )),
         ResolveModel => local_api::resolve_model(request, &service).await,
         SaveDefaults => local_api::save_defaults(request, &service).await,
         LoadModel => local_api::load_model(request, &service).await,

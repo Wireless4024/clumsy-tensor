@@ -299,61 +299,56 @@ async function browserReview(base, root) {
   const { chromium } = require(process.env.CLUMSY_PLAYWRIGHT || "playwright");
   const browser = await chromium.launch({ headless: true });
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
-  page.setDefaultTimeout(12000);
-  const errors = [], remote = [];
-  page.on("pageerror", error => errors.push(error.message));
-  page.on("console", message => { if (/Alpine|Content Security Policy|Refused to|invalid form control.*not focusable/i.test(message.text())) errors.push(message.text()); });
-  page.on("request", request => { if (!request.url().startsWith(base) && !/^(?:data:|blob:)/.test(request.url())) remote.push(request.url()); });
+  const {button, nav, errors, posts, dialog, ready, input} = require('./studio.cjs').studio(page,base);
   try {
-    const response = await page.goto(base);
-    assert(!response.headers()["content-security-policy"].includes("unsafe-"));
-    await page.waitForFunction(() => window.Alpine && Alpine.$data(document.body).connected && !Alpine.$data(document.body).libraryLoading);
-    const card = alias => page.locator("#library-panel .library-card").filter({ has: page.getByRole("heading", { name: alias, exact: true }) });
-    await card("bf16").getByRole("button", { name: "Export…", exact: true }).click();
-    await page.waitForFunction(() => !Alpine.$data(document.body).encodingLoading);
-    assert.equal(await page.locator("#export-format").inputValue(), "q8_0");
-    await page.locator("#export-format").selectOption("iq4_xs"); await page.locator("#export-policy").selectOption("balanced");
-    const dialog = page.locator("#library-export-dialog");
-    assert.match(await dialog.locator(".encoding-summary").innerText(), /IQ4_XS.*Q5_K.*Q6_K/);
-    await page.screenshot({ path: path.join(root, "compiled-encoding-desktop.png") });
-    await page.setViewportSize({ width: 390, height: 844 });
-    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-    await page.screenshot({ path: path.join(root, "compiled-encoding-mobile.png") });
-    await page.locator("#export-all-layers").uncheck();
-    await page.locator("#export-format").selectOption("copy");
-    assert.match(await dialog.locator(".encoding-summary").innerText(), /without vision components/);
-    assert.equal(await dialog.locator("#export-source-suggestions").getAttribute("aria-label"), "Library sources to export");
-    assert.equal(await page.locator("#export-policy").isVisible(), false);
-    assert.equal(await page.locator("#export-layers").isDisabled(), true);
-    assert.equal(await page.locator("#export-alias").inputValue(), "bf16-copy");
-    await page.locator("#export-alias").fill("ui-copy");
-    const posted = page.waitForRequest(request => request.method() === "POST" && request.url() === base + "/api/library/exports");
-    await page.locator("#start-library-export").click();
-    assert.deepEqual((await posted).postDataJSON(), { source: "@bf16", alias: "ui-copy" });
-    await card("ui-copy").getByText("On server", { exact: true }).waitFor();
-    await page.setViewportSize({ width: 1440, height: 1000 });
-    await page.locator(".export-job").filter({ has: page.getByRole("heading", { name: "balanced", exact: true }) })
-      .getByRole("button", { name: "Tensor plan and details", exact: true }).click();
-    const details = page.locator("#library-export-details");
-    await details.locator("tbody tr").first().waitFor();
-    assert.match(await details.innerText(), /balanced layer band/);
-    await page.screenshot({ path: path.join(root, "compiled-tensor-plan.png") });
-    await details.getByRole("button", { name: "Close", exact: true }).click();
-    await card("bf16-copy").getByRole("button", { name: "Remove…", exact: true }).click();
-    const remove = page.locator("#library-remove-dialog");
-    await page.waitForFunction(() => Alpine.$data(document.body).removePlan && !Alpine.$data(document.body).removePlanLoading);
-    assert.equal(await page.locator("#remove-library-files").isChecked(), false);
-    await remove.locator(".removal-plan summary").click();
-    assert.match(await remove.innerText(), /Keep/);
-    await page.screenshot({ path: path.join(root, "compiled-cache-removal.png") });
-    await remove.getByRole("button", { name: "Cancel", exact: true }).click();
-    assert.deepEqual(errors, []); assert.deepEqual(remote, []);
-    fs.writeFileSync(path.join(root, "compiled-browser-result.json"), JSON.stringify({ browser: browser.version(), errors, remote }, null, 2));
-  } catch (error) {
-    await page.screenshot({ path: path.join(root, "compiled-browser-failure.png"), fullPage: true });
-    fs.writeFileSync(path.join(root, "compiled-browser-failure.json"), JSON.stringify({ error: error.message, errors, remote }, null, 2));
-    throw error;
-  } finally { await browser.close(); }
+    await page.goto(base);await ready();await nav('Model library');
+    await button('Export / Quantize').click();
+    const source = page.getByLabel('Model or collection');
+    const encoding = page.getByLabel('Base encoding');
+    await source.selectOption('tiny');
+    await page.getByText('GGUF weights can only be copied unchanged.', { exact: true }).filter({ visible: true }).waitFor();
+    assert.deepEqual(await encoding.locator('option:enabled').allTextContents(), ['Copy unchanged']);
+    await source.selectOption('bf16');
+    await encoding.selectOption('iq4_xs');
+    await page.getByLabel('Tensor policy').selectOption('balanced');
+    await page.getByLabel('New output alias').fill('ui-quantized');
+    await page.getByText('Advanced layer selection', {exact:true}).click();
+    await page.locator('.eng-export').getByLabel('Layer numbers or ranges').fill('0, 2, 4');
+    const launch=page.waitForResponse(r=>r.url()===base+'/api/library/exports' && r.request().method()==='POST');
+    await button('Start export').click();
+    const response=await launch;
+    assert.equal(response.status(),202,await response.text());
+    assert.deepEqual(posts.findLast(p=>p.path==='/api/library/exports').body, {
+      alias:'ui-quantized',source:'@bf16',encoding:{format:'iq4_xs',preset:'balanced',tier_formats:['iq4_xs','q5_k','q6_k'],layers:[0,2,4]}
+    });
+    const card=page.locator('.eng-task').filter({hasText:'ui-quantized'});
+    await page.waitForFunction(()=>Alpine.$data(document.body).library.some(m=>m.id==='ui-quantized' && m.saved));
+    await button('Inspect tensor plan',card).click();
+    await page.locator('.eng-plan tbody tr').first().waitFor();
+    assert.match(await page.locator('.eng-plan tbody').innerText(),/Encode/);
+    await page.screenshot({path:path.join(root,'tensor-plan.png')});
+    await button('Models').click();
+    const review = async alias => {
+      const row=page.locator('.library-row').filter({hasText:alias});
+      await button('Model details and settings',row).click();
+      await button('Remove from library',dialog).click();
+      await page.waitForFunction(()=>Alpine.$data(document.body).removal);
+      assert.equal(await input('libCleanup').isChecked(),false);
+    };
+    await review('bf16-copy');
+    assert.match(await dialog.innerText(),/Retain/);await button('Cancel',dialog).click();
+    await review('ui-quantized');
+    await button('Remove alias',dialog).click();
+    await dialog.waitFor({state:'hidden'});
+    await button('Retained files').click();
+    await button('Review retained files',page.locator('.library-row').filter({hasText:'ui-quantized'})).click();
+    await input('libRestore').fill('ui-restored');await button('Restore alias',dialog).click();
+    await page.waitForFunction(()=>Alpine.$data(document.body).library.some(m=>m.id==='ui-restored'&&m.saved));
+    assert.deepEqual(errors,[]);
+  } catch(error){
+    console.error(errors.slice(0,5), (await page.locator('body').innerText()).slice(-550));
+    await page.screenshot({path:path.join(root,'compiled-browser-failure.png')});throw error;
+  } finally {await browser.close();}
 }
 
 async function reopen({ root, workspace, env, alias, nativePath }) {

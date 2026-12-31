@@ -50,7 +50,7 @@ the build outputs when needed. No existing `target/` binary is required. Cargo
 options go before `--`; server options go after it. Repeat the features shown in
 each command so a previous build's backend or tracing selection is not assumed.
 
-This binds `127.0.0.1:8000` before loading, serves the dark dashboard at `/`, and
+This binds `127.0.0.1:8000` before loading, serves Clumsy Studio at `/`, and
 submits an optional preload on the resolved device: saved or explicit settings win;
 new profiles prefer discovered CUDA, then HIP, then CPU. `GET /health` returns `200` only when the
 model and its KV cache are ready; idle, loading and failed states return `503`.
@@ -134,7 +134,7 @@ To enable the supported paired visual component, include top-level
 `"images": true` beside `"model"` in the load request. It is a top-level
 option, separate from `overrides` and saved deployment preferences, and requires an
 `image-io` build. Follow the [dashboard image-input steps](using-models.md#chat-about-an-image)
-to enable **Load image input**. See [image loading](images.md#load-a-model) for
+to select **Enable image attachments**. See [image loading](images.md#load-a-model) for
 complete API examples and runtime capability reporting.
 
 One model may be loaded at a time. Changes return `409 model_busy` while a model
@@ -1377,7 +1377,7 @@ request (`text`) and image profile request (`image`), plus `image_enabled` and
 `hub_enabled` build facts. Builds with `audio-io` also include the speech profile
 request (`speech`). Schemars derives these from the Rust request types;
 custom wire representations and static bounds are annotated beside their owners.
-The dashboard's **Models** configuration forms use one shared renderer. Common
+Studio's text, image and speech forms share a schema renderer. Common
 fields appear first; other fields remain available under **Advanced settings**.
 There is no separate handwritten list of settings for each model editor.
 

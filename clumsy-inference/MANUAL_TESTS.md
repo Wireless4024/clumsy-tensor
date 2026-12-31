@@ -228,7 +228,7 @@ CLUMSY_DEVICE=cpu node clumsy-inference/tests/speech.browser.cjs
 ```
 
 This test drives the real Speech UI: explicit Base/Designer configuration,
-active-profile reload for both catalog/status response orders with native defaults,
+active-profile reload with native defaults,
 preview invalidation on identical-profile configuration, design, WAV playback/download,
 atomic voice saving, new-text synthesis, server restart and saved-profile reuse.
 It verifies the manifest and single F32 prompt tensor, plays a saved local
@@ -893,21 +893,16 @@ multi-model phase scheduler remain separate capabilities. The dashboard's
 scripted release/restoration-failure checks below prove UI behavior; use this
 trained native check for actual worker reclamation.
 
-## Management dashboard
+## Clumsy Studio dashboard
 
-The dependency-free editor tests exercise stale source/inspection responses,
-draft preservation during polling, inherited source preferences, automatic resets,
-metadata refresh after loading/preparation, temporary applied-but-unsaved settings,
-valid small numeric values and saving without a load. Run them with
-Node 18 or newer:
+Use Node 22 or newer. The dependency-free tests cover split SSE frames, session
+selection and recovery, tool results, device selectors, file groups, removal
+plans, download continuations, image limits, ordered edit bodies, cancellation,
+voice compatibility and autocomplete:
 
 ```sh
 node --test clumsy-inference/tests/dashboard.test.cjs clumsy-inference/tests/workbench.test.cjs
 ```
-
-The workbench tests cover source debounce, stale responses, request cancellation,
-local/Hub scopes, cooldown handling, explicit file selection, canonical alias
-identity, cache availability and download notifications without contacting Hugging Face.
 
 The Rust server target also checks explicit default saving during admitted work,
 invalid edits without writes, temporary sampling overrides for existing and new
@@ -920,7 +915,7 @@ installed Playwright package. Tooling stays under `target/`; the dashboard itsel
 has no npm build or runtime package dependency. For example:
 
 ```sh
-cargo build --locked -p clumsy-inference
+cargo build --locked -p clumsy-inference --features image-io,fast-cpu-compile
 npm install --prefix target/dashboard-browser-tools --no-save playwright@1.58.2
 PLAYWRIGHT_BROWSERS_PATH="$PWD/target/dashboard-browser-tools/browsers" \
   node target/dashboard-browser-tools/node_modules/playwright/cli.js install chromium --only-shell
@@ -940,46 +935,13 @@ checks, not an arbitrary trained checkpoint. Such a run does not establish
 numerical correctness or model quality. The script owns a disposable
 server on `127.0.0.1:0`, creates tiny tokenizer/profile fixtures under a unique
 `target/dashboard-browser-*` directory, and stops the server and browser at exit.
-Use `--reasoning-history-only` to run the focused saved-reasoning renderer check
-against the selected executable, including incomplete items and separate answers.
-Use `--source-dialog-only` for empty/visible combobox Escape ownership and native
-Add model dialog focus at desktop and mobile sizes, without model execution.
-It prints the evidence directory, including desktop/mobile screenshots and a
-server log. It checks Models → Library as the initial page, sidebar and model-tab keyboard
-navigation, desktop configuration width, drafts retained across page changes,
-and the existing management/chat flows. The fixture remains available for diagnosis.
-
-To include upload, preview, image history and cached text continuation, build
-with `image-io` and set `CLUMSY_IMAGE_MODEL` to a complete supported image source
-or standalone bundle. Include `ggml` when using Q8 weights. The image follow-up
-must report positive cached tokens and zero vision passes.
-Tool UI checks use scripted SSE/history over the real served dashboard: ordered
-items, exact plain-text download, failure redraw, retained artifacts and reopened
-history. Model/session transitions clear incompatible tool selections, and
-ordinary requests omit inactive tool limits. The resident engine tests execute the real parser/executor with scripted
-model tokens; a separate trained-checkpoint run establishes model tool behavior.
-For the optional image-input flow, the browser runner selects CPU, a 1,024-token
-context, one lane and a 16-token prefill chunk; `CLUMSY_DEVICE` does not override
-these UI selections.
-
-The browser checks generated schema shapes against real resolver requests,
-served CSP and local-only assets, idle/source selection,
-keyboard tabs, capability choices, valid numeric boundaries, polling without lost
-edits, temporary loads with unsaved state, saving without live changes, reload,
-load-time catalog/availability refresh, streamed chat with request sampling,
-failed download/retry while serving, unload with conversation retention, narrow
-layout and dialog focus/Escape. It also checks empty-string overrides and
-save/inherit/save sampling preservation, inherited values after Check settings and
-first successful loading, and visible settings-check errors in the action-error dialog.
-Invalid loading settings reveal and focus the inline configuration field.
-Advanced reply settings use a native modal dialog. The browser check verifies
-that hidden invalid controls open before focus/validation, settings do not consume
-an unsent message, and tool controls remain reachable in desktop/mobile dialogs.
-Post-acceptance load failures remain visible inline with recovery actions and clear
-after a successful retry. Repeated status polls do not open a modal or move focus.
-It does not qualify full checkpoints or GPUs. Download cancellation ownership is
-covered by the Rust owner tests; this browser flow does not interrupt a real Hub
-payload transfer.
+The runner checks the server schema and CSP, local first chat, temporary and
+saved options, placement, workspace drafts, keyboard navigation, narrow Thai
+layout, interrupted streams before and after commit, reconnection, stopping,
+session selection/deletion, media setup and unavailable training. It does not
+qualify trained checkpoints or GPUs. Set `CLUMSY_IMAGE_MODEL` to a compatible
+vision checkpoint with chat assets for image-only input, preview, removal and
+retained history. Include `ggml` for GGUF weights.
 
 The focused Library runner starts a disposable Clumsy server and a loopback Hub
 fixture, with its own profile and cache directories. It checks repository/tree
@@ -994,10 +956,11 @@ cargo build --locked -p clumsy-inference --no-default-features \
 node clumsy-inference/tests/library.http.cjs
 ```
 
-Add `--browser` to exercise the same real endpoints through the embedded UI,
-including the file chooser, download notification, exact-file bypass, source
-comboboxes, family/format search and speech roles. It uses the same Playwright
-installation described above, with no intercepted browser API responses:
+Add `--browser` to exercise the embedded Studio UI. Use `--browser-only` for
+first-run acquisition, cancellation, retry, streamed chat and file selection
+without the preceding HTTP scenarios. Use `--followup-only --browser` for
+export tiers, layer selection, plans, removal and alias restoration. The browser
+uses the real Clumsy APIs; only the upstream Hub is a fixture.
 
 ```sh
 CLUMSY_PLAYWRIGHT="$PWD/target/dashboard-browser-tools/node_modules/playwright" \
@@ -1120,14 +1083,9 @@ browser edit trial and its saved-file versus playground-state distinction.
 Run the dependency-free dashboard controller checks with the existing Node
 command above. For actual generation through the served UI, select an executable
 built with `image-io`, prepare the same image fixtures, and set
-`CLUMSY_IMAGE_GENERATION=1` in the real-browser recipe. This verifies named profile
-identity after a page reload, failed profile selection, valid initial dimensions,
-inherited defaults immediately after first configuration,
-exact pinned-memory limits, generation across page changes, decoded PNG preview, download,
-visible error dialogs, preview retention after invalid local input and desktop/mobile layout. It also
-runs text → image → text, checks retained host state and stable instance identity,
-disconnects/reconnects while text is suspended, and sends the next text turn to
-verify on-demand restoration without a manual load. It is independent of
+`CLUMSY_IMAGE_GENERATION=1` in the real-browser recipe. This verifies the component
+configuration, bounded dimensions and steps, exact pinned-memory budget and
+PNG download against the real generation response. It is independent of
 `CLUMSY_IMAGE_MODEL`, which enables still-image input to text chat.
 
 ### Stock Open WebUI Native image chat

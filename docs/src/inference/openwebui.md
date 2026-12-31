@@ -115,8 +115,8 @@ pixels and 40 steps. Asset formats, component precision and device memory still
 have to satisfy the image guide. Configuration does not load all components at
 once. Resend this configuration after each Clumsy restart.
 
-For editing, choose **Qwen Image 2.1 · Q8 GGUF · Editing** in Clumsy's image
-management view, or use preset `qwen-image-2.1-q8-gguf-edit` through the
+For editing, choose **Qwen Image 2.1 · Q8 GGUF · Editing** in Studio's
+**Images → Configure** panel, or use preset `qwen-image-2.1-q8-gguf-edit` through the
 [preset configuration API](image-generation.md#download-a-hub-recipe). It supplies
 the visual source and 512x512 editing budgets. A saved generation profile must
 explicitly select this editing recipe; reopening it retains its original source.
@@ -688,7 +688,7 @@ model-selection reliability and numerical image quality are outside this recipe.
 ### Generate through the chat model
 
 Configure a Qwen Image pipeline in Clumsy before enabling this tool. Select a
-downloaded image preset in Clumsy's management view and choose **Use this model**,
+downloaded image recipe in **Images → Configure** and choose **Activate profile**,
 or configure its saved profile through the
 [image profile API](image-generation.md#download-a-hub-recipe):
 
@@ -1024,14 +1024,14 @@ their model/API documentation.
 
 Create and save the voice in Clumsy before selecting it in Open WebUI:
 
-1. In Clumsy's **Models → Speech models**, configure an explicit
+1. In Studio's **Speech → Configure** panel, enter an explicit
    `Qwen/Qwen3-TTS-12Hz-0.6B-Base` speech source and
    `Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign` designer source. Set a served alias
-   such as `qwen3-tts-base`, select **Save defaults**, then **Use this profile**.
-2. In Clumsy's **Speech** page, generate a short design preview, listen, and
+   such as `qwen3-tts-base`, select **Save profile**, then **Activate profile**.
+2. In **Voice design**, generate a short design preview, listen, and
    save it with a stable voice ID such as `calm-guide`.
-3. Use **Speak with a voice** to check different text with that saved voice.
-   The **Call this voice from a client** panel shows its exact model alias
+3. Use **Speak** to check different text with that saved voice.
+   The **Use this voice in another application** panel shows its exact model alias
    and voice ID.
 4. In Open WebUI's speech settings, use that alias as **Model** and the saved
    ID as **Voice**. Keep the same Clumsy URL and WAV parameters above.

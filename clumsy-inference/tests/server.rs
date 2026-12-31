@@ -1110,16 +1110,15 @@ fn dashboard_status_sessions_and_sse_use_the_loaded_service() {
     let (status, headers, html) = receive_text(server.send("GET", "/", ""));
     assert_eq!(status, 200);
     assert!(headers.to_ascii_lowercase().contains("content-security-policy:"));
-    assert!(html.contains("/dashboard.js"));
-    assert!(html.contains("/manager.js"));
-    assert!(html.contains("id=\"generation-form\""));
-    assert!(html.contains("/vendor/alpine-csp-3.17.5.min.js"));
+    assert!(html.contains("Clumsy Studio"));
+    assert!(html.contains("x-data=\"clumsy\""));
+    assert!(html.contains("vendor/alpine-csp-3.17.5.min.js"));
     assert!(!headers.contains("unsafe-eval"));
     assert!(!headers.contains("unsafe-inline"));
     for (path, expected) in [
-        ("/manager.js", "modelManager"),
-        ("/manager.js", "imageGenerator"),
-        ("/manager.css", ".model-toolbar"),
+        ("/app.js", "studioComponent"),
+        ("/style.css", "color-scheme: dark"),
+        ("/vendor/Lucide-LICENSE.txt", "Feather"),
         ("/vendor/alpine-csp-3.17.5.min.js", "3.17.5"),
         ("/vendor/licenses.txt", "Caleb Porzio"),
     ] {
@@ -1128,8 +1127,9 @@ fn dashboard_status_sessions_and_sse_use_the_loaded_service() {
         assert!(headers.to_ascii_lowercase().contains("x-content-type-options: nosniff"));
         assert!(asset.contains(expected), "{path}");
     }
-    let (_, _, css) = receive_text(server.send("GET", "/dashboard.css", ""));
-    assert!(css.contains("color-scheme:dark"));
+    for path in ["/dashboard.js", "/manager.js", "/preview.html", "/mock.js"] {
+        assert_eq!(server.request("GET", path, "").0, 404);
+    }
     let (_, state) = server.request("GET", "/api/status", "");
     assert_eq!(state["ready"], true);
     assert!(state["device_memory"].is_null());

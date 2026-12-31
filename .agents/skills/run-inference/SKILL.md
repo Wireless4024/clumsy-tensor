@@ -1,7 +1,7 @@
 ---
 name: run-inference
 description: >-
-  Run and diagnose Clumsy's local inference CLI, dark dashboard, streaming
+  Run and diagnose Clumsy's local inference CLI, Clumsy Studio dashboard, streaming
   Responses API and stdin sessions. Use for a first chat setup, model-loading
   readiness, backend selection, still-image chat, bounded speech transcription,
   session compaction or inference
@@ -141,9 +141,8 @@ availability does not establish all backends, checkpoint sizes or quality.
 
 For Qwen3.5 or causal Gemma4 E2B, add the `image-io` build feature and load with
 `serve MODEL --images`. Management requests use top-level `"images": true`,
-beside `model`, not inside `overrides`. The dashboard exposes **Load image input**
-in **Models → Text models → Customize**. Clear its **Use inherited value** checkbox,
-then enable it. This option is per-load and is never saved in profiles;
+beside `model`, not inside `overrides`. In Clumsy Studio, review the model and choose
+**Load settings → Enable image attachments**. This option is per-load and is never saved in profiles;
 ordinary text loads do not acquire visual weights or processor assets. Check the
 ready instance's `configuration.capabilities.image_input.supported` flag.
 Image loads require BF16 KV: select `--kv-format bf16`, or use **Use automatic** or
@@ -345,15 +344,16 @@ executor's thread. There is no Tensor-specific nested wrapper.
 
 ## Confirm readiness and one streamed response
 
-The dashboard opens **Models → Library**. Register/download sources there, then
-use explicit `@alias` references in text, image, speech or adapter settings.
+Clumsy Studio opens **Chat**. Choose **Use a local model** or **Download a model**,
+review the source, then load it. For a custom file set, open **Model library →
+Advanced source**. Use explicit `@alias` references in text, image, speech or adapter settings.
 Repository inspection lets users choose GGUF variants or component files before
 acquisition; exact GGUF paths skip the chooser. The
 [model library guide](../../../docs/src/inference/model-library.md) owns the
 source/alias, cache and supported-family workflow. New server profiles prefer
 discovered CUDA, then HIP, then CPU; saved and explicit device settings win.
 The Chat composer places Attach image beside Send and opens per-reply controls
-in Advanced settings. These controls do not replace readiness or memory admission.
+in Reply settings. These controls do not replace readiness or memory admission.
 
 Open `http://127.0.0.1:8000/` for the dashboard. In another terminal:
 

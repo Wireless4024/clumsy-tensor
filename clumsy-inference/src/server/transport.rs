@@ -614,8 +614,8 @@ pub(super) async fn respond(
         ))
         .expect("fixed response headers"))
 }
-pub(super) fn static_response(content_type: &'static str, text: &'static str) -> Response<ResponseBody> {
+pub(super) fn static_response(content_type: &'static str, bytes: &'static [u8]) -> Response<ResponseBody> {
     Response::builder().header("content-type",content_type).header("cache-control","no-cache")
         .header("content-security-policy","default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
-        .header("x-content-type-options","nosniff").body(ResponseBody::full(Bytes::from_static(text.as_bytes()))).expect("fixed static headers")
+        .header("x-content-type-options","nosniff").body(ResponseBody::full(Bytes::from_static(bytes))).expect("fixed static headers")
 }

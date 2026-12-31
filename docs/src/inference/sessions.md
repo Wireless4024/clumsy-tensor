@@ -11,107 +11,61 @@ guaranteed to sum to the device's used-memory value.
 ## Manage models in the browser
 
 Start with `clumsy-inference serve`, then open the announced dashboard address.
-The dashboard opens on **Models** and uses a dark theme by default. The sidebar
-keeps **Chat**, **Images**, **Speech**, **Models**, **Downloads** and **Runtime**
-available throughout the workspace. **Models** opens the shared **Library**, with
-**Text models**, **Image models**, **Speech models** and **Supported families** tabs.
-The header shows server connection
-separately from the current chat model, its state and device. Switching pages
-preserves drafts, conversations, running requests and the generated image. A page
-reload starts in Models; unsaved browser drafts and the image preview are not persisted.
+Clumsy Studio opens in **Chat**. [Start with a local file or download a model](index.md#2-add-a-model).
+The connection indicator describes the server, not whether a model is ready.
+Changing workspaces keeps unsent messages, editor drafts and generated previews
+in this tab. On refresh, Studio reopens the selected server conversation if it
+still exists; unsent drafts and local previews do not survive a reload.
 
-In **Models → Library**, choose **Add model**, give the source an alias and choose
-**Hugging Face** or **Server path**. Repository search expands into folder and file
-completion after `org/repo/`; server paths complete against the server filesystem.
-Suggestions wait for a 300 ms typing pause and obsolete requests are cancelled.
-**Download now** starts a tracked acquisition when adding a Hub source. Registering
-a server path uses existing files. A source can then be selected as `@alias` in
-text, image, speech or adapter fields. See [the model library guide](model-library.md)
-for repository file selection, cache status, component aliases and supported families.
+- **Model library** registers sources and prepares files separately from loading.
+  Use [Advanced source](model-library.md#add-a-source) for revisions, file groups,
+  collections and register-only aliases. **Build support** reports what this
+  executable can use. **Downloads** shows attempts and file progress. Retry
+  creates a new attempt with the original options. The catalog does not scan
+  the entire Hub cache.
+- **Images** and **Speech** each have a **Configure** panel above their workspace.
+  [Image recipes and local components](image-generation.md) and [speech profiles
+  and voices](audio-speech.md) have separate active configurations.
+- **Runtime** shows the active configuration, queue, timing and cache counters,
+  device observations, loading and memory admission. A dash is not zero. Use
+  **Unload model** to release the chat model without deleting conversations.
+- **Fine-tune** lets you inspect a sample of a dataset locally, choose layers and
+  settings, review the plan and download it. The server cannot execute a training
+  run, cancel one or register its results.
 
-In **Models → Text models**, choose a library alias or enter a source directly.
-Source selection reads saved preferences and inspects existing files. The running
-model changes when you choose **Load model**. Same-basename raw local sources still
-share preferences, while each picker choice retains its explicit source.
+Review a model to change how it loads. **Load settings** offers the device and
+image input. **Advanced configuration** uses the server schema, including offline
+loading, sampling defaults, context, KV, memory, streaming, scheduling and tuning.
+Use the drafter controls for built-in MTP or a separate draft checkpoint, and
+**LoRA adapter** for an acquired adapter. The loader checks compatibility.
+**Edit placement** in Runtime uses the loaded model's actual groups. You can also
+supply a placement profile as JSON before loading.
 
-For a first conversation, select a source, review the compact **Load settings**
-summary, then choose **Load model**. Progress stays beside that action. When the
-model is ready, **Open chat →** takes you to the composer; sending the first
-message creates a conversation automatically.
+- **Use inherited value** omits a field. Uncheck it to override a value. Available
+  resets follow the [configuration schema](serving.md#start-idle-and-manage-models).
+  Zero, false and empty strings are values where allowed, not instructions to inherit.
+- **Check settings** resolves a preview. Compare saved, requested and effective
+  settings. Device names and total memory are not proof of fit: the load runs the
+  [resource preflight](../models/resource-preflight.md).
+- **Save defaults** [persists preferences](serving.md#save-defaults-without-reloading)
+  without replacing the running model. Supply both temperature and top p to set
+  sampling defaults. Load or reload to apply changes. Model loads cannot be
+  cancelled; you can leave the dialog while the server works.
 
-| Control | Behavior |
-| --- | --- |
-| Load model / Apply and reload / Reload model / Retry load | Submit the current draft through the common loader; replacement retires the previous instance |
-| Open chat → | Open Chat for the selected ready model, or a suspended model that can resume on a request |
-| Unload current model | Release the current model while preserving conversation history, source images and cached files |
-| Download files | Prepare files independently while another model can serve |
-| Check files | Recheck local/cache availability without network acquisition or profile writes |
-| Check settings | Resolve the current draft without loading or saving it |
-| Save defaults | Persist load, placement and complete sampling preferences without changing the running model |
+In Chat, use **Reply settings** for next-turn sampling, seed, output limits and
+artifact tools. A blank sampling value inherits the model default. Choose **New
+chat** for instructions and automatic compaction; **Conversation settings** shows
+the handover and **Compact now** when supported. **Chat history** selects and
+deletes sessions, including ones created through stdin. Stop requests cannot undo
+a committed turn. After an interrupted stream, Studio checks the saved revision
+before restoring an uncommitted message. Regeneration is unavailable; send a new
+message instead of replacing the saved reply.
 
-The **Text models** section owns the editable draft and shows saved preferences separately
-from the last resolved preview. Status polling preserves edits, and successful
-loads refresh saved preferences, catalog entries and cached availability without
-replacing the draft. Loading temporary settings keeps them marked unsaved; Save
-defaults can then persist that active draft without another reload. The **Runtime**
-page reports the admitted configuration, loading progress and metrics for the
-actual selected instance. Saving or editing does not change that instance;
-**Reload to apply** marks the distinction. Ordinary loads preserve existing
-preferences; the first successful load initializes missing files.
-
-**Customize** opens the schema-generated configuration form. Device, context
-length and image input are available first; **Advanced settings** contains source,
-sampling, placement, memory and streaming options. A checked **Use inherited
-value** box omits that setting from the request and displays its inherited value.
-Clear the box to enter an explicit value. Settings that support a reset offer
-**Use automatic**, **Use default** or **Clear value**; **Set a value** returns to an
-editable value. Sampling defaults inherit when omitted or null, so they have no
-reset action. Request-only options can be left unset. An empty input is not an
-automatic reset. Explicit zero, false and empty strings remain
-values where the setting permits them. Saving sampling defaults requires both
-temperature and top p, either explicitly entered or inherited from the resolved
-profile. Byte fields preserve exact integers. Backend/KV
-suggestions and submission checks use facts from the matching cached inspection
-or loaded source; an uninspected source has unknown capabilities. New profiles
-prefer a discovered CUDA device, then HIP, then CPU. Saved and explicit device
-settings take precedence. Device suggestions show the discovered name and total
-memory where available; this is not a free-memory or model-fit estimate. Loading performs the
-[resource preflight](../models/resource-preflight.md).
-
-Load failures remain visible beside recovery actions: review settings, retry the
-selected model or choose another source. Status updates do not open an error
-dialog or move keyboard focus. A rejected action or invalid request still opens
-the action-error dialog; invalid form fields are revealed and focused.
-
-For Qwen3.5 or causal Gemma4 E2B still-image chat, enable **Load image input** in
-the configuration form before loading, using an `image-io` build. This is an explicit
-per-load option and is not saved in profiles. A new conversation in **Chat** then offers
-**Attach image** beside **Send**; the first turn can contain an image alone or ordered image/text
-parts. Later turns are text. The committed image remains visible when reopening
-the session. See [still-image chat](images.md) for the request shape and bounds.
-
-**Downloads** shows independent attempt progress and errors. Cancel requests wait
-for the job's terminal state; retry creates a fresh attempt using its original
-source options. Download completion establishes file availability, not a loaded
-or GPU-admitted model. The catalog does not scan the entire Hub cache. See the
-[management API](serving.md#start-idle-and-manage-models) and
-[profile-save contract](serving.md#save-defaults-without-reloading).
-
-In **Chat**, open the **Advanced settings** popup beside the composer for
-temperature, top p, seed, output limits and tool choices. New dashboard chats
-start with a limit of 1,024 output tokens per reply. Reopening a chat uses its own
-limit. While you wait for the first output, **Stop** cancels the request.
-The waiting message is not saved in the conversation. **Done** checks the fields
-and returns to the composer; Escape closes the popup. Invalid hidden settings are
-revealed and focused before a message can be sent. Blank sampling values inherit loaded defaults; zero temperature
-requests greedy decoding. These per-reply values are not saved. The browser seed control accepts
-nonnegative integers through JavaScript's exact integer limit, `9007199254740991`.
-**Conversation tools** contains the explicit context-compaction action.
-
-The dashboard embeds pinned Alpine CSP 3.17.5 and uses the existing self-only
-script/style policy. Components render source names, diagnostics and generated text
-as text, with no external assets or runtime CDN. The licenses link serves the full
-notices included in the binary. There is no frontend build step.
+Press `?` for shortcuts and licenses, `/` to focus the composer and `Esc` to
+close a dialog or stop a reply. **Settings** switches between English and Thai;
+**Appearance** changes colors and artwork. Studio uses system fonts and embeds
+Alpine CSP, icons and media in the executable. Scripts and styles stay self-hosted;
+there is no CDN or frontend build step.
 
 ## Conversations and runtime metrics
 

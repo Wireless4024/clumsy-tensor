@@ -1,0 +1,170 @@
+'use strict';
+
+const Diagnostics = () => ({
+  groupSearch: '',
+  groupPage: 0,
+  rtPaused: false,
+  rtSnapshot: null,
+  history: {},
+  get na() {
+    return this.tr('Unavailable');
+  },
+  get unreported() {
+    return !this.connected;
+  },
+  get rtConfig() {
+    return jsonText(this.server.configuration?.effective);
+  },
+  get rtLabel() {
+    return this.connected
+      ? this.tr(this.server.ready ? 'Ready to chat' : this.residence || 'Loading…')
+      : this.serverLabel;
+  },
+  get rtModel() {
+    return this.server.model || this.tr('No model loaded');
+  },
+  get rtAdapter() {
+    return this.server.configuration?.requested?.adapter;
+  },
+  get rtDrafter() {
+    const o = this.server.configuration?.effective?.settings;
+    return o?.spec_draft_model || o?.spec_type;
+  },
+  get rtRate() {
+    return this.tr(this.rtPaused ? 'Resume' : 'Pause');
+  },
+  rtToggle() {
+    this.rtPaused = !this.rtPaused;
+    this.rtSnapshot = this.rtPaused ? this.server : null;
+  },
+  sampleDevice(s) {
+    if (this.rtPaused || !s.device_memory?.total_bytes) return;
+    this.history[s.device] = [
+      ...(this.history[s.device] || []).slice(-29),
+      s.device_memory.used_bytes / s.device_memory.total_bytes,
+    ];
+  },
+  get rtDevices() {
+    const s = this.rtSnapshot || this.server,
+      b = (n) => this.libBytes(n);
+    return this.plDeviceOptions.map((d, i) => {
+      const active = d.id === s.device,
+        mem = active && s.device_memory,
+        total = mem?.total_bytes ?? d.total_memory_bytes;
+      const used = mem?.used_bytes,
+        history = this.history[d.id] || [],
+        ratio = percentOf(used, total);
+      return {
+        ...d,
+        active,
+        color: d.id === 'cpu' ? 'pl-cpu' : i % 2 ? 'pl-gpu2' : 'pl-gpu',
+        missing: ratio == null,
+        trace: history.map((n, j) => `${j ? 'L' : 'M'}${j * 8} ${44 - 40 * n}`).join(' '),
+        utilization: ratio == null ? '—' : ratio + '%',
+        memoryTitle: this.tr('Memory'),
+        memory: b(used) + ' / ' + b(total),
+        memoryBar: `width:${ratio || 0}%`,
+        free: used == null ? '—' : b(total - used) + ' ' + this.tr('Free'),
+        layerText: s.state,
+        weight: b((s.runtime?.weight_memory?.resident_weight_bytes || s.load?.allocated_weight_bytes)?.[d.id]),
+        kv: active ? b(s.runtime.cache?.allocated_bytes) : '—',
+        other: '—',
+      };
+    });
+  },
+  stats(entries) {
+    return Object.entries(entries).map(([label, value]) => ({ label: this.tr(label), value: value ?? '—' }));
+  },
+  get execution() {
+    const s = this.server;
+    return this.stats({
+      Lanes: `${s.runtime?.active_lanes ?? '—'} / ${s.lanes ?? '—'}`,
+      Queue: s.scheduler?.waiting,
+      Policy: s.scheduler?.policy,
+      Context: s.max_seq_len,
+      Capacity: s.scheduler?.capacity,
+      'Active request': s.scheduler?.active,
+    });
+  },
+  get latest() {
+    return this.server.runtime?.recent?.[0];
+  },
+  get generationStats() {
+    const m = this.latest || {},
+      ms = (n) => (n == null ? '—' : n.toFixed(1) + ' ms');
+    return this.stats({
+      Phase: m.phase,
+      'Tokens / second': m.decode_tokens_per_second?.toFixed(2),
+      'Time to first token': ms(m.ttft_ms),
+      Total: ms(m.total_ms),
+      Queue: ms(m.queue_ms),
+      Input: m.input_tokens,
+      Output: m.output_tokens,
+      'Cached tokens': m.cached_tokens,
+      'Tool calls': m.tool_calls,
+    });
+  },
+  get cacheStats() {
+    const c = this.server.runtime?.cache || {};
+    return this.stats({
+      Mode: c.mode,
+      'KV cache': this.libBytes(c.allocated_bytes),
+      'Live blocks': c.live_blocks,
+      'Cached blocks': c.cached_blocks,
+      Capacity: c.capacity_blocks,
+      'Host cache': this.libBytes(this.server.host_cache_bytes),
+      Transferred: this.libBytes(c.transfer_bytes),
+    });
+  },
+  get lastLoad() {
+    return this.server.load?.stage !== 'idle' && this.server.load
+      ? { ...this.server.load, name: this.server.model }
+      : null;
+  },
+  get loadReport() {
+    const l = this.lastLoad;
+    if (!l) return { rows: [], assets: [] };
+    const groups = l.weights.filter((g) => g.name.toLowerCase().includes(this.groupSearch.toLowerCase()));
+    const pages = Math.max(1, Math.ceil(groups.length / 50)),
+      page = Math.min(this.groupPage, pages - 1);
+    return {
+      ...l,
+      percent: percentOf(l.completed_groups, l.total_groups),
+      pages,
+      page,
+      count: `${l.completed_groups} / ${l.total_groups}`,
+      rows: groups.slice(50 * page, 50 * page + 50).map((g) => ({ ...g, path: g.name, size: this.libBytes(g.bytes) })),
+      assets: l.assets.map((a) => ({
+        ...a,
+        path: a.name,
+        size: this.libBytes(a.completed_bytes) + ' / ' + this.libBytes(a.total_bytes),
+      })),
+    };
+  },
+  get admission() {
+    return this.server.runtime?.memory_admission || this.server.load?.memory_admission;
+  },
+  get admissionLabel() {
+    return this.admission ? this.tr(this.admission.accepted ? 'Accepted' : 'Rejected') : this.na;
+  },
+  get admissionRows() {
+    const report = this.admission;
+    const row = (title, n, cap, short) => ({
+      title,
+      required: this.libBytes(n),
+      available: this.libBytes(cap),
+      short: this.libBytes(short),
+      rejected: short > 0,
+    });
+    return (report?.phases || []).flatMap((p) => [
+      row(p.name + ' · Host', p.host_bytes, report.policy.host_bytes, p.host_shortfall_bytes),
+      row(p.name + ' · Pinned', p.pinned_bytes, report.policy.pinned_bytes, p.pinned_shortfall_bytes),
+      ...p.devices.map((d) =>
+        row(p.name + ' · ' + d.device, d.additional_bytes, d.budget_bytes ?? d.free_bytes, d.shortfall_bytes),
+      ),
+    ]);
+  },
+  get runtimeDetail() {
+    return jsonText({ scheduler: this.server.scheduler, runtime: this.server.runtime, load: this.server.load });
+  },
+});

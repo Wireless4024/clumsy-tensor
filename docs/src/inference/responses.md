@@ -474,7 +474,8 @@ artifacts retrievable. Session deletion and model changes do not delete them.
 Deleting a store entry does not rewrite copies in a previously committed tool
 transcript. All of this state is lost on server restart.
 
-The dashboard's **Allow text artifacts** and **Maximum calls** controls apply to
+In Studio, **Reply settings → Advanced tools** offers **Allow text artifact creation**
+and **Maximum tool calls** for
 the next reply. It displays ordered calls/results, literal text, downloads and
 separately retained artifacts. Tool histories do not compact. Vision attachments
 in tool conversations remain unsupported. Caller-defined functions use stateless
