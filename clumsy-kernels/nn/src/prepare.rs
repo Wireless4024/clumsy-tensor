@@ -150,9 +150,9 @@ impl PreparedMatmul {
     pub fn metadata(&self) -> &[u64] {
         &self.axes
     }
-    /// Bind physical origins to the logical GEMM traversal. Only the matrix
-    /// axes are narrow. An unused stride, even on a huge broadcast view, does
-    /// not have to fit the packet. Rebind `axes` before a device launch.
+    /// Bind physical origins to the logical GEMM traversal. Empty outputs
+    /// use no matrix dimensions. Replace only unrepresentable, unused fields
+    /// with zero; the logical traversal stays wide. Rebind `axes` on device.
     pub fn gemm<A, B, D>(
         &self,
         lhs: *const A,
@@ -160,21 +160,23 @@ impl PreparedMatmul {
         output: *mut D,
     ) -> Result<crate::gemm::GemmArgs<A, B, D>, LayoutError> {
         let t = self.traversal();
-        let narrow = |x: u64| u32::try_from(x).map_err(|_| LayoutError::ArithmeticOverflow);
-        let stride = |x, extent| match narrow(x) {
-            Err(_) if t.len == 0 || t.k == 0 || extent <= 1 => Ok(0),
-            value => value,
+        let empty = t.len == 0;
+        let narrow = |x: u64, unused: bool| match u32::try_from(x) {
+            Ok(value) => Ok(value),
+            Err(_) if unused => Ok(0),
+            Err(_) => Err(LayoutError::ArithmeticOverflow),
         };
+        let stride = |x, extent| narrow(x, empty || t.k == 0 || extent <= 1);
         Ok(crate::gemm::GemmArgs {
             lhs: Global::new(lhs),
             rhs: Global::new(rhs),
             output: Global::new_mut(output),
             axes: Global::new(self.axes.as_ptr()),
             len: t.len,
-            m: narrow(t.m)?,
-            n: narrow(t.n)?,
-            k: narrow(t.k)?,
-            batch_rank: narrow(t.batch_dims.len() as u64)?,
+            m: narrow(t.m, empty)?,
+            n: narrow(t.n, empty)?,
+            k: narrow(t.k, empty)?,
+            batch_rank: narrow(t.batch_dims.len() as u64, empty)?,
             lhs_strides: [stride(t.lhs_strides[0], t.m)?, stride(t.lhs_strides[1], t.k)?],
             rhs_strides: [stride(t.rhs_strides[0], t.k)?, stride(t.rhs_strides[1], t.n)?],
         })

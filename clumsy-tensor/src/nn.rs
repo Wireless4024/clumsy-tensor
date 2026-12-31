@@ -74,8 +74,10 @@ impl Tensor {
     /// permits BF16-rounded split-K partials, as ATen does by default; the matrix
     /// accumulators remain F32. Full-F32 computation retains F32 accumulators.
     /// Tracked execution uses the same Tensor backward compositions.
-    /// Arbitrary readable strides/offsets are supported. When K is zero,
-    /// the product is zero before adding any bias.
+    /// Dense inputs may be offset, transposed or broadcast. For nonempty
+    /// outputs, M, N, K and the matrix strides used to read inputs must fit
+    /// `u32`. Device kernels also require panel-relative offsets to fit `u32`.
+    /// When K is zero, the product is zero before adding any bias.
     ///
     /// `bias`, if supplied, must be a dense vector `[N]` in the output
     /// dtype (or autocast-compatible). For dense BF16 products on CPU, CUDA

@@ -31,3 +31,18 @@ fn preparation_checks_shapes_even_for_empty_work_and_rejects_output_overflow() {
         Err(PrepareError::Layout(LayoutError::ArithmeticOverflow))
     ));
 }
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn gemm_rejects_wide_fields_needed_for_nonempty_output() {
+    let wide = 1usize << 32;
+    for (lhs, rhs) in [
+        // K=0 still writes every row of the result.
+        (DynLayout::contiguous(&[wide, 0]), DynLayout::contiguous(&[0, 1])),
+        (DynLayout::strided(&[2, 1], &[wide, 1]), DynLayout::contiguous(&[1, 1])),
+    ] {
+        let prepared = PreparedMatmul::new(&lhs.unwrap(), &rhs.unwrap()).unwrap();
+        let args = prepared.gemm::<f32, f32, f32>(core::ptr::null(), core::ptr::null(), core::ptr::null_mut());
+        assert!(matches!(args, Err(LayoutError::ArithmeticOverflow)));
+    }
+}

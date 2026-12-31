@@ -146,6 +146,10 @@ async fn empty_and_nonfinite(device: &Device) -> Result<()> {
         (&[0, 3], &[3, 2], &[0, 2]),
         (&[2, 3], &[3, 0], &[2, 0]),
         (&[0, 2, 3], &[1, 3, 4], &[0, 2, 4]),
+        #[cfg(target_pointer_width = "64")]
+        (&[0, 1 << 32], &[1 << 32, 0], &[0, 0]),
+        #[cfg(target_pointer_width = "64")]
+        (&[0, 1 << 32, 0], &[0, 0, 1 << 32], &[0, 1 << 32, 1 << 32]),
     ] {
         let av = vec![1f32; a.iter().product()];
         let bv = vec![1f32; b.iter().product()];
