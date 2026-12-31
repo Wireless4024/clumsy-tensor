@@ -14,7 +14,6 @@ use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
 };
-use clumsy_transformer::TransformerModel;
 use clumsy_transformer::{
     AutoTransformerModel,
     ModelLoadOptions,
@@ -89,7 +88,10 @@ pub async fn qat_round_trip(
         VarBuilder,
         VarStore,
     };
-    use clumsy_transformer::Logits;
+    use clumsy_transformer::{
+        Logits,
+        TransformerModel,
+    };
     let weight = format!("{scope}.weight");
     let format = QuantizedFormat::Q8_0;
     let device = Device::from_env()?;
