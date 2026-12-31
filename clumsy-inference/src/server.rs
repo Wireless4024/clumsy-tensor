@@ -557,8 +557,9 @@ struct CacheStatus {
 }
 impl CacheStatus {
     fn wire(&self) -> Value {
-        let cache = self.usage;
+        let cache = &self.usage;
         json!({"allocated_bytes":cache.allocated_bytes,"host_bytes":cache.host_bytes,
+            "kv_bytes_by_device":cache.kv_bytes_by_device,
             "host_reserved_bytes":cache.host_reserved_bytes,"transfer_bytes":cache.transfer_bytes,
             "staging_bytes":cache.staging_bytes,"host_store":self.host_store,"disk_store":self.disk_store,
             "capacity_blocks":cache.capacity_blocks,"live_blocks":cache.live_blocks,"cached_blocks":cache.cached_blocks,

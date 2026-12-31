@@ -483,6 +483,24 @@ async function main() {
     await jsonPanel.click();
     await close();
     await nav('Runtime');
+    const cpuCard = page.locator('.rt-device.pl-cpu');
+    await cpuCard.getByText('System RAM', { exact: true }).waitFor();
+    if (process.platform === 'linux') {
+      await wait(() => document.querySelector('.rt-device.pl-cpu .rt-usage strong').textContent.endsWith('%'));
+      assert(await cpuCard.locator('.rt-bar').isVisible());
+    }
+    await cpuCard.getByText('Model memory', { exact: true }).click();
+    assert.doesNotMatch(await cpuCard.locator('details').innerText(), /—/);
+    await button('Pause', page.locator('.rt-heading')).click();
+    const noSensors = route => route.fulfill({ json: { devices: { cpu: { utilization_percent: null, used_bytes: null, total_bytes: null } } } });
+    await page.route(`${base}/api/hardware`, noSensors);
+    const unavailableSample = page.waitForResponse(`${base}/api/hardware`);
+    await button('Resume', page.locator('.rt-heading')).click();
+    await unavailableSample;
+    await cpuCard.locator('.rt-bar').waitFor({ state: 'hidden' });
+    assert.equal(await cpuCard.locator('.rt-usage strong').innerText(), '—');
+    assert(await cpuCard.locator('.rt-chart').isHidden());
+    await page.unroute(`${base}/api/hardware`, noSensors);
     await button('Edit placement').click();
     await wait(() => Alpine.$data(document.body).placementEnabled);
     await dialog.getByText('Advanced configuration', { exact: true }).click();

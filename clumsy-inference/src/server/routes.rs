@@ -6,6 +6,7 @@ enum Endpoint {
     Asset(&'static str, &'static [u8]),
     Schemas,
     Discovery,
+    Hardware,
     Library,
     AddLibrarySource,
     InspectLibrarySource,
@@ -171,6 +172,7 @@ impl Routes {
             ),
             ("/api/configuration/schema", vec![(Method::GET, Schemas)]),
             ("/api/discovery", vec![(Method::GET, Discovery)]),
+            ("/api/hardware", vec![(Method::GET, Hardware)]),
             (
                 "/api/library",
                 vec![(Method::GET, Library), (Method::POST, AddLibrarySource)],
@@ -387,6 +389,10 @@ pub(super) async fn handle(
         }
         Schemas => Ok(schema::response()),
         Discovery => Ok(service.discovery.response()),
+        Hardware => {
+            let _permit = service.admit_transport()?;
+            service.discovery.activity().await
+        }
         Library => {
             let _permit = service.admit_transport()?;
             library::list(&service).await

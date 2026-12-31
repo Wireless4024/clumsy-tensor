@@ -978,6 +978,7 @@ derivative, not once per weight.
 | Text selector | `cpu` | `cuda`, `cuda:N`, `cuda(N)`, `hip`, `hip:N`, `hip(N)` | `name(arguments)` |
 | Ordered startup selection | Explicit `cpu` candidate | `Device::from_env()` tries a quoted semicolon-separated list until an owner opens | Provider candidates use the same ordered list |
 | `Device::list()` | Listed; no device-memory capacity | Name, target and total memory without opening an execution owner | Not listed |
+| `DeviceInfo::sensor` | None | Optional [device-wide activity](clumsy-gpu-driver.md) readings on Linux, without opening an execution owner | Not listed |
 | `Device::synchronize` | Already complete | Await a stream event | Await queue completion |
 | `Device::drain` for [blocking cleanup](../models/streaming.md#completion-and-failures) | Already complete | Synchronize the stream | Native only; browser WebGPU needs the event loop |
 | `Device::retain_until_complete` | Return immediately | Retain the value through a stream event, including cancellation | No |

@@ -207,7 +207,7 @@ const Operations = () => {
         const previous = this.server;
         this.server = next;
         this.observeMedia(next, previous);
-        this.sampleDevice(next);
+        this.sampleDevice();
         if (this.exInspectId && running(this.exDetail) && this.exTab === 'plan') this.fetchPlan();
         const key = JSON.stringify([
           next.instance_id,
@@ -226,7 +226,10 @@ const Operations = () => {
         if (ticket === version) await this.observeTransfer();
       } catch (error) {
         if (ticket !== version) return;
-        if (!next || !initialized) this.connectedState = 'lost';
+        if (!next || !initialized) {
+          this.connectedState = 'lost';
+          this.sampleDevice();
+        }
         this.serverError = error.message;
       } finally {
         if (ticket === version) poll = setTimeout(() => this.reconnect(), 1000);

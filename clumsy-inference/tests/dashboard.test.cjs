@@ -23,12 +23,12 @@ function studio(fetch) {
     setTimeout,
     clearTimeout,
   });
-  for (const name of ['../source-picker', 'operations', 'library', 'catalog', 'placement', 'conversations', 'media', 'engineering']) {
+  for (const name of ['../source-picker', 'operations', 'library', 'catalog', 'placement', 'diagnostics', 'conversations', 'media', 'engineering']) {
     const filename = path.join(__dirname, '../src/server/studio', name + '.js');
     vm.runInContext(fs.readFileSync(filename, 'utf8'), context, { filename });
   }
   const app = vm.runInContext(`({readEvents,chatItem})`, context);
-  for (const factory of ['Operations', 'LibraryUI', 'Catalog', 'Placement', 'Conversations', 'Media', 'Engineering']) {
+  for (const factory of ['Operations', 'LibraryUI', 'Catalog', 'Placement', 'Diagnostics', 'Conversations', 'Media', 'Engineering']) {
     Object.defineProperties(app, Object.getOwnPropertyDescriptors(vm.runInContext(factory + '()', context)));
   }
   return Object.assign(app, {
@@ -49,6 +49,51 @@ function studio(fetch) {
     },
   });
 }
+
+test('device activity, model attribution and missing measurements are independent', async () => {
+  let devices = {
+    cpu: { utilization_percent: 0, used_bytes: 60, total_bytes: 100 },
+    'hip(0)': { utilization_percent: 35, used_bytes: null, total_bytes: null },
+  };
+  const app = studio(async (path) => {
+    assert.equal(path, '/api/hardware');
+    return Response.json({ devices });
+  });
+  app.page = 'Runtime';
+  app.discovery = { devices: [{ value: 'cpu' }, { value: 'hip(0)', total_memory_bytes: 500 }] };
+  app.server = { device: 'hip(0)', device_memory: { used_bytes: 250, total_bytes: 500 },
+    configuration: { effective: { placement: { owner_devices: { 'hip:0': 'hip(0)', 'hip(0)': 'hip(0)' } } } },
+    runtime: { cache: { allocated_bytes: 120, kv_bytes_by_device: { cpu: 40, 'hip(0)': 60 } },
+      weight_memory: { resident_weight_bytes: { 'hip:0': 101, 'hip(0)': 20 } } } };
+  await app.sampleDevice();
+  const [cpu, gpu] = app.rtDevices;
+  assert.equal(cpu.utilization, '0%');
+  assert.equal(cpu.kv, '40 B');
+  assert.equal(gpu.utilization, '35%');
+  assert.equal(gpu.memoryBar, 'width:50%');
+  assert.equal(gpu.weight, '121 B');
+  assert.equal(gpu.kv, '60 B');
+  assert.match(app.rtTotals, /KV cache: 100 B · Decoder state: 120 B/);
+  app.rtToggle();
+  devices = {};
+  app.server = { device: 'hip(0)', runtime: { cache: { allocated_bytes: 90 } } };
+  await app.sampleDevice();
+  assert.equal(app.rtDevices[1].kv, '60 B');
+  assert.equal(app.rtDevices[1].utilization, '35%');
+  await app.rtToggle();
+  const missing = app.rtDevices[1];
+  assert.equal(missing.utilization, '—');
+  assert.equal(missing.trace, '');
+  assert.equal(missing.memory, '— / 500 B');
+  assert.equal(missing.memoryBar, null);
+  assert.equal(missing.kv, '—');
+  assert.match(app.rtTotals, /Decoder state: 90 B/);
+  app.server = { load: { stage: 'loading_weights', allocated_weight_bytes: { cpu: 27, model: 33 } } };
+  assert.equal(app.rtDevices[0].weight, '27 B');
+  assert.match(app.rtTotals, /Model weights: 60 B/);
+  app.server.load.stage = 'released';
+  assert.equal(app.rtDevices[0].weight, '—');
+});
 
 test('visual routes keep the resolved owner ID and its budget across selector spellings', () => {
   const app = studio();

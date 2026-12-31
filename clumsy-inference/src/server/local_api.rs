@@ -45,12 +45,7 @@ pub(super) async fn preview_model(
         preview["profile"] = json!(profile.placement);
         preview["visual"] = json!(visual);
         preview["eligible_devices"] = if visual {
-            controller
-                .discovery
-                .selectors()
-                .iter()
-                .map(|d| json!(d.to_string()))
-                .collect()
+            controller.discovery.selectors().map(|d| json!(d.to_string())).collect()
         } else {
             json!([profile.options.device.to_string()])
         };

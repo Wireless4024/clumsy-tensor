@@ -193,6 +193,7 @@ impl Device {
                 name: format!("CPU ({})", std::env::consts::ARCH),
                 target: None,
                 total_memory_bytes: None,
+                sensor: None,
                 integrated: false,
             }],
             unavailable: Vec::new(),

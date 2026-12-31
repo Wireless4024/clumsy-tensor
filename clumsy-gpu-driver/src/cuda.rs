@@ -41,6 +41,18 @@ pub fn check(code: sys::CUresult) -> Result<()> {
         })
     }
 }
+fn pci_bus_id(api: &sys::Api, device: sys::CUdevice) -> Result<Box<str>> {
+    let mut address = [0u8; 32];
+    // SAFETY: the driver supplied this device and the buffer holds the advertised byte count.
+    unsafe {
+        check(api.cuDeviceGetPCIBusId(address.as_mut_ptr().cast(), address.len() as i32, device))?;
+    }
+    CStr::from_bytes_until_nul(&address)
+        .ok()
+        .and_then(|id| id.to_str().ok())
+        .map(Box::from)
+        .ok_or(Error::Invalid("CUDA returned an invalid PCI bus ID"))
+}
 impl GpuBackend for Cuda {
     type Native = Native;
     type Api = sys::Api;
@@ -102,6 +114,10 @@ impl GpuBackend for Cuda {
                     name,
                     target: Some(std::format!("sm_{major}{minor}")),
                     total_memory_bytes: Some(total_memory as u64),
+                    sensor: pci_bus_id(api, handle).ok().map(|pci_bus_id| crate::GpuSensor {
+                        backend: Self::BACKEND,
+                        pci_bus_id,
+                    }),
                     integrated: false,
                 })
             })
@@ -398,20 +414,7 @@ impl Context {
     /// Domain:bus:device.function of the opened card, independent of ordinal remapping.
     pub fn pci_bus_id(&self) -> Result<Box<str>> {
         self.bind_to_thread()?;
-        let mut address = [0u8; 32];
-        // SAFETY: the device is retained and the buffer holds the advertised byte count.
-        unsafe {
-            check(self.api().cuDeviceGetPCIBusId(
-                address.as_mut_ptr().cast(),
-                address.len() as i32,
-                self.native.ordinal,
-            ))?;
-        }
-        CStr::from_bytes_until_nul(&address)
-            .ok()
-            .and_then(|id| id.to_str().ok())
-            .map(Box::from)
-            .ok_or(Error::Invalid("CUDA returned an invalid PCI bus ID"))
+        pci_bus_id(self.api(), self.native.ordinal)
     }
     /// CUDA API version supported by the loaded driver, not a toolkit version.
     pub fn driver_version(&self) -> Result<i32> {

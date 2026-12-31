@@ -21,6 +21,7 @@ use clumsy_nn::{
     Tensor,
 };
 use std::collections::{
+    BTreeMap,
     BTreeSet,
     HashMap,
 };
@@ -400,14 +401,17 @@ pub trait TokenModel {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CacheUsage {
     pub capacity_blocks: usize,
     pub live_blocks: usize,
     pub cached_blocks: usize,
     pub live_references: usize,
     pub reused_tokens: u64,
+    /// Total physical decoder state, including recurrent slabs.
     pub allocated_bytes: u64,
+    /// Allocated KV history pages and codec parameters by device, not live token occupancy.
+    pub kv_bytes_by_device: Rc<BTreeMap<Box<str>, u64>>,
     pub host_bytes: u64,
     pub host_reserved_bytes: u64,
     pub transfer_bytes: u64,
@@ -727,6 +731,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             live_references: pool.blocks.iter().map(|block| block.references).sum(),
             reused_tokens: self.reused_tokens,
             allocated_bytes: self.cache.storage().allocated_bytes(),
+            kv_bytes_by_device: self.cache.storage().kv_bytes_by_device.clone(),
             host_bytes: host.retained_bytes,
             host_reserved_bytes: host.reserved_bytes,
             transfer_bytes: self.cache.storage().transfer_bytes(),

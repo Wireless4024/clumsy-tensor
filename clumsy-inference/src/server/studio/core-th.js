@@ -150,7 +150,7 @@ const CoreTH = {
   "Build capabilities": "ความสามารถของรุ่นที่ติดตั้ง",
   "Add": "เพิ่ม",
   "Downloads continue while you chat.": "การดาวน์โหลดยังดำเนินต่อระหว่างแชต",
-  "Memory history · up to 30 samples. A dash means unavailable, not zero.": "ประวัติหน่วยความจำ · สูงสุด 30 จุด ขีดหมายถึงไม่มีข้อมูล ไม่ใช่ศูนย์",
+  "Utilization history · up to 30 samples. A dash means unavailable, not zero.": "ประวัติการใช้งาน · สูงสุด 30 จุด ขีดหมายถึงไม่มีข้อมูล ไม่ใช่ศูนย์",
   "Release is automatic during supported tools. Send a message to resume.": "ระบบคืนหน่วยความจำอัตโนมัติเมื่อใช้เครื่องมือที่รองรับ ส่งข้อความเพื่อทำงานต่อ",
   "Send a chat message to collect metrics.": "ส่งข้อความแชตเพื่อเก็บสถิติ",
   "Server counters": "ตัวนับของเซิร์ฟเวอร์",

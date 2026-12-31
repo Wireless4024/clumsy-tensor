@@ -1,10 +1,10 @@
 # Dashboard, sessions and stdin control
 
 The dashboard is embedded in the binary; it needs no frontend build, external
-assets or CDN. It shows asset/download state, individual weight groups, actual
-device free/total memory where supported, weight backing, KV reservation/live
-blocks, queue/lane occupancy and request timings. Device memory includes other
-processes and driver allocations. CPU reports device memory as unavailable.
+assets or CDN. It shows asset/download state, individual weight groups,
+[hardware activity](serving.md#hardware-activity), weight backing, KV reservation/live
+blocks, queue/lane occupancy and request timings. System RAM and GPU memory
+include other processes and driver allocations.
 Weights and KV counters are separate accounting views, not a breakdown that is
 guaranteed to sum to the device's used-memory value.
 
@@ -31,7 +31,10 @@ survive a reload.
   [Image recipes and local components](image-generation.md) and [speech profiles
   and voices](audio-speech.md) have separate active configurations.
 - **Runtime** shows the active configuration, queue, timing and cache counters,
-  device observations, loading and memory admission. A dash is not zero. Use
+  loading and memory admission. Under **Device activity**, compare system CPU
+  and GPU utilization with RAM and VRAM in use. Expand **Model memory** to
+  see resident weights and allocated KV separately. Those are not device totals.
+  A dash means unavailable, not zero. **Pause** freezes the device cards. Use
   **Unload model** to release the chat model without deleting conversations.
 - **Fine-tune** is disabled because the inference server cannot run training jobs.
   You can still load existing fine-tuned checkpoints from **Models** and attach
@@ -224,6 +227,7 @@ remain on stderr. This is a local control protocol, not an HTTP proxy.
 | Method and path | Request / result |
 |---|---|
 | `GET /api/status` | Lifecycle state, instance identity, loading, configuration, memory, lane/queue and recent request snapshots |
+| `GET /api/hardware` | [Live system and device readings](serving.md#hardware-activity), including when no model is loaded |
 | `POST /api/models/resolve` | Read-only [configuration preview](serving.md#inspect-model-configuration) using the CLI's profile merge |
 | `POST /api/models/preview` | Offline [model declaration](serving.md#inspect-model-configuration) with the selected drafter and adapter |
 | `POST /api/models/load` | Load/replace/retry with the same typed request; `202` identifies the attempt |

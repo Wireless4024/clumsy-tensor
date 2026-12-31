@@ -689,7 +689,7 @@
       <span x-show="!rtPaused"><svg class="icon" aria-hidden="true"><use href="#i-Pause"></use></svg></span><span x-show="rtPaused"><svg class="icon" aria-hidden="true"><use href="#i-Play"></use></svg></span><span x-text="rtRate"></span>
     </button>
   </div>
-  <p class="hint" x-text="tr('Memory history · up to 30 samples. A dash means unavailable, not zero.')"></p>
+  <p class="hint" x-text="tr('Utilization history · up to 30 samples. A dash means unavailable, not zero.')"></p>
   <div class="rt-devices">
     <template x-for="d in rtDevices" :key="d.id">
       <article class="rt-device panel" :class="d.color">
@@ -699,8 +699,8 @@
         </div>
         <span class="rt-hardware" x-text="d.name"></span>
         <div class="rt-usage">
-          <div><small x-text="tr('Memory')"></small><strong x-text="d.utilization"></strong></div>
-          <svg class="rt-chart" x-show="!d.missing" viewBox="0 0 232 48" preserveAspectRatio="none" aria-hidden="true">
+          <div><small x-text="tr('Utilization')"></small><strong x-text="d.utilization"></strong></div>
+          <svg class="rt-chart" x-show="d.trace" viewBox="0 0 232 48" preserveAspectRatio="none" aria-hidden="true">
             <path d="M0 4H232 M0 24H232 M0 44H232" fill="none" stroke="currentColor" opacity=".18" vector-effect="non-scaling-stroke"/>
             <path :d="d.trace" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
           </svg>
@@ -708,19 +708,18 @@
         <div class="rt-readout">
           <span x-text="d.memoryTitle"></span><b x-text="d.memory"></b>
         </div>
-        <div class="rt-bar" x-show="!d.missing"><i :style="styleMap(d.memoryBar)"></i></div>
+        <div class="rt-bar" x-show="d.memoryBar"><i :style="styleMap(d.memoryBar)"></i></div>
         <div class="rt-readout rt-foot"><small x-text="d.free"></small><small x-show="d.active" x-text="d.layerText"></small></div>
-        <p class="hint caution" x-show="d.shortage" x-text="d.shortage"></p>
         <details>
-          <summary x-text="tr('Memory breakdown')"></summary>
+          <summary x-text="tr('Model memory')"></summary>
           <div class="rt-readout"><span x-text="tr('Model weights')"></span><span x-text="d.weight"></span></div>
           <div class="rt-readout"><span x-text="tr('KV cache')"></span><span x-text="d.kv"></span></div>
-          <div class="rt-readout"><span x-text="tr('Other usage')"></span><span x-text="d.other"></span></div>
         </details>
       </article>
     </template>
   </div>
-  <p class="hint" x-text="tr('Memory totals include system services, drivers and other processes.')"></p>
+  <p class="hint" x-text="rtTotals"></p>
+  <p class="hint" x-text="tr('Utilization and system or GPU memory include other processes. Model counters are separate.')"></p>
   <div class="panel rt-running">
     <div class="line">
       <h3><svg class="icon" aria-hidden="true"><use href="#i-Server"></use></svg><span x-text="tr('Local server')"></span></h3>

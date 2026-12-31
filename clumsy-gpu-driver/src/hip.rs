@@ -64,6 +64,23 @@ fn runtime_version(api: &sys::Api) -> Result<i32> {
     }
     Ok(version)
 }
+#[cfg(target_os = "linux")]
+fn card_address(api: &sys::Api, ordinal: i32) -> Result<[u8; 16]> {
+    let mut address = [0u8; 16];
+    // SAFETY: HIP is initialized and the buffer holds the advertised byte count.
+    unsafe {
+        check(api.hipDeviceGetPCIBusId(address.as_mut_ptr().cast(), address.len() as i32, ordinal))?;
+    }
+    Ok(address)
+}
+#[cfg(target_os = "linux")]
+fn pci_bus_id(address: &[u8; 16]) -> Result<Box<str>> {
+    CStr::from_bytes_until_nul(address)
+        .ok()
+        .and_then(|id| id.to_str().ok())
+        .map(Box::from)
+        .ok_or(Error::Invalid("HIP returned an invalid PCI bus ID"))
+}
 impl GpuBackend for Hip {
     type Native = Native;
     type Api = sys::Api;
@@ -113,6 +130,16 @@ impl GpuBackend for Hip {
                     name,
                     target: Some(processor(&properties)?),
                     total_memory_bytes: Some(properties.totalGlobalMem as u64),
+                    #[cfg(target_os = "linux")]
+                    sensor: card_address(api, ordinal)
+                        .and_then(|address| pci_bus_id(&address))
+                        .ok()
+                        .map(|pci_bus_id| crate::GpuSensor {
+                            backend: Self::BACKEND,
+                            pci_bus_id,
+                        }),
+                    #[cfg(not(target_os = "linux"))]
+                    sensor: None,
                     integrated: properties.integrated != 0,
                 })
             })
@@ -364,14 +391,7 @@ impl GpuBackend for Hip {
     /// The card's PCI address, which every process on a host reads alike.
     #[cfg(target_os = "linux")]
     unsafe fn card(d: &Native) -> Result<[u8; 16]> {
-        let mut address = [0u8; 16];
-        unsafe {
-            check(
-                d.api
-                    .hipDeviceGetPCIBusId(address.as_mut_ptr().cast(), address.len() as i32, d.ordinal),
-            )?;
-        }
-        Ok(address)
+        card_address(d.api, d.ordinal)
     }
 }
 // Explicit opt-in, sampled once per execution owner; it is not qualification.
@@ -429,11 +449,7 @@ impl Context {
     #[cfg(target_os = "linux")]
     pub fn pci_bus_id(&self) -> Result<Box<str>> {
         // HIP's interprocess card identity is the driver-provided PCI address.
-        CStr::from_bytes_until_nul(&self.card()?)
-            .ok()
-            .and_then(|id| id.to_str().ok())
-            .map(Box::from)
-            .ok_or(Error::Invalid("HIP returned an invalid PCI bus ID"))
+        pci_bus_id(&self.card()?)
     }
     pub fn runtime_version(&self) -> Result<i32> {
         runtime_version(self.api())

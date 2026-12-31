@@ -377,7 +377,14 @@ Open `http://127.0.0.1:8000/` for the dashboard. In another terminal:
 ```sh
 curl -i http://127.0.0.1:8000/health
 curl http://127.0.0.1:8000/api/status
+curl http://127.0.0.1:8000/api/hardware
 ```
+
+Sample `/api/hardware` again after a second for CPU utilization. Studio's
+**Runtime → Device activity** uses system-wide measurements, not allocation
+percentages. Compare them with `runtime.weight_memory` and
+`runtime.cache.kv_bytes_by_device` in `/api/status`. A missing measurement is
+unknown, not zero. Total decoder allocation also includes recurrent state.
 
 The listener starts before loading. `/health` reports 503 while loading and
 200 when ready; a completed download or `/models` response is not readiness.

@@ -17,6 +17,7 @@ fn external_selectors_reuse_listing_without_native_features() {
         name: "CPU".into(),
         target: None,
         total_memory_bytes: None,
+        sensor: None,
         integrated: false,
     });
     assert_eq!(
@@ -25,6 +26,7 @@ fn external_selectors_reuse_listing_without_native_features() {
             name: "discrete".into(),
             target: Some("sm_89".into()),
             total_memory_bytes: Some(16 << 30),
+            sensor: None,
             integrated: false,
         }
         .to_string(),
@@ -35,6 +37,7 @@ fn external_selectors_reuse_listing_without_native_features() {
         name: "external accelerator".into(),
         target: Some("gfx1036".into()),
         total_memory_bytes: Some(8 << 30),
+        sensor: None,
         integrated: true,
     };
     assert_eq!(info.to_string(), "2\texternal accelerator\tgfx1036\tintegrated");
@@ -48,6 +51,19 @@ fn external_selectors_reuse_listing_without_native_features() {
     assert_eq!(listing.devices[1].total_memory_bytes, Some(8 << 30));
     assert!(listing.devices[1].integrated);
     assert_eq!(listing.unavailable, [("hip", "driver unavailable".into())]);
+}
+#[cfg(any(feature = "cuda", feature = "hip"))]
+fn sample_devices(devices: &[DeviceInfo<usize>]) {
+    for device in devices {
+        if let Some(sensor) = &device.sensor {
+            let sample = sensor.sample();
+            println!("{sensor:?}: {sample:?}");
+            assert!(sample.utilization_percent.is_none_or(|busy| busy <= 100));
+            if let (Some(used), Some(total)) = (sample.used_bytes, sample.total_bytes) {
+                assert!(used <= total);
+            }
+        }
+    }
 }
 #[cfg(feature = "cuda")]
 #[test]
@@ -63,6 +79,7 @@ fn cuda_discovery() {
             .all(|device| device.target.as_deref().is_some_and(|target| target.starts_with("sm_")))
     );
     println!("CUDA_DISCOVERY {devices:?}");
+    sample_devices(&devices);
     assert!(
         devices
             .iter()
@@ -83,6 +100,7 @@ fn hip_discovery() {
             .all(|device| device.target.as_deref().is_some_and(|target| target.starts_with("gfx")))
     );
     println!("HIP_DISCOVERY {devices:?}");
+    sample_devices(&devices);
     assert!(
         devices
             .iter()

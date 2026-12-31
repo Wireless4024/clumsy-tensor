@@ -325,9 +325,33 @@ requests, runnable/parked/restoring counts, reserved service blocks, pressure
 waits, retained evictions, backup/restore/park operations, promotions and reused
 backups. Host-store metrics distinguish unique retained bytes, pending backing,
 job payload and staging; these are not interchangeable measures of allocation.
-`runtime.cache.allocated_bytes` and `runtime.cache.capacity_blocks` report the actual allocation;
-requested settings remain in the configuration snapshot. See the
+`runtime.cache.allocated_bytes` is the total decoder state, including recurrent
+slabs. `kv_bytes_by_device` in the same object counts physical KV pages and
+codec tables by device, not occupied tokens. `capacity_blocks` is the actual
+page capacity; requested settings remain in the configuration snapshot. See the
 [decoder contract](../models/decoding.md#continuous-generation-and-service-sessions).
+
+### Hardware activity
+
+Call `GET /api/hardware` for current readings, with or without a loaded model.
+`devices` is keyed by the same selectors as `/api/discovery` (for example,
+`cpu` and `cuda(0)`). Each entry has `utilization_percent`, `used_bytes` and
+`total_bytes`. Missing measurements are `null`, independently. Studio can
+also show the primary GPU's driver memory reading from `/api/status` and
+the static capacity from discovery. Memory use never stands in for activity.
+
+On Linux, CPU utilization is the percentage of non-idle, non-I/O-wait ticks
+between server samples of `/proc/stat`. The first sample or an invalid
+interval has no percentage. RAM in use is `MemTotal` minus `MemAvailable`.
+GPU readings use NVML for CUDA and AMDGPU sysfs for HIP, matched by PCI
+address. These system-wide numbers include other processes and can differ
+from what a compute driver makes available to an allocator.
+
+For the model itself, `runtime.weight_memory.resident_weight_bytes` in
+`/api/status` is keyed by placement owner; use
+`configuration.effective.placement.owner_devices` to group owners by device.
+`load.allocated_weight_bytes` reports progress during loading. An aggregate
+without a device mapping is not a measurement on the primary device.
 
 ### Disk KV cache
 

@@ -98,6 +98,7 @@ document.addEventListener('alpine:init', () => {
         this.close();
         this.drawer = false;
         this.page = page;
+        if (page === 'Runtime') this.sampleDevice();
         if (page === 'Model library' && this.connected) this.refreshLibrary().catch((error) => this.report(error));
         if (page !== 'Speech') this.pause();
         this.$nextTick(() => {
