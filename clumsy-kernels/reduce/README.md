@@ -23,11 +23,16 @@ layout and device permit them. A full sum has two packets for one
 entry carries up to six 32-bit axes in its packet. Both are available as
 [standalone shaders](../../docs/src/features/clumsy-kernels.md#reduction-shader-builds).
 `PreparedReduce::full_sum_inline_plan` returns no plan for a layout that
-packet cannot hold. The [extrema planner](src/prepare/extreme.rs)
+packet cannot hold. The [IEEE extrema planner](src/prepare/extreme.rs)
 keeps logical argmin/argmax indices even when physical traversal changes.
 Strict index reductions choose the first NaN, otherwise the first tied winner;
 relaxed ties need not choose that index. Values propagate NaNs. An empty value
 minimum is positive infinity and an empty maximum is negative infinity.
+
+For [host Decimal reductions](../../docs/src/features/clumsy-kernels.md#host-decimal-reductions),
+bind the logical origins directly with `PreparedReduce::bind`. A minimum or
+maximum needs at least one input per output because decimals have no infinities.
+Index reductions write the first winning U32 index, or zero for an empty axis.
 
 Bind the actual logical-origin addresses: alignment can change the selected
 entry. `FullSumPlan`, `ColumnSumPlan`, `ExtremePlan`, `LayerNormPlan` and `ScanPlan` return

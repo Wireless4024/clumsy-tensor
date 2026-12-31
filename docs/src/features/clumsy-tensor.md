@@ -151,7 +151,7 @@ operation still needs an implementation for the requested types and backend.
 | F8E8M0FNU, F4E2M1FN | Yes | Yes | Yes | Yes | `identity` and the comparisons | Casts only | Casts only |
 | U8, U16, U32, I64 | Yes | Yes | Yes | Yes | Every operation | Comparisons, `max`, `min`, `where`, sort, indexing, the convolution family, a unary subset. U8 also has `BitAnd` and `BitOr`. No `add`, `sub`, `mul` or `div` | Comparisons, `max`, `min`, `where` masks and values, casts, sorting, indexing, [convolution, pooling, columns and resize](#convolution-family), class labels and the integer unary subset. U8 also has `BitAnd` and `BitOr` |
 | I8, I16, I32, U64 | Yes | Yes | Yes | Yes | Every operation | The integer unary subset and casts | The integer unary subset and casts |
-| DECIMAL128, DECIMAL512 | Yes | Yes | Yes | CPU only | Arithmetic, comparisons, unary including the decimal-only functions, both forms of `clamp`, matmul, `sum`, `softmax`, `where`, Newton-CG | No | No |
+| DECIMAL128, DECIMAL512 | Yes | Yes | Yes | CPU only | Arithmetic, comparisons, unary including the decimal-only functions, both forms of `clamp`, matmul, [sums, means, extrema, extreme indices and softmax](#reductions-and-normalization), `where`, Newton-CG | No | No |
 | U24 | No | Yes | Yes | By copy | As an index or label type only | As an index or label type only | As an index or label type only |
 | `FloatExpansion32`, `FloatExpansion64`, two and four components | No | Yes | Yes | No | Casts to and from F32 and F64, and between expansions | Casts to and from F32 and F64, and between expansions | No |
 | `BigInteger`, `UBigInteger` | No | Yes | No | No | No | No | No |
@@ -233,8 +233,8 @@ Target-shape reductions, sums of squares, weighted sums, `extreme_index`,
 | `sum_squares_to_shape` | Those of `sqr` followed by `sum_to_shape`, in the input's type | F32 and F64, including backward |
 | `weighted_sum_to_shape`, `weighted_mean_to_shape` | Those of `mul`, `sum_to_shape` and `div`. The weights have the input's shape | As the composition |
 | `max_with_index` | F32, F64, BF16. The value is gathered at the strict index | Same, including first-order value gradients; requires both `reduce` and `indexing` |
-| `min`, `max`, `min_to_shape`, `max_to_shape` | F32, F64 | F32 and F64, including backward. See [shader limits](../backends/wgpu.md#supported-execution) |
-| `argmin`, `argmax`, `extreme_index_on_owner` | F32, F64, BF16 | F32, F64 and BF16 to U32. The explicit async operation takes a strictness flag. Synchronous `extreme_index` is unavailable |
+| `min`, `max`, `min_to_shape`, `max_to_shape` | F32, F64. DECIMAL128 and DECIMAL512 on CPU; empty buckets are a domain error | F32 and F64, including backward. See [shader limits](../backends/wgpu.md#supported-execution) |
+| `argmin`, `argmax`, `extreme_index`, `extreme_index_on_owner` | F32, F64, BF16. DECIMAL128 and DECIMAL512 on CPU. All return U32 | F32, F64 and BF16 to U32. The explicit async operation takes a strictness flag. Synchronous `extreme_index` is unavailable |
 | `softmax` | F32, F64, and BF16 computed in F32. Decimals on CPU | F32, F64 and BF16 including backward from stored probabilities. Non-last axes require a supported dense copy; see [layout and workgroup limits](../backends/wgpu.md#supported-execution) |
 | `layer_norm`, `rms_norm` | BF16, F32, F64 | BF16, F32 and F64 including input and parameter gradients. See [row and workgroup limits](../backends/wgpu.md#supported-execution) |
 | `rms_norm_unit_offset` | Cast both operands to F32, apply `rms_norm` with `weight + 1`, then cast to the input dtype | Same composition. Contiguous, untracked BF16 operands can [fuse into one pass](../backends/wgpu.md#supported-execution) outside capture |
@@ -405,8 +405,9 @@ a gradient.
 | `sum_squares_to_shape` | R, one rule that keeps the input and no squared copy | R | No | No | Records square and sum, which replay with their own rules |
 | `weighted_sum_to_shape`, `weighted_mean_to_shape` | As `mul`, `sum_to_shape` and `div`, for the input and the weights | As the composition | As the composition | No | As the composition |
 | `max_with_index` | As `gather` at the selected index. The index is constant | As `gather` | No | No | Rejects, as `gather` does |
-| `min` and `max`, every form | R | R | No | No | Records |
-| `argmin`, `argmax`, `argsort` | Constant: the index result is never recorded | | | | |
+| `min` and `max`, every form | R, D | R, D | No | No | Records |
+| `argmin`, `argmax`, `extreme_index`, `extreme_index_on_owner` | Constant: the index is untracked | | | | Records axis and strictness |
+| `argsort` | Constant: the index is untracked | | | | Rejects |
 | `softmax` | R, D, BF16 | R, D | R, D | No | Records |
 | `cumsum` | F32 | No | No | No | Rejects |
 | `layer_norm`, `rms_norm` | R, BF16 | R | No | No | Records |

@@ -110,6 +110,10 @@ assert_eq!(z.as_slice::<f32>()?, &[3.0, 6.0]);
   use `x.powi(n)` with a `u32`, and `x.apply(Clamp::new(lo, hi)?)` for fixed
   same-width bounds. `x.clamp(&lo, &hi)` broadcasts tensor bounds and can
   differentiate them, but only at first order. Neither form captures decimals.
+- CPU Decimal `min` and `max` split gradients among tied winners and reject
+  empty buckets with `DecimalError::Domain`. `argmin` and `argmax` retain the
+  axis and return untracked U32 indices, choosing the first tie or zero for
+  an empty axis. See [reductions](../../../docs/src/tensors/operations.md#reductions-and-row-access).
 - For CPU Decimal real powers, `x.powf(p)` takes a same-width constant and
   differentiates the base. `x.map_binary(&p, &Powf)` and `x.apply(Asin)`
   support capture but are forward-only. Negative bases need integral powers;

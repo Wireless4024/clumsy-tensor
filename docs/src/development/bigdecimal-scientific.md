@@ -655,6 +655,8 @@ an exported CUDA/HIP decimal kernel.
 | Abs, binary min/max | Decimal comparison and value selection | VJP, JVP, Taylor under fixed-subgradient conventions |
 | Where | U8/U16/U32/I64 masks | VJP, JVP and coefficientwise Taylor for value branches |
 | Sum/mean | Wider scalar accumulation | VJP, JVP, Taylor |
+| Min/max reductions | Exact selection of a stored value | Terminal/graph VJP and JVP with equal shares on ties |
+| Argmin/argmax | U32 logical position, retaining the selected axis | Untracked |
 | Softmax | Finite row maximum, decimal exponential, widened sum and division | Terminal/graph VJP, JVP, automatic Taylor and retained coefficient histories |
 | Batched/strided GEMM | Wider scalar products and accumulation | Terminal/graph VJP, JVP, Taylor/jet; Hessians and HVPs |
 | Fill/copy/contiguous and exact constants | Stored-value transport | Applicable copy/shape rules retain history |
@@ -700,7 +702,8 @@ Hessians and Hessian-vector products for the supported operations.
 ## Reduction contract
 
 `clumsy-kernels/reduce/src/decimal.rs` uses one scalar work item per output
-bucket, traversing the prepared retained/reduced coordinates.
+bucket, traversing the prepared retained/reduced coordinates. Sums use these
+accumulators:
 
 | Input | Accumulator | Accumulator precision | Output precision |
 | --- | --- | --- | --- |
@@ -718,6 +721,14 @@ without a binary floating reciprocal. An empty decimal mean returns a
 division-by-zero error. A zero-sized mapped batch with nonempty logical
 samples is distinct: its mean is an empty result. See [vmap](vmap.md).
 
+`min` and `max` compare stored decimals and return a winner without rounding.
+There is no finite identity: reducing `[2, 0]` along axis 1 would need two
+empty buckets and returns `DecimalError::Domain`. Reducing axis 0 returns an
+empty tensor. `argmin` and `argmax` choose the first logical tie in either
+math mode and return zero for an empty axis. Capture records the target
+shape for values or the axis and strictness for indices. Value derivatives
+keep the winner set fixed and [split ties](../tensors/backward-coverage.md#elementwise-values-and-reductions);
+there is no automatic Taylor rule for these reductions.
 
 `x.softmax(-1)` uses a finite row maximum and the existing decimal exponential,
 widened sum and division, without a binary-float conversion. It records the smooth
@@ -762,7 +773,7 @@ exact re-expression at `i32::MIN` when possible. A final result outside the
 stored context remains an arithmetic failure. K=0 returns zero without reading
 inputs; zero output extents preserve the prepared shape.
 
-GEMM and reductions use `BigDecimal::load_widened_parts` and `round_then_narrow`.
+GEMM and sums use `BigDecimal::load_widened_parts` and `round_then_narrow`.
 Elementary certification uses `narrow_then_round`: its coefficient must fit even
 before rounding. Reduction accumulation remains at its own
 6/30-limb precision and I32 scale; it does not acquire GEMM's wider policy.

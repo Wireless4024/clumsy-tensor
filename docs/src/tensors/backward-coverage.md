@@ -58,19 +58,21 @@ branch and the constant-zero rules instead select +0. Promoted narrow terminal
 rules remain first-order. The [shared numerical rule owners](autograd.md#shared-numerical-derivative-rules)
 define these conventions and their continuation.
 
-Extrema forwards propagate NaNs. Reduction VJPs divide by the number of equal
+Floating-point extrema propagate NaNs. Reduction VJPs divide by the number of equal
 winners, then multiply by the numeric equality mask; a NaN output has zero equal
 winners and produces NaN gradients throughout its bucket. Equal signed zeros and equal
 infinities share a gradient just like equal finite winners. A constant Tensor
 argument still participates in the joint tie rule; its gradient is simply not
 requested. Empty gradient domains stay empty.
 
-Matching F32/F64 extrema, and real casts among F32, F64, DECIMAL128 and
-DECIMAL512, also support graph-producing VJPs and direct JVPs, qualified on CPU. Extrema retain fixed winner masks and equal tie shares.
+On CPU, F32, F64, DECIMAL128 and DECIMAL512 support graph-producing VJPs
+and direct JVPs for same-type extrema and real casts between these types.
+Extrema retain fixed winner masks and equal tie shares.
 Reduction JVPs select winning directions, sum them, then divide by the count,
 matching PyTorch's operation order rather than dividing before summation.
 NaN buckets have NaN tangents but zero derivatives with respect to their masked
-directions. Empty reductions are an extension with zero tangents and derivatives.
+directions. Empty F32/F64 reductions have zero tangents and derivatives.
+Decimal min/max [reject empty buckets](operations.md#reductions-and-row-access).
 Same-shape reductions retain the sum
 API's identity behavior, including a selected negative-zero direction.
 Actual seeds and directions retain their history; masks and tie decisions do not.

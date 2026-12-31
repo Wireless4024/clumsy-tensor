@@ -1016,8 +1016,9 @@ and DECIMAL512 with matching input cotangents, and binary/reduction min/max,
 also support both JVP modes and graph VJP. Casts convert the actual direction or seed using the existing real-cast
 convention; floating-point rounding is not differentiated. Extrema keep fixed
 equality masks from their recorded output and split ties equally, including
-frozen operands. Their JVP sums the selected, individually divided directions.
-Zero-winner and empty buckets remain zero maps through later forward and reverse
+frozen operands. Reduction JVPs sum the selected directions before dividing
+by the number of winners. CPU Decimal min/max reject empty buckets.
+Zero-winner and empty IEEE buckets remain zero maps through later forward and reverse
 derivatives; a numerical zero direction still retains its history. These are
 chosen nonsmooth conventions, so finite differences at ties need not agree.
 Narrow/mixed cast signatures retain their first-order policy and do not gain

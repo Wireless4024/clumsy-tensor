@@ -85,7 +85,7 @@ or fractional powers on every large scalar.
 | `clumsy-kernels/ternary/src/fma.rs` | Fused multiply-add with three tensor operands |
 | `clumsy-kernels/data/src/exports.rs` | Fill and copy |
 | `data/src/cast.rs`, `data/src/checked_cast.rs` | Binary conversion pairs |
-| `clumsy-kernels/reduce/src/exports.rs` | Sum entry with explicit input/accumulator widths |
+| `clumsy-kernels/reduce/src/exports.rs` | `decimal_entries!` registers explicit input and sum accumulator widths, row maxima, min/max and U32 index reductions |
 | `clumsy-kernels/nn/src/matmul/decimal.rs`, `nn/src/exports.rs` | Decimal MatmulKernel and host exports backed by the shared worker |
 
 Kernel names identify complete stored width, for example

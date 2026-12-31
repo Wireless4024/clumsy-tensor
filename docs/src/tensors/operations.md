@@ -247,10 +247,23 @@ them. `max_with_index(&x, axis)` returns the maximum and its U32 index and keeps
 the axis with extent one. It selects the lowest index on a tie whatever the
 strict-math setting, and its gradient goes to that element alone.
 
-Empty minima and maxima give positive and negative infinity respectively. A
-NaN makes its output bucket NaN. `argmin(axis)` and `argmax(axis)` return the
-U32 position of an extreme and keep the axis with extent one. Tie selection
-depends on [strict math](../kernels/arithmetic-policy.md#strict-math-is-opt-in).
+For F32/F64, empty minima and maxima give positive and negative infinity
+respectively. A NaN makes its output bucket NaN. On CPU, DECIMAL128 and
+DECIMAL512 select a stored value without rounding. An empty bucket returns
+`DecimalError::Domain`; a result with no buckets is a valid empty tensor.
+Both value reductions share gradients equally among tied winners.
+
+`argmin(axis)` and `argmax(axis)` return an untracked U32 position and keep
+the axis with extent one. An empty axis gives zero. CPU decimals choose the
+first logical tie. For floating-point inputs under
+[strict math](../kernels/arithmetic-policy.md#strict-math-is-opt-in), the
+first NaN wins over other values and, without NaNs, ties select the first
+extreme's logical position, including identity infinities. The default relaxed
+build may return any tied extreme and leaves NaN selection unspecified;
+`reduction::extreme_index(&x, axis, reduction::Extremum::Max, true)` explicitly
+requests a strict maximum index on CPU, CUDA or HIP. Use
+`reduction::extreme_index_on_owner(&x, axis, reduction::Extremum::Max, true).await?`
+to request the same policy on those devices or WGPU without a CPU fallback.
 
 `x.softmax(-1)`,
 `normalization::layer_norm(&x, &weight, &bias, eps)` and
@@ -262,17 +275,8 @@ BF16 softmax computes probabilities in F32 and stores them in BF16. Its
 first-order backward uses those stored probabilities and accepts BF16 or F32
 gradients; casting the logits to F32 before calling softmax is not equivalent
 when differentiating.
-Extreme-value reductions also support backward, sharing gradients among equal
-winners; argmin and argmax produce untracked indices. Under strict math the
-first NaN wins over other values and, without NaNs, ties select the first
-extreme's logical position, including identity infinities. The default relaxed
-build may return any tied extreme and leaves NaN selection unspecified;
-`reduction::extreme_index(&x, axis, reduction::Extremum::Max, true)` explicitly
-requests a strict maximum index on CPU, CUDA or HIP. Use
-`reduction::extreme_index_on_owner(&x, axis, reduction::Extremum::Max, true).await?`
-to request the same policy on those devices or WGPU without a CPU fallback.
-Empty blocks return zero. See
-[normalization and loss](../training/normalization-and-loss.md) for class-index
+
+See [normalization and loss](../training/normalization-and-loss.md) for class-index
 cross-entropy, replayable dropout, gradient limits and examples, and
 `clumsy-kernels/reduce/README.md` for the numerical contracts.
 

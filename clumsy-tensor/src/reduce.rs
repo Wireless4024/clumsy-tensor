@@ -26,10 +26,12 @@ use clumsy_kernels::reduce::{
     arguments::{
         ExtremeKernel,
         NormArgs,
+        ReduceArgs,
         ReduceKernel,
         RowArgs,
         RowKernel,
     },
+    exports,
 };
 mod max_index;
 pub mod normalization;
@@ -216,43 +218,17 @@ async fn sum_components(input: &Tensor, dims: impl crate::Axes) -> Result<Tensor
         }
         DType::F32 => execute::<f32>(input, &prepared)?,
         DType::F64 => execute::<f64>(input, &prepared)?,
-        DType::DECIMAL128 => crate::PooledAllocation::unpooled(family::launch(
-            family::Family::Reduce,
-            &[input],
-            output_bytes(
-                prepared.output_layout().numel(),
-                size_of::<clumsy_compute::BigDecimal<3>>(),
-            )?,
-            prepared.metadata(),
-            clumsy_kernels::reduce::exports::clumsy_sum_to_decimal128::TYPED,
+        DType::DECIMAL128 => crate::PooledAllocation::unpooled(launch_decimal(
+            input,
+            &prepared,
+            exports::clumsy_sum_to_decimal128::TYPED,
             "decimal sum_to_shape",
-            |p, out, axes| {
-                prepared
-                    .bind(
-                        p[0] as *const clumsy_compute::BigDecimal<3>,
-                        out as *mut clumsy_compute::BigDecimal<3>,
-                    )
-                    .with_metadata(axes as *const u64)
-            },
         )?),
-        DType::DECIMAL512 => crate::PooledAllocation::unpooled(family::launch(
-            family::Family::Reduce,
-            &[input],
-            output_bytes(
-                prepared.output_layout().numel(),
-                size_of::<clumsy_compute::BigDecimal<15>>(),
-            )?,
-            prepared.metadata(),
-            clumsy_kernels::reduce::exports::clumsy_sum_to_decimal512::TYPED,
+        DType::DECIMAL512 => crate::PooledAllocation::unpooled(launch_decimal(
+            input,
+            &prepared,
+            exports::clumsy_sum_to_decimal512::TYPED,
             "decimal sum_to_shape",
-            |p, out, axes| {
-                prepared
-                    .bind(
-                        p[0] as *const clumsy_compute::BigDecimal<15>,
-                        out as *mut clumsy_compute::BigDecimal<15>,
-                    )
-                    .with_metadata(axes as *const u64)
-            },
         )?),
         _ => unreachable!(),
     };
@@ -287,9 +263,7 @@ async fn sum_components(input: &Tensor, dims: impl crate::Axes) -> Result<Tensor
 /// yield NaN where floating-point division preserves NaNs (not guaranteed on
 /// shaders) and an error for finite-only decimals. Backward follows both operations.
 pub async fn mean_to_shape(input: &Tensor, dims: impl crate::Axes) -> Result<Tensor> {
-    if !matches!(input.dtype(), DType::DECIMAL128 | DType::DECIMAL512) {
-        require_float(input, "mean_to_shape")?;
-    }
+    require_real(input, "mean_to_shape")?;
     let count = prepare(input, dims)?.reduced_len();
     if matches!(input.dtype(), DType::DECIMAL128 | DType::DECIMAL512) && count == 0 {
         return Err(clumsy_compute::DecimalError::DivisionByZero.into());
@@ -401,7 +375,7 @@ pub(crate) fn sum_to_offered(
         }
         DynamicSum::Indexed => {
             // Packet order: source, output, axes. Bind both inputs before the output.
-            let args = prepared.bind::<f32>(null(), null_mut()).with_metadata(null());
+            let args = prepared.bind::<f32, f32>(null(), null_mut()).with_metadata(null());
             planned_kernel::<f32, _>(device, &REDUCE, args.kernel(), args, &[0, 2, 1], target.numel())
         }
         DynamicSum::Full(plan) => {
@@ -676,16 +650,19 @@ fn execute<T: TensorElement + ReduceKernel>(
     }
 }
 
-/// Minimum over the contracted axes of dense F32 or F64 values, with
-/// [`sum_to_shape`]'s shape rules. An empty reduction yields positive infinity; any NaN makes its
-/// output bucket NaN. Signed-zero bits and NaN payloads may depend on the
-/// backend's reduction schedule. Backward shares the cotangent among equal winners;
-/// a NaN output has no equal winners and produces NaN input gradients.
+/// Minimum over the contracted axes, with [`sum_to_shape`]'s shape rules.
+/// F32/F64 use positive infinity for an empty bucket and propagate NaNs.
+/// Signed-zero bits and NaN payloads may depend on the backend's schedule.
+/// CPU DECIMAL128/512 select a stored value without rounding. An empty bucket
+/// returns [`clumsy_compute::DecimalError::Domain`]; an empty output is valid.
+/// Backward shares the cotangent among equal winners; a NaN output has no
+/// equal winners and produces NaN input gradients.
 pub async fn min_to_shape(input: &Tensor, dims: impl crate::Axes) -> Result<Tensor> {
     extreme(input, dims, false).await
 }
 
-/// Maximum over the contracted axes; the empty identity is negative infinity.
+/// Maximum with [`min_to_shape`]'s rules, except the F32/F64 empty identity
+/// is negative infinity.
 pub async fn max_to_shape(input: &Tensor, dims: impl crate::Axes) -> Result<Tensor> {
     extreme(input, dims, true).await
 }
@@ -700,9 +677,15 @@ async fn extreme(input: &Tensor, dims: impl crate::Axes, maximum: bool) -> Resul
 
 async fn extreme_on_owner(input: &Tensor, dims: impl crate::Axes, maximum: bool) -> Result<Tensor> {
     let operation = if maximum { "max_to_shape" } else { "min_to_shape" };
-    require_float(input, operation)?;
+    require_real(input, operation)?;
     family::track_values(&[input], operation)?;
     let prepared = prepare(input, dims)?;
+    if matches!(input.dtype(), DType::DECIMAL128 | DType::DECIMAL512)
+        && prepared.output_layout().numel() != 0
+        && prepared.reduced_len() == 0
+    {
+        return Err(clumsy_compute::DecimalError::Domain.into());
+    }
     let allocation = match input.dtype() {
         #[cfg(feature = "dynamic")]
         DType::F32 if matches!(input.device(), crate::DeviceRef::Dynamic(_)) => {
@@ -714,12 +697,32 @@ async fn extreme_on_owner(input: &Tensor, dims: impl crate::Axes, maximum: bool)
         }
         DType::F32 => launch_extreme::<f32>(input, &prepared, maximum, false, true, operation)?,
         DType::F64 => launch_extreme::<f64>(input, &prepared, maximum, false, true, operation)?,
+        DType::DECIMAL128 => launch_decimal(
+            input,
+            &prepared,
+            if maximum {
+                exports::clumsy_max_to_decimal128::TYPED
+            } else {
+                exports::clumsy_min_to_decimal128::TYPED
+            },
+            operation,
+        )?,
+        DType::DECIMAL512 => launch_decimal(
+            input,
+            &prepared,
+            if maximum {
+                exports::clumsy_max_to_decimal512::TYPED
+            } else {
+                exports::clumsy_min_to_decimal512::TYPED
+            },
+            operation,
+        )?,
         _ => unreachable!(),
     };
     let result = Tensor::from_storage(
-        // SAFETY: the bound min/max passes write every element of the fresh output, including the
-        // identity for an empty reduction. If a second pass is needed, it runs after the partials
-        // are written: inline on CPU or in order on the source owner's stream.
+        // SAFETY: every output gets a selected value or an IEEE empty identity;
+        // Decimal buckets were checked above. Any second pass follows its partials
+        // in order on the source owner's stream.
         unsafe { Storage::initialized(input.dtype(), allocation) },
         prepared.into_output_layout(),
         0,
@@ -798,9 +801,10 @@ pub async fn extreme_index_on_owner(
 }
 
 fn index_plan(input: &Tensor, axis: usize, operation: &'static str) -> Result<PreparedReduce> {
-    input.storage().require_dense(operation)?;
-    if input.dtype() != DType::BF16 {
-        require_float(input, operation)?;
+    if input.dtype() == DType::BF16 {
+        input.storage().require_dense(operation)?;
+    } else {
+        require_real(input, operation)?;
     }
     let dims = input.layout().reduced(&[axis], true)?;
     let prepared = prepare(input, &dims)?;
@@ -815,6 +819,7 @@ fn index_plan(input: &Tensor, axis: usize, operation: &'static str) -> Result<Pr
 /// over other values. Relaxed mode
 /// permits any tied extremum on NaN-free inputs; NaN selection is unspecified.
 /// Nonempty reductions return an in-bounds index; empty axes report zero.
+/// CPU DECIMAL128/512 compare stored values and select the first tie in either mode.
 /// Indices are untracked. This explicit flag overrides the strict-math default.
 /// On dynamic devices use [`extreme_index_on_owner`] or the async [`Tensor::argmin`] and [`Tensor::argmax`].
 pub fn extreme_index(input: &Tensor, axis: impl crate::Dim, which: Extremum, strict: bool) -> Result<Tensor> {
@@ -826,6 +831,26 @@ pub fn extreme_index(input: &Tensor, axis: impl crate::Dim, which: Extremum, str
         DType::F32 => launch_extreme::<f32>(input, &prepared, maximum, true, strict, operation)?,
         DType::F64 => launch_extreme::<f64>(input, &prepared, maximum, true, strict, operation)?,
         DType::BF16 => launch_extreme::<clumsy_compute::BF16>(input, &prepared, maximum, true, strict, operation)?,
+        DType::DECIMAL128 => launch_decimal(
+            input,
+            &prepared,
+            if maximum {
+                exports::clumsy_argmax_decimal128::TYPED
+            } else {
+                exports::clumsy_argmin_decimal128::TYPED
+            },
+            operation,
+        )?,
+        DType::DECIMAL512 => launch_decimal(
+            input,
+            &prepared,
+            if maximum {
+                exports::clumsy_argmax_decimal512::TYPED
+            } else {
+                exports::clumsy_argmin_decimal512::TYPED
+            },
+            operation,
+        )?,
         _ => unreachable!(),
     };
     index_result(input, axis, maximum, strict, prepared, allocation)
@@ -871,8 +896,8 @@ async fn softmax(input: &Tensor, dim: impl crate::Dim) -> Result<Tensor> {
 }
 
 async fn softmax_rows(input: &Tensor) -> Result<Tensor> {
-    if !matches!(input.dtype(), DType::BF16 | DType::DECIMAL128 | DType::DECIMAL512) {
-        require_float(input, "softmax")?;
+    if input.dtype() != DType::BF16 {
+        require_real(input, "softmax")?;
     }
     if input.layout().rank() == 0 {
         return Err(TensorError::Layout(LayoutError::RankMismatch).into());
@@ -922,9 +947,12 @@ async fn softmax_rows(input: &Tensor) -> Result<Tensor> {
     Ok(result)
 }
 
-fn require_float(tensor: &Tensor, operation: &'static str) -> Result<()> {
+fn require_real(tensor: &Tensor, operation: &'static str) -> Result<()> {
     tensor.storage().require_dense(operation)?;
-    if matches!(tensor.dtype(), DType::F32 | DType::F64) {
+    if matches!(
+        tensor.dtype(),
+        DType::F32 | DType::F64 | DType::DECIMAL128 | DType::DECIMAL512
+    ) {
         Ok(())
     } else {
         Err(TensorError::UnsupportedOperation {
@@ -1079,6 +1107,27 @@ where
         .await?
     };
     Ok(result)
+}
+
+fn launch_decimal<T: TensorElement, O: TensorElement>(
+    source: &Tensor,
+    prepared: &PreparedReduce,
+    kernel: TypedKernel<ReduceArgs<T, O>>,
+    operation: &'static str,
+) -> Result<Allocation> {
+    family::launch(
+        family::Family::Reduce,
+        &[source],
+        output_bytes(prepared.output_layout().numel(), size_of::<O>())?,
+        prepared.metadata(),
+        kernel,
+        operation,
+        |p, out, axes| {
+            prepared
+                .bind(p[0] as *const T, out as *mut O)
+                .with_metadata(axes as *const u64)
+        },
+    )
 }
 
 fn launch_extreme<T: TensorElement + ExtremeKernel>(

@@ -201,6 +201,15 @@ run one axis at a time; floating backward reuses them with transposed rows.
 Check each record's capabilities before dispatch. F64 arithmetic needs
 Float64 even when 64-bit integer operations use software.
 
+## Host Decimal reductions
+
+With `bigdecimal`, the `reduce` family exports sum, min, max, argmin and
+argmax for DECIMAL128 and DECIMAL512 on the host only. Use `PreparedReduce`
+and its ordinary dimensions and strides, not a tiled extrema plan. Min and
+max need a value in each output bucket. Index entries write U32, choosing
+the first logical tie or zero for an empty axis. See the
+[Decimal reduction contract](../development/bigdecimal-scientific.md#reduction-contract).
+
 ## Reduction shader builds
 
 Use the workgroup `[X, 1, 1]` declared by each entry and dispatch along X.
