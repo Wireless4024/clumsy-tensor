@@ -26,11 +26,30 @@ class BookBuild(unittest.TestCase):
         normalized = json.dumps(projected).replace(str(view), str(build.ROOT))
         self.assertEqual(json.loads(normalized), original)
 
+    def test_bake_environment(self):
+        stage = self.root / 'stage'
+        stage.mkdir()
+        with patch.dict(os.environ, CLUMSY_CONFIG_SET='clumsy.math.policy=Approx'):
+            self.assertNotIn('CLUMSY_CONFIG_SET', build.bake_environment(stage))
+
+        # Use Cargo's real ancestor lookup, including both supported [env] forms.
+        config = self.root / '.cargo/config.toml'
+        config.parent.mkdir()
+        for key, value in {
+            'CLUMSY_CONFIG': '{ value = "policy.json5", relative = true }',
+            'CLUMSY_CONFIG_SET': '"clumsy.math.policy=Approx"',
+            'CLUMSY_CONFIG_GENERATE': '{ value = "catalog", relative = true, force = true }',
+        }.items():
+            with self.subTest(key=key):
+                config.write_text(f'[env]\n{key} = {value}\n')
+                with self.assertRaisesRegex(SystemExit, key):
+                    build.bake_environment(stage)
+
     def test_bake_inputs(self):
         preset = self.root / 'docs/clumsy.toml'
         packages = [self.root / 'app', self.root / 'dep']
         for path in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml',
-                     'NOTICE.md', 'LICENSE-MIT', 'docs/clumsy.toml', 'app/src/lib.rs',
+                     'NOTICE.md', 'LICENSE-MIT', 'docs/clumsy.toml', 'docs/build.py', 'app/src/lib.rs',
                      'dep/src/lib.rs', 'dep/build.rs', 'dep/llvm/code.ll', 'dep/Cargo.toml'):
             file = self.root / path
             file.parent.mkdir(parents=True, exist_ok=True)
@@ -49,7 +68,7 @@ class BookBuild(unittest.TestCase):
             self.assertNotEqual(key(), original)
         for path in ('Cargo.lock', 'app/src/lib.rs', 'dep/src/lib.rs', 'dep/Cargo.toml',
                      'dep/build.rs', 'dep/llvm/code.ll', '.cargo/config.toml', 'rust-toolchain.toml',
-                     'LICENSE-MIT', 'docs/clumsy.toml'):
+                     'LICENSE-MIT', 'docs/clumsy.toml', 'docs/build.py'):
             with self.subTest(path=path):
                 file = self.root / path
                 file.write_text('features = ["changed"]')

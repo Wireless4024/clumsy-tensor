@@ -34,8 +34,11 @@ The build verifies the [WebSandbox release](https://github.com/Wireless4024/clum
 and uses its toolchain to compile the locked Compute, Tensor and NN libraries
 for `wasm32-unknown-unknown`. It does not rebuild Rust. Editing a chapter
 reuses the baked libraries; changing the preset, kit, lockfile, build inputs
-or local dependency sources invalidates them. The bake uses the workspace
-defaults, not the contributor's `CLUMSY_CONFIG` settings.
+or local dependency sources invalidates them. The book uses Clumsy's source
+defaults. It ignores `CLUMSY_CONFIG`, `CLUMSY_CONFIG_SET` and
+`CLUMSY_CONFIG_GENERATE` in the shell. If Cargo sets any of them through
+`[env]` in this checkout or a parent directory, the build stops before
+using the cache. Remove those entries or use shell variables instead.
 
 Use a `rust,runnable` fence with a complete `fn main()` for each editable
 example. Ordinary `rust` fences stay static. The browser loads the compiler

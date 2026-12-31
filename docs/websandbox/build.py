@@ -44,10 +44,26 @@ def archive(name, stage):
     return path
 
 
+def bake_environment(stage):
+    # Cargo applies [env] to build scripts *after* we filter the shell. The
+    # kit uses a fresh Cargo home, but both its workspace and its proc-macro
+    # build still inherit Cargo configuration from the stage's ancestors.
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("CLUMSY_", "CARGO_PROFILE_", "CARGO_TARGET_", "CARGO_BUILD_"))}
+    configured = json.loads(subprocess.check_output(
+        [env.get("CARGO", "cargo"), "-Zunstable-options", "config", "get", "env", "--format=json-value"],
+        cwd=stage, env={**env, "CARGO_HOME": str(stage / "cargo-home")}))
+    overrides = {"CLUMSY_CONFIG", "CLUMSY_CONFIG_SET", "CLUMSY_CONFIG_GENERATE"}.intersection(configured)
+    if overrides:
+        sys.exit(f"WebSandbox requires source defaults. Remove {', '.join(sorted(overrides))} "
+                 "from Cargo [env] in the checkout or a parent directory.")
+    return env
+
+
 def unit_graph(workspace, preset, env):
     # Ask Cargo for the selected path dependencies, including build scripts and
     # proc macros. Registry dependencies are pinned by the workspace lockfile.
-    args = [os.environ.get("CARGO", "cargo"), "build", "--locked", "--lib", "--target",
+    args = [env.get("CARGO", "cargo"), "build", "--locked", "--lib", "--target",
             "wasm32-unknown-unknown", "-Zunstable-options", "--unit-graph"]
     for package in preset["packages"]:
         args.extend(["-p", package])
@@ -64,7 +80,9 @@ def package_roots(graph):
 
 
 def bake_key(preset, roots):
-    files = {PRESET, ROOT / "Cargo.toml", ROOT / "Cargo.lock",
+    # A change to the bake recipe (including configuration isolation) must
+    # invalidate payloads even when the packages and preset are unchanged.
+    files = {PRESET, PRESET.with_name("build.py"), ROOT / "Cargo.toml", ROOT / "Cargo.lock",
              ROOT / "rust-toolchain.toml", ROOT / ".cargo/config.toml", ROOT / "NOTICE.md"}
     files.update(PRESET.parent / preset[key] for key in ("test", "notices") if key in preset)
     files.update(ROOT.glob("LICENSE*"))
@@ -110,10 +128,7 @@ def check_payload(payload, expected):
 
 
 def build(stage, serve):
-    # A published preset must not inherit private CLUMSY_CONFIG settings or
-    # local Cargo profile overrides from the contributor's shell.
-    env = {key: value for key, value in os.environ.items()
-           if not key.startswith(("CLUMSY_", "CARGO_PROFILE_", "CARGO_TARGET_", "CARGO_BUILD_"))}
+    env = bake_environment(stage)
     preset = tomllib.loads(PRESET.read_text())
     key = bake_key(preset, package_roots(unit_graph(ROOT, preset, env)))
     bake = CACHE / "bake"
