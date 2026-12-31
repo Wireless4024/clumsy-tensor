@@ -197,7 +197,9 @@ Intent, not a schedule. See the
 [Roadmap milestone](https://github.com/Wireless4024/clumsy-tensor/milestone/5)
 for the live list. Examples include:
 
-- Graph capture and replay in training ([#24](https://github.com/Wireless4024/clumsy-tensor/issues/24)).
+- General training replay. The [isolated CUDA prototype](clumsy-nn/tests/native_training_replay.rs)
+  reuses fixed F32 blocks across live Rust branches and runs AdamW eagerly. It is
+  not a public training API ([#78](https://github.com/Wireless4024/clumsy-tensor/issues/78)).
 - Splitting the transformer kernels, `clumsy-transformer` and
   `clumsy-inference` into their own repository after 1.0, so they can evolve
   independently ([#22](https://github.com/Wireless4024/clumsy-tensor/issues/22)).

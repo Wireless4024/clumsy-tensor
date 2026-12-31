@@ -6,7 +6,9 @@
 
 clumsy_runtime::task_local! { static RECORDING: bool; }
 
-pub(crate) fn enabled() -> bool {
+/// Whether operations on tracked operands record derivative dependencies in the
+/// current poll. This is independent of a module's training/evaluation flag.
+pub fn enabled() -> bool {
     RECORDING.try_with(|enabled| *enabled).unwrap_or(true)
 }
 

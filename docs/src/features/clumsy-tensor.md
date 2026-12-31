@@ -313,6 +313,8 @@ width for F32, F64 and Decimal inputs. See [constant construction](../tensors/co
 There is no registry of derivative rules. Each operation decides when its
 forward is recorded, from the element type and the cotangent type, which
 transforms it can serve. The tables below are those decisions.
+`autograd::recording()` reports the current future's recording policy, including
+`no_grad` scopes. It does not say whether an individual tensor is tracked.
 
 | Column | Transforms |
 | --- | --- |
