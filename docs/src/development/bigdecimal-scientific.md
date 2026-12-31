@@ -160,10 +160,10 @@ the other decimal constants, not this fixed-size Bernoulli table.
 
 Import `clumsy_compute::DecimalElementary` to use the registered elementary methods.
 The registered widths provide scalar `recip`, `rsqrt`, `log1p`, `log2`, `log10`, `sin`, `cos`,
-`sqrt`, `cbrt`, `ln`, `exp`, `exp2`, `expm1`, `tanh` and `tanh_slope`, with corresponding
-`*_with_context(&MathContext)` methods. Tensor exposes `recip()`, `rsqrt()`,
+`asin`, `powf`, `sqrt`, `cbrt`, `ln`, `exp`, `exp2`, `expm1`, `tanh` and `tanh_slope`, with
+corresponding `*_with_context` methods. Tensor exposes `recip()`, `rsqrt()`,
 `log1p()`, `log2()`, `log10()`, `sin()`, `cos()`, `sqrt()`, `cbrt()`, `log()`, `exp()`, `exp2()`, `expm1()`,
-configured `Recip`/`Rsqrt`/`Sqrt`/`Tanh` and
+`powf(p)`, `apply(Asin)`, configured `Recip`/`Rsqrt`/`Sqrt`/`Tanh` and
 `apply(clumsy_compute::ops::TanhSlope)`. Both decimal Recip/Rsqrt/Sqrt policies
 and both decimal Tanh variants use certified evaluation; primitive
 configuration and arithmetic stay unchanged.
@@ -175,8 +175,8 @@ Rsqrt and Cbrt use integer root/remainder constructions. The interval-certified 
 increase working precision and accept a result only when both inward-rounded
 endpoints agree. `RoundingMode::Unnecessary` accepts Recip/Sqrt/Rsqrt/Cbrt
 results exactly representable at the requested precision, exact integer
-Log2/Log10 answers and exact Exp2 dyadics that fit that context, `log(1)`, and
-the existing exact zero-input identities; it rejects inexact results.
+Log2/Log10 answers, exact Exp2 and Powf results that fit that context, `log(1)`
+and the existing exact zero-input identities; it rejects inexact results.
 
 The registered interval, Sqrt and Rsqrt evaluators use the following work values.
 Cbrt uses separate 10/46-limb scratch as described below. Generic Recip instead
@@ -270,11 +270,39 @@ slope even when a near-extremum primal rounds to one or minus one.
 These composed derivatives round at each arithmetic operation; scalar correct
 rounding does not make a derivative or Taylor coefficient a single rounded result.
 
-Terminal and graph VJP, JVP and automatic Taylor support the listed registered operations.
+Except for real powers and arcsine, the listed registered elementary operations
+support terminal and graph VJP, JVP and automatic Taylor.
 Taylor degree factors and divisors are exact decimal integers. Returned
 derivative graphs and supplied coefficient/seed histories remain differentiable.
 These are real-operation derivatives evaluated using rounded decimal
 arithmetic, not derivatives of the representation's rounding map.
+
+### Real powers and arcsine
+
+Use `x.powf(p).await?` with a same-width Decimal constant, or
+`x.map_binary(&p, &Powf).await?` with broadcastable Decimal tensors. Both
+round the real power once, unlike `powi`'s separately rounded products.
+`0^0` is one. A negative exponent at zero gives `DivisionByZero`; a negative
+base requires an integral exponent or gives `Domain`. For checked scalar
+evaluation use `x.powf_with_context(p, &context)`.
+
+The reduced denominator of a decimal exponent has only factors two and five.
+Exact roots and integer products resolve terminating values and rounding ties.
+Otherwise the evaluator encloses `exp(p * ln(abs(x)))` at increasing working
+precision, restoring the sign from the original exponent before rounding.
+
+`x.apply(Asin).await?` returns the principal angle in radians. The checked
+`x.asin_with_context(&context)` returns `Domain` outside `[-1, 1]`.
+For `a = abs(x)` above one half, the evaluator uses
+`pi/2 - 2*asin(sqrt((1-a)/2))` with exact subtraction and directed square
+roots, keeping the series argument at most one half even at the endpoints.
+
+As in F64, only the fixed-exponent form supports differentiation. It retains
+the base and seed for [higher derivatives](../kernels/unary-backward.md#power-boundaries-and-approximation),
+not an automatic Taylor rule. Decimal scalar exponents have no capture codec.
+Tensor-exponent `Powf` and `Asin` record capture but reject tracked inputs.
+Recompute their directed MPFR references with
+`python3 clumsy-compute/tests/big_decimal_power_mpfr.py`.
 
 ### Square-root and logarithm references
 
@@ -585,6 +613,8 @@ an exported CUDA/HIP decimal kernel.
 | ReLU, fixed `Clamp` | Select a stored value or zero; scalar bounds must be ordered | Terminal/graph VJP and JVP; freeze the branch and retain the selected seed |
 | `clamp` with tensor bounds | Broadcast three operands; apply lower then upper, even for reversed bounds | First-order VJP only, summed to each input shape |
 | `powi(n)` | U32 exponent, left-to-right squaring with half-even rounding after each product; `0^0 = 1` | Terminal/graph VJP and JVP; constant zero for `n = 0`, identity for `n = 1` |
+| `powf(p)` | Same-width constant, one final rounding | Terminal/graph VJP and JVP for the base |
+| `map_binary` with `Powf`, `apply(Asin)` | [Certified real powers and arcsine](#real-powers-and-arcsine) | Forward only |
 | Recip/Rsqrt/Log1p/Log2/Log10/Sin/Cos/Sqrt/Cbrt/Log/Exp/Exp2/Expm1/Tanh/TanhSlope | Certified scalar elementary evaluation | Terminal/graph VJP, JVP, automatic Taylor and retained derivative graphs |
 | Gamma/LogGammaCoefficient/Polygamma/ZetaCoefficient | Certified decimal special-function evaluation | Terminal/graph VJP, JVP, automatic Taylor and retained derivative graphs |
 | Full-value bound Add/Sub/Mul/Div | Decimal parameter ABI | Terminal/graph VJP, JVP, Taylor |

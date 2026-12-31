@@ -141,8 +141,8 @@ impl UnaryOp<f64> for UDiv<f64> {
 }
 
 /// Bind Powf's exponent, never its base. Narrow/F32 inputs require an F32
-/// exponent; F64 inputs require F64. The libm algorithm is the default;
-/// explicit approximate power is available through Powf::approx.
+/// exponent; F64 and registered decimals require a same-width exponent.
+/// Binary floats default to libm; `Powf::approx` is an explicit F32 choice.
 ///
 /// ```
 /// use clumsy_compute::{F16, ops::{UnaryOp, UPowf, USub}};

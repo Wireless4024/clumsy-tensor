@@ -127,9 +127,11 @@ impl Tensor {
         self.apply(clumsy_compute::ops::Affine { mul, add }).await
     }
 
-    /// Power with a captured, separately typed exponent. Use an F32 exponent
-    /// for F32/narrow inputs and F64 for F64. Unsupported exponent types fail
-    /// to compile; a mismatch with the Tensor's runtime dtype returns an error.
+    /// Power with a fixed exponent. Use F32 for narrow/F32 bases, F64 for F64,
+    /// or the same Decimal width on CPU. Decimal power rounds once; negative
+    /// bases require an integral exponent. Zero to power zero is one, and a
+    /// negative exponent at zero fails. Decimal constants cannot be captured.
+    /// Unsupported exponent types fail to compile; mismatched widths return an error.
     /// No scalar Tensor, dtype promotion, or exponent gradient is created.
     ///
     /// ```compile_fail

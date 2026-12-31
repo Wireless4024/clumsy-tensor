@@ -208,6 +208,7 @@ hold: its column says what runs on the device, not what the last resort adds.
 | --- | --- | --- | --- |
 | Unary | Any compute unary operation on a registered type | F32: 36 operations. F64: those without `log1p` and `log10`. F16 and BF16: 30, without `sin`, `cos`, `log1p`, `log10` and the two derivative helpers. F8E4M3FN and F8E5M2: `sqr`, `cube`, `powf`, `powi`. Integers: the subset above. C64 and C128: `neg`, `conj`, `abs`, `abs_squared` | As CUDA and HIP except for complex types. An entry that computes in F64, including F16 `affine`, needs a device that grants 64-bit floats |
 | `Add`, `Sub`, `Mul`, `Div` | Same-type pairs with arithmetic, including C64 and C128 | F16, BF16, F32, F64, C64, C128 | F16, BF16, F32, F64 |
+| `map_binary` with `Powf` | Same-width F32, F64, DECIMAL128 and DECIMAL512; BF16 with F32 exponents | No | No |
 | `Max`, `Min`, the six comparisons | Same-type pairs implementing the operation. For C64 and C128 only `eq` and `ne` | F16, BF16, F32, F64, U8, U16, U32, I64. For C64 and C128 only `eq` and `ne` | F16, BF16, F32, F64, U8, U16, U32, I64 |
 | `BitAnd`, `BitOr` | Same-type integer pairs | U8 | U8 |
 | Mixed operands | `Add` of BF16 and F32, giving BF16. `Add`, `Sub`, `Mul`, `Div` of C64 with F32 or C128 with F64 in either order, giving the complex type | Same as CPU | `Add` of BF16 and F32, giving BF16 |
@@ -356,7 +357,9 @@ backward and accumulation.
 | `log1p` | F32, D | F32, D | F32, D | Yes | Records |
 | `exp2`, `cbrt`, `expm1`, `log2`, `log10` | D | D | D | Yes | Records |
 | `relu`, `sign`, `ceil`, `floor`, `round`, `round_with`, `powi` | R, D, Narrow, BF16 | R, D | No | Through `apply` | Records |
-| `gelu`, `gelu_erf`, `sigmoid`, `silu`, `powf` | R, Narrow, BF16 | R | No | Through `apply` | Records |
+| `powf` with a fixed exponent | R, D, Narrow, BF16 | R, D | No | Through `apply` | Records except for D |
+| `apply(Asin)`, `map_binary` with `Powf` | No | No | No | Through `apply` or `map_binary` | Records |
+| `gelu`, `gelu_erf`, `sigmoid`, `silu` | R, Narrow, BF16 | R | No | Through `apply` | Records |
 | `affine` | R, D, F16, BF16 | R, D | No | Through `apply` | Records except for D |
 | `erf`, `normcdf`, `elu` | R, F16, BF16 | R | No | Through `apply` | Records |
 | `gamma`, `log_gamma`, `log_gamma_coefficient`, `digamma`, `polygamma` | D. R on the CPU only | The same | The same | Yes | Records |

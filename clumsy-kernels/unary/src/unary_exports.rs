@@ -425,6 +425,8 @@ macro_rules! decimal_basic {
                 [<clumsy_round_ $tag>]: (Round, clumsy_compute::BigDecimal<$n>, Round), value => value, self => *self; unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
                 [<clumsy_relu_ $tag>]: (Relu, clumsy_compute::BigDecimal<$n>, ()), () => Relu, self => (); unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
                 [<clumsy_clamp_ $tag>]: (Clamp<clumsy_compute::BigDecimal<$n>>, clumsy_compute::BigDecimal<$n>, Clamp<clumsy_compute::BigDecimal<$n>>), value => value, self => *self; unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
+                [<clumsy_asin_ $tag>]: (clumsy_compute::ops::Asin, clumsy_compute::BigDecimal<$n>, ()), () => clumsy_compute::ops::Asin, self => (); unswitch, none, forward_only;
+                [<clumsy_powf_ $tag>]: (UPowf<clumsy_compute::BigDecimal<$n>>, clumsy_compute::BigDecimal<$n>, clumsy_compute::BigDecimal<$n>), value => UPowf(value), self => self.0; unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
                 [<clumsy_powi_ $tag>]: (UPowi, clumsy_compute::BigDecimal<$n>, u32), value => UPowi(value), self => self.0; unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
             }
         }

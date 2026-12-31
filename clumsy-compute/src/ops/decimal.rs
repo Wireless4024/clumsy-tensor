@@ -1,5 +1,8 @@
 //! Registered decimal elementary operations share one certified scalar body.
 use super::{
+    Asin,
+    Binary,
+    BinaryOp,
     Cbrt,
     Cos,
     Exp,
@@ -9,6 +12,7 @@ use super::{
     Log1p,
     Log2,
     Log10,
+    Powf,
     Recip,
     Rsqrt,
     Sin,
@@ -19,6 +23,23 @@ use super::{
 use crate::DecimalElementary;
 macro_rules! registered {
     ($n:literal, $($_rest:tt)*) => {
+        impl BinaryOp<crate::BigDecimal<$n>> for Powf {
+            type Output = crate::BigDecimal<$n>;
+            const OP: Option<Binary> = Some(Binary::Powf);
+            const COMPLEX: bool = true;
+            #[inline(always)]
+            fn scalar(&self, x: Self::Output, exponent: Self::Output) -> Self::Output {
+                x.powf(exponent)
+            }
+        }
+        impl UnaryOp<crate::BigDecimal<$n>> for Asin {
+            type Output = crate::BigDecimal<$n>;
+            const COMPLEX: bool = true;
+            #[inline(always)]
+            fn scalar(&self, x: Self::Output) -> Self::Output {
+                x.asin()
+            }
+        }
         impl UnaryOp<crate::BigDecimal<$n>> for Exp2 {
             type Output = crate::BigDecimal<$n>;
             #[inline(always)]

@@ -223,6 +223,10 @@ fn decimal_powi_rounds_each_left_to_right_product() {
                 .parse::<BigDecimal<$n>>()
                 .unwrap();
             assert_eq!(Powi.scalar(x, 6u32), expected);
+            let once = format!("1.{zeros}6{}2", "0".repeat($k - 2))
+                .parse::<BigDecimal<$n>>()
+                .unwrap();
+            assert_eq!(Powf.scalar(x, "6".parse::<BigDecimal<$n>>().unwrap()), once);
         }};
     }
     check!(3, 14);

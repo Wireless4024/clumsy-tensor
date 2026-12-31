@@ -80,7 +80,7 @@ or fractional powers on every large scalar.
 | Owner | Registration |
 | --- | --- |
 | `clumsy-kernels/binary/src/exports.rs` | Binary arithmetic and comparisons/min/max |
-| `clumsy-kernels/unary/src/unary_exports.rs` | Unary entries, including full-width affine parameters, scalar bounds and the U32 power exponent, with explicit host backward gradient storage and mapper |
+| `clumsy-kernels/unary/src/unary_exports.rs` | Unary entries, including full-width affine parameters, scalar bounds and real exponents, and U32 integer exponents. Register gradient storage and mapper where supported; `Asin` is forward-only. |
 | `clumsy-kernels/ternary/src/ternary.rs`, `ternary/src/clamp.rs` | Scalar `map` selection for U8/U16/U32/I64 masks and broadcast tensor clamp |
 | `clumsy-kernels/ternary/src/fma.rs` | Fused multiply-add with three tensor operands |
 | `clumsy-kernels/data/src/exports.rs` | Fill and copy |
@@ -101,6 +101,9 @@ suffix. Generic callers use `DecimalElementary` for the elementary methods and
 For `(N,A,C)=(3,9,10)` and `(15,33,46)`, `A` is the interval/Sqrt/Rsqrt
 working coefficient width, and `C` is the separate Cbrt width. Both use I64
 working scales. These local work types do not become Tensor dtypes.
+For `Asin`, the half-angle square root must retain `A`-limb precision, so
+its integer radicand has `2*A+1` limbs. For `Powf`, the guard must hold all
+stored coefficients plus four extra bits for exact fifth-power comparisons.
 
 Cbrt's integer radicand needs at most `3*p+3` decimal digits and its floor root
 has exactly `p+1` digits. The current `C=3*N+1` bound provides room for that

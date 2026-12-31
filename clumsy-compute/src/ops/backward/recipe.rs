@@ -412,10 +412,59 @@ recipe!(f32, Exp, |_op, a, _x, y, g| a
     .await);
 recipe!(f64, Exp, |_op, a, _x, y, g| a.mul(g, y).await);
 
+pub(super) enum DecimalPowerSlope<T> {
+    Zero,
+    Identity,
+    Power(T),
+    Quotient,
+}
+
+/// Subtract the order exactly. Rounding a large integer p-1 can change
+/// parity at negative bases; tiny fractional offsets can disappear too.
+/// Only when the shifted exponent cannot be stored, use the saved y/x.
+pub(super) fn decimal_power_slope<const N: usize>(p: crate::BigDecimal<N>) -> DecimalPowerSlope<crate::BigDecimal<N>> {
+    use crate::BigDecimal;
+    if p == BigDecimal::ZERO {
+        DecimalPowerSlope::Zero
+    } else if p == BigDecimal::ONE {
+        DecimalPowerSlope::Identity
+    } else if let Ok(shifted) = p.exact_sub(BigDecimal::ONE) {
+        DecimalPowerSlope::Power(shifted)
+    } else {
+        DecimalPowerSlope::Quotient
+    }
+}
+
 // Registered decimal recipes retain arithmetic and certified elementary leaves.
 macro_rules! decimal_recipes {
     ($limbs:literal, $($_rest:tt)*) => {
         basic_recipes!(crate::BigDecimal<$limbs>, crate::BigDecimal::ZERO);
+        recipe!(
+            crate::BigDecimal<$limbs>,
+            crate::ops::UPowf<crate::BigDecimal<$limbs>>,
+            |op, a, x, y, g| {
+                use crate::BigDecimal;
+                let power = match decimal_power_slope(op.0) {
+                    DecimalPowerSlope::Zero => return a.constant_like(BigDecimal::ZERO, x).await,
+                    DecimalPowerSlope::Identity => return Ok(g.clone()),
+                    DecimalPowerSlope::Power(p) => a.powf(x, p).await?,
+                    DecimalPowerSlope::Quotient if op.0 > BigDecimal::ONE => {
+                        // Here p is a large integer. At zero the slope vanishes;
+                        // don't record a division by zero even on an inactive lane.
+                        let magnitude = a.unary(&a.freeze(x).await?, Abs).await?;
+                        let zero = a
+                            .greater_equal(&a.constant(BigDecimal::ZERO).await?, &magnitude)
+                            .await?;
+                        let safe = a
+                            .select(&zero, &a.constant(BigDecimal::ONE).await?, async || Ok(x.clone()))
+                            .await?;
+                        a.div_full(y, &safe).await?
+                    }
+                    DecimalPowerSlope::Quotient => a.div_full(y, x).await?,
+                };
+                a.mul(g, &a.mul(&a.constant(op.0).await?, &power).await?).await
+            }
+        );
         recipe!(crate::BigDecimal<$limbs>, crate::ops::Exp2, |_op, a, _x, y, g| {
             let base = a
                 .constant(

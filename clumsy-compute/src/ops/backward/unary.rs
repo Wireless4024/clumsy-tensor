@@ -163,6 +163,25 @@ macro_rules! basic_rules {
         );
         rule!(
             crate::BigDecimal<$n>,
+            crate::ops::UPowf<crate::BigDecimal<$n>>,
+            |op, x, y, g| {
+                use super::recipe::{
+                    DecimalPowerSlope,
+                    decimal_power_slope,
+                };
+                use crate::BigDecimal;
+                let power = match decimal_power_slope(op.0) {
+                    DecimalPowerSlope::Zero => return BigDecimal::ZERO,
+                    DecimalPowerSlope::Identity => return g,
+                    DecimalPowerSlope::Power(p) => crate::ops::UPowf(p).scalar(x),
+                    DecimalPowerSlope::Quotient if op.0 > BigDecimal::ONE && x == BigDecimal::ZERO => BigDecimal::ZERO,
+                    DecimalPowerSlope::Quotient => y / x,
+                };
+                g * (op.0 * power)
+            }
+        );
+        rule!(
+            crate::BigDecimal<$n>,
             crate::ops::UPowi,
             |op, x, _y, g| match op.0 {
                 0 => crate::BigDecimal::ZERO,

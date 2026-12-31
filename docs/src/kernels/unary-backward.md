@@ -33,13 +33,12 @@ recipes, with full division in `seed / (2 * output)`.
 evaluation variants are supplied as operations to `apply`.
 `add_scalar`, `sub_scalar`, `mul_scalar`, and `div_scalar` bind a same-dtype scalar
 without a scalar Tensor. `powf` preserves the separately typed exponent: F32 for
-F32/narrow inputs and F64 for F64 inputs. `powi` takes the existing U32 exponent.
-On CPU, `powi` also accepts DECIMAL128 and DECIMAL512. Products round in the
-base's decimal context; the U32 exponent and its decrement remain exact.
+F32/narrow inputs, F64 for F64 inputs, and the same Decimal width on CPU.
+`powi` takes a U32 exponent. For DECIMAL128 and DECIMAL512 the products round
+in the base's decimal context; the U32 exponent and its decrement remain exact.
 The exponent and configuration are constants, not additional gradient targets.
 
-`powf` requires a compute power capability for its exponent type. With the
-current scalar catalogue, only `f32` and `f64` exponents compile; integer and
+`powf` requires a compute power capability for its exponent type. Integer and
 narrow exponent types are rejected by Rust. The bound wrappers also constrain
 direct construction, including `Default`. `BindRhs<L,R>` proves the exact binary
 input pair and returns an operation implementing `UnaryOp<L>` with the binary
@@ -305,7 +304,7 @@ Zero exponent is structurally constant: return positive zero even for nonfinite
 input/seed. Exponent one returns the incoming seed unchanged. These choices avoid
 spurious `0 * infinity`, `pow(NaN, 0)` contamination, and `output / input` at zero.
 Other cases do not skip arithmetic merely because the seed is numerically zero.
-For example, `UPowf(0.5)` at zero with a zero seed follows `0 * infinity` and yields
+In binary floating point, `UPowf(0.5)` at zero with a zero seed follows `0 * infinity` and yields
 NaN. Non-real powers of negative bases also yield NaN under the stated formula.
 Strictly negative inputs require a finite integer exponent for this local rule;
 the check uses the original exponent, since subtracting one can erase a tiny
@@ -316,6 +315,12 @@ potentially rounded `p - 1` parity. UPowi never converts its exponent to F32 for
 power evaluation; only the derivative coefficient is converted and may round.
 All other products and exponent subtraction follow the gradient working format.
 No universal correctly-rounded-gradient or fixed-ULP promise is made.
+
+For Decimal `UPowf(p)`, a negative base with nonintegral `p` fails in forward,
+and the singular derivative at zero for `0 < p < 1` fails by division by zero.
+The derivative uses the exact `p - 1` when it fits. Otherwise it uses the
+saved output divided by the input to preserve the original power's sign.
+At zero with `p > 1`, the slope is zero without a singular division.
 
 The exponent derivative is not evaluated. In particular, UPowf(3) at -2 has base
 gradient 12 without attempting `log(-2)` for an unused exponent gradient. Full

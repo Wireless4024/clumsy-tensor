@@ -96,7 +96,9 @@ marker!(
 /// zero; values outside [-1,1], including infinities, produce NaN. Portable
 /// execution uses libm; GPU vendor-math selects ordinary libdevice/OCML asin.
 /// FloatExpansion retains its prototype scalar contract. This operation does
-/// not imply a Tensor kernel or a backward implementation.
+/// not imply a backward implementation. Registered decimals use certified
+/// half-even rounding and panic outside [-1,1]; use `asin_with_context` for
+/// a checked result.
 /// SPIR-V F32 uses native shader asin and its numerical contract.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Asin;

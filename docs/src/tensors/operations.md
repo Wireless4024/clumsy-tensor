@@ -98,8 +98,14 @@ capture is not implemented.
 For F64 and both CPU Decimal widths, use `sign()`, `relu()`, `floor()`,
 `ceil()` and `round()` on the same Tensor. `round()` breaks ties to even;
 `round_with(mode)` accepts any `clumsy_compute::ops::RoundMode`. For a
-nonnegative integer power use `x.powi(n).await?` with a scalar `u32`, not
-`powf`. Decimal products round half-even at each multiplication.
+nonnegative integer power use `x.powi(n).await?` with a scalar `u32`.
+Decimal products round half-even at each multiplication.
+
+For a real power, use `x.powf(p).await?` with a same-width scalar, or
+`x.map_binary(&p, &Powf).await?` for broadcast tensor exponents. The Decimal
+result rounds only once. For arcsine in radians, use `x.apply(Asin).await?`.
+Import both operations from `clumsy_compute::ops`. Only the fixed-exponent
+form supports gradients. See [domains and capture](../development/bigdecimal-scientific.md#real-powers-and-arcsine).
 
 `erf()`, `normcdf()`, and `elu(alpha)` support F32/F64 and narrow F16/BF16 values.
 F16/BF16 use F32 working arithmetic and an F32 ELU parameter; F64 uses F64.

@@ -110,6 +110,10 @@ assert_eq!(z.as_slice::<f32>()?, &[3.0, 6.0]);
   use `x.powi(n)` with a `u32`, and `x.apply(Clamp::new(lo, hi)?)` for fixed
   same-width bounds. `x.clamp(&lo, &hi)` broadcasts tensor bounds and can
   differentiate them, but only at first order. Neither form captures decimals.
+- For CPU Decimal real powers, `x.powf(p)` takes a same-width constant and
+  differentiates the base. `x.map_binary(&p, &Powf)` and `x.apply(Asin)`
+  support capture but are forward-only. Negative bases need integral powers;
+  arcsine takes values in `[-1, 1]` and returns radians.
 - For a once-rounded Decimal multiply-add, use `x.affine(w, b).await?` with
   same-width constants or `operation::invoke(Fma(policy), &[x, w, b]).await?`
   with tensors. Only the tensor form can record Decimal capture.

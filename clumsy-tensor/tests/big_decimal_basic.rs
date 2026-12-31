@@ -2,8 +2,10 @@ use clumsy_compute::{
     BigDecimal,
     BigInteger,
     ops::{
+        Asin,
         Fma,
         Policy,
+        Powf,
         RoundMode,
     },
 };
@@ -253,6 +255,72 @@ macro_rules! width {
                 values(&series[2][0], &[ONE; 4]).await?;
                 let empty = Tensor::from_slice::<D>(&[], &[0, 1])?;
                 assert_eq!(invoke(Fma::default(), &[empty, w, c]).await?.numel(), 0);
+                Ok(())
+            }
+
+            #[clumsy_compute_macros::test]
+            async fn real_power_and_asin_views() -> Result<()> {
+                let half = "0.5".parse::<D>()?;
+                let four = point(4, 0);
+                let x = Tensor::from_slice(&[ZERO, four, ZERO, ONE], &[2, 2])?.narrow(1, 1, 1)?;
+                let p = Tensor::from_slice(&[half, "-1.5".parse()?, ZERO], &[3])?;
+                let powered = capture::with_capture(async {
+                    capture::input("x", &x)?;
+                    capture::input("p", &p)?;
+                    x.map_binary(&p, &Powf).await
+                })
+                .await?;
+                assert_eq!(powered.trace.nodes[0].operation.kind, "clumsy.math.powf");
+                values(&powered.output, &[TWO, "0.125".parse()?, ONE, ONE, ONE, ONE]).await?;
+                values(&x.powf(half).await?, &[TWO, ONE]).await?;
+                assert!(x.powf(0.5f64).await.is_err());
+                assert!(
+                    capture::with_capture(async {
+                        capture::input("x", &x)?;
+                        x.powf(half).await
+                    })
+                    .await
+                    .is_err()
+                );
+                // asin(u) = u + O(u³), well below the rounding threshold here.
+                let u = point(0, 1);
+                let tiny = Tensor::from_slice(&[TWO, u, TWO, -u], &[2, 2])?.narrow(1, 1, 1)?;
+                let angles = capture::with_capture(async {
+                    capture::input("tiny", &tiny)?;
+                    tiny.apply(Asin).await
+                })
+                .await?;
+                assert_eq!(angles.trace.nodes[0].operation.kind, "clumsy.math.asin");
+                values(&angles.output, &[u, -u]).await?;
+                let empty = Tensor::from_slice::<D>(&[], &[0, 1])?;
+                assert_eq!(empty.apply(Asin).await?.numel(), 0);
+                assert_eq!(empty.powf(half).await?.numel(), 0);
+                assert_eq!(empty.map_binary(&p, &Powf).await?.numel(), 0);
+                assert!(tiny.with_grad()?.apply(Asin).await.is_err());
+                assert!(x.with_grad()?.map_binary(&p, &Powf).await.is_err());
+                Ok(())
+            }
+
+            #[clumsy_compute_macros::test]
+            async fn real_power_derivatives() -> Result<()> {
+                let p = "1.5".parse::<D>()?;
+                let four = point(4, 0);
+                let x = Tensor::from_slice(&[ONE, four], &[2])?.with_grad()?;
+                let seed = Tensor::from_slice(&[ZERO, four], &[2])?.with_grad()?;
+                let y = x.powf(p).await?;
+                values(&y, &[ONE, point(8, 0)]).await?;
+                for d in derivatives(&x, &y, &seed, &[ZERO, point(12, 0)]).await? {
+                    let next = grad(&d.sum(.., false).await?, &[&x, &seed]).await?;
+                    values(&next[0], &[ZERO, p]).await?;
+                    values(&next[1], &[p, point(3, 0)]).await?;
+                }
+                let x = Tensor::from_slice(&[-ONE, ZERO, ONE], &[3])?.with_grad()?;
+                let seed = Tensor::from_slice(&[ONE; 3], &[3])?;
+                derivatives(&x, &x.powf(ZERO).await?, &seed, &[ZERO; 3]).await?;
+                derivatives(&x, &x.powf(ONE).await?, &seed, &[ONE; 3]).await?;
+                // p is even and representable, but p-1 does not fit the coefficient.
+                let huge = D::from_parts(BigInteger::ONE, -200);
+                derivatives(&x, &x.powf(huge).await?, &seed, &[-huge, ZERO, huge]).await?;
                 Ok(())
             }
 

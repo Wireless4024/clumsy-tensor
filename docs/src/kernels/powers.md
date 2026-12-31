@@ -28,7 +28,8 @@ algorithm, not a call to Powf with a converted exponent.
 | Sqr, Cube | BigDecimal<3>/BigDecimal<15> (`clumsy-kernels-unary`'s `bigdecimal` feature, which `clumsy-kernels` always enables; host only) | None | Same dtype |
 | Powf | F32/F16/BF16/E4M3FN/E5M2 | F32 | Base dtype |
 | Powf | F64 | F64 | F64 |
-| Powi | F32/F64/F16/BF16/E4M3FN/E5M2 | U32 only | Base dtype |
+| Powf | DECIMAL128/DECIMAL512 (host) | Same width | Base dtype |
+| Powi | F32/F64/F16/BF16/E4M3FN/E5M2; DECIMAL128/DECIMAL512 (host) | U32 only | Base dtype |
 
 FP4 and E8M0 arithmetic is not supplied. Powi does not silently accept an I32,
 U64, float, or negative exponent. An unsuffixed integer literal may infer U32;
@@ -56,6 +57,10 @@ The existing half/BF16/FP8 arithmetic policy remains described in
 [Narrow arithmetic](narrow-arithmetic.md).
 
 ## Powf
+
+Decimal `Powf` rounds the real power once, even at integer exponents. This
+can differ from `Powi`, which rounds after each product. See the [Decimal
+domain and rounding rules](../development/bigdecimal-scientific.md#real-powers-and-arcsine).
 
 ### Exponent precision is independent of storage precision
 

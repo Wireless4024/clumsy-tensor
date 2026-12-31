@@ -54,8 +54,11 @@ macro_rules! integers {
 integers!(u8, i8, u16, i16, u32, i32, u64, i64);
 
 /// Real-exponent power. F16/BF16/E4M3FN/E5M2 and F32 accept only an F32 exponent;
-/// F64 accepts only F64. The result has the base's dtype. No implicit promotion.
-/// Default uses the `libm` crate; opt-in GPU `vendor-math` selects the vendor
+/// F64 and registered decimals require the base's dtype. No implicit promotion.
+/// Decimal power rounds once, half-even. Negative bases require integral
+/// exponents; zero to a negative exponent fails. `0^0` is one. Use
+/// `DecimalElementary::powf_with_context` to handle errors instead of panicking.
+/// Binary floating point uses `libm` by default; opt-in GPU `vendor-math` selects the vendor
 /// F32/F64 power functions and their accuracy contracts. Explicit Powf::approx
 /// computes exp2(log2(base)*exponent) at F32 precision. F64 is never narrowed.
 /// F16/BF16 work in F32. FP8 uses a final half intermediate only with native

@@ -195,7 +195,20 @@ fn decimal_entries_carry_the_operation_and_its_full_parameter() {
             check(Relu, x);
             check(Clamp::new(lo, hi).unwrap(), x);
             check(clumsy_compute::ops::Affine { mul: lo, add: hi }, x);
+            check(UPowf(hi), [D::ONE, D::TWO, lo, hi]);
             check(UPowi(5), x);
+            let mut angles = [D::ZERO; 4];
+            let input = [D::NEG_ONE, D::ZERO, D::ONE, hi - lo];
+            // SAFETY: input and output are disjoint live arrays of four values.
+            unsafe {
+                <Asin as clumsy_kernels_unary::UnaryKernel<D>>::CONTIGUOUS.dispatch(UnaryArgs::new(
+                    input.as_ptr(),
+                    angles.as_mut_ptr(),
+                    4,
+                    (),
+                ));
+            }
+            assert_eq!(angles, input.map(|x| Asin.scalar(x)));
         }};
     }
     clumsy_compute::registered_decimal_widths!(width);
