@@ -483,8 +483,8 @@ const Catalog = () => {
           await this.refreshCatalog();
         }
         await this.inspectText();
-        if (ticket !== revision || draft !== this.overrides || placement !== this.placementKey) return;
-        if (!save && (this.inspection?.availability === 'available' || this.needsComponentCheck(body, result.form_values)) && !(await this.checkModel(body))) return;
+        if (save || ticket !== revision || draft !== this.overrides || placement !== this.placementKey) return;
+        if ((this.inspection?.availability === 'available' || this.needsComponentCheck(body, result.form_values)) && !(await this.checkModel(body))) return;
         this.checkedPlacement = placement;
       } catch (error) {
         if (ticket === revision && draft === this.overrides && placement === this.placementKey) this.report(error);
@@ -665,8 +665,10 @@ const Catalog = () => {
       return this.tr(this.draftId === 'inherit' ? 'Inherit' : this.draftId);
     },
     get draftLimit() {
-      const donor = this.matchingDrafters.find((m) => modelRef(m) === this.draftId);
-      return donor?.drafter.ceiling || this.schemas?.text.$defs.Overrides.properties.spec_draft_n_max.maximum;
+      return this.schemas?.text.$defs.Overrides.properties.spec_draft_n_max.maximum;
+    },
+    get donorLimit() {
+      return this.matchingDrafters.find((m) => modelRef(m) === this.draftId)?.drafter.ceiling;
     },
     draftLabel(draft) {
       if (!draft?.capacity) return this.tr('Off');

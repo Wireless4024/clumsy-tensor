@@ -234,6 +234,7 @@ async function main() {
     assert.equal(await topP.inputValue(), '0.875');
     await button('Save defaults', dialog).click();
     await dialog.getByText('Defaults saved', { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => Alpine.$data(document.body).advChecked), false);
     assert.equal((await status()).ready, false);
     // The inherited values belong to the parent profile, not the child alias.
     await page.locator('#text-generation-inherit').check();
@@ -503,7 +504,9 @@ async function main() {
     await wait(() => Alpine.$data(document.body).draftId === '@draft-mtp');
     const drafter = dialog.getByRole('combobox', { name: 'Drafter', exact: true });
     assert.equal(await drafter.inputValue(), '@draft-mtp');
-    assert.equal(await dialog.locator('[x-model\\.number="draftTokens"]').getAttribute('max'), '1');
+    const proposals = dialog.locator('[x-model\\.number="draftTokens"]');
+    assert.equal(await proposals.getAttribute('max'), '16');
+    await dialog.getByText('Drafter limit: 1').waitFor();
     await dialog.getByText('Advanced configuration', { exact: true }).click();
     await jsonPanel.click();
     assert(await copyRules.isDisabled());
@@ -532,12 +535,23 @@ async function main() {
     assert.equal(builtIn.spec_type, 'draft-mtp');
     assert.equal(builtIn.spec_draft_model, null);
     await drafter.selectOption('@draft-mtp');
+    await proposals.fill('4');
+    await proposals.blur();
     await button('Load for chat', dialog).click();
     await wait(() => Alpine.$data(document.body).server.ready && Alpine.$data(document.body).draftAttached);
     const applied = (await status()).configuration;
     assert.deepEqual(applied.effective.draft, preview.draft);
     assert.deepEqual(applied.effective.adapter, preview.adapter);
-    assert.equal(applied.requested.settings.spec_draft_n_max, null);
+    assert.equal(applied.requested.settings.spec_draft_n_max, 4);
+    await nav('Runtime');
+    await button('Edit placement').click();
+    await dialog.locator('[x-ref=specPanel][open]').waitFor();
+    await proposals.fill('5');
+    await proposals.blur();
+    await dialog.getByText('Advanced configuration', { exact: true }).click();
+    await button('Reload with settings', dialog).click();
+    await wait(() => Alpine.$data(document.body).server.ready && Alpine.$data(document.body).server.configuration.requested.settings.spec_draft_n_max === 5);
+    assert.deepEqual((await status()).configuration.effective.draft, preview.draft);
     await nav('Runtime');
     await page.getByText(/MTP · Proposals per step: 1/).filter({ visible: true }).first().waitFor();
     await page.getByText(/Rank 2 · α 4/).filter({ visible: true }).first().waitFor();

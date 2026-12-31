@@ -208,6 +208,7 @@ const BaseTH = {
   "Auto · built-in head if available": "อัตโนมัติ · ใช้หัวทำนายในตัวถ้ามี",
   "No separate drafter for this model yet.": "ยังไม่มีโมเดลร่างแยกสำหรับโมเดลนี้",
   "Proposals per step": "จำนวนโทเคนที่เสนอต่อรอบ",
+  "Drafter limit": "ขีดจำกัดของโมเดลร่าง",
   "Hide sources": "ซ่อนแหล่งที่มา",
   "LoRA adapter": "อะแดปเตอร์ LoRA",
   "Adapter for this model": "อะแดปเตอร์สำหรับโมเดลนี้",

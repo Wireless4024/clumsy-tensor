@@ -1643,6 +1643,7 @@
     <label class="field"><span x-text="tr('Proposals per step') + ' · 1–' + draftLimit"></span>
       <input type="number" min="1" :max="draftLimit" :disabled="!chosenDraft" x-model.number="draftTokens" @change="setDraftTokens($event.target.value)">
     </label>
+    <p class="hint" x-show="donorLimit" x-text="tr('Drafter limit') + ': ' + donorLimit"></p>
   </div>
   <p class="hint" x-text="tr('Use resident weights and non-FP8 KV without host or disk backing. Only a single greedy text stream drafts. MTP defaults to 2 (SmolLM3: 1); DSpark to 4, capped by its block.')"></p>
   <button type="button" class="text-btn draft-toggle" @click="toggleDraftChooser" :disabled="draftBlocked" :aria-expanded="draftChooser"><svg class="icon" aria-hidden="true"><use href="#i-Plus"></use></svg><span x-text="draftChooser ? tr('Hide sources') : tr('Get a drafter')"></span></button>
