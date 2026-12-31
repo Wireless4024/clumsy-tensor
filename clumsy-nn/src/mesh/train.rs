@@ -207,7 +207,7 @@ impl<T> Seat<T> {
 /// What a window came to.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settled {
-    /// The window's number, which is the pass its run was followed under.
+    /// The window's number, shared by all runs in the window as their pass.
     pub window: u64,
     pub verdict: Decision,
     /// Where the run stands after the window.
@@ -384,11 +384,10 @@ enum Source<T> {
 
 /// The step driver of one process of a mesh program.
 ///
-/// Each [step](Self::step) is one window: the samples the replicas take from the cursor, one
-/// run of the program's row at every coordinate, and one update that every process applies or
-/// none does. The driver weighs the seeds by the number of samples the window takes, so the
-/// update is that of the mean loss over the replicas the window has terms of, and the same
-/// whether a mesh runs in one process or as a job of gangs.
+/// Each [step](Self::step) is one window. The replicas take samples from the cursor and
+/// every process applies the update or none does. One run per coordinate or one pipeline
+/// schedule covers those samples. The loss seeds are weighted by the window's sample count,
+/// so the update is that of the mean loss over the participating replicas.
 ///
 /// The run stands at a [`Position`]: the version, which counts the windows that were applied,
 /// and the cursor, which counts the samples the decided windows passed. A window that a
@@ -485,11 +484,10 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// A driver for the coordinates this process runs in `world`, one seat for each, that
     /// starts at `from`.
     ///
-    /// `samples` is the label of the row's input of samples, which are counted along its
-    /// tensor axis `axis`. A replica takes as many samples in a window as it holds of that
-    /// value, so the label the row was derived from is also what cuts the data. A mesh of one
-    /// replica takes the whole axis. Only the replica axis may split the samples: slices
-    /// and stages of a replica work on the same range.
+    /// `samples` describes the whole window: the row's input of samples or, for a pipeline,
+    /// [`super::OneFOneB::samples`], not a microbatch. A replica takes as many samples as
+    /// it holds along tensor axis `axis`. Only the replica axis may split the samples:
+    /// slices and stages of a replica work on the same range.
     ///
     /// Every optimizer has taken as many steps as `from` has versions. What is wrong with the
     /// seats, the samples or the start is [refused](gang::Refusal): another attempt would be
@@ -1103,7 +1101,8 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
 
     /// Run one window, and say what it came to.
     ///
-    /// Pass the agreed `plan` that `each` follows. Before calling `each`, the driver
+    /// Pass the agreed `plan` that `each` follows, or [`super::OneFOneB::plan`] for a
+    /// pipeline stage's local weight bindings. Before calling `each`, the driver
     /// checks that the sealed gangs still hold every named input range, even when
     /// the run keeps no lineage. Losing the only owner ends this attempt.
     ///

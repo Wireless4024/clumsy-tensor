@@ -53,8 +53,8 @@ impl Landing<'_> {
 
 /// Carries payloads between coordinates under their logical keys.
 ///
-/// A payload is the logical values of a tensor in row-major order, with no header: the plan
-/// entry its key names says what they are, and the receiver states it as a [`Landing`]. What
+/// A payload is the logical values of a tensor in row-major order, with no header. The
+/// receiver derives the [`Landing`] from the agreed row or schedule for that key. What
 /// arrives is fresh storage that shares nothing with the sender's tensor, so nothing the
 /// sender does afterwards reaches the receiver. A key carries one payload, and one receiver
 /// waits for it.
