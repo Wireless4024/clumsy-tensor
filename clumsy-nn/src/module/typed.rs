@@ -131,8 +131,8 @@ pub trait ModuleImpl {
         Ok(())
     }
     /// Evaluation convenience. Training-aware implementations override only forward_impl_t.
-    async fn forward_impl(&self, parameters: &Self::Parameters) -> Result<Self::Output> {
-        self.forward_impl_t(parameters, false).await
+    fn forward_impl(&self, parameters: &Self::Parameters) -> impl Future<Output = Result<Self::Output>> {
+        self.forward_impl_t(parameters, false)
     }
     /// Primary numerical method. Composite modules pass train to each child's forward_t.
     async fn forward_impl_t(&self, parameters: &Self::Parameters, train: bool) -> Result<Self::Output>;
@@ -228,14 +228,6 @@ impl<M: ModuleImpl> Module for M {
     }
     fn signature(&self) -> Signature {
         Signature::named(M::parameter_names(), M::output_names())
-    }
-    // This implementation owns forward_t. Calling it only constructs the
-    // future; user-provided ModuleImpl methods still run on the first poll.
-    fn forward(&self, inputs: &[Tensor]) -> impl Future<Output = Result<M::Output>> {
-        self.forward_t(inputs, false)
-    }
-    fn forward_single_t(&self, input: &Tensor, train: bool) -> impl Future<Output = Result<M::Output>> {
-        self.forward_t(std::slice::from_ref(input), train)
     }
     #[inline]
     fn forward_t(&self, inputs: &[Tensor], train: bool) -> impl Future<Output = Result<M::Output>> {

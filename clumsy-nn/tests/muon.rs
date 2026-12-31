@@ -260,6 +260,14 @@ async fn supplied_non_muon_owners_cannot_alias_momentum() -> Result<()> {
     let state = VarStore::new();
     let config = MuonConfig::<f32>::default();
     Muon::new(model.parameters(), config, builder::<f32>(&state, &Device::Cpu)).await?;
+    let record: Value = builder::<f32>(&state, &Device::Cpu).get_metadata("muon")?.unwrap();
+    assert_eq!(record["algorithm"], "clumsy.optim.muon.working");
+    assert_eq!(record["version"], 1);
+    assert!(record.get("options").is_none());
+    assert_eq!(
+        record["parameters"][0]["momentum"],
+        "optimizer.parameters.matrix.momentum"
+    );
     let conflicting = VarStore::new();
     conflicting.insert_buffer("head", model.get_mutable("head")?)?;
     conflicting.alias("optimizer.parameters.matrix.momentum", "head")?;

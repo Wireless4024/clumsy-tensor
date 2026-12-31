@@ -14,11 +14,11 @@
 // Changes: request-owned causal history, compact F32 chunks, interruption state
 // and checked memory planning over the same decoder operations.
 
+use super::super::SAMPLES_PER_FRAME;
 use super::{
     Codes,
     Decoder,
     DecoderConfig,
-    config::extent,
     layers::{
         ConvState,
         VocoderState,
@@ -29,24 +29,29 @@ use anyhow::{
     Context,
     ensure,
 };
-use clumsy_compute::ops::Clamp;
 use clumsy_nn::{
     Result,
     Tensor,
+    resource::{
+        add,
+        bytes,
+    },
 };
 
 #[derive(Debug)]
-struct State {
-    pre_conv: ConvState,
-    transformer: TransformerState,
-    upsample: Vec<ConvState>,
-    input: ConvState,
-    blocks: Vec<VocoderState>,
-    output: ConvState,
+pub(super) struct State {
+    pub(super) position: usize,
+    pub(super) pre_conv: ConvState,
+    pub(super) transformer: TransformerState,
+    pub(super) upsample: Box<[ConvState]>,
+    pub(super) input: ConvState,
+    pub(super) blocks: Box<[VocoderState]>,
+    pub(super) output: ConvState,
 }
 impl State {
     fn new(c: &DecoderConfig) -> Self {
         Self {
+            position: 0,
             pre_conv: ConvState::default(),
             transformer: TransformerState::new(c.transformer.num_hidden_layers),
             upsample: c.upsampling_ratios.iter().map(|_| ConvState::default()).collect(),
@@ -72,7 +77,6 @@ pub struct DecodeStream<'model> {
     state: State,
     batch: usize,
     capacity: usize,
-    position: usize,
     poisoned: bool,
 }
 impl Decoder {
@@ -87,13 +91,12 @@ impl Decoder {
             "codec stream capacity exceeds model context"
         );
         c.stream_state_bytes(batch)?;
-        extent(&[batch, capacity, 1920])?;
+        bytes(4, &[batch, capacity, SAMPLES_PER_FRAME])?;
         Ok(DecodeStream {
             decoder: self,
             state: State::new(c),
             batch,
             capacity,
-            position: 0,
             poisoned: false,
         })
     }
@@ -101,18 +104,17 @@ impl Decoder {
 impl DecodeStream<'_> {
     /// Number of frames successfully published by this stream.
     pub fn position(&self) -> usize {
-        self.position
+        self.state.position
     }
     /// Discard all history and restart at absolute position zero. A caller that
     /// cancelled an in-flight decode must first complete the documented drain.
     pub fn reset(&mut self) {
         self.state = State::new(&self.decoder.config.decoder_config);
-        self.position = 0;
         self.poisoned = false;
     }
     /// Decode only the supplied new frames into compact F32 `[batch,1,N*1920]`.
-    pub async fn decode(&mut self, codes: &Codes) -> Result<Tensor> {
-        self.decode_checked(codes, || Ok(())).await
+    pub fn decode(&mut self, codes: &Codes) -> impl Future<Output = Result<Tensor>> {
+        self.decode_checked(codes, || Ok(()))
     }
     /// Check cancellation between complete graph stages. Input validation does
     /// not mutate state. Once execution begins, any error or dropped future
@@ -122,71 +124,18 @@ impl DecodeStream<'_> {
         self.decoder.validate_codes(codes)?;
         ensure!(codes.batch == self.batch, "codec stream batch changed");
         let end = self
-            .position
+            .position()
             .checked_add(codes.frames)
             .context("codec stream position overflow")?;
         ensure!(end <= self.capacity, "codec stream append exceeds frame capacity");
         check()?;
         self.poisoned = true;
-        let decoder = self.decoder;
-        let execution = decoder.placement.prepare_execution(&decoder.device).await?;
-        let result = self.decode_inner(codes, &mut check).await;
-        execution.finish().await?;
-        let output = result?;
-        self.position = end;
-        self.poisoned = false;
-        Ok(output)
-    }
-    async fn decode_inner(&mut self, codes: &Codes, check: &mut impl FnMut() -> Result<()>) -> Result<Tensor> {
-        let decoder = self.decoder;
-        let mut observe = |_: &str, _: &Tensor| {};
-        let x = decoder.quantizer.forward(codes, &decoder.device, &mut observe).await?;
-        check()?;
-        let x = decoder.pre_conv.forward_stream(&x, &mut self.state.pre_conv).await?;
-        check()?;
-        let mut x = decoder
-            .transformer
-            .forward_stream(
-                &x.transpose(1, 2)?.contiguous().await?,
-                self.position,
-                &mut self.state.transformer,
-                &mut observe,
-            )
-            .await?
-            .transpose(1, 2)?
-            .contiguous()
+        let output = self
+            .decoder
+            .execute(codes, Some(&mut self.state), |_, _| {}, check)
             .await?;
-        check()?;
-        for (i, (conv, next)) in decoder.upsample.iter().enumerate() {
-            // These two projections have kernel == stride and need no history.
-            x = conv.forward(&x).await?;
-            x = next
-                .forward_stream(
-                    &x,
-                    &mut self.state.upsample[i],
-                    &format!("upsample.{i}.1"),
-                    &mut observe,
-                )
-                .await?;
-            check()?;
-        }
-        x = decoder.input.forward_stream(&x, &mut self.state.input).await?;
-        check()?;
-        for (i, block) in decoder.blocks.iter().enumerate() {
-            x = block
-                .forward_stream(
-                    &x,
-                    &mut self.state.blocks[i],
-                    &format!("decoder.{}", i + 1),
-                    &mut observe,
-                )
-                .await?;
-            check()?;
-        }
-        x = decoder.activation.forward(&x).await?;
-        x = decoder.output.forward_stream(&x, &mut self.state.output).await?;
-        let output = x.apply(Clamp::new(-1f32, 1f32)?).await?;
-        check()?;
+        self.state.position = end;
+        self.poisoned = false;
         Ok(output)
     }
 }
@@ -198,23 +147,26 @@ impl DecoderConfig {
         self.check_stream_geometry(batch)?;
         let t = &self.transformer;
         let mut sizes = vec![
-            bytes(&[
-                batch,
-                t.num_hidden_layers,
-                2,
-                t.num_key_value_heads,
-                t.sliding_window - 1,
-                t.head_dim,
-            ])?,
-            bytes(&[batch, self.codebook_dim, 2])?,
-            bytes(&[batch, self.upsampling_ratios.len(), self.latent_dim, 6])?,
-            bytes(&[batch, self.latent_dim, 6])?,
-            bytes(&[batch, self.decoder_dim >> self.upsample_rates.len(), 6])?,
+            bytes(
+                4,
+                &[
+                    batch,
+                    t.num_hidden_layers,
+                    2,
+                    t.num_key_value_heads,
+                    t.sliding_window - 1,
+                    t.head_dim,
+                ],
+            )?,
+            bytes(4, &[batch, self.codebook_dim, 2])?,
+            bytes(4, &[batch, self.upsampling_ratios.len(), self.latent_dim, 6])?,
+            bytes(4, &[batch, self.latent_dim, 6])?,
+            bytes(4, &[batch, self.decoder_dim >> self.upsample_rates.len(), 6])?,
         ];
         for i in 0..self.upsample_rates.len() {
             let input = self.decoder_dim >> i;
-            sizes.push(bytes(&[batch, input])?);
-            sizes.push(bytes(&[batch, input / 2, 6 + 18 + 54])?);
+            sizes.push(bytes(4, &[batch, input])?);
+            sizes.push(bytes(4, &[batch, input / 2, 6 + 18 + 54])?);
         }
         add(&sizes)
     }
@@ -224,33 +176,45 @@ impl DecoderConfig {
     /// to the model device arena (host for CPU), not as retained host payload.
     pub fn stream_work_bytes(&self, batch: usize, frames: usize) -> Result<u64> {
         let keys = self.stream_keys(batch, frames)?;
+        // Old and replacement tails can overlap during a chunk. The caller
+        // accounts for the steady-state copy alongside the resident model.
+        add(&[self.stream_state_bytes(batch)?, self.work_bytes(batch, frames, keys)?])
+    }
+    /// Shared F32 working tensors. Whole decoding has `keys == frames`;
+    /// chunks also attend to their retained window of earlier keys.
+    pub(in crate::qwen::qwen3_tts) fn work_bytes(&self, batch: usize, frames: usize, keys: usize) -> Result<u64> {
         let t = &self.transformer;
-        let mut time = frames.checked_mul(4).context("codec stream extent overflow")?;
-        let mut convolution = bytes(&[
-            batch,
-            time.checked_add(64).context("codec stream extent overflow")?,
-            self.latent_dim,
-            16,
-        ])?;
-        for (i, rate) in self.upsample_rates.iter().enumerate() {
-            time = time.checked_mul(*rate).context("codec stream extent overflow")?;
-            convolution = convolution.max(bytes(&[
+        let mut time = frames.checked_mul(4).context("codec extent overflow")?;
+        let mut convolution = bytes(
+            4,
+            &[
                 batch,
-                time.checked_add(64).context("codec stream extent overflow")?,
-                self.decoder_dim >> (i + 1),
+                time.checked_add(64).context("codec extent overflow")?,
+                self.latent_dim,
                 16,
-            ])?);
+            ],
+        )?;
+        for (i, rate) in self.upsample_rates.iter().enumerate() {
+            time = time.checked_mul(*rate).context("codec extent overflow")?;
+            convolution = convolution.max(bytes(
+                4,
+                &[
+                    batch,
+                    time.checked_add(64).context("codec extent overflow")?,
+                    self.decoder_dim >> (i + 1),
+                    16,
+                ],
+            )?);
         }
         add(&[
-            self.stream_state_bytes(batch)?,
             convolution,
-            bytes(&[self.codebook_size, self.codebook_dim])?,
-            bytes(&[batch, frames, self.codebook_dim, 6])?,
-            bytes(&[batch, frames, t.hidden_size, 10])?,
-            bytes(&[batch, frames, t.intermediate_size, 3])?,
-            bytes(&[batch, keys, t.num_attention_heads, t.head_dim, 6])?,
-            bytes(&[batch, frames, keys, t.num_attention_heads, 3])?,
-            bytes(&[batch, frames, 1920])?,
+            bytes(4, &[self.codebook_size, self.codebook_dim])?,
+            bytes(4, &[batch, frames, self.codebook_dim, 6])?,
+            bytes(4, &[batch, frames, t.hidden_size, 10])?,
+            bytes(4, &[batch, frames, t.intermediate_size, 3])?,
+            bytes(4, &[batch, keys, t.num_attention_heads, t.head_dim, 6])?,
+            bytes(4, &[batch, frames, keys, t.num_attention_heads, 3])?,
+            bytes(4, &[batch, frames, SAMPLES_PER_FRAME])?,
         ])
     }
     /// Conservative transient host payload for gathered IDs, rotary inputs and
@@ -259,19 +223,19 @@ impl DecoderConfig {
     pub fn stream_host_bytes(&self, batch: usize, frames: usize) -> Result<u64> {
         let keys = self.stream_keys(batch, frames)?;
         add(&[
-            bytes(&[2, batch, frames])?,
-            bytes(&[2, self.transformer.head_dim / 2])?,
-            bytes(&[2, frames, self.transformer.head_dim / 2])?,
-            bytes(&[2, frames, keys])?,
+            bytes(4, &[2, batch, frames])?,
+            bytes(4, &[2, self.transformer.head_dim / 2])?,
+            bytes(4, &[2, frames, self.transformer.head_dim / 2])?,
+            bytes(4, &[2, frames, keys])?,
         ])
     }
     /// Largest single host-to-device payload; a caller adds its shared staging
     /// pool allowance and any concurrent audio readback separately.
     pub fn stream_upload_bytes(&self, batch: usize, frames: usize) -> Result<u64> {
         let keys = self.stream_keys(batch, frames)?;
-        Ok(bytes(&[batch, frames])?
-            .max(bytes(&[frames, self.transformer.head_dim / 2])?)
-            .max(bytes(&[frames, keys])?)
+        Ok(bytes(4, &[batch, frames])?
+            .max(bytes(4, &[frames, self.transformer.head_dim / 2])?)
+            .max(bytes(4, &[frames, keys])?)
             .max(4))
     }
     fn stream_keys(&self, batch: usize, frames: usize) -> Result<usize> {
@@ -310,19 +274,6 @@ impl DecoderConfig {
         Ok(())
     }
 }
-fn bytes(shape: &[usize]) -> Result<u64> {
-    u64::try_from(extent(shape)?)?
-        .checked_mul(4)
-        .filter(|&bytes| bytes <= isize::MAX as u64)
-        .context("codec stream byte extent overflow")
-}
-fn add(values: &[u64]) -> Result<u64> {
-    values
-        .iter()
-        .try_fold(0u64, |sum, value| sum.checked_add(*value))
-        .filter(|&bytes| bytes <= isize::MAX as u64)
-        .context("codec stream backing extent overflow")
-}
 
 #[cfg(test)]
 mod tests {
@@ -334,7 +285,7 @@ mod tests {
     #[ignore = "requires generated Qwen3-TTS codec fixture and selected device"]
     async fn stream_state_is_compact_and_bounded() -> Result<()> {
         let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/generated/qwen3_tts_codec");
-        let model = Decoder::load(fixture, Device::from_env()?).await?;
+        let model = Decoder::load_with_options(fixture, Device::from_env()?, Default::default()).await?;
         let c = &model.config().decoder_config;
         let mut stream = model.stream(2, 32)?;
         let bound = c.stream_state_bytes(2)?;

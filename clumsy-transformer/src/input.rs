@@ -1,4 +1,4 @@
-//! Checked projected-image prompts shared by decoder families and request lanes.
+//! Token validation and projected-image prompts shared by model families and request lanes.
 //!
 //! Features have already passed through the matching vision encoder/projector.
 //! This boundary does not decode pixels or identify the originating checkpoint.
@@ -19,6 +19,24 @@ use std::{
     ops::Range,
     rc::Rc,
 };
+
+pub(crate) fn token_in_vocab(token: U24, vocab: usize) -> bool {
+    (token.get() as usize) < vocab
+}
+
+pub(crate) fn tokens_in_vocab<'a>(tokens: impl IntoIterator<Item = &'a U24>, vocab: usize) -> bool {
+    tokens.into_iter().all(|&token| token_in_vocab(token, vocab))
+}
+
+pub(crate) fn validate_labels(labels: &[U24], vocab: usize) -> Result<()> {
+    ensure!(
+        labels
+            .iter()
+            .all(|&id| id.get() == U24::MAX || token_in_vocab(id, vocab)),
+        "label outside model vocabulary"
+    );
+    Ok(())
+}
 
 /// One contiguous image span, in logical prompt-token coordinates. Features are
 /// BF16 `[visual_rows, language_hidden_width]`, with their original scale.
@@ -99,6 +117,7 @@ impl PreparedPrompt {
             !tokens.is_empty() && !images.is_empty(),
             "prepared prompt needs tokens and image features"
         );
+        let text_token = |&token: &U24| token.get() != image_token && token_in_vocab(token, vocab);
         let mut previous = 0;
         for image in &images {
             ensure!(
@@ -110,9 +129,7 @@ impl PreparedPrompt {
                 "image feature hidden width mismatch"
             );
             ensure!(
-                tokens[previous..image.start]
-                    .iter()
-                    .all(|t| t.get() != image_token && (t.get() as usize) < vocab),
+                tokens[previous..image.start].iter().all(text_token),
                 "unbound image placeholder or token outside vocabulary"
             );
             ensure!(
@@ -122,9 +139,7 @@ impl PreparedPrompt {
             previous = image.end;
         }
         ensure!(
-            tokens[previous..]
-                .iter()
-                .all(|t| t.get() != image_token && (t.get() as usize) < vocab),
+            tokens[previous..].iter().all(text_token),
             "unbound image placeholder or token outside vocabulary"
         );
         Ok(Self(Rc::new(PromptData {
@@ -245,7 +260,7 @@ impl PreparedPrompt {
             "append does not match the remaining prepared prompt"
         );
         ensure!(
-            tokens[prepared..].iter().all(|t| (t.get() as usize) < vocab),
+            tokens_in_vocab(&tokens[prepared..], vocab),
             "token outside model vocabulary"
         );
         Ok(&tokens[prepared..])
@@ -264,16 +279,14 @@ impl PreparedPrompt {
         );
         Ok(())
     }
-    pub(crate) fn lookup_tokens(&self, position: usize, tokens: &[U24], image_lookup: U24) -> Vec<U24> {
-        let mut ids = tokens.to_vec();
+    pub(crate) fn fill_image_ids(&self, position: usize, ids: &mut [U24], image_lookup: U24) {
         for image in &self.0.images {
             let start = image.start.max(position);
-            let end = image.end.min(position + tokens.len());
+            let end = image.end.min(position + ids.len());
             if start < end {
                 ids[start - position..end - position].fill(image_lookup);
             }
         }
-        ids
     }
 }
 
@@ -426,7 +439,7 @@ mod tests {
         let foreign = PreparedPrompt::new(prompt.tokens().to_vec(), prompt.0.images.clone(), 9, 4, 2, ())?;
         let allocated = model.1.get();
         let mut session = crate::decoder::ModelSession::new(&model, 8)?;
-        assert!(session.forward_prepared(foreign.full()).await.is_err());
+        assert!(session.append_prepared(foreign.full()).await.is_err());
         assert_eq!(
             model.1.get(),
             allocated,
@@ -492,7 +505,7 @@ mod tests {
         decoder.reset(0)?;
         assert_eq!(Rc::strong_count(&prompt.0), 1);
         let prepared = PreparedPrompt::new([3, 1].map(U24::new).to_vec(), prompt.0.images.clone(), 3, 4, 2, 7u32)?;
-        let logits = session.forward_prepared(prepared.full()).await?;
+        let logits = session.append_prepared(prepared.full()).await?;
         assert_eq!(logits.shape(), [1, 4]);
         let error = session.forward(&[U24::new(3)]).await.unwrap_err();
         assert!(error.to_string().contains("unbound image placeholder"), "{error:#}");

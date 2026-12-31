@@ -208,7 +208,7 @@ impl Graph {
         Ok(())
     }
 
-    async fn check_state(state: &[InputSpec], get: impl AsyncFn(&str) -> Result<Tensor>) -> Result<()> {
+    async fn check_state<'a>(state: &'a [InputSpec], get: impl AsyncFn(&'a str) -> Result<Tensor>) -> Result<()> {
         for expected in state {
             expected.check(&get(&expected.name).await?)?;
         }
@@ -230,7 +230,7 @@ impl SerializableModule for Graph {
         };
         signature.check_outputs(config.outputs.len())?;
         signature.validate()?;
-        Self::check_state(&config.state, async |name| variables.get_existing(name).await).await?;
+        Self::check_state(&config.state, |name| variables.get_existing(name)).await?;
         let mut names = BTreeMap::new();
         for (index, node) in config.nodes.iter().enumerate() {
             ensure!(!node.name.is_empty(), "empty graph node name");

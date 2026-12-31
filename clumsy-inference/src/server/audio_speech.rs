@@ -22,23 +22,27 @@ pub(super) use enabled::*;
 #[cfg(feature = "audio-io")]
 mod enabled {
     use super::*;
+    use profiles::store::{
+        Action,
+        Payload,
+    };
     use speech_profiles::{
         Profile,
         RequestSettings,
         Settings,
     };
-    use std::num::NonZeroUsize;
     use std::path::Path;
     mod voices;
+    use clumsy_transformer::ResidentOptions;
     use clumsy_transformer::qwen::qwen3_tts::{
-        PreparedSpeaker,
+        SAMPLE_RATE,
+        SAMPLES_PER_FRAME,
         StreamingOptions,
         Synthesis,
         SynthesisOptions,
         SynthesisSummary,
         Synthesizer,
         Voice,
-        codec::LoadOptions,
         generator::{
             CodeSelection,
             GenerationOptions,
@@ -56,26 +60,7 @@ mod enabled {
 
     impl Settings {
         fn references_storage(&self, storage: &Path) -> Result<bool> {
-            let cache = profiles::models::effective_cache_dir(&self.source, self.cache_dir.as_deref());
-            let designer_cache = self
-                .designer_source
-                .as_deref()
-                .and_then(|source| profiles::models::effective_cache_dir(source, self.cache_dir.as_deref()));
-            let source = Path::new(&self.source);
-            profiles::models::paths_reference_storage(
-                storage,
-                (source.is_absolute() || source.exists())
-                    .then_some(source)
-                    .into_iter()
-                    .chain(
-                        self.designer_source
-                            .as_deref()
-                            .map(Path::new)
-                            .filter(|path| path.is_absolute() || path.exists()),
-                    )
-                    .chain(cache.as_deref())
-                    .chain(designer_cache.as_deref()),
-            )
+            self.paths().references(storage)
         }
     }
 
@@ -83,7 +68,7 @@ mod enabled {
         settings
             .validate()
             .map_err(|e| ApiError::invalid("configuration", format!("{e:#}")))?;
-        parse_device(&settings.device).and_then(compiled_device)
+        profiles::media::parse_compiled_device(&settings.device)
     }
     #[derive(Default)]
     pub(in crate::server) struct Previews {
@@ -149,36 +134,55 @@ mod enabled {
             }
             let mut languages = vec!["auto"];
             languages.extend(config.codec_language_id.keys().map(String::as_str));
-            json!({"task":"audio_speech", "formats":["wav","pcm"], "sample_rate":24000,
+            let frame_seconds = SAMPLES_PER_FRAME as f64 / f64::from(SAMPLE_RATE);
+            json!({"task":"audio_speech", "formats":["wav","pcm"], "sample_rate":SAMPLE_RATE,
                 "channels":1, "native_dtype":"f32", "encodings":{"wav":"ieee_f32le","pcm":"pcm_s16le"}, "streaming":true,
                 "streaming_format":"pcm_s16le", "stream_formats":["audio","sse"],
                 "streaming_response_formats":["pcm"], "default_chunk_frames":StreamingOptions::default().chunk_frames,
                 "max_chunk_frames":StreamingOptions::MAX_CHUNK_FRAMES,
-                "max_frames":self.settings.max_frames, "max_duration_seconds":self.settings.max_frames as f64 * 0.08,
+                "max_frames":self.settings.max_frames, "max_duration_seconds":self.settings.max_frames as f64 * frame_seconds,
                 "voices":voices, "languages":languages,
                 "model_type":self.synthesizer.config().tts_model_type,
                 "voice_design":self.designer.is_some(), "saved_voice_mode":"x_vector_only",
                 "identity":self.synthesizer.identity(),
                 "designer_identity":self.designer.as_ref().map(Synthesizer::identity),
-                "sampling":{"temperature":0.9,"top_k":50,"top_p":1.0,"repetition_penalty":1.05,
+                "sampling":{"temperature":CodeSelection::DEFAULT_TEMPERATURE,"top_k":CodeSelection::DEFAULT_TOP_K,
+                    "top_p":CodeSelection::DEFAULT_TOP_P,"repetition_penalty":GenerationOptions::DEFAULT_REPETITION_PENALTY,
                     "independent_predictor":true,"native_seed_replay":true}})
         }
     }
-    pub(crate) async fn configure(
+    pub(crate) async fn profile(
         request: Request<Incoming>,
         controller: &Controller,
+        action: Action,
     ) -> Result<Response<ResponseBody>, ApiError> {
         let _permit = controller.admit_transport()?;
         let request: RequestSettings = serde_json::from_slice(&body_limit(request, BODY_LIMIT).await?)
             .map_err(|e| ApiError::invalid("body", e.to_string()))?;
+        let field = if action == Action::Load {
+            "configuration"
+        } else {
+            "profile"
+        };
         let mut profile = Profile::resolve(
             controller.profiles_root.as_deref(),
             &request.profile,
             request.overrides,
             controller.discovery.default_device(),
         )
-        .map_err(|e| ApiError::invalid("configuration", format!("{e:#}")))?;
+        .map_err(|e| ApiError::invalid(field, format!("{e:#}")))?;
         profile.requested.settings.resolve_sources(controller).await?;
+        match action {
+            Action::Load => (),
+            Action::Resolve | Action::Save => {
+                if action == Action::Save {
+                    profile
+                        .save(true)
+                        .map_err(|e| ApiError::invalid("profile", format!("{e:#}")))?;
+                }
+                return Ok(json_response(StatusCode::OK, profile.snapshot()));
+            }
+        }
         let settings = profile.requested.settings.clone();
         let selector = validate_settings(&settings)?;
         let operation = controller.speech.begin_change(controller)?;
@@ -281,34 +285,10 @@ mod enabled {
         Ok(json_response(StatusCode::OK, controller.speech.status()))
     }
     pub(crate) fn list_profiles(controller: &Controller) -> Result<Response<ResponseBody>, ApiError> {
-        let profiles = speech_profiles::discover(controller.profiles_root.as_deref())
+        let profiles = Profile::discover(controller.profiles_root.as_deref())
             .map_err(|e| ApiError::invalid("profile", format!("{e:#}")))?;
         Ok(json_response(StatusCode::OK, json!({"profiles":profiles})))
     }
-    pub(crate) async fn profile(
-        request: Request<Incoming>,
-        controller: &Controller,
-        save: bool,
-    ) -> Result<Response<ResponseBody>, ApiError> {
-        let _permit = controller.admit_transport()?;
-        let request: RequestSettings = serde_json::from_slice(&body_limit(request, BODY_LIMIT).await?)
-            .map_err(|e| ApiError::invalid("body", e.to_string()))?;
-        let mut profile = Profile::resolve(
-            controller.profiles_root.as_deref(),
-            &request.profile,
-            request.overrides,
-            controller.discovery.default_device(),
-        )
-        .map_err(|e| ApiError::invalid("profile", format!("{e:#}")))?;
-        profile.requested.settings.resolve_sources(controller).await?;
-        if save {
-            profile
-                .save(true)
-                .map_err(|e| ApiError::invalid("profile", format!("{e:#}")))?;
-        }
-        Ok(json_response(StatusCode::OK, profile.snapshot()))
-    }
-
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct SpeechRequest {
@@ -340,19 +320,20 @@ mod enabled {
     }
     impl Default for Controls {
         fn default() -> Self {
+            let defaults = GenerationOptions::default();
             Self {
                 language: "english".into(),
                 max_frames: None,
-                repetition_penalty: 1.05,
-                do_sample: true,
-                temperature: 0.9,
-                top_k: 50,
-                top_p: 1.,
-                predictor_do_sample: true,
-                predictor_temperature: 0.9,
-                predictor_top_k: 50,
-                predictor_top_p: 1.,
-                seed: None,
+                repetition_penalty: defaults.repetition_penalty,
+                do_sample: matches!(defaults.talker, CodeSelection::Sample { .. }),
+                temperature: CodeSelection::DEFAULT_TEMPERATURE,
+                top_k: CodeSelection::DEFAULT_TOP_K,
+                top_p: CodeSelection::DEFAULT_TOP_P,
+                predictor_do_sample: matches!(defaults.predictor, CodeSelection::Sample { .. }),
+                predictor_temperature: CodeSelection::DEFAULT_TEMPERATURE,
+                predictor_top_k: CodeSelection::DEFAULT_TOP_K,
+                predictor_top_p: CodeSelection::DEFAULT_TOP_P,
+                seed: defaults.seed,
                 chunk_frames: None,
             }
         }
@@ -382,7 +363,9 @@ mod enabled {
                 "wav" => Ok(None),
                 "pcm" => {
                     let options = StreamingOptions {
-                        chunk_frames: controls.chunk_frames.unwrap_or(4),
+                        chunk_frames: controls
+                            .chunk_frames
+                            .unwrap_or(StreamingOptions::default().chunk_frames),
                     };
                     options
                         .validate()
@@ -431,24 +414,13 @@ mod enabled {
                 max_frames,
                 repetition_penalty: c.repetition_penalty,
                 seed: c.seed,
-                talker: if c.do_sample {
-                    CodeSelection::Sample {
-                        temperature: c.temperature,
-                        top_k: NonZeroUsize::new(c.top_k),
-                        top_p: c.top_p,
-                    }
-                } else {
-                    CodeSelection::Greedy
-                },
-                predictor: if c.predictor_do_sample {
-                    CodeSelection::Sample {
-                        temperature: c.predictor_temperature,
-                        top_k: NonZeroUsize::new(c.predictor_top_k),
-                        top_p: c.predictor_top_p,
-                    }
-                } else {
-                    CodeSelection::Greedy
-                },
+                talker: CodeSelection::from_controls(c.do_sample, c.temperature, c.top_k, c.top_p),
+                predictor: CodeSelection::from_controls(
+                    c.predictor_do_sample,
+                    c.predictor_temperature,
+                    c.predictor_top_k,
+                    c.predictor_top_p,
+                ),
             })
         }
     }
@@ -484,17 +456,16 @@ mod enabled {
         queued.wait(&peer).await?;
         // Reject unsupported voice/text/context before releasing healthy text.
         let prepared = if config.synthesizer.config().tts_model_type == ModelKind::Base {
-            let saved = config
-                .profile
-                .load_voice(&request.voice, config.synthesizer.identity())
-                .map_err(|e| ApiError::invalid("voice", format!("{e:#}")))?;
-            let speaker = PreparedSpeaker::from_safetensors(
-                &saved.prompt,
-                saved.metadata.base,
-                config.synthesizer.config().talker_config.stack.backbone.hidden_size,
+            Some(
+                config
+                    .profile
+                    .load_voice(
+                        &request.voice,
+                        config.synthesizer.identity(),
+                        config.synthesizer.config().talker_config.stack.backbone.hidden_size,
+                    )
+                    .map_err(|error| ApiError::invalid("voice", format!("{error:#}")))?,
             )
-            .map_err(|e| ApiError::invalid("voice", format!("{e:#}")))?;
-            Some(speaker)
         } else {
             None
         };
@@ -505,7 +476,7 @@ mod enabled {
             .map_err(|e| ApiError::invalid("input", format!("{e:#}")))?;
         let output_bytes = streaming
             .as_ref()
-            .map_or(56 + generation.max_frames as u64 * 1920 * 4, |options| {
+            .map_or(crate::synthesize::wav_bytes(generation.max_frames) as u64, |options| {
                 stream::reservation_bytes(options.chunk_frames)
             });
         let output = controller.output_budget.reserve(output_bytes)?;
@@ -544,7 +515,7 @@ mod enabled {
                         state.phase("synthesizing");
                         let options = SynthesisOptions {
                             generation,
-                            load: LoadOptions {
+                            load: ResidentOptions {
                                 weight_budget: config.settings.weight_budget,
                                 phase_memory: config.settings.phase_memory,
                                 retained_host_bytes: retained,
@@ -568,7 +539,8 @@ mod enabled {
                                     options,
                                     streaming,
                                     async |chunk: clumsy_transformer::qwen::qwen3_tts::SynthesisChunk| {
-                                        let samples = chunk.sample_offset.saturating_add(chunk.samples.len());
+                                        let samples =
+                                            chunk.sample_offset.saturating_add(chunk.waveform.samples().len());
                                         producer.send(chunk).await.map_err(anyhow::Error::new)?;
                                         if let Some(job) = state.job.borrow_mut().as_mut() {
                                             job["streamed_samples"] = samples.into();
@@ -601,11 +573,10 @@ mod enabled {
                 }
                 match speech {
                     WorkResult::Wav(speech) => {
-                        let bytes = crate::synthesize::encode_wav(&speech.samples, speech.sample_rate)
-                            .map_err(ApiError::internal)?;
+                        let bytes = crate::synthesize::encode_wav(&speech.waveform);
                         let (frames, samples, finish, seed) = (
-                            speech.frames,
-                            speech.samples.len(),
+                            speech.waveform.frames(),
+                            speech.waveform.samples().len(),
                             crate::synthesize::finish_reason(speech.finish_reason),
                             speech.seed,
                         );
@@ -644,7 +615,7 @@ mod enabled {
                 job["finish_reason"] = speech.finish.into();
                 job["frames"] = speech.frames.into();
                 job["samples"] = speech.samples.into();
-                job["sample_rate"] = 24_000.into();
+                job["sample_rate"] = SAMPLE_RATE.into();
                 job["seed"] = speech.seed.to_string().into();
             }
             // Close the delta queue before publishing the terminal result. A
@@ -661,7 +632,7 @@ mod enabled {
                 };
                 return transport::stream_headers(content_type, "no-store")
                     .header("x-request-id", response_id.as_ref())
-                    .header("x-clumsy-sample-rate", "24000")
+                    .header("x-clumsy-sample-rate", SAMPLE_RATE)
                     .header("x-clumsy-audio-format", "pcm_s16le")
                     .body(ResponseBody::speech(body))
                     .map_err(ApiError::internal);
@@ -674,7 +645,7 @@ mod enabled {
             .header("cache-control", "no-store")
             .header("x-request-id", response_id.as_ref())
             .header("x-clumsy-finish-reason", result.finish)
-            .header("x-clumsy-sample-rate", "24000")
+            .header("x-clumsy-sample-rate", SAMPLE_RATE)
             .header("x-clumsy-seed", result.seed.to_string())
             .body(ResponseBody::full(result.bytes.expect("offline speech WAV")))
             .map_err(ApiError::internal)
@@ -693,6 +664,20 @@ mod enabled {
                 ..Default::default()
             };
             assert!(!settings.references_storage(&storage)?);
+            settings.adapter = Some(storage.join("adapter"));
+            assert!(settings.references_storage(&storage)?);
+            #[cfg(unix)]
+            {
+                let dir = crate::server::fixture::Directory::new()?;
+                let rows = dir.0.join("rows");
+                std::fs::write(&rows, b"preset")?;
+                let package = dir.0.join("adapter");
+                std::fs::create_dir(&package)?;
+                std::os::unix::fs::symlink(&rows, package.join("extra_tensors.safetensors"))?;
+                settings.adapter = Some(package);
+                assert!(settings.references_storage(&rows)?);
+            }
+            settings.adapter = None;
             settings.designer_source = Some(storage.join("designer").to_string_lossy().into_owned());
             assert!(settings.references_storage(&storage)?);
             settings.designer_source = None;
@@ -716,6 +701,23 @@ mod enabled {
             assert!(controller.speech.busy());
             drop(operation);
             assert!(!controller.speech.busy());
+            Ok(())
+        }
+
+        #[test]
+        fn wire_defaults_respect_the_profile_and_independent_predictor() -> Result<()> {
+            let mut settings = Settings::default();
+            assert_eq!(settings.max_frames, 125);
+            settings.max_frames = 23;
+            let request: SpeechRequest = serde_json::from_value(json!({
+                "model":settings.model, "input":"Hello", "voice":"ryan", "clumsy":{"do_sample":false}
+            }))?;
+            let options = request.options(&settings, request.controls.as_ref().unwrap())?;
+            assert_eq!((options.max_frames, options.repetition_penalty), (23, 1.05));
+            assert_eq!(options.talker, CodeSelection::Greedy);
+            assert!(
+                matches!(options.predictor, CodeSelection::Sample { temperature: 0.9, top_k: Some(k), top_p: 1.0 } if k.get() == 50)
+            );
             Ok(())
         }
 

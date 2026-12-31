@@ -172,6 +172,7 @@ pub use parameters::{
     WeightKinds,
 };
 pub use placement::{
+    AdmittedResident,
     CacheEntry,
     CacheStats,
     EncodingPolicy,
@@ -199,6 +200,7 @@ pub use placement::{
     QatExport,
     Residency,
     ResidencyState,
+    ResidentPlan,
     ResolvedBlock,
     ResolvedGroup,
     ResolvedPlacement,
@@ -208,7 +210,6 @@ pub use placement::{
 };
 pub use placement::{
     ExecutionCluster,
-    GroupLoader,
     PreparedExecution,
     ResolvedCluster,
     StreamingPlan,
@@ -242,7 +243,6 @@ pub use var_builder::{
 
 pub use adaptation::{
     LoraBinding,
-    LoraConfig,
     LoraPlan,
 };
 pub use batch::BatchBuffer;
@@ -277,6 +277,7 @@ pub use linear::{
     with_linear_init,
 };
 pub use lora::{
+    LoraConfig,
     LoraFactors,
     LoraState,
 };

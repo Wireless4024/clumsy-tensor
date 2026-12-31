@@ -24,7 +24,7 @@ async fn configured(base: &Tensor, target: &str, budget: u64) -> Result<Placemen
         vec![PlacementOwner::new("cpu", Device::Cpu, budget)],
     )?;
     placement.configure_lora(&LoraConfig {
-        targets: vec![target.into()],
+        targets: Box::new([target.into()]),
         rank: 1,
         alpha: 1.,
     })?;
@@ -116,6 +116,49 @@ async fn ordinary_linear_shares_factors_and_preserves_base_storage() -> Result<(
 }
 
 #[clumsy_compute_macros::test]
+async fn root_linear_round_trips_unprefixed_factors() -> Result<()> {
+    let root = async || -> Result<(Placement, Linear)> {
+        let placement = configured(&readout()?, "", 2 * 32 * 4 + FACTOR_BYTES).await?;
+        let builder = placement
+            .builder(DType::F32)?
+            .with_bindings(&std::collections::BTreeMap::from([(
+                "weight".into(),
+                "encoder.readout.weight".into(),
+            )]))?;
+        let layer = linear_b(32, 2, false, builder).await?;
+        placement.resolve(None)?;
+        Ok((placement, layer))
+    };
+    let (placement, layer) = root().await?;
+    let config = placement.lora_config().unwrap();
+    let store = placement.materialize_training().await?;
+    let saved = LoraFactors::from_parameters(&config, &store.parameters()).await?;
+    let (loaded, restored) = root().await?;
+    loaded.set_lora_factors(saved)?;
+    loaded.materialize_frozen_lora().await?;
+    let original = layer.adapter().unwrap();
+    let frozen = restored.adapter().unwrap();
+    for (name, source, copy) in [
+        ("lora.a.weight", original.a(), frozen.a()),
+        ("lora.b.weight", original.b(), frozen.b()),
+    ] {
+        assert_eq!(store.get(name)?.id(), source.id());
+        assert_eq!(storage(source).await?, storage(copy).await?);
+    }
+    let bundle = loaded.resource_bundle()?;
+    let backing = bundle
+        .backings
+        .iter()
+        .find(|b| b.name.as_ref() == "adapter/cpu")
+        .unwrap();
+    assert_eq!(
+        backing.members.iter().map(|m| m.name.as_ref()).collect::<Vec<_>>(),
+        ["lora.a.weight", "lora.b.weight"]
+    );
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn resolve_rejects_unknown_scope_and_base_only_budget_before_loading() -> Result<()> {
     let dense = Tensor::from_slice(&[0.5f32; 64], &[2, 32])?;
     for (target, budget, diagnostic) in [("readout", 1024, "readout"), (SCOPE, 256, "budget")] {
@@ -152,10 +195,17 @@ async fn saved_factors_install_frozen_beside_resident_weights() -> Result<()> {
     let again = placement.set_lora_factors(saved(&[1, 32], &[2, 1]).await?).unwrap_err();
     assert!(again.to_string().contains("already supplied"), "{again:#}");
     placement.resolve(None)?;
-    let demand = || Ok::<_, anyhow::Error>(placement.resident_memory_requirements()?.total_bytes());
+    let demand = || placement.resident_plan()?.additional_bytes();
     assert_eq!(demand()?, WEIGHT_BYTES + FACTOR_BYTES);
-    placement.materialize_resident().await?;
+    placement.prepare_execution(&Device::Cpu).await?.finish().await?;
     assert_eq!(demand()?, FACTOR_BYTES);
+    let denied = placement.resident_plan()?.admit(
+        &Default::default(),
+        Default::default(),
+        |_| Ok(clumsy_nn::memory::Capacity::Budget(WEIGHT_BYTES)),
+        |_, report| assert_eq!(report.phases[0].devices[0].additional_bytes, FACTOR_BYTES),
+    );
+    assert!(denied.is_err());
     placement.materialize_frozen_lora().await?;
     assert_eq!(demand()?, 0);
     let a = layer.adapter().unwrap().a().id();
@@ -171,18 +221,18 @@ async fn saved_factors_install_frozen_beside_resident_weights() -> Result<()> {
     let adapters = bundle
         .components
         .iter()
-        .find(|component| component.name == "adapters")
+        .find(|component| component.name.as_ref() == "adapters")
         .expect("adapters component");
     let [backing] = adapters.backings[..] else {
         panic!("one owner holds the factors");
     };
     let backing = &bundle.backings[backing];
-    assert_eq!((backing.name.as_str(), backing.bytes), ("adapter/cpu", FACTOR_BYTES));
+    assert_eq!((backing.name.as_ref(), backing.bytes), ("adapter/cpu", FACTOR_BYTES));
     assert_eq!(
         backing
             .members
             .iter()
-            .map(|member| (member.name.as_str(), member.shape.as_slice(), member.payload_bytes))
+            .map(|member| (member.name.as_ref(), member.shape.as_ref(), member.payload_bytes))
             .collect::<Vec<_>>(),
         [
             ("encoder.readout.lora.a.weight", &[1, 32][..], 128),
@@ -256,7 +306,7 @@ async fn pointwise(device: &Device, kernel: &[usize]) -> Result<(Placement, Poin
         vec![PlacementOwner::new("owner", device.clone(), 1024)],
     )?;
     placement.configure_lora(&LoraConfig {
-        targets: vec!["proj".into()],
+        targets: Box::new(["proj".into()]),
         rank: 1,
         alpha: 2.,
     })?;
@@ -454,6 +504,46 @@ async fn merged_export_adds_the_update_to_a_dense_base() -> Result<()> {
     Ok(())
 }
 
+#[clumsy_compute_macros::test]
+async fn merged_export_checks_finiteness_after_dense_rounding_and_before_packing() -> Result<()> {
+    let base = weights()?;
+    let directory = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("overflow-{}", std::process::id()));
+    // MAX * 1 stays finite in F32 but rounds to infinity in BF16. MAX * 2
+    // overflows in F32 and must not reach the block encoder.
+    for (base, b) in [
+        (base.to_dtype(DType::BF16).await?, 1f32),
+        #[cfg(feature = "ggml")]
+        (
+            clumsy_tensor::quantized::quantize::<clumsy_compute::encoding::Q8_0>(&base).await?,
+            2.,
+        ),
+    ] {
+        let (placement, _layer) = declare(&base, SCOPE, 1 << 20).await?;
+        placement.resolve(None)?;
+        let store = placement.materialize_training().await?;
+        let [a_name, b_name] = LoraConfig::factor_names(SCOPE);
+        store.get_mutable(&a_name)?.fill(f32::MAX).await?;
+        store.get_mutable(&b_name)?.fill(b).await?;
+        let error = placement
+            .export(
+                &directory,
+                ExportRequest::Merge {
+                    options: ExportOptions::default(),
+                    metadata: &Default::default(),
+                },
+            )
+            .await
+            .expect_err("a non-finite weight cannot be exported");
+        let error = format!("{error:#}");
+        assert!(
+            error.contains(&format!("non-finite merged weight {SCOPE}.weight")),
+            "{error}"
+        );
+        std::fs::remove_dir(directory.as_path())?;
+    }
+    Ok(())
+}
+
 /// Two adapted weights get two report rows, each paired with its own weight and update.
 #[clumsy_compute_macros::test]
 async fn merged_export_reports_each_weight_with_its_own_update() -> Result<()> {
@@ -471,7 +561,7 @@ async fn merged_export_reports_each_weight_with_its_own_update() -> Result<()> {
         vec![PlacementOwner::new("cpu", Device::Cpu, 1 << 20)],
     )?;
     placement.configure_lora(&LoraConfig {
-        targets: layers.iter().map(|(scope, ..)| scope.to_string()).collect(),
+        targets: layers.iter().map(|(scope, ..)| Box::<str>::from(*scope)).collect(),
         rank: 1,
         alpha: 1.,
     })?;

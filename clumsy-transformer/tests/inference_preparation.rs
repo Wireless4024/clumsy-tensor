@@ -14,6 +14,7 @@ use clumsy_tensor::{
     TuningPolicy,
     tuning,
 };
+use clumsy_transformer::decoder::Submission;
 use clumsy_transformer::{
     Logits,
     decoder::{
@@ -211,13 +212,16 @@ async fn preparation_uses_real_feedback_and_retains_other_requests_and_prefixes(
     assert_eq!(report.cases[0].batched_feedback_steps, 0);
     let steps = &report.cases[0].steps;
     assert_eq!(
-        steps.iter().map(|step| step.lanes[0].new_tokens).collect::<Vec<_>>(),
+        steps
+            .iter()
+            .map(|step| step.lanes[0].shape.new_tokens)
+            .collect::<Vec<_>>(),
         [2, 1, 1, 1]
     );
     assert_eq!(
         steps
             .iter()
-            .map(|step| step.lanes[0].context_tokens)
+            .map(|step| step.lanes[0].shape.context_tokens)
             .collect::<Vec<_>>(),
         [0, 2, 3, 4]
     );
@@ -231,7 +235,12 @@ async fn preparation_uses_real_feedback_and_retains_other_requests_and_prefixes(
                 assert_eq!(lanes.len(), 1);
                 let lane = lanes[0];
                 assert!(!lane.conditioned);
-                (*route, lane.role, lane.context_tokens, lane.new_tokens)
+                (
+                    *route,
+                    lane.shape.role,
+                    lane.shape.context_tokens,
+                    lane.shape.new_tokens,
+                )
             })
             .collect::<Vec<_>>(),
         [
@@ -288,11 +297,11 @@ async fn preparation_validates_all_cases_and_distinguishes_batched_feedback() ->
         report.cases[0].steps[0]
             .lanes
             .iter()
-            .map(|lane| lane.new_tokens)
+            .map(|lane| lane.shape.new_tokens)
             .collect::<Vec<_>>(),
         [1, 2]
     );
-    assert_eq!(report.cases[0].steps[1].lanes[0].context_tokens, 2);
+    assert_eq!(report.cases[0].steps[1].lanes[0].shape.context_tokens, 2);
     assert!(
         probe
             .calls
@@ -551,7 +560,7 @@ async fn actual_model(device: Device, native: bool) -> Result<()> {
     model.reset(1)?;
     let stats = model.session(0)?.replay_stats();
     let mut generator = model.into_generator(NonZeroUsize::new(2).unwrap())?;
-    let request = generator.submit(prompt.to_vec(), 3)?;
+    let request = generator.submit(Submission::new(prompt.to_vec(), 3))?;
     generator.force_tokens(request, &[U24::new(4), U24::new(5), U24::new(6)])?;
     let mut tokens = Vec::new();
     #[cfg(feature = "fastrace")]
@@ -720,7 +729,7 @@ async fn traffic_excludes_preparation_failures_and_cancelled_appends() -> Result
     drop(decoder);
     let mut batcher = ContinuousBatcher::new(&probe, config(), NonZeroUsize::new(2).unwrap()).await?;
     batcher.set_workload_observer(Some(observer.clone()))?;
-    let request = batcher.submit(vec![U24::new(1); 3], 4)?;
+    let request = batcher.submit(Submission::new(vec![U24::new(1); 3], 4))?;
     assert!(batcher.step().await?.tokens.is_empty());
     batcher.step().await?;
     assert_eq!(observer.snapshot().totals.steps, 2);
@@ -774,8 +783,8 @@ async fn observed_joint_plan_reaches_actual_preparation_routes() -> Result<()> {
     let observer = WorkloadObserver::new(identity.clone(), collection)?;
     let mut batcher = ContinuousBatcher::new(&probe, config(), NonZeroUsize::new(8).unwrap()).await?;
     batcher.set_workload_observer(Some(observer.clone()))?;
-    batcher.submit(vec![U24::new(1); 3], 2)?;
-    batcher.submit(vec![U24::new(1); 7], 2)?;
+    batcher.submit(Submission::new(vec![U24::new(1); 3], 2))?;
+    batcher.submit(Submission::new(vec![U24::new(1); 7], 2))?;
     while !batcher.is_idle() {
         batcher.step().await?;
     }
@@ -793,10 +802,10 @@ async fn observed_joint_plan_reaches_actual_preparation_routes() -> Result<()> {
             route: WorkloadRoute::Append,
             all_logits: false,
             conditioned: false,
-            lanes: vec![WorkloadLane {
+            lanes: Box::new([WorkloadLane {
                 new_tokens: 8,
                 ..Default::default()
-            }],
+            }]),
         }],
         Some(SeedReservation {
             max_cases: NonZeroUsize::MIN,
@@ -812,13 +821,16 @@ async fn observed_joint_plan_reaches_actual_preparation_routes() -> Result<()> {
     let report = tuning::do_tuning(clumsy_tensor::TuningLevel::Plans, || decoder.prepare_inference(&cases)).await?;
     let seeded = &report.cases[0].steps[0];
     assert_eq!(seeded.lanes.len(), 1);
-    assert_eq!((seeded.lanes[0].context_tokens, seeded.lanes[0].new_tokens), (0, 8));
+    assert_eq!(
+        (seeded.lanes[0].shape.context_tokens, seeded.lanes[0].shape.new_tokens),
+        (0, 8)
+    );
     let initial = &report.cases[1].steps[0];
     assert_eq!(
         initial
             .lanes
             .iter()
-            .map(|lane| (lane.context_tokens, lane.new_tokens))
+            .map(|lane| (lane.shape.context_tokens, lane.shape.new_tokens))
             .collect::<Vec<_>>(),
         [(0, 3), (0, 7)]
     );
@@ -828,7 +840,7 @@ async fn observed_joint_plan_reaches_actual_preparation_routes() -> Result<()> {
         feedback
             .lanes
             .iter()
-            .map(|lane| (lane.context_tokens, lane.new_tokens))
+            .map(|lane| (lane.shape.context_tokens, lane.shape.new_tokens))
             .collect::<Vec<_>>(),
         [(3, 1), (7, 1)]
     );

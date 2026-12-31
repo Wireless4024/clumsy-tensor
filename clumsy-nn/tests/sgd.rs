@@ -118,11 +118,15 @@ async fn strict_state_and_exact_u64_counts_reject_corruption_and_overflow() -> R
     let (model, state, mut sgd) = fixture().await?;
     let vb = builder(&state);
     let original: Value = vb.get_metadata("sgd")?.unwrap();
-    for field in ["version", "in_progress", "working_dtype"] {
+    assert_eq!(original["algorithm"], "clumsy.optim.sgd");
+    assert_eq!(original["version"], 2);
+    assert!(original.get("options").is_none());
+    for field in ["version", "in_progress", "working_dtype", "options"] {
         let mut record = original.clone();
         record[field] = match field {
             "version" => 999.into(),
             "in_progress" => true.into(),
+            "options" => Value::Null,
             _ => "f64".into(),
         };
         vb.set_metadata("sgd", &record)?;

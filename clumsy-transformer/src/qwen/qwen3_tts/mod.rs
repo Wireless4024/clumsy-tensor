@@ -8,6 +8,12 @@ pub mod generator;
 pub mod speaker;
 mod synthesis;
 mod voice;
+
+/// The speaker frontend and codec use the same native mono sample clock.
+pub use speaker::SAMPLE_RATE;
+/// Native samples emitted for one complete frame of codec IDs.
+pub const SAMPLES_PER_FRAME: usize = 1_920;
+
 pub(crate) const DISCOVERY: crate::catalog::TaskFamily = crate::catalog::TaskFamily {
     description: crate::catalog::Description {
         id: "qwen3-tts",
@@ -64,6 +70,7 @@ pub use synthesis::{
     SynthesisOptions,
     SynthesisSummary,
     Synthesizer,
+    Waveform,
 };
 pub use voice::{
     ModelIdentity,

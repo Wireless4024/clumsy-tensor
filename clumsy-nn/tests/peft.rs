@@ -24,7 +24,7 @@ async fn trained_linear_round_trips_through_peft() -> Result<()> {
         Ok((placement, layer))
     };
     let config = LoraConfig {
-        targets: vec!["readout".into()],
+        targets: Box::new(["readout".into()]),
         rank: 2,
         alpha: 6.,
     };
@@ -55,7 +55,10 @@ async fn trained_linear_round_trips_through_peft() -> Result<()> {
     let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("adapter_config.json"))?)?;
     assert_eq!(metadata["target_modules"], "(?:readout)");
     assert!(peft::save(&dir, &config, &factors, None, None).await.is_err());
-    let (saved, weights) = peft::AdapterFile::open(&dir).await?.read().await?;
+    let file = peft::AdapterFile::open(&dir).await?;
+    file.validate_linear_shapes(|_| Ok((3, 2)))?;
+    assert!(file.validate_linear_shapes(|_| Ok((3, 4))).is_err());
+    let (saved, weights) = file.read().await?;
     assert_eq!(saved, config);
     let (frozen, layer) = construct(&saved).await?;
     frozen.set_lora_factors(weights)?;
@@ -74,7 +77,7 @@ async fn component_export_refuses_unrepresentable_b() -> Result<()> {
         std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("overflow-{}.safetensors", std::process::id()));
     let mut factors = LoraFactors::new();
     let config = LoraConfig {
-        targets: vec!["readout".into()],
+        targets: Box::new(["readout".into()]),
         rank: 1,
         alpha: 2.,
     };

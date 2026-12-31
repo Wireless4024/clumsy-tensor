@@ -45,14 +45,15 @@ impl DeviceProposals {
             crate::weights::TokenTable::Packed(_) => table.lookup(&self.host_ids().await?, device).await,
         }
     }
-    pub(crate) async fn embed(&self, table: &Embedding, anchor: U24) -> Result<Tensor> {
-        self.gather(table, Some(anchor)).await
+    pub(crate) fn embed(&self, table: &Embedding, anchor: U24) -> impl Future<Output = Result<Tensor>> {
+        self.gather(table, Some(anchor))
     }
     async fn gather(&self, table: &Embedding, anchor: Option<U24>) -> Result<Tensor> {
         let lease = table.weight().acquire().await?;
         let result = async {
             ensure!(
-                self.vocab <= lease.layout().dim(0) && anchor.is_none_or(|t| (t.get() as usize) < self.vocab),
+                self.vocab <= lease.layout().dim(0)
+                    && anchor.is_none_or(|t| crate::input::token_in_vocab(t, self.vocab)),
                 "draft vocabulary exceeds embedding table"
             );
             let device = lease.device().to_owned();
@@ -82,10 +83,11 @@ impl Proposals {
     }
     /// Packed embedding tables decode host-selected rows; dense tables can gather
     /// from the head's IDs on device, regardless of how it produced them.
-    pub(crate) async fn for_table(self, table: &crate::weights::TokenTable) -> Result<Self> {
-        match (table, self) {
-            (crate::weights::TokenTable::Packed(_), Self::Device(d)) => Ok(Self::Host(d.host_ids().await?)),
-            (_, ids) => Ok(ids),
+    pub(crate) async fn from_head(ids: Tensor, vocab: usize, table: &crate::weights::TokenTable) -> Result<Self> {
+        let ids = DeviceProposals::from_head(ids, vocab)?;
+        match table {
+            crate::weights::TokenTable::Packed(_) => Ok(Self::Host(ids.host_ids().await?)),
+            crate::weights::TokenTable::Dense(_) => Ok(Self::Device(ids)),
         }
     }
     /// The target needs its ordinary host lane only when IDs are already on host.

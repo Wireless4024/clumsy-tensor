@@ -31,7 +31,7 @@ async fn main() -> Result<()> {
     let mut inputs = SourceArchive::open(&args[1]).await?;
     let latents = inputs.load_tensor(&args[2], &device).await?;
     let decoder = Decoder::load(&args[0], device).await?;
-    let rgba = decoder.decode(&latents).await?;
+    let rgba = decoder.decode(&latents, Default::default()).await?;
     let weight_bytes = decoder.placement().stats()?.resident_weight_bytes;
     drop(decoder);
     let shape = rgba.shape();

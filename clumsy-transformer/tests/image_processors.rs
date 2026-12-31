@@ -183,6 +183,25 @@ fn processor_type_may_be_absent_or_null() -> Result<()> {
     Ok(())
 }
 
+#[clumsy_compute_macros::test]
+async fn flat_transform_overrides_preserve_family_defaults() -> Result<()> {
+    let json = serde_json::json!({"patch_size":1, "do_resize":false, "do_rescale":false, "image_mean":[1,2,3]});
+    let qwen = qwen3_5::ImageProcessor::from_json(json.clone())?;
+    let gemma = gemma4::ImageProcessor::from_json(serde_json::json!({"image_processor":json}))?;
+    let images = [RgbImage::new([6, 6], [1, 2, 3].repeat(36))?];
+    // Qwen normalizes the unscaled pixels; Gemma leaves them alone.
+    let patches = qwen.prepare(&images, &Device::Cpu, usize::MAX).await?;
+    assert!(patches.pixel_values.as_slice::<f32>()?.iter().all(|&v| v == 0.));
+    let patches = gemma.prepare(&images, &Device::Cpu, usize::MAX).await?;
+    assert_eq!(&patches.pixel_values.as_slice::<f32>()?[..3], &[1., 2., 3.]);
+    for value in [serde_json::to_value(qwen)?, serde_json::to_value(gemma)?] {
+        assert!(value.get("transform").is_none());
+        assert_eq!(value["do_rescale"], false);
+        assert_eq!(value["image_mean"], serde_json::json!([1., 2., 3.]));
+    }
+    Ok(())
+}
+
 #[test]
 fn interpolation_is_used_only_when_resizing() -> Result<()> {
     let mut json = serde_json::json!({"do_resize":false, "resample":2});
@@ -224,7 +243,7 @@ fn checked_assets_geometry_and_input() -> Result<()> {
     assert!(qwen.plan(&[[8, 12], [0, 4]]).is_err());
     assert!(qwen.plan(&[[1, 201]]).is_err());
     assert!(qwen.plan(&[[1, 200]]).is_ok());
-    qwen.do_resize = false;
+    qwen.transform.do_resize = false;
     assert!(qwen.plan(&[[7, 12]]).is_err());
     qwen.temporal_patch_size = usize::MAX;
     assert!(qwen.plan(&[[8, 12]]).is_err());

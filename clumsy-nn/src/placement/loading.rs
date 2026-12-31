@@ -4,9 +4,8 @@ use super::{
     Entry,
     ExecutionGroup,
     Group,
-    GroupLease,
     Placement,
-    Residency,
+    PreparedGroup,
     ResidencyState,
     Weight,
     WeightLease,
@@ -53,6 +52,14 @@ use std::{
 pub struct LoadOptions {
     pub slot_bytes: usize,
     pub slots_per_owner: usize,
+}
+impl Default for LoadOptions {
+    fn default() -> Self {
+        Self {
+            slot_bytes: 16 << 20,
+            slots_per_owner: 2,
+        }
+    }
 }
 impl LoadOptions {
     fn check(self) -> Result<usize> {
@@ -103,9 +110,30 @@ impl Loading {
             stats: LoadingStats::default(),
         }
     }
-    pub(super) fn validate(&self, groups: &[Group], entries: &[Entry], retained: bool) -> Result<usize> {
-        if retained {
+    pub(super) fn validate(&self, runtime: &super::Runtime, host_limit: u64) -> Result<usize> {
+        // Concurrent loads read the complete retained source, not a synchronous LRU.
+        if host_limit != 0 {
+            let payload = cache::host_payload(&runtime.blocks)?;
+            ensure!(
+                payload <= host_limit,
+                "retained loader source needs {payload} bytes, host limit is {host_limit}; select disk mode explicitly for bounded staging"
+            );
             return Ok(0);
+        }
+        self.staging_per_owner(&runtime.groups, &runtime.entries, false)?
+            .into_iter()
+            .try_fold(0usize, |n, (_, bytes)| n.checked_add(bytes as usize))
+            .filter(|&n| n <= isize::MAX as usize)
+            .context("combined staging extent overflow")
+    }
+    pub(super) fn staging_per_owner(
+        &self,
+        groups: &[Group],
+        entries: &[Entry],
+        retained: bool,
+    ) -> Result<Vec<(usize, u64)>> {
+        if retained {
+            return Ok(Vec::new());
         }
         let mut owners = BTreeSet::new();
         for group in groups {
@@ -129,32 +157,11 @@ impl Loading {
                 owners.insert(group.owner);
             }
         }
-        self.options
-            .check()?
-            .checked_mul(owners.len())
-            .filter(|&n| n <= isize::MAX as usize)
-            .context("combined staging extent overflow")
+        let bytes = self.options.check()? as u64;
+        Ok(owners.into_iter().map(|owner| (owner, bytes)).collect())
     }
     pub(super) fn allocated_staging(&self) -> usize {
         self.buffers.iter().flatten().map(|b| b.allocated_bytes()).sum()
-    }
-    pub(super) fn staging_per_owner(
-        &self,
-        groups: &[Group],
-        entries: &[Entry],
-        retained: bool,
-    ) -> Result<Vec<(usize, u64)>> {
-        self.validate(groups, entries, retained)?;
-        if retained {
-            return Ok(Vec::new());
-        }
-        let owners: BTreeSet<_> = groups
-            .iter()
-            .filter(|group| group.members.iter().any(|&entry| !entries[entry].source.is_empty()))
-            .map(|group| group.owner)
-            .collect();
-        let bytes = self.options.check()? as u64;
-        Ok(owners.into_iter().map(|owner| (owner, bytes)).collect())
     }
     fn upload(&mut self, owner: usize, device: &Device) -> Result<Rc<UploadStream>> {
         if self.uploads[owner].is_none() {
@@ -187,7 +194,7 @@ impl Placement {
     /// Concurrent loader state, including retained reusable staging, if configured.
     pub fn loading_stats(&self) -> Result<Option<LoadingStats>> {
         let runtime = self.inner.runtime.try_borrow().context("placement store is borrowed")?;
-        let Some(loading) = runtime.loading.as_ref() else {
+        let Some(loading) = runtime.loading() else {
             return Ok(None);
         };
         let mut stats = loading.stats.clone();
@@ -239,8 +246,7 @@ impl WeightLoader {
             .try_borrow()
             .context("placement store is borrowed")?;
         let identity = runtime
-            .loading
-            .as_ref()
+            .loading()
             .context("streaming plan needs a configured weight loader")?
             .identity
             .clone();
@@ -255,7 +261,7 @@ impl WeightLoader {
     /// before resolve so its bounded slots replace whole-weight staging estimates.
     /// Buffer setup is synchronous; reads use the archive's application-owned runtime.
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "placement.loader.new"))]
-    pub async fn new(placement: Placement, options: LoadOptions) -> Result<Self> {
+    pub fn new(placement: Placement, options: LoadOptions) -> Result<Self> {
         options.check()?;
         clumsy_tensor::capture::reject("loading runtime setup inside capture")?;
         let identity = {
@@ -266,7 +272,7 @@ impl WeightLoader {
                 .context("placement store is borrowed")?;
             ensure!(runtime.failure.is_none(), "placement has failed");
             ensure!(
-                runtime.loading.is_none(),
+                matches!(runtime.mode, super::Mode::Synchronous),
                 "placement already selected a loading runtime"
             );
             ensure!(
@@ -275,12 +281,12 @@ impl WeightLoader {
             );
             runtime.source.validate_loading()?;
             let loading = Loading::new(options, placement.inner.owners.len());
-            let stage = loading.validate(&runtime.groups, &runtime.entries, runtime.cache.host_limit != 0)?;
+            let stage = loading.validate(&runtime, runtime.cache.host_limit)?;
             if let Some(limit) = runtime.cache.staging_limit {
                 ensure!(stage as u64 <= limit, "concurrent staging exceeds the profile limit");
             }
             let identity = loading.identity.clone();
-            runtime.loading = Some(Box::new(loading));
+            runtime.mode = super::Mode::Concurrent(Box::new(loading));
             identity
         };
         Ok(Self {
@@ -310,7 +316,7 @@ impl WeightLoader {
             runtime.failure.is_none() && runtime.source.stats().requested_bytes == 0,
             "select upload streams before reading payloads"
         );
-        let loading = runtime.loading.as_mut().context("loading runtime is absent")?;
+        let loading = runtime.loading_mut();
         ensure!(
             Rc::ptr_eq(&loading.identity, &self.inner.identity),
             "loading runtime is not initialized for this placement"
@@ -334,17 +340,7 @@ impl WeightLoader {
             if runtime.cache.host_limit == 0 {
                 return Ok(());
             }
-            let bytes = runtime
-                .blocks
-                .iter()
-                .try_fold(0u64, |n, b| n.checked_add(b.used as u64))
-                .context("host payload extent overflow")?;
-            ensure!(
-                bytes <= runtime.cache.host_limit,
-                "full host source needs {bytes} bytes, limit is {}",
-                runtime.cache.host_limit
-            );
-            let loading = runtime.loading.as_mut().context("loading runtime is absent")?;
+            let loading = runtime.loading_mut();
             ensure!(!loading.retaining, "host source initialization is already in progress");
             loading.retaining = true;
         }
@@ -355,7 +351,7 @@ impl WeightLoader {
         impl Drop for Initializing {
             fn drop(&mut self) {
                 let mut runtime = self.placement.inner.runtime.borrow_mut();
-                runtime.loading.as_mut().unwrap().retaining = false;
+                runtime.loading_mut().retaining = false;
                 if !self.done {
                     runtime.failure = Some("host source initialization failed or was cancelled".into());
                 }
@@ -392,7 +388,7 @@ impl WeightLoader {
                 let device = &placement.inner.owners[owner].device;
                 let pin = runtime.cache.pin_host_cache && !matches!(device, Device::Cpu);
                 (
-                    runtime.loading.as_mut().unwrap().upload(owner, device)?,
+                    runtime.loading_mut().upload(owner, device)?,
                     format,
                     shape,
                     bytes,
@@ -487,78 +483,22 @@ impl WeightLoader {
         let super::weight::WeightValue::Logical { group, .. } = &weight.inner else {
             return weight.acquire().await;
         };
-        let mut prepared = self.prepare(group).await?;
+        let prepared = self.prepare(group).await?;
         Ok(WeightLease {
             tensor: weight.prepared()?.into_owned(),
-            lease: prepared.lease.take(),
+            lease: Some(prepared),
         })
-    }
-    /// Load resident groups explicitly. Streamed/deferred groups remain absent.
-    pub async fn materialize_resident(&self) -> Result<()> {
-        self.materialize_resident_observed(|_, _, _, _| {}).await
-    }
-    /// Observe local group boundaries after dropping the placement borrow, with
-    /// the same progress contract as ordinary resident materialization.
-    #[cfg_attr(feature = "fastrace", fastrace::trace(name = "placement.materialize_resident"))]
-    pub async fn materialize_resident_observed(&self, observe: impl FnMut(&str, bool, usize, usize)) -> Result<()> {
-        self.materialize_resident_checked(observe, |requirements| requirements.preflight().map(|_| ()))
-            .await
-    }
-    pub(super) async fn materialize_resident_checked(
-        &self,
-        mut observe: impl FnMut(&str, bool, usize, usize),
-        check: impl FnOnce(&crate::memory::MemoryRequirements) -> Result<()>,
-    ) -> Result<()> {
-        check(&self.inner.placement.resident_memory_requirements()?)?;
-        let groups = {
-            let runtime = self.inner.placement.inner.runtime.borrow();
-            runtime.ready()?;
-            runtime
-                .groups
-                .iter()
-                .enumerate()
-                .filter_map(|(id, g)| (g.residency == Residency::Resident).then_some(id))
-                .collect::<Vec<_>>()
-        };
-        let total = groups.len();
-        for (completed, id) in groups.into_iter().enumerate() {
-            let name = self
-                .inner
-                .placement
-                .inner
-                .runtime
-                .borrow()
-                .group_ids
-                .iter()
-                .find_map(|(name, &index)| (index == id).then(|| name.clone()))
-                .expect("declared group name");
-            observe(&name, false, completed, total);
-            self.prepare(&ExecutionGroup {
-                placement: self.inner.placement.clone(),
-                id,
-            })
-            .await?
-            .finish()
-            .await?;
-            observe(&name, true, completed + 1, total);
-            clumsy_runtime::yield_now().await;
-        }
-        Ok(())
     }
     /// Prepare one declared group, then use ordinary typed or erased execution.
     /// Input transfers and CPU numerical work use the same async Tensor APIs;
     /// the final GPU wait uses a recorded stream event, not device synchronization.
-    pub async fn execute<T>(
-        &self,
-        group: &ExecutionGroup,
-        inputs: &[Tensor],
-        run: impl AsyncFnOnce(&[Tensor]) -> Result<T>,
-    ) -> Result<T> {
-        group.check_execution(inputs, false)?;
-        let prepared = self.prepare(group).await?;
-        let result = group.execute(inputs, false, run).await;
-        prepared.finish().await?;
-        result
+    pub fn execute<'a, T: 'a>(
+        &'a self,
+        group: &'a ExecutionGroup,
+        inputs: &'a [Tensor],
+        run: impl AsyncFnOnce(&[Tensor]) -> Result<T> + 'a,
+    ) -> LocalBoxFuture<'a, Result<T>> {
+        group.execute_with(inputs, false, self.prepare(group), run)
     }
     /// Await the declared module group and run its usual forward boundary. An
     /// ungrouped container must schedule its children explicitly, not load them all.
@@ -591,7 +531,7 @@ impl WeightLoader {
             .try_borrow_mut()
             .context("placement store is borrowed")?;
         runtime.ready()?;
-        let loading = runtime.loading.as_ref().context("loading runtime is absent")?;
+        let loading = runtime.loading().context("loading runtime is absent")?;
         ensure!(
             Rc::ptr_eq(&loading.identity, &self.inner.identity),
             "loading runtime is not initialized for this placement"
@@ -634,7 +574,7 @@ impl WeightLoader {
                 published: Cell::new(false),
             }));
         }
-        let stats = &mut runtime.loading.as_mut().unwrap().stats;
+        let stats = &mut runtime.loading_mut().stats;
         stats.pending_replicas += tickets.len();
         stats.peak_pending_replicas = stats.peak_pending_replicas.max(stats.pending_replicas);
         stats.shared_loads += pending.len() as u64;
@@ -659,11 +599,11 @@ impl WeightLoader {
                 runtime.cache.host_limit == 0 || host.is_some(),
                 "initialize retained sources with materialize_host before preparing groups"
             );
-            let upload = runtime.loading.as_mut().unwrap().upload(ticket.owner, device)?;
+            let upload = runtime.loading_mut().upload(ticket.owner, device)?;
             let staging = if ticket.bytes == 0 || host.is_some() {
                 None
             } else {
-                Some(runtime.loading.as_mut().unwrap().slot(ticket.owner, device)?)
+                Some(runtime.loading_mut().slot(ticket.owner, device)?)
             };
             let block = &runtime.blocks[ticket.block];
             let first = &runtime.entries[block.members[0]];
@@ -680,9 +620,9 @@ impl WeightLoader {
                 ranges.extend(files);
                 encoded.extend(regions);
             }
-            let available = runtime.cache.budgets[ticket.owner]
-                - cache::live_bytes(&runtime.blocks, ticket.owner)
-                - runtime.cache.loading_bytes[ticket.owner];
+            let allocated =
+                cache::live_bytes(&runtime.blocks, ticket.owner) + runtime.cache.loading_bytes[ticket.owner];
+            let available = runtime.cache.budgets[ticket.owner] - allocated;
             let mut prepared = runtime.cache.pools[ticket.owner].prepare_file_import_capacity(
                 block.format(&runtime.entries),
                 &block.shape(&runtime.entries),
@@ -696,15 +636,7 @@ impl WeightLoader {
             }
             runtime.cache.loading_bytes[ticket.owner] += ticket.bytes;
             ticket.allocated.set(true);
-            let allocated = cache::live_bytes(&runtime.blocks, ticket.owner)
-                + runtime.cache.loading_bytes[ticket.owner]
-                + runtime.cache.pools[ticket.owner].stats().cached_bytes as u64;
-            ensure!(
-                allocated <= runtime.cache.budgets[ticket.owner],
-                "concurrent physical cache budget exceeded"
-            );
-            runtime.cache.stats.peak_allocated_bytes[ticket.owner] =
-                runtime.cache.stats.peak_allocated_bytes[ticket.owner].max(allocated);
+            runtime.cache.charge(ticket.owner, allocated + ticket.bytes)?;
             (prepared, staging, ranges, encoded, decode, host)
         };
         let placement = ticket.placement.clone();
@@ -802,15 +734,14 @@ impl Drop for Ticket {
                 .inner
                 .runtime
                 .borrow()
-                .loading
-                .as_ref()
+                .loading()
                 .and_then(|l| l.uploads[self.owner].clone());
             let copied = if let Some(upload) = upload.filter(|s| s.uses_copy_stream()) {
                 upload.synchronize()
             } else {
                 Ok(())
             };
-            copied.and_then(|()| super::drain_owner(&self.placement.inner.owners[self.owner].device))
+            copied.and_then(|()| self.placement.inner.owners[self.owner].device.drain())
         } else {
             Ok(())
         };
@@ -834,7 +765,7 @@ impl Drop for Ticket {
             ResidencyState::Absent
         };
         runtime.blocks[self.block].replica.state = state;
-        let stats = &mut runtime.loading.as_mut().unwrap().stats;
+        let stats = &mut runtime.loading_mut().stats;
         stats.pending_replicas -= 1;
         stats.cancelled_loads += 1;
     }
@@ -873,15 +804,8 @@ impl Request {
             published = true;
             runtime.cache.stats.reserved_bytes[ticket.owner] -= ticket.bytes;
             runtime.cache.loading_bytes[ticket.owner] -= ticket.bytes;
-            runtime.loading.as_mut().unwrap().stats.pending_replicas -= 1;
-            let slot = &mut runtime.blocks[ticket.block].replica;
-            let reload = slot.loads != 0;
-            slot.loads += 1;
-            slot.tensor = Some(value.clone());
-            slot.state = ResidencyState::Ready;
-            if reload {
-                runtime.cache.stats.reloads += 1;
-            }
+            runtime.loading_mut().stats.pending_replicas -= 1;
+            runtime.publish(ticket.block, value.clone());
         }
         for block in runtime.groups[self.group.id].blocks.clone() {
             ensure!(
@@ -890,19 +814,14 @@ impl Request {
             );
             runtime.blocks[block].replica.last_used = runtime.cache.clock;
         }
-        runtime.activate(self.group.id)?;
+        let prepared = runtime.activate(&self.group)?;
         runtime.groups[self.group.id].waiting -= 1;
         self.waiting = false;
         if published {
             runtime.loaded_groups += 1;
         }
-        runtime.loading.as_mut().unwrap().stats.prepared_groups += 1;
-        Ok(PreparedGroup {
-            lease: Some(GroupLease {
-                group: self.group.clone(),
-                finished: false,
-            }),
-        })
+        runtime.loading_mut().stats.prepared_groups += 1;
+        Ok(prepared)
     }
 }
 impl Drop for Request {
@@ -910,19 +829,5 @@ impl Drop for Request {
         if self.waiting {
             self.group.placement.inner.runtime.borrow_mut().groups[self.group.id].waiting -= 1;
         }
-    }
-}
-
-/// Complete group protection. Ordinary drop drains through the existing group
-/// lifecycle; finish awaits a recorded GPU point. Forgetting retains group use.
-pub struct PreparedGroup {
-    pub(super) lease: Option<GroupLease>,
-}
-impl PreparedGroup {
-    pub async fn finish(mut self) -> Result<()> {
-        if let Some(lease) = self.lease.take() {
-            lease.finish().await?;
-        }
-        Ok(())
     }
 }

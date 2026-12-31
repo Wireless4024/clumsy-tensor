@@ -27,6 +27,7 @@ use clumsy_transformer::qwen::qwen3_tts::{
         Config,
         Encoder,
         Frontend,
+        LoadOptions,
         MAX_SAMPLES,
         SAMPLE_RATE,
     },
@@ -142,7 +143,8 @@ fn portable_prompt_keeps_native_values_and_rejects_wrong_bindings_or_payloads() 
         original.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
         "portable storage must not normalize, rescale or alter signed zero"
     );
-    decoded.validate(&identity, original.len())?;
+    decoded.model().check_base(&identity)?;
+    decoded.validate_width(original.len())?;
     for other in [
         ModelIdentity {
             source: "Qwen/OtherBase".into(),
@@ -153,9 +155,9 @@ fn portable_prompt_keeps_native_values_and_rejects_wrong_bindings_or_payloads() 
             ..identity.clone()
         },
     ] {
-        assert!(decoded.validate(&other, original.len()).is_err());
+        assert!(decoded.model().check_base(&other).is_err());
     }
-    assert!(decoded.validate(&identity, 1024).is_err());
+    assert!(decoded.validate_width(1024).is_err());
     assert!(PreparedSpeaker::from_safetensors(&encoded, identity.clone(), 1024).is_err());
     for values in [
         vec![],
@@ -394,22 +396,35 @@ async fn fixed_clip_pointwise_adapters() -> Result<()> {
             .load_tensor("waveform", &device)
             .await?;
         let path = root.join("model");
-        let baseline = Encoder::load(&path, device.clone())
+        let baseline = Encoder::load_with_options(&path, device.clone(), Default::default())
             .await?
             .encode(&wave, SAMPLE_RATE)
             .await?;
         for scope in SCOPES {
-            let model = Encoder::load_for_training(&path, device.clone(), Some(lora::config(scope))).await?;
+            let model = Encoder::load_with_options(
+                &path,
+                device.clone(),
+                LoadOptions {
+                    mode: clumsy_nn::LoadMode::Training,
+                    lora: Some(lora::config(scope)),
+                    ..Default::default()
+                },
+            )
+            .await?;
             lora::qualify(scope, model.parameters()?, &baseline, async || {
                 model.encode(&wave, SAMPLE_RATE).await
             })
             .await?;
         }
         // The first layer's kernel spans five frames, which the channel-wise factors cannot express.
-        let refused = Encoder::load_for_training(
+        let refused = Encoder::load_with_options(
             &path,
             device.clone(),
-            Some(lora::config("speaker_encoder.blocks.0.conv")),
+            LoadOptions {
+                mode: clumsy_nn::LoadMode::Training,
+                lora: Some(lora::config("speaker_encoder.blocks.0.conv")),
+                ..Default::default()
+            },
         )
         .await
         .err()
@@ -433,11 +448,20 @@ async fn fixed_clip_output_adapter_reload() -> Result<()> {
         let mut clip = SourceArchive::open(root.join("fixed-clip-gradients-cuda.safetensors")).await?;
         let wave = clip.load_tensor("waveform", &device).await?;
         let target = clip.load_tensor("target", &device).await?;
-        let base = Encoder::load(&path, device.clone())
+        let base = Encoder::load_with_options(&path, device.clone(), Default::default())
             .await?
             .encode(&wave, SAMPLE_RATE)
             .await?;
-        let model = Encoder::load_for_training(&path, device.clone(), Some(config.clone())).await?;
+        let model = Encoder::load_with_options(
+            &path,
+            device.clone(),
+            LoadOptions {
+                mode: clumsy_nn::LoadMode::Training,
+                lora: Some(config.clone()),
+                ..Default::default()
+            },
+        )
+        .await?;
         let params = model.parameters()?;
         assert_eq!(params.len(), 2);
         let b = params.get("speaker_encoder.fc.lora.b.weight")?.variable().clone();
@@ -480,7 +504,15 @@ async fn fixed_clip_output_adapter_reload() -> Result<()> {
         b.mutable().set(&creation::full_like(b.tensor(), 0.).await?).await?;
         assert_eq!(to_le_bytes(&model.encode(&wave, SAMPLE_RATE).await?).await?, bare);
         let file = clumsy_nn::peft::AdapterFile::open(&dir.0).await?;
-        let frozen = Encoder::load_with_adapter(&path, device.clone(), &file).await?;
+        let frozen = Encoder::load_with_options(
+            &path,
+            device.clone(),
+            LoadOptions {
+                adapter: Some(file),
+                ..Default::default()
+            },
+        )
+        .await?;
         assert!(frozen.parameters().is_err());
         let reopened = frozen.encode(&wave, SAMPLE_RATE).await?;
         assert_eq!(reopened.dtype(), dtype);
@@ -502,7 +534,16 @@ async fn fixed_clip_output_q8_0_reload() -> Result<()> {
     let mut clip = SourceArchive::open(root.join("fixed-clip-gradients-cuda.safetensors")).await?;
     let wave = clip.load_tensor("waveform", &device).await?;
     let target = clip.load_tensor("target", &device).await?;
-    let model = Encoder::load_for_output_qat(&path, device.clone(), format).await?;
+    let model = Encoder::load_with_options(
+        &path,
+        device.clone(),
+        LoadOptions {
+            mode: clumsy_nn::LoadMode::Training,
+            output_qat: Some(format),
+            ..Default::default()
+        },
+    )
+    .await?;
     let params = model.parameters()?;
     assert_eq!(params.len(), 1);
     let master = params.get(WEIGHT)?.variable().tensor().clone();
@@ -572,12 +613,23 @@ async fn fixed_clip_output_q8_0_reload() -> Result<()> {
     archive.read_range(&range, &mut saved).await?;
     assert_eq!(saved, packed);
 
-    let frozen = Encoder::load(&file, device.clone()).await?;
+    let frozen = Encoder::load_with_options(&file, device.clone(), Default::default()).await?;
     assert!(frozen.parameters().is_err());
     let reopened = frozen.encode(&wave, SAMPLE_RATE).await?;
     assert!(!reopened.requires_grad());
     assert_eq!(to_le_bytes(&reopened).await?, trained);
-    assert!(Encoder::load_for_training(&file, device, None).await.is_err());
+    assert!(
+        Encoder::load_with_options(
+            &file,
+            device,
+            LoadOptions {
+                mode: clumsy_nn::LoadMode::Training,
+                ..Default::default()
+            }
+        )
+        .await
+        .is_err()
+    );
     Ok(())
 }
 
@@ -624,7 +676,7 @@ async fn fixed_clip_packed_output_uses_stored_scale() -> Result<()> {
         let file = dir.0.join(name);
         store.save(&file).await?;
         to_le_bytes(
-            &Encoder::load(file, device.clone())
+            &Encoder::load_with_options(file, device.clone(), Default::default())
                 .await?
                 .encode(&wave, SAMPLE_RATE)
                 .await?,
@@ -645,14 +697,22 @@ async fn fixed_clip_backward(dtype: DType) -> Result<()> {
     let wave = answers.load_tensor("waveform", &device).await?;
     let target = answers.load_tensor("target", &device).await?;
     {
-        let frozen = Encoder::load(root.join("model"), device.clone()).await?;
+        let frozen = Encoder::load_with_options(root.join("model"), device.clone(), Default::default()).await?;
         ensure!(frozen.parameters().is_err(), "inference exposed trainable parameters");
         ensure!(
             !frozen.encode(&wave, SAMPLE_RATE).await?.requires_grad(),
             "inference tracked the speaker embedding"
         );
     }
-    let model = Encoder::load_for_training(root.join("model"), device.clone(), None).await?;
+    let model = Encoder::load_with_options(
+        root.join("model"),
+        device.clone(),
+        LoadOptions {
+            mode: clumsy_nn::LoadMode::Training,
+            ..Default::default()
+        },
+    )
+    .await?;
     let embedding = model.encode(&wave, SAMPLE_RATE).await?;
     ensure!(embedding.requires_grad() && embedding.dtype() == dtype);
     let forward =
@@ -788,7 +848,7 @@ async fn check(
         Encoder::source_dtype(&source)? == dtype,
         "fixture/checkpoint physical dtype mismatch"
     );
-    let model = Encoder::load(checkpoint, device.clone()).await?;
+    let model = Encoder::load_with_options(checkpoint, device.clone(), Default::default()).await?;
     let frontend = Frontend::standard(&device).await?;
     let report = model.placement().report()?;
     let declared = report

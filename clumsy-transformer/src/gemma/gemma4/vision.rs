@@ -43,7 +43,6 @@ use clumsy_nn::{
     Module,
     ModuleImpl,
     Placement,
-    PlacementOwner,
     Result,
     SourceArchive,
     Tensor,
@@ -55,10 +54,7 @@ use serde::{
     Deserialize,
     Serialize,
 };
-use std::{
-    collections::BTreeMap,
-    path::Path,
-};
+use std::collections::BTreeMap;
 
 /// Settings shared by the vision blocks. `head_dim` is explicit: the attention
 /// projection width is `num_attention_heads * head_dim`, not necessarily `hidden_size`.
@@ -97,7 +93,7 @@ pub(crate) const ROPE: RopeClass = vision::axial_class(DEFAULT_THETA);
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct VisionConfig {
-    pub model_type: String,
+    pub model_type: Box<str>,
     #[serde(flatten)]
     pub block: BlockConfig,
     pub num_hidden_layers: usize,
@@ -109,7 +105,7 @@ pub struct VisionConfig {
     pub rope: Rope,
     pub out_hidden_size: usize,
     pub attention_bias: Option<bool>,
-    pub layer_types: Option<Vec<String>>,
+    pub layer_types: Option<Box<[Box<str>]>>,
 }
 impl Default for VisionConfig {
     fn default() -> Self {
@@ -165,7 +161,7 @@ impl VisionConfig {
             "custom Gemma vision layer types are unsupported"
         );
         ensure!(
-            self.model_type == "gemma4_vision",
+            self.model_type.as_ref() == "gemma4_vision",
             "unsupported Gemma vision model type"
         );
         ensure!(
@@ -198,21 +194,12 @@ pub struct VisionEncoder {
     placement: Placement,
     patch: Linear,
     position: Weight,
-    blocks: Vec<Block>,
+    blocks: Box<[Block]>,
     standardization: Option<[Weight; 2]>,
     projection: Linear,
 }
 impl VisionEncoder {
-    pub async fn load(directory: impl AsRef<Path>, device: Device) -> Result<Self> {
-        let directory = directory.as_ref();
-        let (config, weights) = crate::pretrained::open_sidecar_directory(directory, |json| {
-            let config = VisionConfig::from_json(json)?;
-            config.validate_processor(&ImageProcessor::load(directory)?)?;
-            Ok(config)
-        })
-        .await?;
-        Self::from_archive(config, weights, device, u64::MAX).await
-    }
+    vision::standalone_loader!(VisionConfig, ImageProcessor);
     pub async fn from_archive(
         config: VisionConfig,
         source: SourceArchive<'_>,
@@ -221,17 +208,10 @@ impl VisionEncoder {
     ) -> Result<Self> {
         ensure!(!source.is_gguf(), "Gemma vision requires safetensors weights");
         let constants = Self::constant_dtypes(&config, &source)?;
-        let options = crate::model::ModelLoadOptions::default();
-        let loading = crate::model::ResidentLoading::new(&source, &device, &options);
-        let placement = Placement::from_archive(
-            source.into_owned(),
-            vec![PlacementOwner::new("vision", device.clone(), weight_budget)],
-        )?;
-        let model = Self::declare(config, placement.clone(), device, &constants).await?;
-        loading
-            .materialize(&placement, None, || Ok(crate::decoder::StateSpec::default()))
-            .await?;
-        Ok(model)
+        vision::load_inference(source, device, weight_budget, |placement, device| {
+            Self::declare(config, placement, device, &constants)
+        })
+        .await
     }
     pub(super) fn constant_dtypes(
         config: &VisionConfig,
@@ -341,7 +321,7 @@ impl VisionEncoder {
             placement,
             patch,
             position,
-            blocks,
+            blocks: blocks.into(),
             standardization,
             projection,
         })
@@ -355,8 +335,8 @@ impl VisionEncoder {
     pub fn placement(&self) -> &Placement {
         &self.placement
     }
-    pub async fn encode(&self, images: &PreparedImages) -> Result<Vec<Tensor>> {
-        self.encode_observed(images, |_, _| {}).await
+    pub fn encode(&self, images: &PreparedImages) -> impl Future<Output = Result<Vec<Tensor>>> {
+        self.encode_observed(images, |_, _| {})
     }
     /// Inspect intermediate stages on their execution device. An observer that
     /// clones tensors retains their allocations beyond the ordinary live set.
@@ -366,10 +346,7 @@ impl VisionEncoder {
         mut observe: impl FnMut(&str, &Tensor),
     ) -> Result<Vec<Tensor>> {
         self.validate_images(images)?;
-        let execution = self.placement.prepare_execution(&self.device).await?;
-        let result = self.encode_inner(images, &mut observe).await;
-        execution.finish().await?;
-        result
+        vision::execute(&self.placement, &self.device, self.encode_inner(images, &mut observe)).await
     }
     fn validate_images(&self, images: &PreparedImages) -> Result<()> {
         let c = &self.config;
@@ -529,14 +506,14 @@ async fn clip(input: &Tensor, min: &Weight, max: &Weight) -> Result<Tensor> {
     result
 }
 impl Clipped {
-    async fn load(
+    fn load(
         input: usize,
         output: usize,
         clipped: bool,
         v: VarBuilder,
         constants: &BTreeMap<String, DType>,
-    ) -> Result<Self> {
-        v.with_group("clipped_linear", async |v| {
+    ) -> impl Future<Output = Result<Self>> {
+        v.with_group("clipped_linear", async move |v| {
             let linear = vision::linear(input, output, false, v.pp("linear")).await?;
             let bounds = if clipped {
                 let mut bounds = Vec::with_capacity(4);
@@ -552,7 +529,6 @@ impl Clipped {
             };
             Ok(Self { linear, bounds })
         })
-        .await
     }
 }
 #[clumsy_nn::module]
@@ -599,8 +575,12 @@ struct Block {
     mlp: Mlp<Clipped>,
 }
 impl Block {
-    async fn load(v: VarBuilder, c: &BlockConfig, constants: &BTreeMap<String, DType>) -> Result<Self> {
-        v.with_group("vision_block", async |v| {
+    fn load<'a>(
+        v: VarBuilder,
+        c: &'a BlockConfig,
+        constants: &'a BTreeMap<String, DType>,
+    ) -> impl Future<Output = Result<Self>> {
+        v.with_group("vision_block", async move |v| {
             let a = v.pp("self_attn");
             let m = v.pp("mlp");
             let q = product(&[c.num_attention_heads, c.head_dim])?;
@@ -617,13 +597,12 @@ impl Block {
                 value: Clipped::load(c.hidden_size, kv, c.use_clipped_linears, a.pp("v_proj"), constants).await?,
                 output: Clipped::load(q, c.hidden_size, c.use_clipped_linears, a.pp("o_proj"), constants).await?,
                 mlp: MlpConfig::new(c.hidden_size, c.intermediate_size, c.hidden_activation)?
-                    .load_with(m, async |input, output, v| {
-                        Clipped::load(input, output, c.use_clipped_linears, v, constants).await
+                    .load_with(m, |input, output, v| {
+                        Clipped::load(input, output, c.use_clipped_linears, v, constants)
                     })
                     .await?,
             })
         })
-        .await
     }
     async fn forward(
         &self,

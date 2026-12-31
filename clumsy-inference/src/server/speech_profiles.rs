@@ -1,25 +1,35 @@
 //! Editable speech profiles and immutable, model-bound named voices.
 //! Checkpoint files remain in their source/cache; voices live beside speech.json.
 use super::*;
+use crate::synthesize::MAX_WAV_BYTES;
 use clumsy_nn::resource::MemoryPolicy;
-use clumsy_transformer::qwen::qwen3_tts::ModelIdentity;
+use clumsy_transformer::qwen::qwen3_tts::{
+    ModelIdentity,
+    PreparedSpeaker,
+    SAMPLE_RATE,
+    Synthesizer,
+    generator::GenerationOptions,
+};
+use profiles::{
+    media as common,
+    store::{
+        self,
+        Payload,
+        bounded_file_size,
+        entries,
+        read_bounded,
+    },
+};
 use std::{
     fs,
-    io::{
-        Read,
-        Write,
-    },
+    io::Write,
     path::Path,
 };
 
-const FORMAT: &str = "clumsy.inference.speech.v1";
-const FILE: &str = "speech.json";
 pub(super) const VOICE_FORMAT: &str = "clumsy.inference.voice.v1";
 pub(super) const PREPARATION_VERSION: u32 = 1;
 pub(super) const MAX_TEXT_BYTES: usize = 16 * 1024;
 pub(super) const MAX_DESCRIPTION_BYTES: usize = 4096;
-pub(super) const MAX_VOICE_WAV_BYTES: usize = 56 + 300 * 1920 * 4;
-pub(super) const MAX_VOICE_PROMPT_BYTES: usize = 64 * 1024;
 const MAX_METADATA_BYTES: usize = 64 * 1024;
 const MAX_PROFILES: usize = 128;
 pub(super) const MAX_VOICES: usize = 64;
@@ -46,7 +56,7 @@ pub(super) struct Settings {
     #[schemars(extend("x-null" = super::schema::null_clear()))]
     pub cache_dir: Option<PathBuf>,
     pub offline: bool,
-    #[schemars(range(min = 1, max = 300))]
+    #[schemars(range(min = 1, max = Synthesizer::MAX_FRAMES))]
     pub max_frames: usize,
     #[schemars(range(min = 1, max = MAX_TEXT_BYTES), extend("x-unit" = "bytes"))]
     pub max_text_bytes: usize,
@@ -64,12 +74,12 @@ impl Default for Settings {
             adapter: None,
             model: "qwen3-tts".into(),
             designer_source: None,
-            revision: "main".into(),
-            designer_revision: "main".into(),
+            revision: common::DEFAULT_REVISION.into(),
+            designer_revision: common::DEFAULT_REVISION.into(),
             device: "cpu".into(),
             cache_dir: None,
             offline: false,
-            max_frames: 125,
+            max_frames: GenerationOptions::default().max_frames,
             max_text_bytes: MAX_TEXT_BYTES,
             weight_budget: u64::MAX,
             workspace_bytes: 0,
@@ -99,7 +109,7 @@ impl Settings {
             self.source.len() <= pretrained::MAX_SOURCE_BYTES,
             "source exceeds 4096 bytes"
         );
-        bounded_text("model alias", &self.model, 128)?;
+        bounded_text("model alias", &self.model, common::MAX_ALIAS_BYTES)?;
         bounded_text("revision", &self.revision, pretrained::MAX_REVISION_BYTES)?;
         bounded_text(
             "designer revision",
@@ -110,15 +120,20 @@ impl Settings {
         if let Some(source) = &self.designer_source {
             bounded_text("designer source", source, pretrained::MAX_SOURCE_BYTES)?;
         }
-        ensure!(
-            (1..=300).contains(&self.max_frames)
+        common::limits(
+            self.workspace_bytes,
+            &self.phase_memory,
+            (1..=Synthesizer::MAX_FRAMES).contains(&self.max_frames)
                 && (1..=MAX_TEXT_BYTES).contains(&self.max_text_bytes)
-                && self.weight_budget > 0
-                && self.workspace_bytes <= isize::MAX as u64,
-            "speech requires 1–300 frames, 1–16384 text bytes and a positive weight budget"
-        );
-        self.phase_memory.validate()?;
-        Ok(())
+                && self.weight_budget > 0,
+            || {
+                format!(
+                    "speech requires 1–{} frames, 1–{MAX_TEXT_BYTES} text bytes and a positive weight budget",
+                    Synthesizer::MAX_FRAMES
+                )
+            },
+        )
+        .map_err(|e| anyhow::anyhow!(e.message))
     }
 }
 
@@ -126,29 +141,48 @@ impl Settings {
 #[serde(deny_unknown_fields)]
 pub(super) struct RequestSettings {
     #[schemars(extend("pattern" = "^[a-z0-9]+(-[a-z0-9]+)*$", "maxLength" = 64, "x-hidden" = true))]
-    pub profile: String,
+    pub profile: Box<str>,
     /// Omitted members inherit saved settings. Supplied objects replace that member.
     #[serde(default)]
     #[schemars(with = "Settings", title = "Speech settings", extend("x-group" = true))]
     pub overrides: serde_json::Map<String, Value>,
 }
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Saved {
-    pub format: String,
-    pub settings: Settings,
-}
-#[derive(Clone)]
-pub(super) struct Profile {
-    pub id: String,
-    pub directory: Option<PathBuf>,
-    pub saved: Option<Saved>,
-    pub requested: Saved,
+pub(super) type Profile = store::Profile<Settings>;
+impl Payload for Settings {
+    const KIND: store::Kind = store::Kind::Speech;
+    const FORMAT: &str = "clumsy.inference.speech.v1";
+    const FILE: &str = "speech.json";
+    const LIMITS: Option<store::Limits> = Some(store::Limits {
+        bytes: MAX_METADATA_BYTES,
+        profiles: MAX_PROFILES,
+    });
+    type Recipe = ();
+    fn validate_id(id: &str) -> Result<()> {
+        validate_id(id)
+    }
+    fn paths(&self) -> common::Paths<'_> {
+        let mut paths = common::Paths::default();
+        for source in std::iter::once(self.source.as_str()).chain(self.designer_source.as_deref()) {
+            paths.source(source, self.cache_dir.as_deref());
+        }
+        paths.adapter(self.adapter.as_deref());
+        if let Some(adapter) = &self.adapter {
+            // Qwen3-TTS preset packages also supply the sparse speaker rows.
+            paths.add(adapter.join("extra_tensors.safetensors"));
+        }
+        paths
+    }
+    fn check_saved(&self, _: &()) -> Result<()> {
+        self.validate()
+    }
+    fn check_save(&self, _: &()) -> Result<()> {
+        self.validate()
+    }
 }
 
 fn bounded_text(name: &str, value: &str, maximum: usize) -> Result<()> {
     ensure!(
-        !value.trim().is_empty() && value.len() <= maximum && !value.contains('\0'),
+        common::nonblank(value, maximum) && !value.contains('\0'),
         "{name} must contain 1–{maximum} bytes"
     );
     Ok(())
@@ -163,61 +197,6 @@ pub(super) fn validate_id(id: &str) -> Result<()> {
     );
     Ok(())
 }
-fn profile_directory(root: Option<&Path>, id: &str) -> Result<Option<PathBuf>> {
-    validate_id(id)?;
-    Ok(root.map(|root| root.join("speech").join(id)))
-}
-fn bounded_file_size(path: &Path, maximum: usize) -> Result<usize> {
-    let metadata = fs::symlink_metadata(path).with_context(|| format!("inspect {}", path.display()))?;
-    ensure!(
-        metadata.is_file() && !metadata.file_type().is_symlink(),
-        "expected a regular file: {}",
-        path.display()
-    );
-    ensure!(
-        metadata.len() <= maximum as u64,
-        "{} exceeds its byte limit",
-        path.display()
-    );
-    Ok(metadata.len() as usize)
-}
-fn read_bounded(path: &Path, maximum: usize) -> Result<Vec<u8>> {
-    bounded_file_size(path, maximum)?;
-    let mut bytes = Vec::new();
-    fs::File::open(path)?.take(maximum as u64 + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= maximum, "{} exceeds its byte limit", path.display());
-    Ok(bytes)
-}
-fn read_profile(directory: &Path) -> Result<Option<Saved>> {
-    if !profiles::real_directory(directory, true)? {
-        return Ok(None);
-    }
-    let path = directory.join(FILE);
-    match fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-        Ok(_) => (),
-    }
-    let saved: Saved =
-        serde_json::from_slice(&read_bounded(&path, MAX_METADATA_BYTES)?).context("parse speech profile")?;
-    ensure!(saved.format == FORMAT, "unsupported speech profile format");
-    saved.settings.validate()?;
-    Ok(Some(saved))
-}
-// Enumeration is bounded even when a directory contains unrelated or unfinished entries.
-fn entries(directory: &Path, maximum: usize) -> Result<Vec<fs::DirEntry>> {
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    };
-    let mut found = Vec::new();
-    for entry in entries.take(maximum + 1) {
-        found.push(entry?);
-    }
-    ensure!(found.len() <= maximum, "too many entries in {}", directory.display());
-    Ok(found)
-}
 impl Profile {
     pub(super) fn resolve(
         root: Option<&Path>,
@@ -225,90 +204,16 @@ impl Profile {
         overrides: serde_json::Map<String, Value>,
         default_device: DeviceSelector,
     ) -> Result<Self> {
-        let directory = profile_directory(root, profile)?;
-        let saved = directory.as_deref().map(read_profile).transpose()?.flatten();
-        let mut requested = saved.clone().unwrap_or_else(|| Saved {
-            format: FORMAT.into(),
-            settings: Settings {
-                device: default_device.to_string(),
-                ..Settings::default()
-            },
-        });
-        let mut merged = serde_json::to_value(&requested.settings)?;
-        merged.as_object_mut().expect("settings object").extend(overrides);
-        requested.settings = serde_json::from_value(merged).context("invalid speech settings")?;
-        requested.settings.validate_draft()?;
-        let profile = Self {
-            id: profile.into(),
-            directory,
-            saved,
-            requested,
-        };
+        let mut profile = Self::open(root, profile.into(), || Settings {
+            device: default_device.to_string(),
+            ..Settings::default()
+        })?;
+        profile.merge(overrides)?;
+        profile.requested.settings.validate_draft()?;
         if let Some(directory) = &profile.directory {
             profile.guard_directory(directory)?;
         }
         Ok(profile)
-    }
-    pub(super) fn snapshot(&self) -> Value {
-        json!({"profile":self.id, "profile_directory":self.directory,
-            "saved":self.saved, "requested":self.requested,
-            "form_values":{"profile":self.id,"overrides":self.requested.settings}})
-    }
-    pub(super) fn path(&self) -> Result<&Path> {
-        self.directory
-            .as_deref()
-            .context("profile saving is disabled by --no-profile")
-    }
-    fn guard_directory(&self, directory: &Path) -> Result<()> {
-        let settings = &self.requested.settings;
-        for source in std::iter::once(settings.source.as_str()).chain(settings.designer_source.as_deref()) {
-            if !source.is_empty() {
-                let path = Path::new(source);
-                profiles::ensure_separate_profile(
-                    directory,
-                    if path.is_file() {
-                        path.parent().unwrap_or(path)
-                    } else {
-                        path
-                    },
-                )?;
-            }
-        }
-        if let Some(cache) = &settings.cache_dir {
-            profiles::ensure_separate_profile(directory, cache)?;
-        }
-        Ok(())
-    }
-    fn prepare_directory(&self) -> Result<&Path> {
-        let directory = self.path()?;
-        self.guard_directory(directory)?;
-        let parent = directory.parent().context("speech profile parent")?;
-        if !profiles::real_directory(directory, true)? {
-            let count = entries(parent, MAX_PROFILES + 4)?
-                .iter()
-                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-                .count();
-            ensure!(count < MAX_PROFILES, "speech profile limit ({MAX_PROFILES}) reached");
-        }
-        fs::create_dir_all(directory)?;
-        profiles::real_directory(directory, false)?;
-        Ok(directory)
-    }
-    pub(super) fn save(&mut self, replace: bool) -> Result<()> {
-        self.requested.settings.validate()?;
-        let directory = self.prepare_directory()?;
-        if !replace && directory.join(FILE).try_exists()? {
-            self.saved = read_profile(directory)?;
-            return Ok(());
-        }
-        let json = serde_json::to_string_pretty(&self.requested)? + "\n";
-        ensure!(
-            json.len() <= MAX_METADATA_BYTES,
-            "speech profile exceeds its byte limit"
-        );
-        profiles::write_atomic(&directory.join(FILE), &json)?;
-        self.saved = read_profile(directory)?;
-        Ok(())
     }
     fn voice_directory(&self, id: &str) -> Result<PathBuf> {
         validate_id(id)?;
@@ -329,7 +234,7 @@ impl Profile {
             if validate_id(&id).is_err() {
                 continue;
             }
-            let value = match read_voice_metadata(&entry.path()) {
+            let value = match inspect_voice(&entry.path()) {
                 Ok(metadata) => {
                     let compatible = expected_base.is_some_and(|base| metadata.base == *base);
                     let mut value = serde_json::to_value(metadata)?;
@@ -351,20 +256,17 @@ impl Profile {
         found.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
         Ok(found)
     }
-    pub(super) fn load_voice(&self, id: &str, expected_base: &ModelIdentity) -> Result<SavedVoice> {
+    pub(super) fn load_voice(&self, id: &str, expected_base: &ModelIdentity, width: usize) -> Result<PreparedSpeaker> {
         let directory = self.voice_directory(id)?;
         self.guard_directory(&directory)?;
         profiles::real_directory(directory.parent().context("voices directory")?, false)?;
         let metadata = read_voice_metadata(&directory)?;
-        ensure!(metadata.id == id, "saved voice ID does not match its directory");
-        ensure!(
-            metadata.base == *expected_base,
-            "saved voice Base source or revision does not match the configured model"
-        );
-        let reference_wav = read_bounded(&directory.join("reference.wav"), MAX_VOICE_WAV_BYTES)?;
-        let prompt = read_bounded(&directory.join("prompt.safetensors"), MAX_VOICE_PROMPT_BYTES)?;
-        validate_assets(&metadata, &reference_wav, &prompt)?;
-        Ok(SavedVoice { metadata, prompt })
+        // The sidecar carries the binding. Reject a mismatch before opening either payload.
+        metadata.base.check_base(expected_base)?;
+        let reference_wav = read_bounded(&directory.join("reference.wav"), MAX_WAV_BYTES)?;
+        let prompt = read_bounded(&directory.join("prompt.safetensors"), PreparedSpeaker::MAX_FILE_BYTES)?;
+        metadata.validate_assets(&reference_wav, &prompt)?;
+        PreparedSpeaker::from_safetensors(&prompt, metadata.base, width)
     }
     pub(super) fn save_voice(
         &self,
@@ -373,7 +275,7 @@ impl Profile {
         prompt: &[u8],
     ) -> Result<VoiceMetadata> {
         metadata.validate()?;
-        validate_assets(&metadata, reference_wav, prompt)?;
+        metadata.validate_assets(reference_wav, prompt)?;
         // Settings may have been edited since resolve; guard every write against
         // both source directories and the explicitly selected cache.
         let profile = self.prepare_directory()?;
@@ -387,7 +289,7 @@ impl Profile {
             .filter(|entry| validate_id(&entry.file_name().to_string_lossy()).is_ok())
             .count();
         ensure!(count < MAX_VOICES, "saved voice limit ({MAX_VOICES}) reached");
-        let destination = voices.join(&metadata.id);
+        let destination = voices.join(metadata.id.as_ref());
         ensure!(
             fs::symlink_metadata(&destination).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
             "voice ID already exists; choose a new ID"
@@ -433,26 +335,26 @@ pub(super) enum VoiceMode {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct VoiceMetadata {
-    pub format: String,
-    pub id: String,
-    pub name: String,
-    pub description: String,
-    pub input: String,
-    pub language: String,
+    pub format: Box<str>,
+    pub id: Box<str>,
+    pub name: Box<str>,
+    pub description: Box<str>,
+    pub input: Box<str>,
+    pub language: Box<str>,
     pub seed: u64,
     pub base: ModelIdentity,
     pub designer: ModelIdentity,
     pub mode: VoiceMode,
     pub preparation_version: u32,
     pub embedding_size: usize,
-    pub embedding_dtype: String,
+    pub embedding_dtype: Box<str>,
     pub sample_rate: u32,
     pub channels: usize,
     pub samples: usize,
 }
 impl VoiceMetadata {
     pub(super) fn validate(&self) -> Result<()> {
-        ensure!(self.format == VOICE_FORMAT, "unsupported saved voice format");
+        ensure!(self.format.as_ref() == VOICE_FORMAT, "unsupported saved voice format");
         validate_id(&self.id)?;
         bounded_text("voice name", &self.name, 128)?;
         bounded_text("voice description", &self.description, MAX_DESCRIPTION_BYTES)?;
@@ -467,19 +369,39 @@ impl VoiceMetadata {
             "unsupported voice preparation version"
         );
         ensure!(
-            (1..=8192).contains(&self.embedding_size) && self.embedding_dtype == "F32",
+            (1..=PreparedSpeaker::MAX_DIMENSION).contains(&self.embedding_size)
+                && self.embedding_dtype.as_ref() == "F32",
             "saved voice requires a bounded F32 speaker embedding"
         );
         ensure!(
-            self.sample_rate == 24_000 && self.channels == 1 && (1..=300 * 1920).contains(&self.samples),
+            self.sample_rate == SAMPLE_RATE
+                && self.channels == 1
+                && (1..=Synthesizer::MAX_SAMPLES).contains(&self.samples),
             "saved reference must be bounded mono 24 kHz audio"
         );
         Ok(())
     }
-}
-pub(super) struct SavedVoice {
-    pub metadata: VoiceMetadata,
-    pub prompt: Vec<u8>,
+
+    fn validate_extents(&self, wav: usize, prompt: usize) -> Result<()> {
+        ensure!(
+            (12..=MAX_WAV_BYTES).contains(&wav) && self.samples <= wav / size_of::<f32>(),
+            "saved reference extent does not fit its WAV file"
+        );
+        ensure!(
+            (1..=PreparedSpeaker::MAX_FILE_BYTES).contains(&prompt),
+            "invalid saved prompt extent"
+        );
+        Ok(())
+    }
+
+    fn validate_assets(&self, reference_wav: &[u8], prompt: &[u8]) -> Result<()> {
+        self.validate_extents(reference_wav.len(), prompt.len())?;
+        ensure!(
+            crate::audio_input::is_wave(reference_wav),
+            "saved reference must contain WAV bytes"
+        );
+        Ok(())
+    }
 }
 fn read_voice_metadata(directory: &Path) -> Result<VoiceMetadata> {
     profiles::real_directory(directory, false)?;
@@ -488,42 +410,20 @@ fn read_voice_metadata(directory: &Path) -> Result<VoiceMetadata> {
             .context("parse saved voice metadata")?;
     metadata.validate()?;
     ensure!(
-        directory.file_name().and_then(|name| name.to_str()) == Some(metadata.id.as_str()),
+        directory.file_name().and_then(|name| name.to_str()) == Some(metadata.id.as_ref()),
         "saved voice ID does not match its directory"
-    );
-    let wav_bytes = bounded_file_size(&directory.join("reference.wav"), MAX_VOICE_WAV_BYTES)?;
-    ensure!(
-        wav_bytes >= 12 && metadata.samples.checked_mul(4).is_some_and(|bytes| bytes <= wav_bytes),
-        "saved reference extent does not fit its WAV file"
-    );
-    ensure!(
-        bounded_file_size(&directory.join("prompt.safetensors"), MAX_VOICE_PROMPT_BYTES)? > 0,
-        "saved voice prompt is empty"
     );
     Ok(metadata)
 }
-fn validate_assets(metadata: &VoiceMetadata, reference_wav: &[u8], prompt: &[u8]) -> Result<()> {
-    ensure!(
-        reference_wav.len() >= 12
-            && reference_wav.len() <= MAX_VOICE_WAV_BYTES
-            && reference_wav.starts_with(b"RIFF")
-            && &reference_wav[8..12] == b"WAVE",
-        "saved reference must contain bounded WAV bytes"
-    );
-    ensure!(
-        !prompt.is_empty() && prompt.len() <= MAX_VOICE_PROMPT_BYTES,
-        "prepared voice exceeds its byte limit"
-    );
-    // Native PreparedSpeaker validates the safetensors key, F32 dtype, finite
-    // values and exact embedding extent before publishing and after loading.
-    ensure!(
-        metadata
-            .samples
-            .checked_mul(4)
-            .is_some_and(|bytes| bytes <= reference_wav.len()),
-        "saved reference extent does not fit its WAV bytes"
-    );
-    Ok(())
+
+// Discovery checks bounded regular files without opening the WAV or speaker prompt.
+fn inspect_voice(directory: &Path) -> Result<VoiceMetadata> {
+    let metadata = read_voice_metadata(directory)?;
+    metadata.validate_extents(
+        bounded_file_size(&directory.join("reference.wav"), MAX_WAV_BYTES)?,
+        bounded_file_size(&directory.join("prompt.safetensors"), PreparedSpeaker::MAX_FILE_BYTES)?,
+    )?;
+    Ok(metadata)
 }
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = fs::OpenOptions::new()
@@ -535,30 +435,6 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     file.sync_all()?;
     Ok(())
 }
-pub(super) fn discover(root: Option<&Path>) -> Result<Vec<Value>> {
-    let Some(root) = root else {
-        return Ok(Vec::new());
-    };
-    let directory = root.join("speech");
-    if !profiles::real_directory(&directory, true)? {
-        return Ok(Vec::new());
-    }
-    let mut found = Vec::new();
-    for entry in entries(&directory, MAX_PROFILES + 4)? {
-        let id = entry.file_name().to_string_lossy().into_owned();
-        if validate_id(&id).is_err() {
-            continue;
-        }
-        match read_profile(&entry.path()) {
-            Ok(Some(saved)) => found.push(json!({"profile":id,"profile_directory":entry.path(),"saved":saved})),
-            Ok(None) => (),
-            Err(error) => found.push(json!({"profile":id,"error":format!("{error:#}")})),
-        }
-    }
-    found.sort_by(|a, b| a["profile"].as_str().cmp(&b["profile"].as_str()));
-    Ok(found)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,6 +445,24 @@ mod tests {
             "model":"explicit-base", "max_frames":30
         }))?;
         Profile::resolve(Some(directory), "test-voices", overrides, DeviceSelector::Cpu)
+    }
+
+    #[test]
+    fn speech_envelope_rejects_image_keys_and_oversized_files() -> Result<()> {
+        let root = Directory::new()?;
+        let mut saved = profile(&root.0)?;
+        saved.save(true)?;
+        let path = saved.path()?.join(Settings::FILE);
+        let mut record: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        assert!(record.get("recipe").is_none());
+        record["recipe"] = Value::Null;
+        fs::write(&path, record.to_string())?;
+        assert!(profile(&root.0).is_err());
+        // Whitespace leaves the JSON valid so only the read limit can reject it.
+        record.as_object_mut().unwrap().remove("recipe");
+        fs::write(&path, record.to_string() + &" ".repeat(MAX_METADATA_BYTES))?;
+        assert!(profile(&root.0).err().unwrap().to_string().contains("byte limit"));
+        Ok(())
     }
 
     #[test]
@@ -620,13 +514,12 @@ mod tests {
             samples: 4,
         }
     }
-    // Storage sees bytes already checked by the native owner; these tests isolate
-    // publication and identity checks rather than reimplementing safetensors.
+    // An opaque prompt suffices for discovery, but not for synthesis.
     fn assets() -> (Vec<u8>, Vec<u8>) {
         let mut wav = vec![0; 56 + 4 * 4];
         wav[..4].copy_from_slice(b"RIFF");
         wav[8..12].copy_from_slice(b"WAVE");
-        (wav, b"native-validated-prompt".to_vec())
+        (wav, b"not-safetensors".to_vec())
     }
     #[test]
     fn speech_profile_and_voice_survive_reopen_without_changing_sources() -> Result<()> {
@@ -634,7 +527,8 @@ mod tests {
         let mut profile = profile(&directory.0)?;
         profile.save(false)?;
         let voice = metadata("warm-narrator");
-        let (wav, prompt) = assets();
+        let (wav, _) = assets();
+        let prompt = PreparedSpeaker::new(voice.base.clone(), vec![0.5, 0., -0.25, 1.])?.to_safetensors()?;
         profile.save_voice(voice.clone(), &wav, &prompt)?;
         let reopened = Profile::resolve(
             Some(&directory.0),
@@ -644,21 +538,28 @@ mod tests {
         )?;
         assert_eq!(reopened.requested.settings.source, "Qwen/example-base");
         assert_eq!(reopened.requested.settings.model, "explicit-base");
-        let saved = reopened.load_voice("warm-narrator", &voice.base)?;
+        let saved = reopened.load_voice("warm-narrator", &voice.base, voice.embedding_size)?;
         assert_eq!(
             fs::read(reopened.voice_directory("warm-narrator")?.join("reference.wav"))?,
             wav
         );
-        assert_eq!(saved.prompt, prompt);
-        assert_eq!(saved.metadata.description, voice.description);
-        assert_eq!(saved.metadata.designer, voice.designer);
-        assert_eq!(discover(Some(&directory.0))?.len(), 1);
+        assert_eq!(saved.to_safetensors()?, prompt);
+        assert_eq!(saved.model(), &voice.base);
+        let metadata = read_voice_metadata(&reopened.voice_directory("warm-narrator")?)?;
+        assert_eq!(metadata.description, voice.description);
+        assert_eq!(metadata.designer, voice.designer);
+        assert_eq!(Profile::discover(Some(&directory.0))?.len(), 1);
         assert_eq!(reopened.voices(Some(&voice.base))?[0]["compatible"], true);
         let other = ModelIdentity {
             revision: "different-commit".into(),
             ..voice.base.clone()
         };
-        assert!(reopened.load_voice("warm-narrator", &other).is_err());
+        assert!(
+            reopened
+                .load_voice("warm-narrator", &other, voice.embedding_size)
+                .is_err()
+        );
+        assert!(reopened.load_voice("warm-narrator", &voice.base, 2).is_err());
         assert_eq!(reopened.voices(Some(&other))?[0]["compatible"], false);
         Ok(())
     }
@@ -674,7 +575,7 @@ mod tests {
         changed.description = "Changed description".into();
         assert!(profile.save_voice(changed, &wav, &prompt).is_err());
         assert_eq!(
-            profile.load_voice("accepted", &voice.base)?.metadata.description,
+            read_voice_metadata(&profile.voice_directory("accepted")?)?.description,
             voice.description
         );
         let staging = profile.path()?.join("voices/.unfinished.pending");
@@ -683,7 +584,14 @@ mod tests {
         assert!(profile.save_voice(metadata("unfinished"), &wav, &prompt).is_err());
         assert!(!profile.path()?.join("voices/unfinished").exists());
         assert!(staging.join("reference.wav").exists());
-        assert_eq!(profile.voices(Some(&voice.base))?.len(), 1);
+        let listed = profile.voices(Some(&voice.base))?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["compatible"], true);
+        assert!(
+            profile
+                .load_voice("accepted", &voice.base, voice.embedding_size)
+                .is_err()
+        );
         fs::remove_file(profile.path()?.join("voices/accepted/prompt.safetensors"))?;
         assert!(profile.voices(Some(&voice.base))?[0]["error"].is_string());
         Ok(())

@@ -82,7 +82,7 @@ Use an explicitly supplied local F32 tiny.en checkpoint or the pinned Hub source
 documented in the [Whisper reference recipes](../../../clumsy-transformer/manual-tests/whisper.md#whisper-f32).
 The dedicated CLI accepts one mono 8–48 kHz PCM16 or F32 WAV, nonempty and at most
 30 seconds, with finite normalized samples. It resamples to 16 kHz internally;
-the library Transcriber still requires mono 16 kHz. The inference crate enables `audio-io` by default; add it
+the library `transcription::Recognizer` requires mono 16 kHz. The inference crate enables `audio-io` by default; add it
 explicitly when default features are disabled.
 
 ```sh
@@ -94,7 +94,7 @@ cargo run --locked --release -p clumsy-inference -- \
 The [audio guide](../../../docs/src/inference/audio-transcription.md) owns the
 complete options, `POST /api/audio/configuration` setup and multipart
 `POST /v1/audio/transcriptions` contract. Audio has process-local configuration
-and a task-specific `Transcriber`. Its requests share the text/image FIFO and
+and a task-specific `Recognizer`. Its requests share the text/image FIFO and
 hold admission through numerical cleanup and device drain. Configuration success
 establishes asset resolution; check the audio status separately from text
 `/health` readiness. Short recordings still use the fixed 30-second encoder
@@ -196,7 +196,9 @@ command without CUDA features and with `--device cpu` runs on CPU, where full
 [image-build recipe](../../../docs/src/inference/serving.md) with the actual
 `gfx` target/wave before building the `hip,built-in` host application.
 Use the checkout's [GPU admission rule](../../../AGENTS.md#numerical-parity-and-available-hardware)
-for native execution. Keep the SmolLM3 weight-budget recipe separate from Qwen's resident first-chat path.
+for native execution. Keep first chat resident. For [budgeted text weights](../../../docs/src/inference/serving.md#budgeted-text-weights),
+SmolLM3 permits separate CPU embedding/head placement; Qwen3.5 rolls whole layers
+on a single owner. Use neither image input, adapters nor drafting with streaming.
 
 The inference crate enables `hf-hub`, `logforth` and `ggml` by default; transformer Hub
 support is optional. Enable `fastrace` and use `--trace-summary` for bounded

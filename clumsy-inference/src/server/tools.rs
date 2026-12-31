@@ -644,6 +644,14 @@ impl ArtifactStore {
 
 #[derive(Default)]
 pub(super) struct Accounting {
+    pub request_id: String,
+    session_id: Option<String>,
+    started: Option<Instant>,
+    pub vision_passes: u32,
+    pub phase: RequestPhase,
+    pub error: Option<String>,
+    compaction: Option<Value>,
+    total_ms: f64,
     pub reasoning_plans: Vec<reasoning::Plan>,
     pub reasoning_tokens: usize,
     pub input_tokens: usize,
@@ -654,7 +662,7 @@ pub(super) struct Accounting {
     pub tool_calls: u32,
     pub model_reloads: usize,
     pub releases: Vec<residency::Release>,
-    pub memory_admissions: Vec<clumsy_nn::resource::Report>,
+    pub memory_admissions: Vec<Rc<clumsy_nn::resource::Report>>,
     pub fifo_wait_ms: f64,
     segment: SegmentAccounting,
     queue_ms: f64,
@@ -672,6 +680,39 @@ struct SegmentAccounting {
     decode_seconds: f64,
 }
 impl Accounting {
+    pub fn new(meta: &engine::ResponseMeta, permit: &Admission) -> Self {
+        Self {
+            request_id: meta.id.clone(),
+            session_id: meta.session_id.clone(),
+            started: Some(permit.started),
+            fifo_wait_ms: permit.fifo_wait_ms(),
+            ..Default::default()
+        }
+    }
+    pub fn publish(&mut self, phase: RequestPhase) {
+        if self.phase.terminal() && !phase.terminal() {
+            return;
+        }
+        self.phase = phase;
+        if phase != RequestPhase::Queued && phase != RequestPhase::Completed {
+            self.total_ms = self.elapsed_ms();
+        }
+    }
+    fn elapsed_ms(&self) -> f64 {
+        self.started.map_or(0.0, |start| start.elapsed().as_secs_f64() * 1000.0)
+    }
+    /// Automatic handover is reported separately from the plain answer, not
+    /// as a replayed tool segment. Both share the original request clock.
+    pub fn begin_answer(&mut self) {
+        self.input_tokens = 0;
+        self.output_tokens = 0;
+        self.cached_tokens = 0;
+        self.model_segments = 0;
+        self.first = None;
+        self.queue_ms = 0.0;
+        self.decode_seconds = 0.0;
+        self.decode_tokens = 0;
+    }
     pub fn observe_reasoning(&mut self, tokens: usize) {
         self.reasoning_tokens = self.reasoning_tokens - self.segment.reasoning_tokens + tokens;
         self.segment.reasoning_tokens = tokens;
@@ -727,8 +768,10 @@ impl Accounting {
         self.decode_seconds += segment.decode_seconds - self.segment.decode_seconds;
         self.segment = segment;
     }
-    pub fn metrics(&self, operation: &engine::Operation) -> engine::Metrics {
-        self.status(&operation.meta, operation.started, operation.vision_passes.get())
+    pub fn completed(&mut self, compaction: Option<Value>) -> Metrics {
+        self.total_ms = self.elapsed_ms();
+        self.compaction = compaction;
+        self.snapshot(RequestPhase::Completed)
     }
     pub fn usage(&self) -> response::Usage {
         response::Usage {
@@ -744,11 +787,14 @@ impl Accounting {
             }),
         }
     }
-    pub fn status(&self, meta: &engine::ResponseMeta, started: Instant, vision_passes: u32) -> engine::Metrics {
+    pub fn metrics(&self) -> Metrics {
+        self.snapshot(self.phase)
+    }
+    fn snapshot(&self, phase: RequestPhase) -> Metrics {
         engine::Metrics {
-            request_id: meta.id.clone(),
-            session_id: meta.session_id.clone(),
-            phase: "completed".into(),
+            request_id: self.request_id.clone(),
+            session_id: self.session_id.clone(),
+            phase,
             input_tokens: self.input_tokens,
             cached_tokens: self.cached_tokens,
             output_tokens: self.output_tokens,
@@ -758,15 +804,20 @@ impl Accounting {
             model_reloads: self.model_reloads,
             releases: self.releases.clone(),
             memory_admissions: self.memory_admissions.clone(),
-            queue_ms: Some(self.fifo_wait_ms + self.queue_ms),
+            queue_ms: (phase != RequestPhase::Queued).then_some(self.fifo_wait_ms + self.queue_ms),
             ttft_ms: self
                 .first
-                .map(|time| time.duration_since(started).as_secs_f64() * 1000.0),
-            decode_tokens_per_second: (self.decode_seconds > 0.0)
-                .then_some(self.decode_tokens as f64 / self.decode_seconds),
-            vision_passes,
-            total_ms: started.elapsed().as_secs_f64() * 1000.0,
-            ..Default::default()
+                .zip(self.started)
+                .map(|(time, started)| time.duration_since(started).as_secs_f64() * 1000.0),
+            decode_tokens_per_second: if self.decode_tokens > 0 && self.decode_seconds > 0.0 {
+                Some(self.decode_tokens as f64 / self.decode_seconds)
+            } else {
+                None
+            },
+            vision_passes: self.vision_passes,
+            total_ms: self.total_ms,
+            compaction: self.compaction.clone(),
+            error: self.error.clone(),
         }
     }
 }
@@ -1070,7 +1121,7 @@ impl Service {
                 break Some(Incomplete::MaxOutputTokens);
             }
             let input = if let Some(input) = initial.take() {
-                self.tool_phase(operation, "generating")?;
+                self.request_phase(operation, RequestPhase::Generating)?;
                 input
             } else {
                 let spent = operation.accounting.borrow().reasoning_tokens;
@@ -1083,7 +1134,7 @@ impl Service {
                         Segment::Continuation,
                     )?))
                 })?;
-                self.tool_phase(operation, "continuing")?;
+                self.request_phase(operation, RequestPhase::Continuing)?;
                 input
             };
             // Tool segments are buffered to their normal EOS. A partial call is
@@ -1194,7 +1245,13 @@ impl Service {
                 let binding = image_tool
                     .as_ref()
                     .ok_or_else(|| ApiError::internal("missing image tool binding"))?;
-                let prepared = binding.prepare(arguments.prompt.clone()).await?;
+                let prepared = binding
+                    .prepare(
+                        arguments.prompt.clone(),
+                        operation.permit.clone(),
+                        operation.cancel.clone(),
+                    )
+                    .await?;
                 self.artifacts.borrow().check_image_capacity()?;
                 operation.retention.reserve_image(&self.output_budget)?;
                 self.embeddings
@@ -1215,11 +1272,12 @@ impl Service {
                     return Err(error);
                 }
                 operation.accounting.borrow_mut().tool_calls += 1;
-                self.tool_phase(operation, "generating_image")?;
+                self.request_phase(operation, RequestPhase::GeneratingImage)?;
                 let events = operation.events.clone();
                 let cancel = operation.cancel.clone();
                 let progress = Rc::new(move |phase: &str| {
-                    if events.try_send(Event::Phase(format!("image/{phase}"))).is_err() {
+                    let phase = engine::PhaseEvent::Image(format!("image/{phase}").into());
+                    if events.try_send(Event::Phase(phase)).is_err() {
                         cancel.cancel(ApiError::slow());
                     }
                 });
@@ -1301,7 +1359,7 @@ impl Service {
                 .clone();
             self.changed.notify_waiters();
             append(operation, Item::Tool(call), &mut history, &mut items)?;
-            self.tool_phase(operation, "running_tool")?;
+            self.request_phase(operation, RequestPhase::RunningTool)?;
             append(
                 operation,
                 Item::Tool(ToolItem::FunctionCallOutput {
@@ -1317,7 +1375,7 @@ impl Service {
                 self.restore_after_tool(operation).await?;
             }
         };
-        let accounting = operation.accounting.borrow();
+        let mut accounting = operation.accounting.borrow_mut();
         Ok(Run {
             completed: engine::Completed {
                 response: response::Body::Generation(response::Generation {
@@ -1327,7 +1385,7 @@ impl Service {
                     incomplete,
                     plans: accounting.reasoning_plans.as_slice().into(),
                 }),
-                metrics: accounting.metrics(operation),
+                metrics: accounting.completed(None),
                 retention: operation.retention.clone(),
             },
             appended: history.split_off(initial_len),

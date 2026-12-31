@@ -21,27 +21,6 @@ use clumsy_tensor::operation::{
 #[cfg(test)]
 mod tests;
 
-/// Bound each F32 encoder attention score tensor by chunking query rows while
-/// retaining every key. This is separate from activation and weight admission.
-#[derive(Clone, Copy, Debug)]
-pub struct EncodeOptions {
-    pub max_attention_score_bytes: usize,
-}
-impl Default for EncodeOptions {
-    fn default() -> Self {
-        Self {
-            max_attention_score_bytes: DecodeOptions::default().max_attention_score_bytes,
-        }
-    }
-}
-impl EncodeOptions {
-    fn attention(self) -> DecodeOptions {
-        DecodeOptions {
-            max_attention_score_bytes: self.max_attention_score_bytes,
-        }
-    }
-}
-
 async fn normalize_rgba(rgba: &Tensor) -> Result<Tensor> {
     let shape = rgba.shape();
     rgba.contiguous()
@@ -93,8 +72,8 @@ async fn average_downsample(x: &Tensor, temporal: usize, spatial: usize) -> Resu
 }
 
 struct DownBlock {
-    name: String,
-    resnets: Vec<Residual>,
+    name: Box<str>,
+    resnets: Box<[Residual]>,
     downsample: Option<ObservedConv>,
     temporal: usize,
 }
@@ -112,8 +91,8 @@ impl DownBlock {
             );
         }
         Ok(Self {
-            name: v.prefix().to_owned(),
-            resnets,
+            name: v.prefix().into(),
+            resnets: resnets.into(),
             downsample: if downsample {
                 Some(
                     ObservedConv::load_with_config(
@@ -159,7 +138,7 @@ pub struct Encoder {
     placement: Placement,
     training: Option<clumsy_nn::VarStore>,
     input: ObservedConv,
-    down: Vec<DownBlock>,
+    down: Box<[DownBlock]>,
     mid_before: Residual,
     attention: Attention,
     mid_after: Residual,
@@ -167,144 +146,29 @@ pub struct Encoder {
     output: ObservedConv,
     quant: ObservedConv,
 }
+component!(Encoder, "encoder", "quant_conv.weight");
 impl Encoder {
-    /// Prepare a standalone BF16 encoder artifact from dense F32/BF16 weights.
-    /// Required weights must share one source dtype. Declaration selects the
-    /// first-frame weights without allocating a resident model; `buffer_bytes`
-    /// bounds the shared read/cast buffer, with a minimum of four bytes.
-    /// Configuration is embedded, and the destination must not already exist.
-    pub async fn prepare(
-        source: impl AsRef<Path>,
-        destination: impl AsRef<Path>,
-        buffer_bytes: usize,
-    ) -> Result<clumsy_nn::ExportReport> {
-        let (config, source) = component_source(ComponentSource::new(source.as_ref())).await?;
-        ensure!(!source.is_gguf(), "VAE requires Diffusers/native safetensors names");
-        let dtype = match source.tensors().get("quant_conv.weight") {
-            Some(tensor) => tensor.tensor_dtype()?,
-            None => source.saved_state()?.state_info("quant_conv.weight")?.dtype,
-        };
-        ensure!(
-            matches!(dtype, DType::F32 | DType::BF16),
-            "VAE preparation requires dense F32/BF16 source weights"
-        );
-        let metadata = std::collections::BTreeMap::from([(
-            CONFIG_METADATA_KEY.to_owned(),
-            std::rc::Rc::from(serde_json::to_string(&config)?),
-        )]);
-        let placement = Placement::from_archive(source, vec![PlacementOwner::new("vae", Device::Cpu, u64::MAX)])?;
-        let model = Self::declare(config, placement, Device::Cpu, dtype).await?;
-        model.placement.resolve(Some(&clumsy_nn::PlacementProfile {
-            default_residency: clumsy_nn::Residency::Deferred,
-            ..Default::default()
-        }))?;
-        model
-            .placement
-            .export(
-                destination,
-                clumsy_nn::ExportRequest::Bf16 {
-                    buffer_bytes,
-                    metadata: &metadata,
-                },
-            )
-            .await
-    }
-    pub async fn load(path: impl AsRef<Path>, device: Device) -> Result<Self> {
-        Self::load_with_options(path, device, LoadOptions::default()).await
-    }
-    /// Train the dense first-frame encoder or adapters on its 1×1 convolutions on the posterior mode.
-    pub async fn load_for_training(
-        path: impl AsRef<Path>,
-        device: Device,
-        lora: Option<clumsy_nn::LoraConfig>,
-    ) -> Result<Self> {
-        let (config, source) = component_source(ComponentSource::new(path.as_ref())).await?;
-        Self::from_archive_admitted(
-            config,
-            source,
-            device,
-            LoadOptions::default(),
-            crate::ModelLoadOptions {
-                mode: LoadMode::Training,
-                lora,
-                ..Default::default()
-            },
-            |_| Ok(()),
-        )
-        .await
-    }
-    pub async fn load_with_options(path: impl AsRef<Path>, device: Device, options: LoadOptions) -> Result<Self> {
-        if let Some(progress) = &options.progress {
-            progress.clear_memory();
-        }
-        let (config, source) = component_source(ComponentSource::new(path.as_ref())).await?;
-        Self::from_archive(config, source, device, options).await
-    }
-    pub async fn from_archive(
+    async fn declare(
         config: Config,
-        source: SourceArchive<'_>,
+        placement: Placement,
         device: Device,
-        options: LoadOptions,
+        dtype: DType,
+        _: &crate::model::ComponentWeights,
     ) -> Result<Self> {
-        Self::from_archive_admitted(config, source, device, options, Default::default(), |_| Ok(())).await
-    }
-    pub(in crate::qwen::image2_1) async fn from_archive_admitted(
-        config: Config,
-        source: SourceArchive<'_>,
-        device: Device,
-        options: LoadOptions,
-        policy: crate::ModelLoadOptions,
-        admit: impl FnOnce(&Placement) -> Result<()>,
-    ) -> Result<Self> {
-        if let Some(progress) = &options.progress {
-            progress.clear_memory();
-        }
-        options.phase_memory.validate()?;
-        ensure!(!source.is_gguf(), "VAE requires Diffusers/native safetensors names");
-        let policy = crate::ModelLoadOptions {
-            weight_block_bytes: options.weight_block_bytes,
-            phase_memory: options.phase_memory,
-            retained_host_bytes: options.retained_host_bytes,
-            progress: options.progress,
-            ..policy
-        };
-        let loading = crate::model::ResidentLoading::new(&source, &device, &policy);
-        let placement = Placement::from_archive(
-            source.into_owned(),
-            vec![PlacementOwner::new("vae", device.clone(), options.weight_budget)],
-        )?;
-        if let Some(config) = &policy.lora {
-            placement.configure_lora(config)?;
-        }
-        let mut model = Self::declare(config, placement, device, DType::BF16)
-            .await
-            .context("declaring BF16 VAE weights; use Encoder::prepare for an original F32 checkpoint")?;
-        model.training = loading
-            .materialize_admitted(
-                &model.placement,
-                None,
-                || Ok(crate::decoder::StateSpec::default()),
-                admit,
-            )
-            .await?;
-        if let Some(progress) = &policy.progress {
-            progress.stage("ready");
-        }
-        Ok(model)
-    }
-    async fn declare(config: Config, placement: Placement, device: Device, dtype: DType) -> Result<Self> {
         config.supports()?;
         let v = placement.builder(dtype)?;
         let width = config.base_dim;
+        let moments = 2 * config.z_dim;
         let widest = extent(&[width, 8])?;
         ensure!(width > 0, "VAE encoder needs a positive channel width");
         let (input, norm, output, quant) = v
+            .clone()
             .with_group("input_output", async |v| {
                 Ok((
                     ObservedConv::load(v.pp("encoder.conv_in"), 4, width, 3).await?,
                     ChannelNorm::load(v.pp("encoder.norm_out"), widest, false).await?,
-                    ObservedConv::load(v.pp("encoder.conv_out"), widest, 128, 3).await?,
-                    ObservedConv::load(v.pp("quant_conv"), 128, 128, 1).await?,
+                    ObservedConv::load(v.pp("encoder.conv_out"), widest, moments, 3).await?,
+                    ObservedConv::load(v.pp("quant_conv"), moments, moments, 1).await?,
                 ))
             })
             .await?;
@@ -314,7 +178,7 @@ impl Encoder {
         for i in 0..5 {
             down.push(
                 v.pp(format!("encoder.down_blocks.{i}"))
-                    .with_group("downsample_block", async |v| {
+                    .with_group("downsample_block", |v| {
                         DownBlock::load(
                             v,
                             width * widths[i],
@@ -322,7 +186,6 @@ impl Encoder {
                             i < 4,
                             if (1..4).contains(&i) { 2 } else { 1 },
                         )
-                        .await
                     })
                     .await?,
             );
@@ -343,7 +206,7 @@ impl Encoder {
             placement,
             training: None,
             input,
-            down,
+            down: down.into(),
             mid_before,
             attention,
             mid_after,
@@ -352,34 +215,12 @@ impl Encoder {
             quant,
         })
     }
-    pub fn config(&self) -> &Config {
-        &self.config
-    }
-    pub fn device(&self) -> &Device {
-        &self.device
-    }
-    pub fn placement(&self) -> &Placement {
-        &self.placement
-    }
-    /// First-frame encoder and quantization-projection weights, or only the selected factors of a LoRA load;
-    /// inference loads remain frozen.
-    pub fn parameters(&self) -> Result<clumsy_nn::Parameters> {
-        Ok(self
-            .training
-            .as_ref()
-            .context("VAE encoder was not loaded for training")?
-            .parameters())
-    }
-
     /// Encode one F32 RGBA tensor `[4,H,W]` in `[0,1]` into independently owned
     /// normalized BF16 posterior-mode latents `[64,H/16,W/16]`. Both sides must
     /// be positive multiples of sixteen. RGBA normalization uses F32 `2*x-1`
     /// before conversion to BF16; alpha remains a separate input channel.
-    pub async fn encode(&self, rgba: &Tensor) -> Result<Tensor> {
-        self.encode_with_options(rgba, EncodeOptions::default()).await
-    }
-    pub async fn encode_with_options(&self, rgba: &Tensor, options: EncodeOptions) -> Result<Tensor> {
-        self.encode_observed(rgba, options, |_, _| {}).await
+    pub fn encode(&self, rgba: &Tensor, options: AttentionOptions) -> impl Future<Output = Result<Tensor>> {
+        self.encode_observed(rgba, options, |_, _| {})
     }
     /// Observe CHW intermediates, including BF16 `normalized` input,
     /// `posterior_mode` before latent normalization, and `normalized_latents`.
@@ -387,7 +228,7 @@ impl Encoder {
     pub async fn encode_observed(
         &self,
         rgba: &Tensor,
-        options: EncodeOptions,
+        options: AttentionOptions,
         mut observe: impl FnMut(&str, &Tensor),
     ) -> Result<Tensor> {
         ensure!(
@@ -400,16 +241,15 @@ impl Encoder {
         );
         let shape = rgba.shape();
         ensure!(
-            shape.len() == 3 && shape[0] == 4 && shape[1..].iter().all(|&side| side > 0 && side % 16 == 0),
+            shape.len() == 3 && shape[0] == self.config.in_channels,
             "VAE encoder expects one nonempty [4,H,W] RGBA image with sides divisible by sixteen"
         );
+        let latent_shape = self.config.latent_shape([shape[1], shape[2]])?;
         for &side in &shape[1..] {
             ensure!(u32::try_from(side).is_ok(), "VAE encoder image side exceeds u32");
         }
         extent(&[shape[1], shape[2], self.config.base_dim, 8, 4])?;
-        options
-            .attention()
-            .query_rows(extent(&[shape[1] / 16, shape[2] / 16])?)?;
+        options.query_rows(extent(&latent_shape[1..])?)?;
         let values = rgba.detach();
         let minimum = values.min(.., false).await?.reshape(&[1])?;
         let maximum = values.max(.., false).await?.reshape(&[1])?;
@@ -422,18 +262,20 @@ impl Encoder {
             limits[0].is_finite() && limits[1].is_finite() && limits[0] >= 0. && limits[1] <= 1.,
             "VAE encoder RGBA values must be finite and in [0,1]"
         );
-        let execution = self.placement.prepare_execution(&self.device).await?;
-        let result = self.forward_inner(rgba, options, &mut observe).await;
-        execution.finish().await?;
-        result
+        crate::vision::execute(
+            &self.placement,
+            &self.device,
+            self.forward_inner(rgba, latent_shape, options, &mut observe),
+        )
+        .await
     }
     async fn forward_inner(
         &self,
         rgba: &Tensor,
-        options: EncodeOptions,
+        latent_shape: [usize; 3],
+        options: AttentionOptions,
         observe: &mut impl FnMut(&str, &Tensor),
     ) -> Result<Tensor> {
-        let shape = rgba.shape();
         let mut x = normalize_rgba(rgba).await?;
         observe_image("normalized", &x, observe)?;
         x = self.input.forward(&x, observe).await?;
@@ -441,25 +283,18 @@ impl Encoder {
             x = block.forward(&x, observe).await?;
         }
         x = self.mid_before.forward(&x, observe).await?;
-        x = self.attention.forward(&x, options.attention(), observe).await?;
+        x = self.attention.forward(&x, options, observe).await?;
         x = self.mid_after.forward(&x, observe).await?;
         x = self.norm.forward(&x, observe).await?.silu().await?;
         x = self.output.forward(&x, observe).await?;
         x = self.quant.forward(&x, observe).await?;
         // DiagonalGaussianDistribution.mode selects the mean half. The
         // log-variance branch and sampling do not affect deterministic encoding.
-        x = x.narrow(1, 0, 64)?;
+        x = x.narrow(1, 0, self.config.z_dim)?;
         observe_image("posterior_mode", &x, observe)?;
-        let stats = |values: &[f32]| {
-            Tensor::from_slice(
-                &values.iter().map(|&v| BF16::from_f32(v)).collect::<Vec<_>>(),
-                &[1, 64, 1, 1],
-            )
-        };
-        let mean = stats(&self.config.latents_mean)?.to_device(&self.device).await?;
-        let std = stats(&self.config.latents_std)?.to_device(&self.device).await?;
+        let (mean, std) = self.config.statistics(&self.device).await?;
         x = x.sub(&mean).await?.div(&std).await?;
         observe_image("normalized_latents", &x, observe)?;
-        x.reshape(&[64, shape[1] / 16, shape[2] / 16])
+        x.reshape(&latent_shape)
     }
 }

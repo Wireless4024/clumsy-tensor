@@ -15,6 +15,7 @@
 // request-owned Euler state and optional prefix cache, borrowed DiT/conditioning,
 // and no implicit CFG or VAE.
 use super::dit::{
+    self,
     PrefixCache,
     ReferenceImage,
     ReferenceShape,
@@ -45,7 +46,7 @@ use std::path::Path;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     #[serde(rename = "_class_name")]
-    pub class_name: String,
+    pub class_name: Box<str>,
     pub num_train_timesteps: u32,
     pub base_image_seq_len: usize,
     pub max_image_seq_len: usize,
@@ -56,7 +57,7 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_sigmas: Option<Box<[f32]>>,
     pub use_dynamic_shifting: bool,
-    pub time_shift_type: String,
+    pub time_shift_type: Box<str>,
     #[serde(default)]
     pub invert_sigmas: bool,
     #[serde(default)]
@@ -89,7 +90,7 @@ impl Config {
     }
     pub(super) fn supports(&self) -> Result<()> {
         ensure!(
-            self.class_name == "FlowMatchEulerDiscreteScheduler",
+            self.class_name.as_ref() == "FlowMatchEulerDiscreteScheduler",
             "expected FlowMatchEulerDiscreteScheduler"
         );
         ensure!(
@@ -105,7 +106,9 @@ impl Config {
                 FlowMatchEuler::from_samples(samples.to_vec(), self.num_train_timesteps)?;
             }
             None => ensure!(
-                self.use_dynamic_shifting && self.time_shift_type == "exponential" && self.shift_terminal.is_some(),
+                self.use_dynamic_shifting
+                    && self.time_shift_type.as_ref() == "exponential"
+                    && self.shift_terminal.is_some(),
                 "expected dynamic exponential shifting or checkpoint sigmas"
             ),
         }
@@ -127,13 +130,8 @@ impl Config {
             self.base_image_seq_len > 0 && self.max_image_seq_len > self.base_image_seq_len,
             "invalid Image 2.1 shift anchors"
         );
-        ensure!(
-            [height, width]
-                .iter()
-                .all(|&v| v > 0 && v <= 2048 && v.is_multiple_of(2)),
-            "Image 2.1 latent sides must be positive even values at most 2048"
-        );
-        let tokens = height.checked_mul(width).context("Image 2.1 latent extent overflow")?;
+        let tokens = dit::Config::latent_rows([height, width])
+            .context("Image 2.1 latent sides must be positive even values at most 2048")?;
         let slope = (self.max_shift - self.base_shift) / (self.max_image_seq_len - self.base_image_seq_len) as f64;
         let intercept = self.base_shift - slope * self.base_image_seq_len as f64;
         let mu = tokens as f64 * slope + intercept;
@@ -149,12 +147,7 @@ impl Config {
                 "this checkpoint requires {} steps",
                 samples.len()
             );
-            ensure!(
-                [height, width]
-                    .iter()
-                    .all(|&v| v > 0 && v <= 2048 && v.is_multiple_of(2)),
-                "invalid latent grid"
-            );
+            dit::Config::latent_rows([height, width]).context("invalid latent grid")?;
             return FlowMatchEuler::from_samples(samples.to_vec(), self.num_train_timesteps);
         }
         FlowMatchEuler::new(
@@ -185,7 +178,7 @@ pub fn model_timestep(raw_timestep: f32) -> Result<f32> {
 pub struct DenoisingSession<'a> {
     transformer: &'a Transformer,
     conditioning: &'a Tensor,
-    references: Vec<ReferenceImage<'a>>,
+    references: Box<[ReferenceImage<'a>]>,
     state: EulerState,
     prefix: Option<PrefixCache<'a>>,
     max_cache_bytes: Option<usize>,
@@ -222,7 +215,7 @@ impl<'a> DenoisingSession<'a> {
         Ok(Self {
             transformer,
             conditioning,
-            references: references.to_vec(),
+            references: references.into(),
             state: schedule.start(initial_latents)?,
             prefix: None,
             max_cache_bytes: None,
@@ -247,7 +240,8 @@ impl<'a> DenoisingSession<'a> {
             .collect::<Vec<_>>();
         let required = self
             .transformer
-            .references_prefix_cache_bytes(self.conditioning.layout().dim(0), &shapes)?;
+            .config()
+            .prefix_cache_bytes(self.conditioning.layout().dim(0), &shapes)?;
         ensure!(
             required <= max_cache_bytes,
             "Image 2.1 prefix needs {required} bytes, limit is {max_cache_bytes}"
@@ -274,7 +268,7 @@ impl<'a> DenoisingSession<'a> {
         } else if let Some(limit) = self.max_cache_bytes {
             let (velocity, prefix) = self
                 .transformer
-                .prefill_with_references(
+                .prefill(
                     self.state.sample(),
                     self.conditioning,
                     &self.references,
@@ -286,7 +280,7 @@ impl<'a> DenoisingSession<'a> {
         } else {
             let velocity = self
                 .transformer
-                .velocity_with_references(self.state.sample(), self.conditioning, &self.references, timestep)
+                .velocity(self.state.sample(), self.conditioning, &self.references, timestep)
                 .await?;
             (velocity, None)
         };

@@ -6,6 +6,7 @@ use clumsy_tensor::autograd::{
 };
 use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::creation;
+use clumsy_transformer::decoder::Submission;
 #[path = "support/metrics.rs"]
 mod metrics;
 #[path = "support/peft.rs"]
@@ -164,8 +165,9 @@ async fn smollm3_gguf_accepts_dense_drafter_peft() -> Result<()> {
             .placement()
             .lora_config()
             .context("missing drafter adapter")?
-            .targets,
-        [target]
+            .targets
+            .as_ref(),
+        [Box::<str>::from(target)]
     );
     Ok(())
 }
@@ -197,7 +199,7 @@ async fn train_selected<const N: usize>(
             device.clone(),
             ModelLoadOptions {
                 lora: Some(clumsy_nn::LoraConfig {
-                    targets: scopes.map(String::from).into(),
+                    targets: scopes.map(Box::<str>::from).into(),
                     rank: 4,
                     alpha: 8.,
                 }),
@@ -677,7 +679,7 @@ async fn check_block_checkpoint<const N: usize>(path: &std::path::Path, targets:
                     mode: LoadMode::Training,
                     activation_checkpointing: checkpoint,
                     lora: Some(LoraConfig {
-                        targets: targets.map(str::to_owned).to_vec(),
+                        targets: targets.map(Box::<str>::from).into(),
                         rank: 4,
                         alpha: 8.,
                     }),
@@ -778,7 +780,7 @@ async fn check_text_sft_adapters(format: clumsy_tensor::QuantizedFormat) -> Resu
             device.clone(),
             ModelLoadOptions {
                 lora: Some(LoraConfig {
-                    targets: vec![scope.to_owned()],
+                    targets: Box::new([scope.into()]),
                     rank: 4,
                     alpha: 8.,
                 }),
@@ -795,7 +797,7 @@ async fn check_text_sft_adapters(format: clumsy_tensor::QuantizedFormat) -> Resu
         .backings
         .iter()
         .flat_map(|g| &g.members)
-        .find(|w| w.name == "blk.1.attn_output.weight")
+        .find(|w| w.name.as_ref() == "blk.1.attn_output.weight")
         .context("missing resident GGUF projection")?;
     ensure!(base.encoding == Some(format));
     let mut opt = AdamW::new(
@@ -842,7 +844,7 @@ async fn check_text_sft_adapters(format: clumsy_tensor::QuantizedFormat) -> Resu
     factors.insert(scope, a.tensor(), b.tensor()).await?;
     let serving = |adapter: bool| ModelLoadOptions {
         lora: adapter.then(|| LoraConfig {
-            targets: vec![scope.to_owned()],
+            targets: Box::new([scope.into()]),
             rank: 4,
             alpha: 8.,
         }),
@@ -864,7 +866,7 @@ async fn check_text_sft_adapters(format: clumsy_tensor::QuantizedFormat) -> Resu
         let mut generator = model
             .without_eos_stops()
             .into_generator(NonZeroUsize::new(16).unwrap())?;
-        generator.submit(tokens[..2].to_vec(), 6)?;
+        generator.submit(Submission::new(tokens[..2].to_vec(), 6))?;
         let mut generated = Vec::new();
         while !generator.is_idle() {
             let step = generator.step().await?;

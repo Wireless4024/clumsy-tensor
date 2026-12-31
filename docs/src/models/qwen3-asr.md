@@ -7,7 +7,8 @@ Qwen3-TTS. `text_config.backbone` contains the dense decoder settings. ASR
 reads the Qwen3 rotary rule from `text_config` and saves it as `rope_parameters`.
 The class default is 10,000 when no base is supplied; the checkpoint below
 explicitly supplies 1,000,000. The decoder builds its frequencies once at load.
-Its explicit `Transcriber` owns the speech task; it is not registered
+The shared `clumsy_transformer::transcription::Recognizer` selects Qwen3-ASR
+from checkpoint metadata. The model is not registered
 as an ordinary text-only `AutoTransformerModel`.
 
 The selected reference revision is
@@ -22,18 +23,19 @@ and [independent reference recipes](https://github.com/Wireless4024/clumsy-tenso
 | `Config::from_json` | Reads the native HF `audio_config` and `text_config` without building either component. Loading checks the supported modes; the audio encoder checks its chunk and head geometry. |
 | `Frontend` | Finite normalized mono 16 kHz F32 waveform to F32 128-bin log-mel features and valid frame count |
 | `Model::load` | Native dense BF16 safetensors with adjacent configuration, ordinary placement and resident loading |
-| `Model::load_for_training` | Uncached transcript training on a dense BF16 base: full parameters or selected Linear adapters |
+| `Model::load_with_options` | Set `LoadOptions::resident` for memory limits and progress, select training or apply a saved adapter. |
 | `Model::encode` | BF16 `[128,padded_frames]` to `[audio_rows,text_hidden_size]` |
 | `Model::prepare_embeddings` | Replace one contiguous audio-placeholder run with projected audio |
 | `Model::forward_embeddings` | Full causal teacher-forced decoder evaluation, all or last-row logits |
 | `Model::session` | Request-owned BF16 paged KV with an exact logical capacity |
 | `TextProcessor` | Checkpoint template/tokenizer, language selection, placeholder expansion and output parsing |
-| `Transcriber::resolve` | Bounded processor metadata and captured file sources, without a numerical device or resident weight payload |
-| `Transcriber::transcribe` | One bounded recording to text, canonical language, generated IDs, stop reason and duration |
+| `Recognizer::resolve` | Bounded processor metadata and captured file sources, without a numerical device or resident weight payload |
+| `Recognizer::validate_request` | Check controls and prepare the decoder prefix for a known sample count before opening a device |
+| `Recognizer::transcribe` | Validate and transcribe one bounded recording to text, language, generated IDs, stop reason and duration |
 
 The native HF artifact is distinct from original `thinker.*` exports and
 forced-alignment checkpoints. Neither those formats nor GGUF are supported.
-The serving `Transcriber` requires dense BF16 weights. The frontend retains F32
+The serving `Recognizer` requires dense BF16 weights. The frontend retains F32
 arithmetic until encoder input conversion. The tied token embedding and output
 projection share one physical weight declaration.
 
@@ -41,15 +43,16 @@ For teacher-forced training, pass fixed BF16 mel frames to `encode`, insert the
 result into the audio-placeholder run with `prepare_embeddings`, then call
 `forward_embeddings` with `Logits::All`. Use only the rows that predict
 transcript tokens (including EOS) for cross-entropy, with targets shifted once.
-With `Model::load_for_training(path, device, None)`, `parameters()` exposes the
-audio encoder, projector and text decoder, counting the tied weight once. Pass
-`Some(clumsy_nn::LoraConfig { targets: vec!["model.multi_modal_projector.linear_2".into()], rank: 4, alpha: 8. })`
+Pass `LoadOptions { mode: clumsy_nn::LoadMode::Training, ..Default::default() }`
+to `Model::load_with_options`. `parameters()` exposes the audio encoder, projector
+and text decoder, counting the tied weight once. Set
+`lora: Some(clumsy_nn::LoraConfig { targets: Box::new(["model.multi_modal_projector.linear_2".into()]), rank: 4, alpha: 8. })`
 to freeze the checkpoint and train only the audio-to-text projector's A and B
 factors. Both modes use the same transcript loss. An adapter run can
 [recompute the text decoder layers during backward](../training/lora.md#recompute-blocks-instead-of-retaining-activations). The frontend is not
-differentiated; mutable KV sessions and the serving `Transcriber` remain inference-only.
+differentiated; mutable KV sessions and the serving `Recognizer` remain inference-only.
 
-With the `ggml` feature, `Model::load_for_projector_qat(path, device, format)`
+With the `ggml` feature, setting `projector_qat: Some(format)` in training mode without LoRA
 starts from dense BF16 weights and trains only `model.multi_modal_projector.linear_2.weight`.
 The forward pass uses the deployment encoding (tested with `Q8_0`); the optimizer
 updates a BF16 master through the same transcript loss. Use
@@ -61,24 +64,25 @@ Only the projector weight is packed; its bias and the acoustic and language weig
 To reattach a local PEFT adapter without training or merging the base, open it
 with `clumsy_nn::peft::AdapterFile::open(adapter_dir).await?` and pass the result in
 `LoadOptions { adapter: Some(adapter), ..Default::default() }` to
-`Model::load_with_options`, or set `TranscribeOptions::load` to those options.
+`Model::load_with_options`, or set `TranscribeOptions::adapter` for recognition.
 Frozen inference accepts only `model.multi_modal_projector.linear_2`; a file
 that also targets another module is rejected in full.
 
 ```rust,ignore
 use clumsy_nn::Device;
-use clumsy_transformer::{PretrainedOptions, qwen::qwen3_asr::{Transcriber, TranscribeOptions}};
+use clumsy_transformer::{PretrainedOptions, transcription::{Recognizer, TranscribeOptions}};
 
 // Execute inside the application's Clumsy runtime.
-let source = Transcriber::resolve("/models/qwen3-asr-0.6b-hf", PretrainedOptions::default()).await?;
+let source = Recognizer::resolve("/models/qwen3-asr-0.6b-hf", PretrainedOptions::default()).await?;
+let request = source.validate_request(mono_16khz_samples.len(), TranscribeOptions {
+    max_new_tokens: 128,
+    language: Some("th".into()),
+    prompt: Some("Clumsy Tensor".into()),
+    ..Default::default()
+})?;
 let device = Device::Cpu;
 let result = clumsy_runtime::nested(async {
-    source.transcribe(&mono_16khz_samples, device.clone(), TranscribeOptions {
-        max_new_tokens: 128,
-        language: Some("th".into()),
-        prompt: Some("Clumsy Tensor".into()),
-        ..Default::default()
-    }).await
+    request.transcribe(&mono_16khz_samples, device.clone()).await
 }).await;
 device.synchronize().await?;
 let transcription = result?;

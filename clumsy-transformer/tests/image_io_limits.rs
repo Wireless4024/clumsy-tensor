@@ -91,6 +91,10 @@ fn malformed_webp_metadata_does_not_allocate_declared_ranges() {
     embedded.extend_from_slice(&0u32.to_le_bytes());
     embedded[4..8].copy_from_slice(&78u32.to_le_bytes());
     assert_eq!(embedded.len(), 86);
+    // The declared payload fits, but an odd chunk also needs a RIFF padding byte.
+    let unpadded = b"RIFF\x0d\0\0\0WEBPEXIF\x01\0\0\0\0";
+    let error = RgbImage::decode(unpadded, DecodeOptions::default()).expect_err("missing RIFF padding");
+    assert_eq!(error.to_string(), "WebP chunk exceeds RIFF extent");
     let mut observations = Vec::with_capacity(3);
     for bytes in [bytes, nested, embedded] {
         LARGEST.store(0, Ordering::Relaxed);

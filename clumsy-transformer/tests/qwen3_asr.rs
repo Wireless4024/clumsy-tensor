@@ -16,16 +16,22 @@ use clumsy_tensor::operation::shape;
 use clumsy_transformer::{
     Logits,
     PretrainedOptions,
+    ResidentOptions,
+    mel_filters,
     progress::LoadProgress,
     qwen::qwen3_asr::{
         Config,
         Frontend,
         LoadOptions,
         Model,
+        ProcessorConfig,
         TextProcessor,
-        TranscribeOptions,
-        Transcriber,
         audio_rows,
+    },
+    transcription::{
+        FinishReason,
+        Recognizer,
+        TranscribeOptions,
     },
 };
 use serde::Deserialize;
@@ -340,6 +346,30 @@ async fn processor_prompts_match_hf() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn processor_requires_the_asr_extents_and_padding() -> Result<()> {
+    let valid = serde_json::json!({"processor_class":"Qwen3ASRProcessor", "feature_extractor":{
+        "feature_extractor_type":"Qwen3ASRFeatureExtractor", "feature_size":128,
+        "sampling_rate":16000,"hop_length":160,"n_fft":400,"chunk_length":30,
+        "min_length":8000,"n_window":50,"n_samples":480000,"nb_max_frames":3000,
+        "padding_side":"right","padding_value":0.,"return_attention_mask":true
+    }});
+    ProcessorConfig::from_json(valid.clone())?;
+    for (key, value) in [
+        ("hop_length", serde_json::json!(256)),
+        ("nb_max_frames", serde_json::json!(2999)),
+        ("n_samples", serde_json::Value::Null),
+        ("feature_size", serde_json::json!(80)),
+        ("min_length", serde_json::json!(0)),
+        ("return_attention_mask", serde_json::json!(false)),
+    ] {
+        let mut invalid = valid.clone();
+        invalid["feature_extractor"][key] = value;
+        assert!(ProcessorConfig::from_json(invalid).is_err(), "{key}");
+    }
+    Ok(())
+}
+
 #[clumsy_compute_macros::test]
 #[ignore = "requires captured HF F32 frontend reference"]
 async fn frontend_reference_strict() -> Result<()> {
@@ -347,7 +377,7 @@ async fn frontend_reference_strict() -> Result<()> {
     let device = Device::from_env()?;
     let reference: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("frontend-reference.json"))?)?;
     let mut answers = SourceArchive::open(root.join("frontend-reference.safetensors")).await?;
-    let filters = clumsy_transformer::whisper::mel_filters(128)?;
+    let filters = mel_filters(128)?;
     let frontend = Frontend::new(Tensor::from_slice_on(&filters, &[128, 201], &device).await?).await?;
     let mut failed_stages = 0;
     for case in reference["cases"].as_array().context("missing frontend cases")? {
@@ -372,13 +402,12 @@ async fn frontend_reference_strict() -> Result<()> {
 #[ignore = "requires the independent tiny serving checkpoint"]
 async fn bounded_requests_admission_and_retry() -> Result<()> {
     let path = root().join("serving");
-    let transcriber =
-        Transcriber::resolve(path.to_str().context("fixture path")?, PretrainedOptions::default()).await?;
+    let transcriber = Recognizer::resolve(path.to_str().context("fixture path")?, PretrainedOptions::default()).await?;
     let device = Device::from_env()?;
     let progress = LoadProgress::default();
     let denied = TranscribeOptions {
         max_new_tokens: 2,
-        load: LoadOptions {
+        load: ResidentOptions {
             phase_memory: MemoryPolicy {
                 host_bytes: Some(1),
                 ..Default::default()
@@ -404,9 +433,19 @@ async fn bounded_requests_admission_and_retry() -> Result<()> {
                 .is_err()
         );
     }
-    assert!(transcriber.validate_request(480001, 2, None, None).is_err());
-    assert!(transcriber.validate_request(160, 0, None, None).is_err());
-    assert!(transcriber.validate_request(160, 513, None, None).is_err());
+    for (samples, max_new_tokens) in [(480001, 2), (160, 0), (160, 513)] {
+        assert!(
+            transcriber
+                .validate_request(
+                    samples,
+                    TranscribeOptions {
+                        max_new_tokens,
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+        );
+    }
     for forced in [None, Some("th"), Some("en")] {
         let result = transcriber
             .transcribe(
@@ -414,9 +453,9 @@ async fn bounded_requests_admission_and_retry() -> Result<()> {
                 device.clone(),
                 TranscribeOptions {
                     max_new_tokens: 2,
-                    language: forced.map(str::to_owned),
+                    language: forced.map(Into::into),
                     prompt: Some("Clumsy Tensor".into()),
-                    load: LoadOptions {
+                    load: ResidentOptions {
                         progress: Some(progress.clone()),
                         ..Default::default()
                     },
@@ -424,9 +463,9 @@ async fn bounded_requests_admission_and_retry() -> Result<()> {
                 },
             )
             .await?;
-        assert_eq!(result.text, "!!");
-        assert_eq!(result.tokens, [0, 0]);
-        assert_eq!(result.finish_reason, "length");
+        assert_eq!(&*result.text, "!!");
+        assert_eq!(&*result.tokens, &[0, 0]);
+        assert_eq!(result.finish_reason, FinishReason::Length);
         assert_eq!(
             result.language.as_deref(),
             forced.map(|v| if v == "th" { "Thai" } else { "English" })
@@ -440,7 +479,7 @@ async fn bounded_requests_admission_and_retry() -> Result<()> {
         bundle
             .backings
             .iter()
-            .find(|b| b.name == "request/encoder")
+            .find(|b| b.name.as_ref() == "request/encoder")
             .map(|b| b.bytes),
         Some(123_888),
         "encoder workspace for the serving fixture: 100 padded frames, seven valid rows"
@@ -477,7 +516,7 @@ fn speech_reference() -> Result<(PathBuf, SpeechReference)> {
 async fn pretrained_speech_tokens_text_language_and_eos() -> Result<()> {
     let (root, reference) = speech_reference()?;
     let device = Device::from_env()?;
-    let transcriber = Transcriber::resolve(
+    let transcriber = Recognizer::resolve(
         root.join("stock-metadata").to_str().context("stock path")?,
         PretrainedOptions::default(),
     )
@@ -487,29 +526,24 @@ async fn pretrained_speech_tokens_text_language_and_eos() -> Result<()> {
         let samples = answers
             .load_tensor(&format!("{}.waveform", case.name), &Device::Cpu)
             .await?;
-        let prefix = transcriber.text_processor().prompt(
-            audio_rows(case.valid_frames)?,
-            case.language.as_deref(),
-            case.prompt.as_deref(),
+        let prepared = transcriber.validate_request(
+            samples.numel(),
+            TranscribeOptions {
+                max_new_tokens: 96,
+                language: case.language.map(Into::into),
+                prompt: case.prompt.map(Into::into),
+                ..Default::default()
+            },
         )?;
         assert_eq!(
-            prefix.iter().map(|id| id.get()).collect::<Vec<_>>(),
+            prepared.prefix().iter().map(|id| id.get()).collect::<Vec<_>>(),
             case.prompt_ids,
             "{} prompt",
             case.name
         );
         let start = std::time::Instant::now();
-        let result = transcriber
-            .transcribe(
-                samples.as_slice::<f32>()?.as_ref(),
-                device.clone(),
-                TranscribeOptions {
-                    max_new_tokens: 96,
-                    language: case.language,
-                    prompt: case.prompt,
-                    ..Default::default()
-                },
-            )
+        let result = prepared
+            .transcribe(samples.as_slice::<f32>()?.as_ref(), device.clone())
             .await?;
         println!(
             "ASR_SPEECH {} elapsed={:.3}s result={}",
@@ -517,15 +551,15 @@ async fn pretrained_speech_tokens_text_language_and_eos() -> Result<()> {
             start.elapsed().as_secs_f64(),
             serde_json::to_string(&result)?
         );
-        assert_eq!(result.tokens, case.tokens, "{} greedy tokens", case.name);
-        assert_eq!(result.text, case.text, "{} transcript", case.name);
+        assert_eq!(&*result.tokens, case.tokens, "{} greedy tokens", case.name);
+        assert_eq!(&*result.text, case.text, "{} transcript", case.name);
         assert_eq!(
             result.language.as_deref(),
             Some(case.detected_language.as_str()),
             "{} language",
             case.name
         );
-        assert_eq!(result.finish_reason, case.finish_reason, "{} stop", case.name);
+        assert_eq!(result.finish_reason.as_str(), case.finish_reason, "{} stop", case.name);
     }
     device.synchronize().await?;
     Ok(())
@@ -541,7 +575,7 @@ async fn pretrained_native_boundaries_strict() -> Result<()> {
     let device = Device::from_env()?;
     let model = Model::load(root.join("stock-metadata"), device.clone()).await?;
     let mut answers = SourceArchive::open(root.join("pretrained").join(reference.tensor_file)).await?;
-    let filters = clumsy_transformer::whisper::mel_filters(128)?;
+    let filters = mel_filters(128)?;
     let frontend = Frontend::new(Tensor::from_slice_on(&filters, &[128, 201], &device).await?).await?;
     let mut failed_stages = 0;
     for case in reference.cases {

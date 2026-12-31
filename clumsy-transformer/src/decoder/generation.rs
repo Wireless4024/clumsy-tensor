@@ -1,7 +1,6 @@
 //! Continuous generation. Admission and cancellation own lane lifetimes;
 //! the decoder remains the only owner of KV validity and prefix references.
 use super::{
-    Append,
     CacheState,
     CapacityError,
     DecoderConfig,
@@ -38,6 +37,47 @@ use std::{
 };
 mod maintenance;
 
+/// One generation turn. Text and prepared input use the same output policy.
+/// Sampling defaults to greedy; checkpoints are opt-in on retained turns.
+pub struct Submission {
+    prompt: Box<[U24]>,
+    prepared: Option<crate::PreparedPrompt>,
+    max_new_tokens: u32,
+    sampling: Sampling,
+    checkpoint: Option<usize>,
+}
+impl Submission {
+    /// Rendered tokens for a new turn or a continuation of a retained lane.
+    pub fn new(prompt: Vec<U24>, max_new_tokens: u32) -> Self {
+        Self {
+            prompt: prompt.into(),
+            prepared: None,
+            max_new_tokens,
+            sampling: Sampling::default(),
+            checkpoint: None,
+        }
+    }
+    /// Start a new turn with projected inputs. A resume uses the retained
+    /// projections and takes the complete rendered tokens via [`Self::new`].
+    pub fn prepared(prompt: crate::PreparedPrompt, max_new_tokens: u32) -> Self {
+        let tokens = prompt.tokens().to_vec();
+        Self {
+            prepared: Some(prompt),
+            ..Self::new(tokens, max_new_tokens)
+        }
+    }
+    pub fn with_sampling(mut self, sampling: Sampling) -> Self {
+        self.sampling = sampling;
+        self
+    }
+    /// Request a whole-lane checkpoint at a stable, image-complete prefix.
+    /// Only retained turns can use it. Capture is subject to the backing budget.
+    pub fn with_checkpoint(mut self, stable_prefix_tokens: Option<usize>) -> Self {
+        self.checkpoint = stable_prefix_tokens;
+        self
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RequestId(pub u64);
 /// An optional retained lane, unique across generators in this process.
@@ -55,11 +95,11 @@ pub struct GenerationCheckpoint<C = ()> {
 }
 #[derive(Clone)]
 pub(crate) struct CheckpointCore {
-    pub(super) _host_objects: Vec<super::backing::CopyLease>,
+    pub(super) _host_objects: Box<[super::backing::CopyLease]>,
     pub(super) namespace: super::CacheNamespace,
     pub(super) model_type: &'static str,
-    pub(super) tokens: Vec<U24>,
-    pub(super) snapshot: super::state::StateCheckpoint,
+    pub(super) tokens: Box<[U24]>,
+    pub(super) state: super::state::StateCheckpoint,
     pub(super) prepared: Option<crate::PreparedPrompt>,
     pub(super) prepared_prefix: Option<usize>,
     pub(super) anchor: Option<super::state::StateCheckpoint>,
@@ -67,8 +107,8 @@ pub(crate) struct CheckpointCore {
     pub(super) bytes: u64,
 }
 #[derive(Clone)]
-pub(super) struct LiveCursor {
-    prompt: Vec<U24>,
+struct Cursor {
+    prompt: Box<[U24]>,
     checkpoint: Option<usize>,
     consumed: usize,
     next: Option<U24>,
@@ -78,8 +118,17 @@ pub(super) struct LiveCursor {
     /// The caller decides after every token whether to force the next ones.
     single: bool,
     emitted: u32,
+}
+impl Cursor {
+    fn prefilling(&self) -> bool {
+        self.consumed < self.prompt.len()
+    }
+}
+#[derive(Clone)]
+pub(super) struct LiveCursor {
+    cursor: Cursor,
     retain: bool,
-    eos_tokens: Vec<U24>,
+    eos_tokens: Box<[U24]>,
     max_seq_len: u32,
 }
 impl<C> GenerationCheckpoint<C> {
@@ -91,21 +140,21 @@ impl<C> GenerationCheckpoint<C> {
         self.core.bytes
     }
     pub fn backing_store(&self) -> super::BackingStore {
-        self.core.snapshot.host.clone()
+        self.core.state.host.clone()
     }
     /// Committed tokens only. A pending sampled output is preserved separately.
     pub fn tokens(&self) -> &[U24] {
         &self.core.tokens
     }
     pub fn manifest(&self) -> &super::StateManifest {
-        self.core.snapshot.manifest()
+        self.core.state.manifest()
     }
     pub fn continuation(&self) -> &C {
         &self.continuation
     }
     /// API-returned outputs already acknowledged by the caller at capture.
     pub fn emitted_tokens(&self) -> Option<u32> {
-        self.core.live.as_ref().map(|live| live.emitted)
+        self.core.live.as_ref().map(|live| live.cursor.emitted)
     }
 }
 impl GenerationContextId {
@@ -192,20 +241,29 @@ pub struct GenerationUsage {
 struct Request {
     id: RequestId,
     context: Option<GenerationContextId>,
-    prompt: Vec<U24>,
     prepared: Option<crate::PreparedPrompt>,
-    checkpoint: Option<usize>,
-    consumed: usize,
-    next: Option<U24>,
-    remaining: u32,
-    emitted: u32,
-    sampler: Option<Sampler>,
-    forced: VecDeque<U24>,
-    /// The caller decides after every token whether to force the next ones.
-    single: bool,
-    final_blocks: u32,
+    cursor: Cursor,
+    demand: Demand,
+}
+struct Demand {
+    final_tokens: usize,
+    final_blocks: usize,
     needs_tail: bool,
     host_capacity_bytes: u64,
+}
+
+impl Request {
+    fn finish(&self, token: U24, count: usize, full: bool, eos: &[U24]) -> Option<FinishReason> {
+        if eos.contains(&token) {
+            Some(FinishReason::Eos)
+        } else if count == self.cursor.remaining as usize {
+            Some(FinishReason::TokenLimit)
+        } else if full {
+            Some(FinishReason::ContextLimit)
+        } else {
+            None
+        }
+    }
 }
 struct Retained {
     request: RequestId,
@@ -264,7 +322,7 @@ pub struct ContinuousBatcher<'a, M: TokenModel> {
     eos_tokens: Vec<U24>,
     chunk_size: NonZeroUsize,
     queue: VecDeque<Request>,
-    lanes: Vec<Slot>,
+    lanes: Box<[Slot]>,
     next_id: u64,
     admitted: Vec<Admission>,
     pending: Option<Pending>,
@@ -288,9 +346,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         eos_tokens.sort_unstable_by_key(|t| t.get());
         eos_tokens.dedup();
         ensure!(
-            eos_tokens
-                .iter()
-                .all(|token| (token.get() as usize) < decoder.model.vocab_size()),
+            crate::input::tokens_in_vocab(&eos_tokens, decoder.model.vocab_size()),
             "EOS token is outside the vocabulary"
         );
         let config = decoder.config();
@@ -392,8 +448,8 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                 } else {
                     0
                 };
-                future += request.final_blocks as usize - resident;
-                tail = tail.max(usize::from(request.needs_tail));
+                future += request.demand.final_blocks - resident;
+                tail = tail.max(usize::from(request.demand.needs_tail));
             }
         }
         (future, tail)
@@ -401,7 +457,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
     fn enqueue(&mut self, request: Request) -> Result<()> {
         let tokens = self
             .queued_tokens
-            .checked_add(request.prompt.len())
+            .checked_add(request.cursor.prompt.len())
             .context("queued token count overflow")?;
         if self.queue.len() >= self.limits.max_queued_requests || tokens > self.limits.max_queued_tokens {
             return Err(CapacityError::QueueFull {
@@ -416,8 +472,23 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
     }
     fn dequeue(&mut self, index: usize) -> Request {
         let request = self.queue.remove(index).expect("checked queue index");
-        self.queued_tokens -= request.prompt.len();
+        self.queued_tokens -= request.cursor.prompt.len();
         request
+    }
+    fn vacant_lane(&self) -> Option<usize> {
+        self.lanes
+            .iter()
+            .enumerate()
+            .position(|(lane, slot)| matches!(slot, Slot::Vacant) && self.decoder.lanes[lane].available())
+    }
+    fn context_lane(&self, context: GenerationContextId) -> Option<usize> {
+        self.lanes.iter().position(|slot| slot.context() == Some(context))
+    }
+    fn unfinished_mut(&mut self, id: RequestId) -> Option<&mut Request> {
+        self.queue
+            .iter_mut()
+            .chain(self.lanes.iter_mut().filter_map(Slot::request_mut))
+            .find(|request| request.id == id)
     }
     fn oldest_retained(&self, except: Option<usize>) -> Option<usize> {
         self.lanes
@@ -464,9 +535,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
     pub fn add_stop_tokens(&mut self, tokens: &[U24]) -> Result<()> {
         ensure!(self.is_idle(), "stop tokens can only be added while generation is idle");
         ensure!(
-            tokens
-                .iter()
-                .all(|token| (token.get() as usize) < self.decoder.model.vocab_size()),
+            crate::input::tokens_in_vocab(tokens, self.decoder.model.vocab_size()),
             "stop token is outside the vocabulary"
         );
         self.eos_tokens.extend_from_slice(tokens);
@@ -474,44 +543,29 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         self.eos_tokens.dedup();
         Ok(())
     }
-    pub fn submit(&mut self, prompt: Vec<U24>, max_new_tokens: u32) -> Result<RequestId> {
-        self.submit_with_sampling(prompt, max_new_tokens, Sampling::default())
+    /// Queue a turn without retaining its lane after completion.
+    pub fn submit(&mut self, submission: Submission) -> Result<RequestId> {
+        ensure!(submission.checkpoint.is_none(), "checkpoint requires a retained turn");
+        self.submit_inner(submission, None)
     }
-    pub fn submit_with_sampling(
-        &mut self,
-        prompt: Vec<U24>,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<RequestId> {
-        self.submit_inner(prompt, None, max_new_tokens, sampling)
-    }
-    /// Retain completed ordinary text for exact-prefix continuation or export.
-    /// This uses the same bounded lane slots as prepared contexts.
-    pub fn submit_retained(
-        &mut self,
-        prompt: Vec<U24>,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<(RequestId, GenerationContextId)> {
-        self.submit_retained_inner(prompt, None, None, max_new_tokens, sampling)
-    }
-    /// Also save the complete state at a nonempty prefix of the rendered text.
-    /// Capture is optional and shares the decoder's backing budget.
-    pub fn submit_retained_with_checkpoint(
-        &mut self,
-        prompt: Vec<U24>,
-        stable_prefix_tokens: usize,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<(RequestId, GenerationContextId)> {
-        self.submit_retained_inner(prompt, None, Some(stable_prefix_tokens), max_new_tokens, sampling)
+    /// Retain the completed lane, including any projected input. The final
+    /// sampled token is not yet committed: resume with the rendered next turn.
+    pub fn submit_retained(&mut self, submission: Submission) -> Result<(RequestId, GenerationContextId)> {
+        Self::validate_checkpoint(
+            submission.prepared.as_ref(),
+            submission.prompt.len(),
+            submission.checkpoint,
+        )?;
+        let context = GenerationContextId::new()?;
+        let id = self.submit_inner(submission, Some(context))?;
+        Ok((id, context))
     }
     /// Predict total owned host snapshot payload after export, without copying.
     /// A missing/evicted handle returns None; a busy context is an error.
     pub fn export_context_host_bytes(&self, context: GenerationContextId) -> Result<Option<u64>> {
         self.decoder.require_host()?;
         ensure!(self.is_idle(), "checkpoint export requires an idle generator");
-        let Some(lane) = self.lanes.iter().position(|slot| slot.context() == Some(context)) else {
+        let Some(lane) = self.context_lane(context) else {
             return Ok(None);
         };
         ensure!(
@@ -523,7 +577,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
     /// Copy a completed retained context into an immutable host checkpoint. The source remains valid.
     pub async fn export_context(&mut self, context: GenerationContextId) -> Result<Option<GenerationCheckpoint>> {
         ensure!(self.is_idle(), "checkpoint export requires an idle generator");
-        let Some(lane) = self.lanes.iter().position(|slot| slot.context() == Some(context)) else {
+        let Some(lane) = self.context_lane(context) else {
             return Ok(None);
         };
         ensure!(
@@ -544,12 +598,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             checkpoint.core.live.is_none(),
             "a live checkpoint requires import_request"
         );
-        let lane = self
-            .lanes
-            .iter()
-            .enumerate()
-            .position(|(lane, slot)| matches!(slot, Slot::Vacant) && self.decoder.lanes[lane].available())
-            .context("checkpoint import requires a vacant lane")?;
+        let lane = self.vacant_lane().context("checkpoint import requires a vacant lane")?;
         let context = GenerationContextId::new()?;
         let request = RequestId(self.next_id);
         let next_id = self.next_id.checked_add(1).context("generation request ID exhausted")?;
@@ -597,21 +646,13 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             .context("live capture requires an admitted unfinished request")?;
         let request = self.lanes[lane].request().unwrap();
         ensure!(
-            request.emitted == acknowledged_tokens,
+            request.cursor.emitted == acknowledged_tokens,
             "live capture output acknowledgement mismatch"
         );
         let live = LiveCursor {
-            prompt: request.prompt.clone(),
-            checkpoint: request.checkpoint,
-            consumed: request.consumed,
-            next: request.next,
-            remaining: request.remaining,
-            sampler: request.sampler.clone(),
-            forced: request.forced.clone(),
-            single: request.single,
-            emitted: request.emitted,
+            cursor: request.cursor.clone(),
             retain: request.context.is_some(),
-            eos_tokens: self.eos_tokens.clone(),
+            eos_tokens: self.eos_tokens.as_slice().into(),
             max_seq_len: self.decoder.config.max_seq_len,
         };
         let prepared = request.prepared.clone();
@@ -623,11 +664,11 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
     /// Restore with fresh local request/context handles. On failure/drop the
     /// checkpoint remains reusable and no destination request is published.
     /// Resume the frozen caller continuation through checkpoint.continuation().
-    pub async fn import_request<C>(
+    pub fn import_request<C>(
         &mut self,
         checkpoint: &GenerationCheckpoint<C>,
-    ) -> Result<(RequestId, Option<GenerationContextId>)> {
-        self.import_request_core(&checkpoint.core).await
+    ) -> impl Future<Output = Result<(RequestId, Option<GenerationContextId>)>> {
+        self.import_request_core(&checkpoint.core)
     }
     pub(crate) async fn import_request_core(
         &mut self,
@@ -643,91 +684,60 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             .as_ref()
             .context("a retained checkpoint requires import_context")?;
         ensure!(
-            live.max_seq_len == self.decoder.config.max_seq_len && live.eos_tokens == self.eos_tokens,
+            live.max_seq_len == self.decoder.config.max_seq_len && live.eos_tokens.as_ref() == self.eos_tokens,
             "live checkpoint context or stop policy mismatch"
         );
         let committed = checkpoint.tokens.len();
-        let prompt = live.prompt.len();
+        let prompt = live.cursor.prompt.len();
         ensure!(
             prompt > 0
                 && prompt <= live.max_seq_len as usize
-                && live.remaining > 0
+                && live.cursor.remaining > 0
                 && committed < live.max_seq_len as usize,
             "invalid live checkpoint boundary"
         );
-        if let Some(next) = live.next {
+        if let Some(next) = live.cursor.next {
             ensure!(
-                live.consumed == prompt
-                    && live.emitted > 0
-                    && committed as u64 == prompt as u64 + u64::from(live.emitted) - 1
+                live.cursor.consumed == prompt
+                    && live.cursor.emitted > 0
+                    && committed as u64 == prompt as u64 + u64::from(live.cursor.emitted) - 1
                     && !live.eos_tokens.contains(&next)
-                    && (next.get() as usize) < self.decoder.model.vocab_size(),
+                    && crate::input::token_in_vocab(next, self.decoder.model.vocab_size()),
                 "invalid sampled-token checkpoint cursor"
             );
         } else {
             ensure!(
-                live.consumed < prompt && committed == live.consumed && live.emitted == 0,
+                live.cursor.consumed < prompt && committed == live.cursor.consumed && live.cursor.emitted == 0,
                 "invalid partial-prefill checkpoint cursor"
             );
         }
         ensure!(
-            live.forced.len() <= live.remaining as usize
-                && live
-                    .forced
-                    .iter()
-                    .all(|token| (token.get() as usize) < self.decoder.model.vocab_size()),
+            live.cursor.forced.len() <= live.cursor.remaining as usize
+                && crate::input::tokens_in_vocab(&live.cursor.forced, self.decoder.model.vocab_size()),
             "invalid checkpoint forced-token suffix"
         );
         if let Some(prepared) = &checkpoint.prepared {
             prepared.validate_append(
                 0,
-                &live.prompt,
+                &live.cursor.prompt,
                 self.decoder.model.vocab_size(),
                 checkpoint.prepared_prefix,
             )?;
         } else {
             ensure!(
-                live.prompt
-                    .iter()
-                    .all(|t| (t.get() as usize) < self.decoder.model.vocab_size()),
+                crate::input::tokens_in_vocab(&live.cursor.prompt, self.decoder.model.vocab_size()),
                 "invalid checkpoint replay input"
             );
         }
-        Self::validate_checkpoint(checkpoint.prepared.as_ref(), prompt, live.checkpoint)?;
-        let final_tokens = if live.next.is_some() {
-            committed as u64 + u64::from(live.remaining)
-        } else {
-            prompt as u64 + u64::from(live.remaining) - 1
-        };
-        let final_tokens = final_tokens.min(u64::from(live.max_seq_len)) as usize;
-        let final_blocks = self.decoder.history_blocks(final_tokens);
-        let tail = self.decoder.tail_reserve(final_tokens);
-        let capacity = self.decoder.pool.capacity();
-        if final_blocks + tail > capacity {
-            return Err(CapacityError::Impossible {
-                required: final_blocks + tail,
-                capacity,
-            }
-            .into());
-        }
-        let host_capacity_bytes = self
-            .decoder
-            .cache
-            .storage()
-            .backing_capacity_bytes(final_tokens, self.decoder.host.is_disk())?
-            .checked_add(
-                checkpoint
-                    .prepared
-                    .as_ref()
-                    .map_or(Ok(0), crate::PreparedPrompt::checkpoint_bytes)?,
-            )
-            .context("continuation host extent overflow")?;
-        let source_pinned = if self.decoder.host.same_owner(&checkpoint.snapshot.host) {
+        Self::validate_checkpoint(checkpoint.prepared.as_ref(), prompt, live.cursor.checkpoint)?;
+        let demand = self.demand(&live.cursor, checkpoint.prepared.as_ref())?;
+        let source_pinned = if self.decoder.host.same_owner(&checkpoint.state.host) {
             0
         } else {
-            checkpoint.snapshot.host.protected_bytes_except(std::iter::empty())
+            checkpoint.state.host.protected_bytes_except(std::iter::empty())
         };
-        let host_admission = host_capacity_bytes
+        let host_admission = demand
+            .host_capacity_bytes
             .checked_add(source_pinned)
             .is_some_and(|bytes| self.continuation_fits_host(bytes, None));
         let (promised, old_tail) = if host_admission {
@@ -736,18 +746,15 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             self.full_promises()
         };
         let required = promised
-            .checked_add(final_blocks)
-            .and_then(|n| n.checked_add(old_tail.max(tail)))
+            .checked_add(demand.final_blocks)
+            .and_then(|n| n.checked_add(old_tail.max(usize::from(demand.needs_tail))))
             .context("checkpoint reservation overflow")?;
         let available = self.decoder.pool.available();
         if required > available {
             return Err(CapacityError::Waiting { required, available }.into());
         }
         let lane = self
-            .lanes
-            .iter()
-            .enumerate()
-            .position(|(lane, slot)| matches!(slot, Slot::Vacant) && self.decoder.lanes[lane].available())
+            .vacant_lane()
             .context("live import requires a vacant enabled lane")?;
         let id = RequestId(self.next_id);
         let next_id = self.next_id.checked_add(1).context("request ID exhausted")?;
@@ -759,19 +766,9 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         let mut request = Request {
             id,
             context,
-            prompt: live.prompt.clone(),
             prepared: None,
-            checkpoint: live.checkpoint,
-            consumed: live.consumed,
-            next: live.next,
-            remaining: live.remaining,
-            emitted: live.emitted,
-            sampler: live.sampler.clone(),
-            forced: live.forced.clone(),
-            single: live.single,
-            final_blocks: u32::try_from(final_blocks)?,
-            needs_tail: tail != 0,
-            host_capacity_bytes,
+            cursor: live.cursor.clone(),
+            demand,
         };
         request.prepared = self.decoder.import_checkpoint(lane as u32, checkpoint).await?;
         // No awaits or fallible work after whole-state publication.
@@ -779,66 +776,10 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         self.admitted.push(Admission {
             request: id,
             lane: lane as u32,
-            cached_tokens: live.consumed as u32,
+            cached_tokens: live.cursor.consumed as u32,
         });
         self.lanes[lane] = Slot::Running(Box::new(request));
         self.maintenance.admit(lane);
-        Ok((id, context))
-    }
-    pub fn submit_prepared(&mut self, prompt: crate::PreparedPrompt, max_new_tokens: u32) -> Result<RequestId> {
-        self.submit_prepared_with_sampling(prompt, max_new_tokens, Sampling::default())
-    }
-    pub fn submit_prepared_with_sampling(
-        &mut self,
-        prompt: crate::PreparedPrompt,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<RequestId> {
-        self.submit_inner(prompt.tokens().to_vec(), Some(prompt), max_new_tokens, sampling)
-    }
-    /// Retain the completed lane's image context and numerical state. The final
-    /// sampled token is uncommitted; a continuation supplies the actual rendered
-    /// assistant boundary and next turn instead of feeding that token blindly.
-    pub fn submit_retained_prepared(
-        &mut self,
-        prompt: crate::PreparedPrompt,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<(RequestId, GenerationContextId)> {
-        self.submit_retained_inner(prompt.tokens().to_vec(), Some(prompt), None, max_new_tokens, sampling)
-    }
-    /// Also retain one whole-lane checkpoint at an image-complete, stable prefix
-    /// of this rendered prompt. Prefill stops at the boundary before proceeding;
-    /// capture is optional when the decoder's host snapshot budget is exhausted.
-    pub fn submit_retained_prepared_with_checkpoint(
-        &mut self,
-        prompt: crate::PreparedPrompt,
-        stable_prefix_tokens: usize,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<(RequestId, GenerationContextId)> {
-        self.submit_retained_inner(
-            prompt.tokens().to_vec(),
-            Some(prompt),
-            Some(stable_prefix_tokens),
-            max_new_tokens,
-            sampling,
-        )
-    }
-    fn submit_retained_inner(
-        &mut self,
-        prompt: Vec<U24>,
-        prepared: Option<crate::PreparedPrompt>,
-        checkpoint: Option<usize>,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<(RequestId, GenerationContextId)> {
-        Self::validate_checkpoint(prepared.as_ref(), prompt.len(), checkpoint)?;
-        let context = GenerationContextId::new()?;
-        let mut request = self.request(prompt, prepared, max_new_tokens, sampling, Some(context), None)?;
-        request.checkpoint = checkpoint.filter(|_| self.host_mode());
-        let id = request.id;
-        self.enqueue(request)?;
         Ok((id, context))
     }
     /// Resume a completed context only when its committed logical tokens, or its
@@ -846,42 +787,20 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
     /// failures leave the context untouched. A successful submission checks out
     /// the lane destructively: cancellation releases it, without rolling back to
     /// the preceding turn. A queued or running context is busy and returns an error.
+    /// Prefer the complete lane over an earlier checkpoint. A requested stable
+    /// boundary already passed by that state is not recaptured.
     pub fn resume_context(
         &mut self,
         context: GenerationContextId,
-        prompt: Vec<U24>,
-        max_new_tokens: u32,
-        sampling: Sampling,
+        mut submission: Submission,
     ) -> Result<ResumeContext> {
-        self.resume_context_inner(context, prompt, None, max_new_tokens, sampling)
-    }
-    /// Prefer the complete retained prefix, otherwise resume its exact earlier
-    /// checkpoint when a template changed the assistant tail. Capture a new
-    /// stable boundary as prefill reaches it, replacing the preceding checkpoint.
-    /// A boundary already passed by the preferred completed state is not recaptured.
-    pub fn resume_context_with_checkpoint(
-        &mut self,
-        context: GenerationContextId,
-        prompt: Vec<U24>,
-        stable_prefix_tokens: usize,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<ResumeContext> {
-        self.resume_context_inner(context, prompt, Some(stable_prefix_tokens), max_new_tokens, sampling)
-    }
-    fn resume_context_inner(
-        &mut self,
-        context: GenerationContextId,
-        prompt: Vec<U24>,
-        checkpoint: Option<usize>,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<ResumeContext> {
+        ensure!(submission.prepared.is_none(), "resume uses the retained prepared input");
+        let prompt = &submission.prompt;
         ensure!(
             !self.queue.iter().any(|request| request.context == Some(context)),
             "generation context is busy"
         );
-        let Some(lane) = self.lanes.iter().position(|slot| slot.context() == Some(context)) else {
+        let Some(lane) = self.context_lane(context) else {
             return Ok(ResumeContext::Missing);
         };
         ensure!(
@@ -893,27 +812,19 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         let matches = |end| prompt.len() > end && prompt.starts_with(&state.tokens[..end]);
         let (consumed, rewind) = if matches(state.tokens.len()) {
             (state.tokens.len(), false)
-        } else if let Some(saved) = &state.checkpoint
+        } else if let Some(saved) = &state.anchor
             && matches(saved.manifest().end())
         {
             (saved.manifest().end(), true)
         } else {
             return Ok(ResumeContext::Incompatible);
         };
-        Self::validate_checkpoint(state.prepared.as_ref(), prompt.len(), checkpoint)?;
+        Self::validate_checkpoint(state.prepared.as_ref(), prompt.len(), submission.checkpoint)?;
         if let Some(prepared) = &state.prepared {
             prepared.validate_supplied_tail(&prompt[consumed..])?;
         }
-        let mut request = self.request(
-            prompt,
-            state.prepared.clone(),
-            max_new_tokens,
-            sampling,
-            Some(context),
-            state.prepared_prefix_at(consumed),
-        )?;
-        request.consumed = consumed;
-        request.checkpoint = checkpoint.filter(|&boundary| boundary >= consumed && self.host_mode());
+        submission.prepared = state.prepared.clone();
+        let request = self.request(submission, Some(context), consumed, state.prepared_prefix_at(consumed))?;
         let id = request.id;
         // Immediate resume must not bypass older queued work. A caller holding
         // complete input can submit it through the same FIFO queue instead.
@@ -923,8 +834,8 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         } else {
             self.decoder.history_blocks(consumed)
         };
-        let extra = request.final_blocks as usize - committed;
-        let required = future + extra + tail.max(usize::from(request.needs_tail));
+        let extra = request.demand.final_blocks - committed;
+        let required = future + extra + tail.max(usize::from(request.demand.needs_tail));
         let reclaimable = if rewind && self.decoder.lanes[lane].resident {
             self.decoder
                 .block_table(lane as u32)?
@@ -935,7 +846,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             0
         };
         if !self.queue.is_empty()
-            || (!self.continuation_fits_host(request.host_capacity_bytes, Some((lane, rewind)))
+            || (!self.continuation_fits_host(request.demand.host_capacity_bytes, Some((lane, rewind)))
                 && !self.reclaim_for(required.saturating_sub(reclaimable), 0, lane))
         {
             self.pressure_waits += 1;
@@ -946,7 +857,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             .into());
         }
         if rewind {
-            self.decoder.checkout_checkpoint(lane as u32);
+            self.decoder.checkout_anchor(lane as u32);
         }
         self.maintenance.release(lane);
         self.admitted.push(Admission {
@@ -982,22 +893,17 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             self.dequeue(index);
             return true;
         }
-        if let Some(lane) = self.lanes.iter().position(|slot| slot.context() == Some(context)) {
+        if let Some(lane) = self.context_lane(context) {
             self.release_lane(lane);
             return true;
         }
         false
     }
-    fn submit_inner(
-        &mut self,
-        prompt: Vec<U24>,
-        prepared: Option<crate::PreparedPrompt>,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<RequestId> {
-        let request = self.request(prompt, prepared, max_new_tokens, sampling, None, None)?;
+    fn submit_inner(&mut self, submission: Submission, context: Option<GenerationContextId>) -> Result<RequestId> {
+        let max_new_tokens = submission.max_new_tokens;
+        let request = self.request(submission, context, 0, None)?;
         let id = request.id;
-        let prompt_tokens = request.prompt.len();
+        let prompt_tokens = request.cursor.prompt.len();
         self.enqueue(request)?;
         log::debug!(
             "generation_submitted request={} prompt_tokens={prompt_tokens} output_limit={max_new_tokens} queued={}",
@@ -1008,13 +914,18 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
     }
     fn request(
         &mut self,
-        prompt: Vec<U24>,
-        prepared: Option<crate::PreparedPrompt>,
-        max_new_tokens: u32,
-        sampling: Sampling,
+        submission: Submission,
         context: Option<GenerationContextId>,
+        consumed: usize,
         prepared_prefix: Option<usize>,
     ) -> Result<Request> {
+        let Submission {
+            prompt,
+            prepared,
+            max_new_tokens,
+            sampling,
+            checkpoint,
+        } = submission;
         ensure!(
             !prompt.is_empty() && prompt.len() <= self.decoder.config.max_seq_len as usize,
             "empty or over-context prompt"
@@ -1024,19 +935,41 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             prepared.validate_append(0, &prompt, self.decoder.model.vocab_size(), prepared_prefix)?;
         } else {
             ensure!(
-                prompt
-                    .iter()
-                    .all(|&token| (token.get() as usize) < self.decoder.model.vocab_size()),
+                crate::input::tokens_in_vocab(&prompt, self.decoder.model.vocab_size()),
                 "token outside model vocabulary"
             );
         }
         ensure!(max_new_tokens > 0, "generation token limit must be positive");
-        // The terminal sampled token is emitted but never appended to KV.
-        let final_tokens = (prompt.len() as u64 + u64::from(max_new_tokens) - 1)
+        let cursor = Cursor {
+            prompt,
+            checkpoint: checkpoint.filter(|&boundary| boundary >= consumed && self.host_mode()),
+            consumed,
+            next: None,
+            remaining: max_new_tokens,
+            emitted: 0,
+            sampler: sampling.sampler(),
+            forced: VecDeque::new(),
+            single: false,
+        };
+        let demand = self.demand(&cursor, prepared.as_ref())?;
+        let id = RequestId(self.next_id);
+        self.next_id = self.next_id.checked_add(1).context("request ID exhausted")?;
+        Ok(Request {
+            id,
+            context,
+            prepared,
+            cursor,
+            demand,
+        })
+    }
+    fn demand(&self, cursor: &Cursor, prepared: Option<&crate::PreparedPrompt>) -> Result<Demand> {
+        // A live cursor already counts its sampled next token. Only the terminal
+        // output stays out of KV, whether we start fresh or import mid-turn.
+        let final_tokens = (cursor.prompt.len() as u64 + u64::from(cursor.emitted) + u64::from(cursor.remaining) - 1)
             .min(u64::from(self.decoder.config.max_seq_len)) as usize;
         let final_blocks = self.decoder.history_blocks(final_tokens);
-        let tail_reserve = self.decoder.tail_reserve(final_tokens);
-        let required = final_blocks + tail_reserve;
+        let tail = self.decoder.tail_reserve(final_tokens);
+        let required = final_blocks + tail;
         let capacity = self.decoder.pool.capacity();
         if required > capacity {
             return Err(CapacityError::Impossible { required, capacity }.into());
@@ -1046,29 +979,12 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             .cache
             .storage()
             .backing_capacity_bytes(final_tokens, self.decoder.host.is_disk())?
-            .checked_add(
-                prepared
-                    .as_ref()
-                    .map_or(Ok(0), crate::PreparedPrompt::checkpoint_bytes)?,
-            )
+            .checked_add(prepared.map_or(Ok(0), crate::PreparedPrompt::checkpoint_bytes)?)
             .context("continuation host extent overflow")?;
-        let id = RequestId(self.next_id);
-        self.next_id = self.next_id.checked_add(1).context("request ID exhausted")?;
-        Ok(Request {
-            id,
-            context,
-            prompt,
-            prepared,
-            checkpoint: None,
-            consumed: 0,
-            next: None,
-            remaining: max_new_tokens,
-            emitted: 0,
-            sampler: sampling.sampler(),
-            forced: VecDeque::new(),
-            single: false,
-            final_blocks: u32::try_from(final_blocks).context("request page count exceeds kernel index range")?,
-            needs_tail: tail_reserve != 0,
+        Ok(Demand {
+            final_tokens,
+            final_blocks,
+            needs_tail: tail != 0,
             host_capacity_bytes,
         })
     }
@@ -1078,44 +994,27 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
     /// Validate the complete sequence before changing the request.
     pub fn force_tokens(&mut self, id: RequestId, tokens: &[U24]) -> Result<()> {
         ensure!(
-            tokens
-                .iter()
-                .all(|token| (token.get() as usize) < self.decoder.model.vocab_size()),
+            crate::input::tokens_in_vocab(tokens, self.decoder.model.vocab_size()),
             "forced token outside model vocabulary"
         );
         let request = self
-            .queue
-            .iter_mut()
-            .find(|request| request.id == id)
-            .or_else(|| {
-                self.lanes
-                    .iter_mut()
-                    .filter_map(Slot::request_mut)
-                    .find(|request| request.id == id)
-            })
+            .unfinished_mut(id)
             .context("forced tokens require an unfinished request")?;
-        ensure!(request.forced.is_empty(), "a forced sequence is already pending");
+        ensure!(request.cursor.forced.is_empty(), "a forced sequence is already pending");
         ensure!(
-            tokens.len() <= request.remaining as usize,
+            tokens.len() <= request.cursor.remaining as usize,
             "forced sequence exceeds remaining output tokens"
         );
-        request.forced.extend(tokens.iter().copied());
+        request.cursor.forced.extend(tokens.iter().copied());
         Ok(())
     }
     /// Keep an unfinished request to one token a step. A caller that decides
     /// after each token whether to force the next ones needs that: a drafted
     /// round emits several tokens before the caller sees the first of them.
     pub fn single_steps(&mut self, id: RequestId) -> Result<()> {
-        self.queue
-            .iter_mut()
-            .find(|request| request.id == id)
-            .or_else(|| {
-                self.lanes
-                    .iter_mut()
-                    .filter_map(Slot::request_mut)
-                    .find(|request| request.id == id)
-            })
+        self.unfinished_mut(id)
             .context("single steps require an unfinished request")?
+            .cursor
             .single = true;
         Ok(())
     }
@@ -1144,13 +1043,13 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             let Some(request) = self.lanes[lane].request() else {
                 continue;
             };
-            if request.checkpoint != Some(request.consumed) || !self.decoder.lanes[lane].resident {
+            if request.cursor.checkpoint != Some(request.cursor.consumed) || !self.decoder.lanes[lane].resident {
                 continue;
             }
             // Publication follows a complete download. A dropped future leaves
             // the boundary pending and committed device state available to retry.
-            self.decoder.capture_checkpoint(lane as u32).await?;
-            self.lanes[lane].request_mut().unwrap().checkpoint = None;
+            self.decoder.capture_anchor(lane as u32).await?;
+            self.lanes[lane].request_mut().unwrap().cursor.checkpoint = None;
         }
         Ok(())
     }
@@ -1161,12 +1060,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             loop {
                 self.collect_jobs().await?;
                 while !self.queue.is_empty() {
-                    let lane = self
-                        .lanes
-                        .iter()
-                        .enumerate()
-                        .position(|(lane, slot)| matches!(slot, Slot::Vacant) && self.decoder.lanes[lane].available())
-                        .or_else(|| self.oldest_retained(None));
+                    let lane = self.vacant_lane().or_else(|| self.oldest_retained(None));
                     let Some(lane) = lane else {
                         break;
                     };
@@ -1176,58 +1070,57 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                     let request = self.queue.front().unwrap();
                     // KV alone cannot recover logits for a completely cached prompt.
                     // Acquire reusable pages before reclaiming other retained lanes.
-                    let reused_before = self.decoder.reused_tokens;
-                    let mut consumed = if request.prepared.is_none() {
+                    let mut prefix = request.prepared.is_none().then(|| {
                         self.decoder
-                            .reuse_prefix(lane as u32, &request.prompt[..request.prompt.len() - 1])?
-                            as usize
-                    } else {
-                        0
-                    };
-                    let backing_headroom = self.continuation_headroom(request.host_capacity_bytes, None);
-                    if backing_headroom.is_some() && self.decoder.pool.available() < self.host_promises() {
-                        self.decoder.reset(lane as u32)?;
-                        self.decoder.reused_tokens = reused_before;
-                        consumed = 0;
+                            .reserve_prefix(&request.cursor.prompt[..request.cursor.prompt.len() - 1])
+                    });
+                    let bytes = request.demand.host_capacity_bytes;
+                    let mut backing_headroom = self.continuation_headroom(bytes, None, prefix.as_ref());
+                    if backing_headroom.is_some()
+                        && prefix.is_some()
+                        && self.decoder.pool.available() < self.host_promises()
+                    {
+                        // The focus needs these pages. Dropping them may expose more of a
+                        // file shared with a running fork, so cost the actual admission.
+                        prefix = None;
+                        backing_headroom = self.continuation_headroom(bytes, None, None);
                     }
-                    let (future, tail) = self.full_promises();
-                    let future = future + request.final_blocks as usize - self.decoder.history_blocks(consumed);
-                    let tail = tail.max(usize::from(request.needs_tail));
-                    if backing_headroom.is_none() && !self.reclaim_for(future, tail, lane) {
-                        self.decoder.reset(lane as u32)?;
-                        self.decoder.reused_tokens = reused_before;
-                        self.pressure_waits += 1;
-                        // Earlier admitted requests own enough growth capacity to
-                        // finish. Keep FIFO order and run them before retrying.
-                        break;
+                    if backing_headroom.is_none() {
+                        let (future, tail) = self.full_promises();
+                        let held = prefix.as_ref().map_or(0, |pages| pages.allocated.len());
+                        let future = future + request.demand.final_blocks - held;
+                        let tail = tail.max(usize::from(request.demand.needs_tail));
+                        if !self.reclaim_for(future, tail, lane) {
+                            self.pressure_waits += 1;
+                            // Earlier admitted requests own enough growth capacity to
+                            // finish. Keep FIFO order and run them before retrying.
+                            break;
+                        }
                     }
+                    let request = self.queue.front().unwrap();
+                    let tokens = &request.cursor.prompt[..request.cursor.prompt.len() - 1];
+                    let mut consumed = prefix.map_or(0, |pages| self.decoder.attach_prefix(lane as u32, tokens, pages));
                     // Disk restore allocates one private page per block it saves
                     // in future growth. Unlike shared pages, it cannot help admission.
-                    let request = self.queue.front().unwrap();
                     if consumed == 0 && request.prepared.is_none() && self.decoder.host.is_disk() {
-                        let reserve = self.host_promises() + 1 + usize::from(request.needs_tail);
+                        let reserve = self.host_promises() + 1 + usize::from(request.demand.needs_tail);
                         consumed = self
                             .decoder
-                            .reuse_disk_prefix(
-                                lane as u32,
-                                &request.prompt[..request.prompt.len() - 1],
-                                reserve,
-                                backing_headroom,
-                            )
+                            .reuse_disk_prefix(lane as u32, tokens, reserve, backing_headroom)
                             .await?;
                     }
                     let mut request = self.dequeue(0);
-                    request.consumed = consumed;
+                    request.cursor.consumed = consumed;
                     self.admitted.push(Admission {
                         request: request.id,
                         lane: lane as u32,
-                        cached_tokens: request.consumed as u32,
+                        cached_tokens: request.cursor.consumed as u32,
                     });
                     log::debug!(
                         "generation_admitted request={} lane={lane} prompt_tokens={} cached_tokens={}",
                         request.id.0,
-                        request.prompt.len(),
-                        request.consumed
+                        request.cursor.prompt.len(),
+                        request.cursor.consumed
                     );
                     self.lanes[lane] = Slot::Running(Box::new(request));
                     self.maintenance.admit(lane);
@@ -1235,10 +1128,8 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                 // Rotate bounded quanta across lanes. Demand includes any restore
                 // and provisional tail; copies cannot borrow future deduplication.
                 if let Err(error) = self.prepare_host_focus().await {
-                    if matches!(
-                        error.downcast_ref::<CapacityError>(),
-                        Some(CapacityError::BackingBudget { .. } | CapacityError::BackingFiles { .. })
-                    ) && let Some(lane) = self.focus_lane()
+                    if TokenDecoder::<M>::backing_full(&error)
+                        && let Some(lane) = self.focus_lane()
                         && let Some(request) = self.lanes[lane].id()
                     {
                         self.release_lane(lane);
@@ -1256,7 +1147,6 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                 let mut available = self.decoder.pool.available();
                 let mut remaining = self.limits.max_batch_tokens;
                 let mut selected = Vec::<(usize, usize)>::new();
-                let mut feedback_only = true;
                 let order = focus
                     .into_iter()
                     .chain(
@@ -1277,17 +1167,18 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                     {
                         continue;
                     }
-                    let prefill = request.consumed < request.prompt.len();
-                    let mut count = if prefill {
+                    let mut count = if request.cursor.prefilling() {
                         let end = request
+                            .cursor
                             .consumed
                             .saturating_add(self.chunk_size.get())
-                            .min(request.prompt.len());
+                            .min(request.cursor.prompt.len());
                         request
+                            .cursor
                             .checkpoint
-                            .filter(|&boundary| boundary > request.consumed)
+                            .filter(|&boundary| boundary > request.cursor.consumed)
                             .map_or(end, |boundary| end.min(boundary))
-                            - request.consumed
+                            - request.cursor.consumed
                     } else {
                         // A drafted round appends the next token and every proposal.
                         1 + drafting
@@ -1306,11 +1197,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                     } else {
                         available.saturating_sub(protected)
                     };
-                    let restore = if state.resident {
-                        0
-                    } else {
-                        self.decoder.history_blocks(position)
-                    };
+                    let restore = self.restore_pages(lane);
                     let demand = |count| restore + self.decoder.append_pages(position, count);
                     // Find the largest fitting token quantum, without scanning KV.
                     let (mut low, mut high) = (0, count);
@@ -1328,15 +1215,9 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                     available -= demand(low);
                     if Some(lane) == focus {
                         let end = self.focus_end().unwrap();
-                        protected = if position + low < end {
-                            self.decoder.history_blocks(end) - self.decoder.history_blocks(position + low)
-                                + self.decoder.tail_reserve(end)
-                        } else {
-                            0
-                        };
+                        protected = self.service_reserve(position + low, end);
                     }
                     remaining -= low;
-                    feedback_only &= !prefill;
                     selected.push((lane, low));
                 }
                 if selected.is_empty() {
@@ -1371,10 +1252,16 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                     .iter()
                     .map(|&(lane, count)| {
                         let request = self.lanes[lane].request().unwrap();
-                        let tokens = if request.consumed < request.prompt.len() {
-                            &request.prompt[request.consumed..request.consumed + count]
+                        let tokens = if request.cursor.prefilling() {
+                            &request.cursor.prompt[request.cursor.consumed..request.cursor.consumed + count]
                         } else {
-                            std::slice::from_ref(request.next.as_ref().expect("completed prefill has a next token"))
+                            std::slice::from_ref(
+                                request
+                                    .cursor
+                                    .next
+                                    .as_ref()
+                                    .expect("completed prefill has a next token"),
+                            )
                         };
                         LaneInput {
                             lane: lane as u32,
@@ -1382,18 +1269,13 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                         }
                     })
                     .collect::<Vec<_>>();
-                let append = if feedback_only && inputs.len() == 1 {
-                    Append::Generated
-                } else {
-                    Append::Supplied(crate::Logits::Last, None::<fn(M::Observation, &Tensor)>)
-                };
                 let prepared = inputs
                     .iter()
                     .map(|input| self.lanes[input.lane as usize].request().unwrap().prepared.as_ref())
                     .collect::<Vec<_>>();
                 let roles = |index: usize| {
                     let request = self.lanes[inputs[index].lane as usize].request().unwrap();
-                    if request.consumed == request.prompt.len() {
+                    if !request.cursor.prefilling() {
                         super::workload::WorkloadRole::Generated
                     } else {
                         super::workload::WorkloadRole::Supplied
@@ -1401,7 +1283,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                 };
                 let logits = self
                     .decoder
-                    .append_inner(&inputs, &prepared, append, super::workload::Traffic::Scheduled(&roles))
+                    .append_scheduled(&inputs, &prepared, super::workload::Traffic::Scheduled(&roles))
                     .await?;
                 self.next_lane = (selected.last().unwrap().0 + 1) % self.lanes.len();
                 let consumed = inputs
@@ -1413,9 +1295,9 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                 for (row, (lane, count)) in consumed.into_iter().enumerate() {
                     self.maintenance.served(lane as usize);
                     let request = self.lanes[lane as usize].request_mut().unwrap();
-                    request.consumed = (request.consumed + count).min(request.prompt.len());
-                    request.next = None;
-                    if request.consumed == request.prompt.len() {
+                    request.cursor.consumed = (request.cursor.consumed + count).min(request.cursor.prompt.len());
+                    request.cursor.next = None;
+                    if !request.cursor.prefilling() {
                         ready.push((row, lane, request.id));
                     }
                 }
@@ -1446,9 +1328,9 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             let Some(request) = self.lanes[lane as usize].request_mut().filter(|r| r.id == id) else {
                 continue;
             };
-            let index = if let Some(token) = request.forced.pop_front() {
+            let index = if let Some(token) = request.cursor.forced.front() {
                 token.get()
-            } else if let Some(sampler) = &mut request.sampler {
+            } else if let Some(sampler) = &mut request.cursor.sampler {
                 let start = row * vocab;
                 match sampler.select(&logits.as_ref().unwrap()[start..start + vocab]) {
                     Ok(index) => index,
@@ -1462,33 +1344,11 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                 indices.as_ref().unwrap()[row]
             };
             let token = U24::checked(index).expect("logit index fits the checked decoder vocabulary");
-            request.remaining -= 1;
-            request.emitted += 1;
-            let finish = if self.eos_tokens.contains(&token) {
-                Some(FinishReason::Eos)
-            } else if request.remaining == 0 {
-                Some(FinishReason::TokenLimit)
-            } else if self.decoder.info(lane)?.seq_len == self.decoder.config.max_seq_len {
-                Some(FinishReason::ContextLimit)
-            } else {
-                None
-            };
-            result.tokens.push(GeneratedToken {
-                request: id,
-                token,
-                finish,
-            });
-            if finish.is_some() {
-                if let Some(context) = request.context {
-                    self.lanes[lane as usize] = Slot::Retained(Retained { request: id, context });
-                    self.maintenance.complete(lane as usize);
-                } else {
-                    self.release_lane(lane as usize);
-                }
-                log::debug!("generation_finished request={} lane={lane} reason={finish:?}", id.0);
-            } else {
-                request.next = Some(token);
-            }
+
+            let lane = lane as usize;
+            let full = self.decoder.lanes[lane].tokens.len() == self.decoder.config.max_seq_len as usize;
+            let finish = request.finish(token, 1, full, &self.eos_tokens);
+            self.emit(lane, &[token], finish, &mut result);
         }
         log::trace!(
             "generation_step processed_tokens={} emitted_tokens={} admitted={} queued={}",
@@ -1506,7 +1366,12 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
     /// lanes advance in a batch, which already shares each forward.
     fn drafted_lane(&self) -> Result<Option<(usize, usize)>> {
         let capacity = self.decoder.model().draft_capacity();
-        if capacity == 0 || self.host_mode() || !self.decoder.cache.storage().supports_drafted_prefix() {
+        if capacity == 0
+            || !self.decoder.config.cache_mode.allows_drafting(
+                self.decoder.host.budget(),
+                self.decoder.cache.storage().supports_drafted_prefix(),
+            )
+        {
             return Ok(None);
         }
         let mut running = self
@@ -1517,9 +1382,9 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         let (Some((lane, request)), None) = (running.next(), running.next()) else {
             return Ok(None);
         };
-        if request.consumed < request.prompt.len()
-            || request.single
-            || request.sampler.is_some()
+        if request.cursor.prefilling()
+            || request.cursor.single
+            || request.cursor.sampler.is_some()
             || request.prepared.is_some()
         {
             return Ok(None);
@@ -1534,10 +1399,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
     /// to an ordinary step.
     async fn step_drafted(&mut self, lane: usize, count: usize) -> Result<Option<GenerationStep>> {
         let request = self.lanes[lane].request().unwrap();
-        let next = request.next.expect("completed prefill has a next token");
-        let id = request.id;
-        let remaining = request.remaining as usize;
-        let forced = request.forced.iter().copied().collect::<Vec<_>>();
+        let next = request.cursor.next.expect("completed prefill has a next token");
         let room = (self.decoder.config.max_seq_len - self.decoder.info(lane as u32)?.seq_len) as usize;
         let eos = &self.eos_tokens;
         let mut emitted = Vec::new();
@@ -1548,19 +1410,11 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             .append_drafted(lane as u32, next, count, |drafts, choices| {
                 rows = choices.len();
                 for (row, &choice) in choices.iter().enumerate() {
-                    let token = forced.get(row).copied().unwrap_or_else(|| {
+                    let token = request.cursor.forced.get(row).copied().unwrap_or_else(|| {
                         U24::checked(choice).expect("logit index fits the checked decoder vocabulary")
                     });
                     emitted.push(token);
-                    finish = if eos.contains(&token) {
-                        Some(FinishReason::Eos)
-                    } else if emitted.len() == remaining {
-                        Some(FinishReason::TokenLimit)
-                    } else if emitted.len() == room {
-                        Some(FinishReason::ContextLimit)
-                    } else {
-                        None
-                    };
+                    finish = request.finish(token, emitted.len(), emitted.len() == room, eos);
                     if finish.is_some() || drafts.get(row) != Some(&token) {
                         break;
                     }
@@ -1579,6 +1433,13 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             processed_tokens: rows,
             ..Default::default()
         };
+        self.emit(lane, &emitted, finish, &mut result);
+        Ok(Some(result))
+    }
+    // Advance the cursor only after the decoder has published all accepted rows.
+    fn emit(&mut self, lane: usize, emitted: &[U24], finish: Option<FinishReason>, result: &mut GenerationStep) {
+        let request = self.lanes[lane].request_mut().unwrap();
+        let id = request.id;
         let last = emitted.len() - 1;
         for (index, &token) in emitted.iter().enumerate() {
             result.tokens.push(GeneratedToken {
@@ -1587,10 +1448,12 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                 finish: finish.filter(|_| index == last),
             });
         }
-        let request = self.lanes[lane].request_mut().unwrap();
-        request.forced.drain(..emitted.len().min(forced.len()));
-        request.remaining -= emitted.len() as u32;
-        request.emitted += emitted.len() as u32;
+        request
+            .cursor
+            .forced
+            .drain(..emitted.len().min(request.cursor.forced.len()));
+        request.cursor.remaining -= emitted.len() as u32;
+        request.cursor.emitted += emitted.len() as u32;
         if finish.is_some() {
             if let Some(context) = request.context {
                 self.lanes[lane] = Slot::Retained(Retained { request: id, context });
@@ -1600,24 +1463,18 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             }
             log::debug!("generation_finished request={} lane={lane} reason={finish:?}", id.0);
         } else {
-            request.next = Some(emitted[last]);
+            request.cursor.next = Some(emitted[last]);
         }
-        Ok(Some(result))
     }
 
     async fn readback(&self, pending: &Pending) -> Result<(Option<Tensor>, Option<Tensor>)> {
         let mut ready = pending.ready.iter().filter_map(|&(_, lane, id)| {
             let request = self.lanes[lane as usize].request().filter(|r| r.id == id)?;
-            Some(&request.sampler)
+            Some(&request.cursor.sampler)
         });
         // Preserve strict device argmax, including for greedy lanes in a mixed batch.
         let indices = if ready.clone().any(Option::is_none) {
-            Some(
-                extreme_index_on_owner(&pending.logits, 1, Extremum::Max, true)
-                    .await?
-                    .to_device(&Device::Cpu)
-                    .await?,
-            )
+            Some(greedy_indices(&pending.logits).await?)
         } else {
             None
         };
@@ -1637,6 +1494,13 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         };
         Ok((indices, logits))
     }
+}
+
+pub(super) async fn greedy_indices(logits: &Tensor) -> Result<Tensor> {
+    extreme_index_on_owner(logits, 1, Extremum::Max, true)
+        .await?
+        .to_device(&Device::Cpu)
+        .await
 }
 
 #[cfg(test)]
@@ -1692,8 +1556,8 @@ mod tests {
         fn eos_token(&self) -> Option<U24> {
             None
         }
-        async fn allocate_cache(&self, layout: CacheLayout) -> Result<LaneStorage> {
-            LaneStorage::new(layout, StateSpec::default()).await
+        fn allocate_cache(&self, layout: CacheLayout) -> impl Future<Output = Result<LaneStorage>> {
+            LaneStorage::new(layout, StateSpec::default())
         }
         async fn forward_batch(
             &self,
@@ -1751,8 +1615,8 @@ mod tests {
             ensure!(*prompt.context::<u32>()? < 7, "invalid condition");
             Ok(())
         }
-        async fn allocate_cache(&self, layout: CacheLayout) -> Result<LaneStorage> {
-            LaneStorage::new(layout, StateSpec::default()).await
+        fn allocate_cache(&self, layout: CacheLayout) -> impl Future<Output = Result<LaneStorage>> {
+            LaneStorage::new(layout, StateSpec::default())
         }
         async fn forward_batch(
             &self,
@@ -1810,8 +1674,9 @@ mod tests {
         let mut controlled = ContinuousBatcher::new(&model, context_config(1), NonZeroUsize::new(8).unwrap()).await?;
         let mut ordinary = ContinuousBatcher::new(&reference, context_config(1), NonZeroUsize::new(8).unwrap()).await?;
         let sampling = Sampling::new(0.8, 1., Some(42))?;
-        let (id, context) = controlled.submit_retained(vec![U24::new(1)], 5, sampling)?;
-        ordinary.submit_with_sampling(vec![U24::new(1)], 3, sampling)?;
+        let (id, context) =
+            controlled.submit_retained(Submission::new(vec![U24::new(1)], 5).with_sampling(sampling))?;
+        ordinary.submit(Submission::new(vec![U24::new(1)], 3).with_sampling(sampling))?;
         controlled.force_tokens(id, &[U24::new(2), U24::new(3)])?;
         assert!(controlled.force_tokens(id, &[U24::new(9)]).is_err());
         assert!(controlled.force_tokens(id, &[U24::new(4)]).is_err());
@@ -1833,7 +1698,7 @@ mod tests {
         );
         assert!(controlled.force_tokens(id, &[U24::new(1)]).is_err());
         assert!(controlled.release_context(context));
-        let id = controlled.submit(vec![U24::new(1)], 2)?;
+        let id = controlled.submit(Submission::new(vec![U24::new(1)], 2))?;
         assert!(controlled.force_tokens(id, &[U24::new(1); 3]).is_err());
         controlled.force_tokens(id, &[U24::new(2), U24::new(3)])?;
         assert_eq!(controlled.step().await?.tokens[0].finish, None);
@@ -1841,10 +1706,10 @@ mod tests {
             controlled.step().await?.tokens[0].finish,
             Some(FinishReason::TokenLimit)
         );
-        let id = controlled.submit(vec![U24::new(1)], 2)?;
+        let id = controlled.submit(Submission::new(vec![U24::new(1)], 2))?;
         controlled.force_tokens(id, &[U24::new(2)])?;
         assert!(controlled.cancel(id));
-        controlled.submit(vec![U24::new(1)], 1)?;
+        controlled.submit(Submission::new(vec![U24::new(1)], 1))?;
         assert_eq!(controlled.step().await?.tokens[0].token, U24::new(4));
         Ok(())
     }
@@ -1853,7 +1718,7 @@ mod tests {
     async fn forced_suffix_preserves_prepared_image_condition() -> Result<()> {
         let model = ContextModel::default();
         let mut batcher = ContinuousBatcher::new(&model, context_config(1), NonZeroUsize::new(8).unwrap()).await?;
-        let (id, _) = batcher.submit_retained_prepared(context_prompt(2).await?, 3, Sampling::default())?;
+        let (id, _) = batcher.submit_retained(Submission::prepared(context_prompt(2).await?, 3))?;
         let first = batcher.step().await?;
         assert_eq!(first.tokens[0].token, U24::new(2));
         batcher.force_tokens(id, &[U24::new(3)])?;
@@ -1906,7 +1771,7 @@ mod tests {
             let mut spec = StateSpec::default();
             let history = spec.history(Device::Cpu, 1, 16, Some(2));
             let recurrent = spec.recurrent(vec![StateTensor {
-                dims: vec![2],
+                dims: Box::new([2]),
                 dtype: DType::F32,
                 device: Device::Cpu,
             }]);
@@ -2073,17 +1938,15 @@ mod tests {
             let sampling = Sampling::new(0.7, 1., Some(42))?;
             let ids = [
                 batcher
-                    .submit_retained_prepared(
-                        checkpoint_prompt(2, [1, 7, 7, 2].map(U24::new).to_vec()).await?,
-                        5,
-                        sampling,
+                    .submit_retained(
+                        Submission::prepared(checkpoint_prompt(2, [1, 7, 7, 2].map(U24::new).to_vec()).await?, 5)
+                            .with_sampling(sampling),
                     )?
                     .0,
                 batcher
-                    .submit_retained_prepared(
-                        checkpoint_prompt(3, [2, 7, 7, 3].map(U24::new).to_vec()).await?,
-                        5,
-                        sampling,
+                    .submit_retained(
+                        Submission::prepared(checkpoint_prompt(3, [2, 7, 7, 3].map(U24::new).to_vec()).await?, 5)
+                            .with_sampling(sampling),
                     )?
                     .0,
             ];
@@ -2129,11 +1992,10 @@ mod tests {
     async fn host_restored_cpu_prepared_alias_keeps_its_charge_after_source_release() -> Result<()> {
         let model = CheckpointModel::default();
         let mut source = ContinuousBatcher::new(&model, context_config(1), NonZeroUsize::new(4).unwrap()).await?;
-        let (_, original) = source.submit_retained_prepared(
+        let (_, original) = source.submit_retained(Submission::prepared(
             checkpoint_prompt(2, [1, 7, 7, 2].map(U24::new).to_vec()).await?,
             1,
-            Sampling::default(),
-        )?;
+        ))?;
         finish_checkpoint_turn(&mut source).await?;
         let checkpoint = source.export_context(original).await?.unwrap();
         let mut target = ContinuousBatcher::new(&model, context_config(1), NonZeroUsize::new(4).unwrap()).await?;
@@ -2153,30 +2015,22 @@ mod tests {
     async fn due_checkpoint_at_resume_boundary_does_not_create_a_zero_token_step() -> Result<()> {
         let model = CheckpointModel::default();
         let mut batcher = ContinuousBatcher::new(&model, context_config(1), NonZeroUsize::new(8).unwrap()).await?;
-        let (_, context) = batcher.submit_retained_prepared_with_checkpoint(
-            checkpoint_prompt(2, [1, 7, 7, 2].map(U24::new).to_vec()).await?,
-            3,
-            1,
-            Sampling::default(),
+        let (_, context) = batcher.submit_retained(
+            Submission::prepared(checkpoint_prompt(2, [1, 7, 7, 2].map(U24::new).to_vec()).await?, 1)
+                .with_checkpoint(Some(3)),
         )?;
         finish_checkpoint_turn(&mut batcher).await?;
         // Rewind and request exactly the saved boundary; restore/capture precedes the append.
-        let resumed = batcher.resume_context_with_checkpoint(
+        let resumed = batcher.resume_context(
             context,
-            [1, 7, 7, 5].map(U24::new).to_vec(),
-            3,
-            1,
-            Sampling::default(),
+            Submission::new([1, 7, 7, 5].map(U24::new).to_vec(), 1).with_checkpoint(Some(3)),
         )?;
         assert!(matches!(resumed, ResumeContext::Submitted(_)));
         assert_eq!(finish_checkpoint_turn(&mut batcher).await?.2, 1);
         // The same boundary condition on a retained resident state.
-        let resumed = batcher.resume_context_with_checkpoint(
+        let resumed = batcher.resume_context(
             context,
-            [1, 7, 7, 5, 6].map(U24::new).to_vec(),
-            4,
-            1,
-            Sampling::default(),
+            Submission::new([1, 7, 7, 5, 6].map(U24::new).to_vec(), 1).with_checkpoint(Some(4)),
         )?;
         assert!(matches!(resumed, ResumeContext::Submitted(_)));
         assert_eq!(finish_checkpoint_turn(&mut batcher).await?.2, 1);
@@ -2189,15 +2043,13 @@ mod tests {
             NonZeroUsize::new(8).unwrap(),
         )
         .await?;
-        resident.submit_retained_prepared_with_checkpoint(
-            checkpoint_prompt(2, [1, 7, 7, 2].map(U24::new).to_vec()).await?,
-            3,
-            1,
-            Sampling::default(),
+        resident.submit_retained(
+            Submission::prepared(checkpoint_prompt(2, [1, 7, 7, 2].map(U24::new).to_vec()).await?, 1)
+                .with_checkpoint(Some(3)),
         )?;
         finish_checkpoint_turn(&mut resident).await?;
         assert_eq!(resident.decoder.usage().host_bytes, 0);
-        assert!(resident.decoder.lanes[0].checkpoint.is_none());
+        assert!(resident.decoder.lanes[0].anchor.is_none());
         Ok(())
     }
 
@@ -2212,11 +2064,19 @@ mod tests {
         for invalid in [0, first.len() + 1] {
             assert!(
                 source
-                    .submit_retained_with_checkpoint(first.to_vec(), invalid, 2, sampling)
+                    .submit_retained(
+                        Submission::new(first.to_vec(), 2)
+                            .with_sampling(sampling)
+                            .with_checkpoint(Some(invalid))
+                    )
                     .is_err()
             );
         }
-        let (id, _) = source.submit_retained_with_checkpoint(first.to_vec(), 3, 2, sampling)?;
+        let (id, _) = source.submit_retained(
+            Submission::new(first.to_vec(), 2)
+                .with_sampling(sampling)
+                .with_checkpoint(Some(3)),
+        )?;
         assert_eq!(source.step().await?.processed_tokens, 2);
         let pending = source.export_request(id, 0, &()).await?;
         drop(source);
@@ -2229,19 +2089,23 @@ mod tests {
         let mut edited = first;
         edited[2] = U24::new(6);
         assert_eq!(
-            batcher.resume_context(context, edited.to_vec(), 2, sampling)?,
+            batcher.resume_context(context, Submission::new(edited.to_vec(), 2).with_sampling(sampling))?,
             ResumeContext::Incompatible
         );
 
         for (prompt, cached) in [(&[1, 2, 3, 6, 5, 4][..], 3), (&[1, 2, 3, 6, 5, 1, 2], 5)] {
             let prompt = prompt.iter().copied().map(U24::new).collect::<Vec<_>>();
-            let ResumeContext::Submitted(id) =
-                batcher.resume_context_with_checkpoint(context, prompt.clone(), prompt.len() - 1, 2, sampling)?
+            let ResumeContext::Submitted(id) = batcher.resume_context(
+                context,
+                Submission::new(prompt.clone(), 2)
+                    .with_sampling(sampling)
+                    .with_checkpoint(Some(prompt.len() - 1)),
+            )?
             else {
                 panic!("expected an exact text checkpoint");
             };
             let (actual, admissions, processed) = finish_checkpoint_turn(&mut batcher).await?;
-            reference.submit_retained(prompt.clone(), 2, sampling)?;
+            reference.submit_retained(Submission::new(prompt.clone(), 2).with_sampling(sampling))?;
             assert_eq!(actual, finish_checkpoint_turn(&mut reference).await?.0);
             assert_eq!(
                 checkpoint_state(&batcher, 0).await?,
@@ -2265,7 +2129,11 @@ mod tests {
                 ..context_config(1)
             };
             let mut batcher = ContinuousBatcher::new(&model, config, NonZeroUsize::new(8).unwrap()).await?;
-            let (_, context) = batcher.submit_retained_with_checkpoint(prompt.to_vec(), 2, 1, sampling)?;
+            let (_, context) = batcher.submit_retained(
+                Submission::new(prompt.to_vec(), 1)
+                    .with_sampling(sampling)
+                    .with_checkpoint(Some(2)),
+            )?;
             finish_checkpoint_turn(&mut batcher).await?;
             assert_eq!(batcher.decoder().info(0)?.host_bytes, budget);
             if budget != 0 {
@@ -2275,12 +2143,12 @@ mod tests {
             }
             let changed = [1, 2, 5].map(U24::new).to_vec();
             assert_eq!(
-                batcher.resume_context(context, changed, 1, sampling)?,
+                batcher.resume_context(context, Submission::new(changed, 1).with_sampling(sampling))?,
                 ResumeContext::Incompatible
             );
             let full = prompt.into_iter().chain([U24::new(5)]).collect();
             assert!(matches!(
-                batcher.resume_context(context, full, 1, sampling)?,
+                batcher.resume_context(context, Submission::new(full, 1).with_sampling(sampling))?,
                 ResumeContext::Submitted(_)
             ));
             assert_eq!(finish_checkpoint_turn(&mut batcher).await?.2, 1);
@@ -2311,7 +2179,7 @@ mod tests {
         {
             let mut batcher = ContinuousBatcher::new(&model, config, NonZeroUsize::new(8).unwrap()).await?;
             batcher.set_backing_store(BackingStore::disk(disk.clone()).await?)?;
-            let (_, context) = batcher.submit_retained_with_checkpoint(tokens.to_vec(), 1, 1, Sampling::default())?;
+            let (_, context) = batcher.submit_retained(Submission::new(tokens.to_vec(), 1).with_checkpoint(Some(1)))?;
             finish_checkpoint_turn(&mut batcher).await?;
             let complete = batcher.export_context(context).await?.unwrap();
             assert_eq!(complete.tokens(), tokens);
@@ -2336,8 +2204,12 @@ mod tests {
             ..Default::default()
         })?;
         let sampling = Sampling::default();
-        batcher.submit_retained_with_checkpoint([1, 2, 3, 4].map(U24::new).to_vec(), 2, 2, sampling)?;
-        batcher.submit_retained([4, 3, 2, 1].map(U24::new).to_vec(), 2, sampling)?;
+        batcher.submit_retained(
+            Submission::new([1, 2, 3, 4].map(U24::new).to_vec(), 2)
+                .with_sampling(sampling)
+                .with_checkpoint(Some(2)),
+        )?;
+        batcher.submit_retained(Submission::new([4, 3, 2, 1].map(U24::new).to_vec(), 2).with_sampling(sampling))?;
         let (output, _, _) = finish_checkpoint_turn(&mut batcher).await?;
         assert_eq!(output.len(), 4);
         assert!(batcher.generation_usage().park_operations > 0);
@@ -2364,7 +2236,7 @@ mod tests {
         {
             let mut batcher = ContinuousBatcher::new(&model, config, NonZeroUsize::new(8).unwrap()).await?;
             batcher.set_backing_store(BackingStore::disk(directory.config(8192)).await?)?;
-            let (_, context) = batcher.submit_retained_with_checkpoint(tokens.to_vec(), 3, 1, Sampling::default())?;
+            let (_, context) = batcher.submit_retained(Submission::new(tokens.to_vec(), 1).with_checkpoint(Some(3)))?;
             finish_checkpoint_turn(&mut batcher).await?;
             batcher.export_context(context).await?.unwrap();
         }
@@ -2390,7 +2262,7 @@ mod tests {
                 ..Default::default()
             };
             let mut source = ContinuousBatcher::new(&model, config, NonZeroUsize::new(2).unwrap()).await?;
-            let (_, context) = source.submit_retained(prompt.clone(), 3, Sampling::default())?;
+            let (_, context) = source.submit_retained(Submission::new(prompt.clone(), 3))?;
             let tokens = finish_checkpoint_turn(&mut source).await?.0;
             let checkpoint = source.export_context(context).await?.unwrap();
             assert_eq!(checkpoint.host_bytes(), 2 * 2 * 16 * 2 + 2 * 4);
@@ -2418,21 +2290,21 @@ mod tests {
         bad[0] = U24::new(5);
         bad.push(U24::new(2));
         assert_eq!(
-            restored.resume_context(context, bad, 3, Sampling::default())?,
+            restored.resume_context(context, Submission::new(bad, 3))?,
             ResumeContext::Incompatible
         );
         assert_eq!(checkpoint_state(&restored, 0).await?, expected_state);
         let reference_model = CheckpointModel::default();
         let mut reference = ContinuousBatcher::new(&reference_model, config, NonZeroUsize::new(2).unwrap()).await?;
-        let (_, reference_context) = reference.submit_retained(prompt, 3, Sampling::default())?;
+        let (_, reference_context) = reference.submit_retained(Submission::new(prompt, 3))?;
         assert_eq!(finish_checkpoint_turn(&mut reference).await?.0, first_tokens);
         let mut continuation = checkpoint.tokens().to_vec();
         continuation.extend([U24::new(3), U24::new(2)]);
         assert!(matches!(
-            restored.resume_context(context, continuation.clone(), 4, Sampling::default())?,
+            restored.resume_context(context, Submission::new(continuation.clone(), 4))?,
             ResumeContext::Submitted(_)
         ));
-        reference.resume_context(reference_context, continuation, 4, Sampling::default())?;
+        reference.resume_context(reference_context, Submission::new(continuation, 4))?;
         let actual = finish_checkpoint_turn(&mut restored).await?;
         let expected = finish_checkpoint_turn(&mut reference).await?;
         assert_eq!(actual.0, expected.0);
@@ -2491,7 +2363,7 @@ mod tests {
         };
         let mut batcher = ContinuousBatcher::new(&model, config, NonZeroUsize::new(8).unwrap()).await?;
         let (first, context) =
-            batcher.submit_retained_prepared_with_checkpoint(initial.clone(), 3, 3, Sampling::default())?;
+            batcher.submit_retained(Submission::prepared(initial.clone(), 3).with_checkpoint(Some(3)))?;
         let boundary = batcher.step().await?;
         assert_eq!(
             boundary.processed_tokens, 3,
@@ -2522,10 +2394,10 @@ mod tests {
 
         let rendered = [1, 7, 7, 5, 6, 1, 2].map(U24::new).to_vec();
         let mut fresh = ContinuousBatcher::new(&model, config, NonZeroUsize::new(8).unwrap()).await?;
-        fresh.submit_retained_prepared(checkpoint_prompt(2, rendered.clone()).await?, 2, Sampling::default())?;
+        fresh.submit_retained(Submission::prepared(checkpoint_prompt(2, rendered.clone()).await?, 2))?;
         let (expected, _, _) = finish_checkpoint_turn(&mut fresh).await?;
         let ResumeContext::Submitted(second) =
-            batcher.resume_context_with_checkpoint(context, rendered.clone(), 6, 2, Sampling::default())?
+            batcher.resume_context(context, Submission::new(rendered.clone(), 2).with_checkpoint(Some(6)))?
         else {
             panic!("the exact stable prefix was not resumed");
         };
@@ -2557,7 +2429,7 @@ mod tests {
             .chain([U24::new(4), U24::new(1)])
             .collect();
         let ResumeContext::Submitted(third) =
-            batcher.resume_context_with_checkpoint(context, third_prompt, 7, 1, Sampling::default())?
+            batcher.resume_context(context, Submission::new(third_prompt, 1).with_checkpoint(Some(7)))?
         else {
             panic!("the replacement checkpoint was not resumed");
         };
@@ -2565,8 +2437,10 @@ mod tests {
         let completed = batcher.decoder.lanes[0].tokens.clone();
         let final_prompt = completed.iter().copied().chain([U24::new(5)]).collect::<Vec<_>>();
         let final_boundary = final_prompt.len();
-        let ResumeContext::Submitted(last) =
-            batcher.resume_context_with_checkpoint(context, final_prompt, final_boundary, 1, Sampling::default())?
+        let ResumeContext::Submitted(last) = batcher.resume_context(
+            context,
+            Submission::new(final_prompt, 1).with_checkpoint(Some(final_boundary)),
+        )?
         else {
             panic!("the complete retained prefix was not resumed");
         };
@@ -2576,7 +2450,7 @@ mod tests {
             [(last, completed.len() as u32)]
         );
         assert_eq!(
-            batcher.decoder.lanes[0].checkpoint.as_ref().unwrap().manifest().end(),
+            batcher.decoder.lanes[0].anchor.as_ref().unwrap().manifest().end(),
             final_boundary
         );
         assert!(batcher.cancel(last));
@@ -2590,22 +2464,36 @@ mod tests {
         let model = CheckpointModel::default();
         let initial = checkpoint_prompt(2, [1, 7, 7, 2].map(U24::new).to_vec()).await?;
         let mut batcher = ContinuousBatcher::new(&model, context_config(1), NonZeroUsize::new(8).unwrap()).await?;
+        assert!(
+            batcher
+                .submit(Submission::prepared(initial.clone(), 1).with_checkpoint(Some(3)))
+                .is_err()
+        );
         for boundary in [0, 2, 5] {
             assert!(
                 batcher
-                    .submit_retained_prepared_with_checkpoint(initial.clone(), boundary, 1, Sampling::default())
+                    .submit_retained(Submission::prepared(initial.clone(), 1).with_checkpoint(Some(boundary)))
                     .is_err()
             );
             assert!(batcher.is_idle());
         }
-        let (_, context) = batcher.submit_retained_prepared_with_checkpoint(initial, 3, 1, Sampling::default())?;
+        let (_, context) =
+            batcher.submit_retained(Submission::prepared(initial.clone(), 1).with_checkpoint(Some(3)))?;
         finish_checkpoint_turn(&mut batcher).await?;
         let before = batcher.decoder().info(0)?;
+        assert!(
+            batcher
+                .resume_context(context, Submission::prepared(initial, 1))
+                .is_err()
+        );
         let valid = [1, 7, 7, 5, 6].map(U24::new).to_vec();
         for boundary in [0, 2, 6] {
             assert!(
                 batcher
-                    .resume_context_with_checkpoint(context, valid.clone(), boundary, 1, Sampling::default())
+                    .resume_context(
+                        context,
+                        Submission::new(valid.clone(), 1).with_checkpoint(Some(boundary))
+                    )
                     .is_err()
             );
         }
@@ -2613,24 +2501,24 @@ mod tests {
         new_image.push(U24::new(7));
         assert!(
             batcher
-                .resume_context_with_checkpoint(context, new_image, 5, 1, Sampling::default())
+                .resume_context(context, Submission::new(new_image, 1).with_checkpoint(Some(5)))
                 .is_err()
         );
         assert!(
             batcher
-                .resume_context_with_checkpoint(context, valid.clone(), 4, 0, Sampling::default())
+                .resume_context(context, Submission::new(valid.clone(), 0).with_checkpoint(Some(4)))
                 .is_err()
         );
         let mut mismatch = valid.clone();
         mismatch[0] = U24::new(3);
         assert_eq!(
-            batcher.resume_context_with_checkpoint(context, mismatch, 4, 1, Sampling::default())?,
+            batcher.resume_context(context, Submission::new(mismatch, 1).with_checkpoint(Some(4)))?,
             ResumeContext::Incompatible
         );
         assert_eq!(batcher.decoder().info(0)?, before);
-        assert!(batcher.decoder.lanes[0].checkpoint.is_some());
+        assert!(batcher.decoder.lanes[0].anchor.is_some());
         let ResumeContext::Submitted(request) =
-            batcher.resume_context_with_checkpoint(context, valid, 4, 1, Sampling::default())?
+            batcher.resume_context(context, Submission::new(valid, 1).with_checkpoint(Some(4)))?
         else {
             panic!("validation damaged the retained checkpoint");
         };
@@ -2650,23 +2538,17 @@ mod tests {
             ..context_config(2)
         };
         let mut batcher = ContinuousBatcher::new(&model, config, NonZeroUsize::new(8).unwrap()).await?;
-        let (_, first) = batcher.submit_retained_prepared_with_checkpoint(
-            checkpoint_prompt(2, tokens.clone()).await?,
-            3,
-            1,
-            Sampling::default(),
+        let (_, first) = batcher.submit_retained(
+            Submission::prepared(checkpoint_prompt(2, tokens.clone()).await?, 1).with_checkpoint(Some(3)),
         )?;
-        let (_, second) = batcher.submit_retained_prepared_with_checkpoint(
-            checkpoint_prompt(3, tokens.clone()).await?,
-            3,
-            1,
-            Sampling::default(),
+        let (_, second) = batcher.submit_retained(
+            Submission::prepared(checkpoint_prompt(3, tokens.clone()).await?, 1).with_checkpoint(Some(3)),
         )?;
         finish_checkpoint_turn(&mut batcher).await?;
         assert_eq!(batcher.decoder().usage().host_bytes, 136);
-        assert!(batcher.decoder.lanes[0].checkpoint.is_some());
+        assert!(batcher.decoder.lanes[0].anchor.is_some());
         assert!(
-            batcher.decoder.lanes[1].checkpoint.is_none(),
+            batcher.decoder.lanes[1].anchor.is_none(),
             "a second anchor must not overcommit the shared budget"
         );
         assert_ne!(
@@ -2675,7 +2557,7 @@ mod tests {
         );
         let changed = [1, 7, 7, 5, 6].map(U24::new).to_vec();
         assert_eq!(
-            batcher.resume_context(second, changed.clone(), 1, Sampling::default())?,
+            batcher.resume_context(second, Submission::new(changed.clone(), 1))?,
             ResumeContext::Incompatible
         );
         assert!(batcher.release_context(first));
@@ -2683,22 +2565,19 @@ mod tests {
         assert_eq!(batcher.decoder().usage().host_bytes, 0);
         assert!(batcher.release_context(second));
 
-        let (_, evicted) = batcher.submit_retained_prepared_with_checkpoint(
-            checkpoint_prompt(2, tokens.clone()).await?,
-            3,
-            1,
-            Sampling::default(),
+        let (_, evicted) = batcher.submit_retained(
+            Submission::prepared(checkpoint_prompt(2, tokens.clone()).await?, 1).with_checkpoint(Some(3)),
         )?;
         finish_checkpoint_turn(&mut batcher).await?;
         let (_, other) =
-            batcher.submit_retained_prepared(checkpoint_prompt(3, tokens.clone()).await?, 1, Sampling::default())?;
+            batcher.submit_retained(Submission::prepared(checkpoint_prompt(3, tokens.clone()).await?, 1))?;
         finish_checkpoint_turn(&mut batcher).await?;
-        batcher.submit(vec![U24::new(1)], 1)?;
+        batcher.submit(Submission::new(vec![U24::new(1)], 1))?;
         finish_checkpoint_turn(&mut batcher).await?;
         batcher.backing_store().clear_unused();
         assert_eq!(batcher.decoder().usage().host_bytes, 0);
         assert_eq!(
-            batcher.resume_context(evicted, changed.clone(), 1, Sampling::default())?,
+            batcher.resume_context(evicted, Submission::new(changed.clone(), 1))?,
             ResumeContext::Missing
         );
         assert!(batcher.release_context(other));
@@ -2712,22 +2591,19 @@ mod tests {
             NonZeroUsize::new(8).unwrap(),
         )
         .await?;
-        let (_, context) = no_host.submit_retained_prepared_with_checkpoint(
-            checkpoint_prompt(2, tokens.clone()).await?,
-            3,
-            1,
-            Sampling::default(),
+        let (_, context) = no_host.submit_retained(
+            Submission::prepared(checkpoint_prompt(2, tokens.clone()).await?, 1).with_checkpoint(Some(3)),
         )?;
         finish_checkpoint_turn(&mut no_host).await?;
         assert_eq!(no_host.decoder().usage().host_bytes, 0);
-        assert!(no_host.decoder.lanes[0].checkpoint.is_none());
+        assert!(no_host.decoder.lanes[0].anchor.is_none());
         assert_eq!(
-            no_host.resume_context(context, changed, 1, Sampling::default())?,
+            no_host.resume_context(context, Submission::new(changed, 1))?,
             ResumeContext::Incompatible
         );
         let full = tokens.into_iter().chain([U24::new(5)]).collect();
         let ResumeContext::Submitted(resumed) =
-            no_host.resume_context_with_checkpoint(context, full, 5, 1, Sampling::default())?
+            no_host.resume_context(context, Submission::new(full, 1).with_checkpoint(Some(5)))?
         else {
             panic!("zero host budget must preserve completed-lane reuse");
         };
@@ -2741,7 +2617,7 @@ mod tests {
         let model = CheckpointModel::default();
         let initial = checkpoint_prompt(2, [1, 7, 7, 2].map(U24::new).to_vec()).await?;
         let mut batcher = ContinuousBatcher::new(&model, context_config(1), NonZeroUsize::new(8).unwrap()).await?;
-        let (_, context) = batcher.submit_retained_prepared_with_checkpoint(initial, 3, 1, Sampling::default())?;
+        let (_, context) = batcher.submit_retained(Submission::prepared(initial, 1).with_checkpoint(Some(3)))?;
         assert!(batcher.step().await?.tokens.is_empty());
         let before = checkpoint_state(&batcher, 0).await?;
         model.pause.set(true);
@@ -2766,7 +2642,7 @@ mod tests {
 
         let rendered = [1, 7, 7, 5, 6, 1].map(U24::new).to_vec();
         let ResumeContext::Submitted(request) =
-            batcher.resume_context_with_checkpoint(context, rendered.clone(), 5, 1, Sampling::default())?
+            batcher.resume_context(context, Submission::new(rendered.clone(), 1).with_checkpoint(Some(5)))?
         else {
             panic!("checkpoint was lost after a dropped step");
         };
@@ -2818,7 +2694,7 @@ mod tests {
         assert_eq!(cached, [(request, 3)]);
         assert_eq!(processed, rendered.len() - 3);
         let mut fresh = ContinuousBatcher::new(&model, context_config(1), NonZeroUsize::new(8).unwrap()).await?;
-        fresh.submit_retained_prepared(checkpoint_prompt(2, rendered).await?, 1, Sampling::default())?;
+        fresh.submit_retained(Submission::prepared(checkpoint_prompt(2, rendered).await?, 1))?;
         assert_eq!(actual, finish_checkpoint_turn(&mut fresh).await?.0);
         assert_eq!(checkpoint_state(&batcher, 0).await?, checkpoint_state(&fresh, 0).await?);
         assert!(batcher.release_context(context));
@@ -2840,7 +2716,7 @@ mod tests {
             };
             let prompt = context_prompt(2).await?;
             let mut batcher = ContinuousBatcher::new(&model, context_config(1), NonZeroUsize::new(8).unwrap()).await?;
-            let (first, context) = batcher.submit_retained_prepared(prompt.clone(), 1, Sampling::default())?;
+            let (first, context) = batcher.submit_retained(Submission::prepared(prompt.clone(), 1))?;
             let step = batcher.step().await?;
             assert_eq!(
                 step.admitted,
@@ -2864,7 +2740,7 @@ mod tests {
             let suffix = suffix.into_iter().map(U24::new).collect::<Vec<_>>();
             let rendered = prompt.tokens().iter().chain(&suffix).copied().collect::<Vec<_>>();
             let ResumeContext::Submitted(second) =
-                batcher.resume_context(context, rendered.clone(), 1, Sampling::default())?
+                batcher.resume_context(context, Submission::new(rendered.clone(), 1))?
             else {
                 panic!("compatible context was not resumed");
             };
@@ -2911,7 +2787,7 @@ mod tests {
         assert_eq!(batcher.eos_tokens, [U24::new(6)]);
         batcher.add_stop_tokens(&[U24::new(2), U24::new(2)])?;
         assert_eq!(batcher.eos_tokens, [U24::new(2), U24::new(6)]);
-        let (first, context) = batcher.submit_retained_prepared(prompt.clone(), 8, Sampling::default())?;
+        let (first, context) = batcher.submit_retained(Submission::prepared(prompt.clone(), 8))?;
         assert!(batcher.add_stop_tokens(&[U24::new(3)]).is_err());
         let step = batcher.step().await?;
         assert_eq!(
@@ -2929,8 +2805,7 @@ mod tests {
         batcher.add_stop_tokens(&[U24::new(3)])?;
         let suffix = [2, 5, 6].map(U24::new);
         let rendered = prompt.tokens().iter().chain(&suffix).copied().collect::<Vec<_>>();
-        let ResumeContext::Submitted(second) =
-            batcher.resume_context(context, rendered.clone(), 1, Sampling::default())?
+        let ResumeContext::Submitted(second) = batcher.resume_context(context, Submission::new(rendered.clone(), 1))?
         else {
             panic!("normal turn stop lost retained context")
         };
@@ -2955,7 +2830,7 @@ mod tests {
         let model = ContextModel::default();
         let prompt = context_prompt(2).await?;
         let mut batcher = ContinuousBatcher::new(&model, context_config(1), NonZeroUsize::new(8).unwrap()).await?;
-        let (_, context) = batcher.submit_retained_prepared(prompt.clone(), 1, Sampling::default())?;
+        let (_, context) = batcher.submit_retained(Submission::prepared(prompt.clone(), 1))?;
         let rendered = prompt
             .tokens()
             .iter()
@@ -2964,7 +2839,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(
             batcher
-                .resume_context(context, rendered.clone(), 1, Sampling::default())
+                .resume_context(context, Submission::new(rendered.clone(), 1))
                 .is_err()
         );
         batcher.step().await?;
@@ -2972,42 +2847,38 @@ mod tests {
         let mut mismatched = rendered.clone();
         mismatched[0] = U24::new(3);
         assert_eq!(
-            batcher.resume_context(context, mismatched, 1, Sampling::default())?,
+            batcher.resume_context(context, Submission::new(mismatched, 1))?,
             ResumeContext::Incompatible
         );
         assert_eq!(
-            batcher.resume_context(context, prompt.tokens().to_vec(), 1, Sampling::default())?,
+            batcher.resume_context(context, Submission::new(prompt.tokens().to_vec(), 1))?,
             ResumeContext::Incompatible
         );
         assert!(
             batcher
-                .resume_context(context, rendered.clone(), 0, Sampling::default())
+                .resume_context(context, Submission::new(rendered.clone(), 0))
                 .is_err()
         );
         let mut invalid = rendered.clone();
         invalid.push(U24::new(7));
-        assert!(
-            batcher
-                .resume_context(context, invalid, 1, Sampling::default())
-                .is_err()
-        );
+        assert!(batcher.resume_context(context, Submission::new(invalid, 1)).is_err());
         let mut over_context = rendered.clone();
         over_context.resize(33, U24::new(5));
         assert!(
             batcher
-                .resume_context(context, over_context, 1, Sampling::default())
+                .resume_context(context, Submission::new(over_context, 1))
                 .is_err()
         );
         assert_eq!(batcher.decoder.info(0)?, before);
         assert_eq!(batcher.decoder.lanes[0].tokens, prompt.tokens());
         let ResumeContext::Submitted(request) =
-            batcher.resume_context(context, rendered.clone(), 1, Sampling::default())?
+            batcher.resume_context(context, Submission::new(rendered.clone(), 1))?
         else {
             panic!("valid context was not resumed");
         };
         assert!(
             batcher
-                .resume_context(context, rendered.clone(), 1, Sampling::default())
+                .resume_context(context, Submission::new(rendered.clone(), 1))
                 .is_err()
         );
         model.fail_forward.set(true);
@@ -3018,7 +2889,7 @@ mod tests {
         assert!(batcher.is_idle());
         assert_eq!(batcher.decoder.info(0)?.seq_len, 0);
         assert_eq!(
-            batcher.resume_context(context, rendered, 1, Sampling::default())?,
+            batcher.resume_context(context, Submission::new(rendered, 1))?,
             ResumeContext::Missing
         );
         Ok(())
@@ -3032,8 +2903,8 @@ mod tests {
         assert_eq!(first_prompt.tokens(), other_prompt.tokens());
         let mut batcher = ContinuousBatcher::new(&model, context_config(1), NonZeroUsize::new(8).unwrap()).await?;
         let mut other = ContinuousBatcher::new(&model, context_config(1), NonZeroUsize::new(8).unwrap()).await?;
-        let (_, first) = batcher.submit_retained_prepared(first_prompt.clone(), 1, Sampling::default())?;
-        let (_, foreign) = other.submit_retained_prepared(other_prompt.clone(), 1, Sampling::default())?;
+        let (_, first) = batcher.submit_retained(Submission::prepared(first_prompt.clone(), 1))?;
+        let (_, foreign) = other.submit_retained(Submission::prepared(other_prompt.clone(), 1))?;
         assert_ne!(first, foreign);
         assert_eq!(batcher.step().await?.tokens[0].token, U24::new(2));
         assert_eq!(other.step().await?.tokens[0].token, U24::new(3));
@@ -3044,11 +2915,11 @@ mod tests {
             .chain([U24::new(5)])
             .collect::<Vec<_>>();
         assert_eq!(
-            batcher.resume_context(foreign, rendered.clone(), 1, Sampling::default())?,
+            batcher.resume_context(foreign, Submission::new(rendered.clone(), 1))?,
             ResumeContext::Missing
         );
         assert!(!batcher.release_context(foreign));
-        let text = batcher.submit(vec![U24::new(1)], 1)?;
+        let text = batcher.submit(Submission::new(vec![U24::new(1)], 1))?;
         let step = batcher.step().await?;
         assert_eq!(
             step.admitted,
@@ -3061,10 +2932,10 @@ mod tests {
         assert_eq!(step.tokens[0].token, U24::new(4));
         assert_eq!(batcher.decoder.info(0)?.seq_len, 0);
         assert_eq!(
-            batcher.resume_context(first, rendered, 1, Sampling::default())?,
+            batcher.resume_context(first, Submission::new(rendered, 1))?,
             ResumeContext::Missing
         );
-        let (alternate, context) = batcher.submit_retained_prepared(other_prompt, 1, Sampling::default())?;
+        let (alternate, context) = batcher.submit_retained(Submission::prepared(other_prompt, 1))?;
         let step = batcher.step().await?;
         assert_eq!(
             step.admitted,
@@ -3086,18 +2957,18 @@ mod tests {
         let model = ContextModel::default();
         let prompt = context_prompt(2).await?;
         let mut batcher = ContinuousBatcher::new(&model, context_config(2), NonZeroUsize::new(2).unwrap()).await?;
-        let (_, queued) = batcher.submit_retained_prepared(prompt.clone(), 1, Sampling::default())?;
+        let (_, queued) = batcher.submit_retained(Submission::prepared(prompt.clone(), 1))?;
         assert!(batcher.release_context(queued));
         assert!(batcher.is_idle());
-        let (_, partial) = batcher.submit_retained_prepared(prompt.clone(), 1, Sampling::default())?;
+        let (_, partial) = batcher.submit_retained(Submission::prepared(prompt.clone(), 1))?;
         assert!(batcher.step().await?.tokens.is_empty());
         assert_eq!(batcher.decoder.info(0)?.seq_len, 2);
         assert!(batcher.release_context(partial));
         assert_eq!(batcher.decoder.info(0)?.seq_len, 0);
-        let (request, retained) = batcher.submit_retained_prepared(prompt, 1, Sampling::default())?;
+        let (request, retained) = batcher.submit_retained(Submission::prepared(prompt, 1))?;
         batcher.step().await?;
         batcher.step().await?;
-        let text = batcher.submit(vec![U24::new(1)], 1)?;
+        let text = batcher.submit(Submission::new(vec![U24::new(1)], 1))?;
         assert_eq!(
             batcher.step().await?.admitted,
             [Admission {
@@ -3117,12 +2988,12 @@ mod tests {
         let model = ContextModel::default();
         let prompt = context_prompt(2).await?;
         let mut batcher = ContinuousBatcher::new(&model, context_config(1), NonZeroUsize::new(32).unwrap()).await?;
-        let (_, context) = batcher.submit_retained_prepared(prompt.clone(), 1, Sampling::default())?;
+        let (_, context) = batcher.submit_retained(Submission::prepared(prompt.clone(), 1))?;
         batcher.step().await?;
         let mut rendered = prompt.tokens().to_vec();
         rendered.resize(32, U24::new(5));
         let ResumeContext::Submitted(request) =
-            batcher.resume_context(context, rendered.clone(), 2, Sampling::default())?
+            batcher.resume_context(context, Submission::new(rendered.clone(), 2))?
         else {
             panic!("context-sized continuation was not resumed");
         };
@@ -3139,11 +3010,7 @@ mod tests {
         assert_eq!(step.tokens[0].finish, Some(FinishReason::ContextLimit));
         assert!(batcher.is_idle());
         rendered.push(U24::new(5));
-        assert!(
-            batcher
-                .resume_context(context, rendered, 1, Sampling::default())
-                .is_err()
-        );
+        assert!(batcher.resume_context(context, Submission::new(rendered, 1)).is_err());
         assert_eq!(batcher.decoder.info(0)?.seq_len, 32);
         assert!(batcher.release_context(context));
         Ok(())
@@ -3170,9 +3037,9 @@ mod tests {
                 max_queued_requests: lane_count as usize,
                 ..Default::default()
             })?;
-            batcher.submit(vec![U24::new(2); 3], 3)?;
+            batcher.submit(Submission::new(vec![U24::new(2); 3], 3))?;
             for _ in 1..lane_count {
-                batcher.submit(vec![U24::new(1)], 3)?;
+                batcher.submit(Submission::new(vec![U24::new(1)], 3))?;
             }
             batcher.step().await?;
             batcher.step().await?;
@@ -3181,23 +3048,10 @@ mod tests {
             let (route, lanes) = &calls[1];
             assert_eq!(*route, WorkloadRoute::Append);
             assert_eq!(lanes.len(), lane_count as usize);
-            assert_eq!(
-                lanes[0],
-                TokenLane {
-                    role: WorkloadRole::Supplied,
-                    context_tokens: 2,
-                    new_tokens: 1,
-                    conditioned: false,
-                }
-            );
-            assert!(lanes[1..].iter().all(|lane| *lane
-                == TokenLane {
-                    role: WorkloadRole::Generated,
-                    context_tokens: 1,
-                    new_tokens: 1,
-                    conditioned: false,
-                }));
-            assert_eq!(lanes.last().unwrap().role, WorkloadRole::Generated);
+            assert_eq!(lanes[0], TokenLane::new(0, WorkloadRole::Supplied, 2, 1, false));
+            for (id, lane) in lanes.iter().enumerate().skip(1) {
+                assert_eq!(*lane, TokenLane::new(id as u32, WorkloadRole::Generated, 1, 1, false));
+            }
         }
         Ok(())
     }
@@ -3220,8 +3074,8 @@ mod tests {
         let observer = WorkloadObserver::new(WorkloadIdentity::new("strided", config), WorkloadConfig::default())?;
         let mut batcher = ContinuousBatcher::new(&model, config, NonZeroUsize::new(2).unwrap()).await?;
         batcher.set_workload_observer(Some(observer.clone()))?;
-        let first = batcher.submit(vec![U24::new(1)], 4)?;
-        let second = batcher.submit(vec![U24::new(2); 5], 4)?;
+        let first = batcher.submit(Submission::new(vec![U24::new(1)], 4))?;
+        let second = batcher.submit(Submission::new(vec![U24::new(2); 5], 4))?;
         for _ in 0..3 {
             batcher.step().await?;
         }
@@ -3247,7 +3101,7 @@ mod tests {
         }));
         assert!(!batcher.cancel(first));
         assert!(batcher.cancel(second));
-        let request = batcher.submit(vec![U24::new(1)], 3)?;
+        let request = batcher.submit(Submission::new(vec![U24::new(1)], 3))?;
         batcher.step().await?;
         // Inject a readback error at the existing pending-result boundary after a
         // real committed append. Retrying this result must not execute again.
@@ -3258,17 +3112,16 @@ mod tests {
             .unwrap() as u32;
         let logits = batcher
             .decoder
-            .append_inner(
+            .append_scheduled(
                 &[LaneInput {
                     lane,
                     tokens: &[U24::new(1)],
                 }],
                 &[],
-                Append::<fn((), &Tensor)>::Generated,
                 Traffic::Scheduled(&|_| WorkloadRole::Generated),
             )
             .await?;
-        batcher.lanes[lane as usize].request_mut().unwrap().next = None;
+        batcher.lanes[lane as usize].request_mut().unwrap().cursor.next = None;
         batcher.pending = Some(Pending {
             logits: Tensor::from_vec(vec![1f32], &[1])?,
             ready: vec![(0, lane, request)],
@@ -3300,7 +3153,7 @@ mod tests {
             NonZeroUsize::new(3).unwrap(),
         )
         .await?;
-        batcher.submit(vec![U24::new(1); 4], 2)?;
+        batcher.submit(Submission::new(vec![U24::new(1); 4], 2))?;
         assert!(batcher.step().await?.tokens.is_empty());
         assert_eq!(batcher.step().await?.tokens.len(), 1);
         assert_eq!(model.feedback_count.get(), 0);
@@ -3319,9 +3172,9 @@ mod tests {
         let model = StridedLogits::default();
         let mut batcher = ContinuousBatcher::new(&model, config, NonZeroUsize::MIN).await?;
         let options = Sampling::new(1., 1., Some(42))?;
-        let bad = batcher.submit_with_sampling(vec![U24::new(0)], 2, options)?;
-        let good = batcher.submit_with_sampling(vec![U24::new(2)], 2, options)?;
-        let queued = batcher.submit_with_sampling(vec![U24::new(1)], 1, options)?;
+        let bad = batcher.submit(Submission::new(vec![U24::new(0)], 2).with_sampling(options))?;
+        let good = batcher.submit(Submission::new(vec![U24::new(2)], 2).with_sampling(options))?;
+        let queued = batcher.submit(Submission::new(vec![U24::new(1)], 1).with_sampling(options))?;
         let first = batcher.step().await?;
         assert_eq!(first.failed.len(), 1);
         assert_eq!(first.failed[0].0, bad);
@@ -3396,7 +3249,7 @@ mod tests {
         let decoder = TokenDecoder::new(&model, config).await?;
         let mut source =
             ContinuousBatcher::from_decoder(decoder, NonZeroUsize::MIN, Some([5, 7, 5].map(U24::new).to_vec()))?;
-        let id = source.submit([1, 2].map(U24::new).to_vec(), 2)?;
+        let id = source.submit(Submission::new([1, 2].map(U24::new).to_vec(), 2))?;
         source.step().await?;
         let saved = source.export_request(id, 0, &()).await?;
         let decoder = TokenDecoder::new(&model, config).await?;
@@ -3410,15 +3263,13 @@ mod tests {
     async fn rewound_image_feedback_is_text_but_new_input_needs_bound_placeholders() -> Result<()> {
         let model = CheckpointModel::default();
         let mut batcher = ContinuousBatcher::new(&model, context_config(1), NonZeroUsize::new(8).unwrap()).await?;
-        let (_, context) = batcher.submit_retained_prepared_with_checkpoint(
-            checkpoint_prompt(2, [1, 7, 7, 2].map(U24::new).to_vec()).await?,
-            3,
-            1,
-            Sampling::default(),
+        let (_, context) = batcher.submit_retained(
+            Submission::prepared(checkpoint_prompt(2, [1, 7, 7, 2].map(U24::new).to_vec()).await?, 1)
+                .with_checkpoint(Some(3)),
         )?;
         finish_checkpoint_turn(&mut batcher).await?;
         let ResumeContext::Submitted(id) =
-            batcher.resume_context(context, [1, 7, 7, 4].map(U24::new).to_vec(), 2, Sampling::default())?
+            batcher.resume_context(context, Submission::new([1, 7, 7, 4].map(U24::new).to_vec(), 2))?
         else {
             panic!("expected rewind")
         };
@@ -3429,21 +3280,11 @@ mod tests {
         let context = target.import_context(&saved).await?;
         assert!(
             target
-                .resume_context(
-                    context,
-                    [1, 7, 7, 4, 7, 7].map(U24::new).to_vec(),
-                    1,
-                    Sampling::default()
-                )
+                .resume_context(context, Submission::new([1, 7, 7, 4, 7, 7].map(U24::new).to_vec(), 1))
                 .is_err()
         );
         assert!(matches!(
-            target.resume_context(
-                context,
-                [1, 7, 7, 4, 7, 5].map(U24::new).to_vec(),
-                1,
-                Sampling::default()
-            )?,
+            target.resume_context(context, Submission::new([1, 7, 7, 4, 7, 5].map(U24::new).to_vec(), 1))?,
             ResumeContext::Submitted(_)
         ));
         Ok(())
@@ -3455,11 +3296,10 @@ mod tests {
             let model = CheckpointModel::default();
             let config = context_config(1);
             let mut source = ContinuousBatcher::new(&model, config, NonZeroUsize::new(2).unwrap()).await?;
-            let (id, context) = source.submit_retained_prepared_with_checkpoint(
-                checkpoint_prompt(2, [1, 7, 7, 2].map(U24::new).to_vec()).await?,
-                3,
-                8,
-                Sampling::new(0.8, 1., Some(123))?,
+            let (id, context) = source.submit_retained(
+                Submission::prepared(checkpoint_prompt(2, [1, 7, 7, 2].map(U24::new).to_vec()).await?, 8)
+                    .with_sampling(Sampling::new(0.8, 1., Some(123))?)
+                    .with_checkpoint(Some(3)),
             )?;
             assert!(source.export_request(id, 0, &()).await.is_err()); // Still queued.
             let mut parser = checkpoint_text_decoder()?;
@@ -3505,12 +3345,9 @@ mod tests {
             // The stable image anchor and future capture target are distinct.
             for (batcher, context) in [(&mut source, context), (&mut restored, restored_context)] {
                 assert!(matches!(
-                    batcher.resume_context_with_checkpoint(
+                    batcher.resume_context(
                         context,
-                        [1, 7, 7, 5, 6].map(U24::new).to_vec(),
-                        3,
-                        2,
-                        Sampling::default(),
+                        Submission::new([1, 7, 7, 5, 6].map(U24::new).to_vec(), 2).with_checkpoint(Some(3))
                     )?,
                     ResumeContext::Submitted(_)
                 ));
@@ -3530,8 +3367,8 @@ mod tests {
             max_batch_tokens: 1,
             ..Default::default()
         })?;
-        let first = source.submit_prepared(context_prompt(2).await?, 2)?;
-        let second = source.submit_prepared(context_prompt(3).await?, 2)?;
+        let first = source.submit(Submission::prepared(context_prompt(2).await?, 2))?;
+        let second = source.submit(Submission::prepared(context_prompt(3).await?, 2))?;
         let step = source.step().await?;
         assert_eq!(step.admitted.len(), 2);
         let lane = source.lanes.iter().position(|slot| slot.id() == Some(second)).unwrap();
@@ -3553,7 +3390,7 @@ mod tests {
                 .all(|event| event.request == restored && event.token == U24::new(3))
         );
         // Capture a committed image prefix too, not just the empty boundary.
-        let id = source.submit_prepared(context_prompt(2).await?, 3)?;
+        let id = source.submit(Submission::prepared(context_prompt(2).await?, 3))?;
         let mut emitted = 0;
         while emitted == 0 {
             emitted += source.step().await?.tokens.len() as u32;
@@ -3574,7 +3411,7 @@ mod tests {
         )
         .await?;
         assert!(resident.import_request(&checkpoint).await.is_err());
-        let id = resident.submit(vec![U24::new(1)], 2)?;
+        let id = resident.submit(Submission::new(vec![U24::new(1)], 2))?;
         resident.step().await?;
         assert!(resident.export_request(id, 1, &()).await.is_err());
         Ok(())
@@ -3592,12 +3429,12 @@ mod tests {
         let model = CheckpointModel::default();
         let config = context_config(2);
         let mut source = ContinuousBatcher::new(&model, config, NonZeroUsize::new(2).unwrap()).await?;
-        let (_, context) = source.submit_retained([1, 2, 4].map(U24::new).to_vec(), 3, Sampling::default())?;
+        let (_, context) = source.submit_retained(Submission::new([1, 2, 4].map(U24::new).to_vec(), 3))?;
         finish_checkpoint_turn(&mut source).await?;
         let checkpoint = source.export_context(context).await?.unwrap();
         let expected = checkpoint_state(&source, 0).await?;
         let mut target = ContinuousBatcher::new(&model, config, NonZeroUsize::new(2).unwrap()).await?;
-        target.submit_retained(vec![U24::new(5)], 2, Sampling::default())?;
+        target.submit_retained(Submission::new(vec![U24::new(5)], 2))?;
         finish_checkpoint_turn(&mut target).await?;
         let survivor = checkpoint_state(&target, 0).await?;
         let before = target.decoder.usage();
@@ -3647,7 +3484,7 @@ mod tests {
         assert!(!target.decoder.info(1)?.enabled);
         // A claimed vacant lane is a progress dependency, not an invalid request.
         target.decoder.set_enabled(0, false)?;
-        let waiting = target.submit(vec![U24::new(6)], 1)?;
+        let waiting = target.submit(Submission::new(vec![U24::new(6)], 1))?;
         let waits = target.pressure_waits;
         {
             let mut pending = std::pin::pin!(target.step());
@@ -3902,8 +3739,8 @@ mod tests {
         fn eos_token(&self) -> Option<U24> {
             self.eos
         }
-        async fn allocate_cache(&self, layout: CacheLayout) -> Result<LaneStorage> {
-            LaneStorage::new(layout, StateSpec::default()).await
+        fn allocate_cache(&self, layout: CacheLayout) -> impl Future<Output = Result<LaneStorage>> {
+            LaneStorage::new(layout, StateSpec::default())
         }
         async fn forward_batch(
             &self,
@@ -3972,7 +3809,7 @@ mod tests {
             ..Default::default()
         };
         let mut batcher = ContinuousBatcher::new(model, config, NonZeroUsize::new(8).unwrap()).await?;
-        let (id, _) = batcher.submit_retained(vec![U24::new(1)], limit, Sampling::default())?;
+        let (id, _) = batcher.submit_retained(Submission::new(vec![U24::new(1)], limit))?;
         let mut stream = Vec::new();
         let mut steps = Vec::new();
         while !batcher.is_idle() {
@@ -4082,13 +3919,13 @@ mod tests {
         };
         // A sampled request takes ordinary steps.
         let mut batcher = ContinuousBatcher::new(&model, config, NonZeroUsize::new(8).unwrap()).await?;
-        batcher.submit_with_sampling(vec![U24::new(1)], 4, Sampling::new(0.8, 1., Some(7))?)?;
+        batcher.submit(Submission::new(vec![U24::new(1)], 4).with_sampling(Sampling::new(0.8, 1., Some(7))?))?;
         while !batcher.is_idle() {
             batcher.step().await?;
         }
         assert!(model.blocks.borrow().is_empty());
         // So does a request whose caller decides after each token.
-        let held = batcher.submit(vec![U24::new(1)], 4)?;
+        let held = batcher.submit(Submission::new(vec![U24::new(1)], 4))?;
         batcher.single_steps(held)?;
         while !batcher.is_idle() {
             assert!(batcher.step().await?.tokens.len() <= 1);
@@ -4096,8 +3933,8 @@ mod tests {
         assert!(model.blocks.borrow().is_empty());
         assert!(batcher.single_steps(held).is_err());
         // Two streams share each forward; the one left alone then drafts.
-        let short = batcher.submit(vec![U24::new(1)], 3)?;
-        let long = batcher.submit(vec![U24::new(9)], 12)?;
+        let short = batcher.submit(Submission::new(vec![U24::new(1)], 3))?;
+        let long = batcher.submit(Submission::new(vec![U24::new(9)], 12))?;
         let mut tokens = std::collections::BTreeMap::<u64, Vec<u32>>::new();
         while !batcher.is_idle() {
             let alone = batcher.lanes.iter().filter(|slot| slot.request().is_some()).count() == 1;

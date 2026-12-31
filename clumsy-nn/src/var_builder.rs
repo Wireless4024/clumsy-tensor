@@ -437,8 +437,8 @@ impl VarBuilder {
     /// load future holds one pointer per nested module instead of that
     /// module's builder.
     pub fn with_group<'a, T: 'a>(
-        &'a self,
-        kind: impl Into<String> + 'a,
+        self,
+        kind: impl Into<Rc<str>> + 'a,
         build: impl AsyncFnOnce(Self) -> Result<T> + 'a,
     ) -> LocalBoxFuture<'a, Result<T>> {
         async move {
@@ -446,10 +446,10 @@ impl VarBuilder {
                 return self.group_work(build(self.clone())).await;
             }
             self.backend.check_group_declaration()?;
-            let declaration = self.groups.begin(&self.prefix, kind.into())?;
+            let declaration = self.groups.begin(self.prefix.clone(), kind.into())?;
             let variables = Self {
                 group: Some(declaration.scope.clone()),
-                ..self.clone()
+                ..self
             };
             let result = build(variables).await?;
             declaration.complete()?;
@@ -617,8 +617,8 @@ impl VarBuilder {
     }
     /// Shape/dtype-free lookup for explicit graph edges; still enforces the target
     /// execution owner. An absent value cannot be initialized without a shape.
-    pub async fn get_existing(&self, name: &str) -> Result<Tensor> {
-        self.lookup(name, None, async |resolved| {
+    pub fn get_existing(&self, name: &str) -> impl Future<Output = Result<Tensor>> {
+        self.lookup(name, None, async move |resolved| {
             let tensor = self.backend.get_existing(resolved).await?;
             ensure!(
                 tensor.device().same_device(&self.device.as_ref()),
@@ -626,7 +626,6 @@ impl VarBuilder {
             );
             Ok(tensor)
         })
-        .await
     }
     async fn request<T: Requested>(&self, shape: &[usize], name: &str, options: StateOptions) -> Result<T> {
         let (role, init, policy) = match options {
@@ -662,13 +661,13 @@ impl VarBuilder {
         })
         .await
     }
-    async fn lookup<T: Requested>(
+    fn lookup<T: Requested>(
         &self,
         name: &str,
         role: Option<Role>,
         load: impl AsyncFnOnce(&str) -> Result<T>,
-    ) -> Result<T> {
-        self.group_work(async {
+    ) -> impl Future<Output = Result<T>> {
+        self.group_work(async move {
             let resolved = self.resolve(name)?;
             let value = load(&resolved).await?;
             if let Some(context) = &self.adaptation {
@@ -687,7 +686,6 @@ impl VarBuilder {
             }
             Ok(value)
         })
-        .await
     }
     fn initialization(&self, init: Option<Init>) -> Option<Initialization<'_>> {
         if self.backend.allows_initialization() {
@@ -706,19 +704,31 @@ enum StateOptions {
 // The requested handle selects the backend call before discovery has side
 // effects. In particular a TensorMut cannot be recovered from a Weight.
 trait Requested: Sized {
-    async fn load(builder: &VarBuilder, request: &Request<'_>, init: Option<Initialization<'_>>) -> Result<Self>;
+    async fn load<'a>(
+        builder: &'a VarBuilder,
+        request: &'a Request<'_>,
+        init: Option<Initialization<'a>>,
+    ) -> Result<Self>;
     fn resident(&self) -> Option<&Tensor>;
 }
 impl Requested for Tensor {
-    async fn load(builder: &VarBuilder, request: &Request<'_>, init: Option<Initialization<'_>>) -> Result<Self> {
-        builder.backend.get(request, init).await
+    fn load<'a>(
+        builder: &'a VarBuilder,
+        request: &'a Request<'_>,
+        init: Option<Initialization<'a>>,
+    ) -> impl Future<Output = Result<Self>> {
+        builder.backend.get(request, init)
     }
     fn resident(&self) -> Option<&Tensor> {
         Some(self)
     }
 }
 impl Requested for TensorMut {
-    async fn load(builder: &VarBuilder, request: &Request<'_>, init: Option<Initialization<'_>>) -> Result<Self> {
+    async fn load<'a>(
+        builder: &'a VarBuilder,
+        request: &'a Request<'_>,
+        init: Option<Initialization<'a>>,
+    ) -> Result<Self> {
         let value = builder.backend.get_mutable(request, init).await?;
         ensure!(!value.requires_grad(), "optimizer buffers must be untracked");
         Ok(value)
@@ -728,7 +738,11 @@ impl Requested for TensorMut {
     }
 }
 impl Requested for crate::Weight {
-    async fn load(builder: &VarBuilder, request: &Request<'_>, init: Option<Initialization<'_>>) -> Result<Self> {
+    async fn load<'a>(
+        builder: &'a VarBuilder,
+        request: &'a Request<'_>,
+        init: Option<Initialization<'a>>,
+    ) -> Result<Self> {
         let group = builder.execution_group()?;
         let value = builder.backend.get_weight(request, init, group.as_ref()).await?;
         if value.is_logical() {

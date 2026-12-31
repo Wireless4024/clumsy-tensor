@@ -317,7 +317,9 @@ Actual visual rows are separate from padded patch rows.
 RGB8 input fixes channel order and range. The optional `image-io` Cargo feature
 provides `RgbImage::decode(bytes, DecodeOptions::default())` and the blocking
 `RgbImage::open(path, options)` helper for PNG, JPEG and WebP. Decoding applies
-EXIF orientation, expands grayscale and discards alpha without compositing.
+EXIF orientation and expands grayscale. RGB8 drops alpha without compositing;
+`options.decode_rgba8(bytes, expected_format)` retains it for image editing.
+Pass `None` to detect the format or `Some(format)` to require a matching signature.
 Only 8-bit decoded representations are accepted. The encoded-byte, dimension
 and decoded-buffer limits are admission checks, not peak-memory reservations;
 codec scratch and conversion copies can coexist. See
@@ -326,6 +328,9 @@ for the full contract, including initial-image behavior for animated formats.
 No ICC transformation or byte-identical lossy Pillow decode is promised.
 Video remains unsupported. The ordinary [service image path](../inference/images.md)
 uses these same RGB8 processors through its loaded image owner.
+Set resize, rescale and normalization on `processor.transform` in Rust. Checkpoint
+JSON keeps these fields at the processor level. Missing fields use the family's
+defaults: Qwen uses CLIP normalization, while Gemma rescales without normalizing.
 Bicubic uses ATen CPU-style fixed-point rounding on every execution device.
 This matches the selected CPU Torchvision processor recipe, including per-axis
 rounding, and deliberately differs from torchvision's CUDA U8 conversion path.
@@ -487,7 +492,7 @@ projected Qwen features:
 
 ```rust,ignore
 use anyhow::Context;
-use clumsy_transformer::{ImageFeatures, qwen::qwen3_5};
+use clumsy_transformer::{ImageFeatures, decoder::Submission, qwen::qwen3_5};
 
 let config = model.config().downcast_ref::<qwen3_5::Config>()
     .context("expected Qwen3.5")?;
@@ -496,15 +501,16 @@ let prompt = config.prepare_prompt(tokens, vec![qwen3_5::Image {
     grid_thw: [1, patch_grid_height, patch_grid_width],
 }])?;
 let mut generator = model.into_generator(std::num::NonZeroUsize::new(64).unwrap())?;
-let request = generator.submit_prepared(prompt, 128)?;
+let request = generator.submit(Submission::prepared(prompt, 128))?;
 // Drive generator.step().await? as for a text request.
 ```
 
-`forward_prepared(&prompt, Logits)` evaluates a fresh sequence. For manual cached
+With `clumsy_transformer::TransformerModel` in scope, `model.forward_prepared(&prompt, logits)`
+evaluates a fresh sequence. For manual cached
 execution, pass `PreparedLaneInput { lane, input: prompt.chunk(range)? }` to
 `append_prepared`; `prompt.full()` selects the whole prompt. Both concrete and
-Auto sessions return final-token logits from `forward_prepared(chunk)`. On a
-concrete session, use `forward_prepared_with(chunk, Logits::All)` for every row.
+Auto sessions return final-token logits from `append_prepared(chunk)`. On a
+concrete session, use `append_prepared_with(chunk, Logits::All)` for every row.
 Later ordinary text appends keep the lane's prepared
 position context. See [prepared lane ownership](decoding.md#prepared-prompt-ownership)
 for reset, fork, cancellation and memory accounting.
@@ -855,13 +861,15 @@ where a redirect hides Hub metadata rely on the client's own checks. The default
 client and repository. The application can keep using Clumsy's owned local runtime:
 
 ```rust,ignore
+use clumsy_transformer::decoder::Submission;
+
 let model = AutoTransformerModel::from_pretrained(
     "Qwen/Qwen3.5-0.8B",
     Device::Cpu,
     DecoderConfig { lane_count: 1, max_seq_len: 1024, ..Default::default() },
 ).await?;
 let mut generator = model.into_generator(std::num::NonZeroUsize::new(32).unwrap())?;
-let request_id = generator.submit(prompt_token_ids, 128)?;
+let request_id = generator.submit(Submission::new(prompt_token_ids, 128))?;
 while !generator.is_idle() {
     let step = generator.step().await?;
     for token in step.tokens {
@@ -1013,8 +1021,8 @@ All IDs must fit the model vocabulary. Explicit `from_archive` loads and direct
 release the completed lane through decoder reset. Opt-in retained prepared
 submissions instead preserve it for a compatible next turn.
 
-`submit` remains greedy; use
-`submit_with_sampling` for per-request sampling. `PretrainedSource::load_sampling_hints()`
+Submissions default to greedy decoding. Use `submission.with_sampling(sampling)`
+for per-request sampling. `PretrainedSource::load_sampling_hints()`
 returns optional `SamplingHints` (`do_sample`, `temperature`, `top_p`) without
 loading weights. Native exports carry these values with the model, independently
 of neighboring HF files. The inference service can
@@ -1071,8 +1079,9 @@ The library uses the application's file runtime; examples/tests use main/test
 macros that create Clumsy's owned local runtime.
 See the [runtime guide](../runtime/index.md) for executor integration.
 
-Smol Auto additionally supports `WeightStreaming { budget_bytes, slots, source }`
-and explicit placement such as `model.embed_tokens=cpu`. Library callers pass
+SmolLM3 and Qwen3.5 Auto text inference support `WeightStreaming { budget_bytes,
+slots, source }`. Qwen rolls whole decoder layers on one device. Smol also
+supports explicit placement such as `model.embed_tokens=cpu`. Library callers pass
 that string in `ModelLoadOptions::placement`; they do not get implicit
 `CLUMSY_PLACEMENT` lookup. The CLI performs that lookup at startup.
 Read [placement](placement.md), [streaming](streaming.md), and

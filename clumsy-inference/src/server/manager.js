@@ -261,9 +261,7 @@ function modelManager(request = api) {
       return `${caps.architecture} · model context ${caps.model_max_seq_len.toLocaleString()}. Choices reflect this build; loading still checks the device and memory.`;
     },
     get unsupportedReason() {
-      const device = this.setting(["overrides","device"]);
-      if (device && this.capability?.build?.[device.split("(")[0]] === false) return "This executable does not include the selected backend.";
-      return "";
+      return SchemaTypes.SchemaDraft.deviceError(this.setting(["overrides", "device"]), this.capability);
     },
     get canSave() { return Boolean(this.preview?.profile_directory) && !this.pending && this.connected; },
     get availability() {

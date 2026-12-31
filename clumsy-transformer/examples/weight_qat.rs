@@ -25,7 +25,7 @@ use clumsy_transformer::{
     Logits,
     ModelLoadOptions,
     PretrainedSource,
-    causal_lm_loss,
+    TransformerModel,
 };
 use std::path::Path;
 
@@ -57,8 +57,10 @@ async fn score(label: &str, model: &Model, windows: &[Box<[U24]>], bytes: u64) -
     let mut total = 0.0;
     let mut targets = 0;
     for tokens in windows {
-        let logits = no_grad(model.forward(tokens, Logits::All)).await?;
-        let loss = causal_lm_loss(&logits, tokens).await?.to_device(&Device::Cpu).await?;
+        let loss = no_grad(model.sft_loss(tokens, tokens))
+            .await?
+            .to_device(&Device::Cpu)
+            .await?;
         let value = loss.as_slice::<f32>()?[0];
         ensure!(value.is_finite(), "{label}: nonfinite validation loss");
         targets += tokens.len() - 1;
@@ -174,7 +176,7 @@ async fn main() -> Result<()> {
         gradients.reset();
         let mut total = 0.;
         for tokens in batch {
-            let loss = causal_lm_loss(&model.forward(tokens, Logits::All).await?, tokens).await?;
+            let loss = model.sft_loss(tokens, tokens).await?;
             let value = loss.detach().to_device(&Device::Cpu).await?.as_slice::<f32>()?[0];
             ensure!(value.is_finite(), "nonfinite training loss");
             total += f64::from(value);

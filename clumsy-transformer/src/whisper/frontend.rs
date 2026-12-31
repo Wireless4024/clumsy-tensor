@@ -21,7 +21,6 @@ pub use crate::audio::{
     N_FFT,
     SAMPLE_RATE,
 };
-use anyhow::ensure;
 use clumsy_nn::{
     DeviceRef,
     Result,
@@ -46,21 +45,19 @@ impl WhisperFrontend {
     }
     /// One finite mono F32 waveform at 16 kHz, with 1..=480000 samples.
     /// Right zero padding precedes centered STFT; output is `[mel_bins,3000]`.
-    pub async fn log_mel(&self, waveform: &Tensor) -> Result<Tensor> {
-        self.log_mel_observed(waveform, |_, _| {}).await
+    pub fn log_mel(&self, waveform: &Tensor) -> impl Future<Output = Result<Tensor>> {
+        self.log_mel_observed(waveform, |_, _| {})
     }
-    pub async fn log_mel_observed(&self, waveform: &Tensor, mut observe: impl FnMut(&str, &Tensor)) -> Result<Tensor> {
-        ensure!(
-            waveform.rank() == 1 && waveform.numel() > 0 && waveform.numel() <= MAX_SAMPLES,
-            "Whisper audio must be one nonempty waveform of at most 480000 samples"
-        );
-        self.core
-            .extract_padded(waveform, MAX_SAMPLES, FEATURE_FRAMES, &mut observe)
-            .await
+    pub fn log_mel_observed(
+        &self,
+        waveform: &Tensor,
+        observe: impl FnMut(&str, &Tensor),
+    ) -> impl Future<Output = Result<Tensor>> {
+        self.core.extract_padded(waveform, MAX_SAMPLES, FEATURE_FRAMES, observe)
     }
     #[cfg(test)]
-    async fn extract(&self, audio: &Tensor, observe: &mut impl FnMut(&str, &Tensor)) -> Result<Tensor> {
-        self.core.extract(audio, observe).await
+    fn extract(&self, audio: &Tensor, observe: &mut impl FnMut(&str, &Tensor)) -> impl Future<Output = Result<Tensor>> {
+        self.core.extract(audio, observe)
     }
 }
 #[cfg(test)]

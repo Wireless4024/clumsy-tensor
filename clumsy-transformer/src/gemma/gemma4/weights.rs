@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 #[derive(Default)]
 pub(super) struct Import {
-    dtypes: BTreeMap<String, DType>,
+    dtypes: BTreeMap<Box<str>, DType>,
     pub packed_tokens: bool,
     pub packed_ple: bool,
     pub factor_count: Option<usize>,
@@ -25,7 +25,7 @@ impl Import {
         let mut import = Self::default();
         let mut record_dtype = |name: String| -> Result<()> {
             let dtype = source.saved_weight(&name)?.dtype;
-            import.dtypes.insert(name, dtype);
+            import.dtypes.insert(name.into(), dtype);
             Ok(())
         };
         for role in ["norm", "per_layer_model_projection", "per_layer_projection_norm"] {
@@ -88,7 +88,7 @@ impl Import {
         if self.dtypes.is_empty() {
             return v;
         }
-        let dtype = self.dtypes[&format!("{}.{name}", v.prefix())];
+        let dtype = self.dtypes[format!("{}.{name}", v.prefix()).as_str()];
         v.with_dtype(dtype)
     }
     pub fn weight(&self, v: VarBuilder) -> VarBuilder {
@@ -97,7 +97,7 @@ impl Import {
     pub async fn layer_scalar(&self, v: VarBuilder) -> Result<Weight> {
         // GGUF declares its bound weights as parameters even for inference-only
         // scales. The dense HF scale is a buffer, not an optimizer parameter.
-        if let Some(&dtype) = self.dtypes.get(&format!("{}.layer_scalar", v.prefix())) {
+        if let Some(&dtype) = self.dtypes.get(format!("{}.layer_scalar", v.prefix()).as_str()) {
             v.with_dtype(dtype)
                 .get_weight(&[1], "layer_scalar", Default::default())
                 .await
@@ -110,7 +110,7 @@ impl Import {
 
 /// Host rotary construction uses this small constant after placement admission,
 /// never by reading payload bytes during the header-only declaration pass.
-pub(super) async fn read_factors(weight: Option<Weight>) -> Result<Option<Vec<f32>>> {
+pub(super) async fn read_factors(weight: Option<Weight>) -> Result<Option<Box<[f32]>>> {
     let Some(weight) = weight else { return Ok(None) };
     let lease = weight.acquire().await?;
     let host = lease.to_device(&Device::Cpu).await;
@@ -121,7 +121,7 @@ pub(super) async fn read_factors(weight: Option<Weight>) -> Result<Option<Vec<f3
         values.iter().all(|&x| x.is_finite() && x > 0.),
         "invalid Gemma global RoPE divisor"
     );
-    Ok(Some(values.to_vec()))
+    Ok(Some(values[..].into()))
 }
 
 #[cfg(all(test, feature = "ggml"))]
@@ -169,7 +169,7 @@ mod tests {
         let invalid = serde_json::Value::Null;
         let err = assistant::adopt(&target, &mut source, gguf_source()?, invalid.clone()).unwrap_err();
         assert!(err.to_string().contains("safetensors"), "{err:#}");
-        source.attach_metadata("gemma4_assistant.config", invalid)?;
+        source.attach_metadata(assistant::KEY, invalid)?;
         let err = assistant::Config::attached(
             &mut source,
             &target,
@@ -192,9 +192,7 @@ mod tests {
             ..Default::default()
         };
         let builder = placement.builder(DType::BF16)?.pp("model.layers.0");
-        let scalar = builder
-            .with_group("decoder_layer", async |v| import.layer_scalar(v).await)
-            .await?;
+        let scalar = builder.with_group("decoder_layer", |v| import.layer_scalar(v)).await?;
         placement.resolve(None)?;
         placement.materialize_resident().await?;
         let lease = scalar.acquire().await?;

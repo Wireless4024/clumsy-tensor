@@ -112,14 +112,14 @@ pub(super) async fn check_generation(file: &File, expected: Metadata) -> Result<
 }
 /// Move only owned storage across the runtime boundary. On cancellation the
 /// caller's slot is empty; the backend retains any buffer still accessed by I/O.
-pub(super) async fn read_exact(
+pub(super) fn read_exact(
     file: &File,
     offset: u64,
     bytes: &mut Vec<u8>,
     length: usize,
     options: IoOptions,
-) -> Result<IoReport> {
-    read_exact_into(file, offset, bytes, 0..length, options, None).await
+) -> impl Future<Output = Result<IoReport>> {
+    read_exact_into(file, offset, bytes, 0..length, options, None)
 }
 async fn read_exact_into(
     file: &File,

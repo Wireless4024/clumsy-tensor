@@ -13,7 +13,10 @@
 // limitations under the License.
 // Changes: bounded batch-one input, checked processor metadata and explicit
 // waveform/mel padding around shared native F32 signal processing.
-use crate::audio::LogMelFrontend;
+use crate::audio::{
+    self,
+    LogMelFrontend,
+};
 use anyhow::{
     Context,
     ensure,
@@ -51,18 +54,20 @@ impl ProcessorConfig {
     pub fn from_json(value: serde_json::Value) -> Result<Self> {
         let c: Self = serde_json::from_value(value).context("parsing ASR processor")?;
         let f = &c.feature_extractor;
+        audio::validate_geometry(
+            f.sampling_rate,
+            f.hop_length,
+            f.n_fft,
+            f.chunk_length,
+            Some(f.n_samples),
+            Some(f.nb_max_frames),
+        )?;
         ensure!(
             c.processor_class == "Qwen3ASRProcessor"
                 && f.feature_extractor_type == "Qwen3ASRFeatureExtractor"
                 && f.feature_size == 128
-                && f.sampling_rate == 16000
-                && f.hop_length == 160
-                && f.n_fft == 400
-                && f.chunk_length == 30
-                && f.min_length == 8000
+                && f.min_length == Frontend::MIN_SAMPLES
                 && f.n_window == 50
-                && f.n_samples == 480000
-                && f.nb_max_frames == 3000
                 && f.padding_side == "right"
                 && f.padding_value == 0.
                 && f.dither == 0.
@@ -76,6 +81,13 @@ pub struct Frontend {
     core: LogMelFrontend,
 }
 impl Frontend {
+    pub(super) const MIN_SAMPLES: usize = audio::SAMPLE_RATE / 2;
+
+    pub(super) fn frame_counts(samples: usize) -> (usize, usize) {
+        let valid = samples.max(Self::MIN_SAMPLES) / audio::HOP_LENGTH;
+        (valid, valid.next_multiple_of(100))
+    }
+
     pub async fn new(filters: Tensor) -> Result<Self> {
         let core = LogMelFrontend::new(filters).await?;
         ensure!(core.mel_bins() == 128, "ASR requires 128 Slaney mel filters");
@@ -85,16 +97,9 @@ impl Frontend {
     /// Waveforms shorter than 0.5s are padded before STFT; other right padding
     /// is literal zero in mel space, after normalization.
     pub async fn log_mel(&self, waveform: &Tensor) -> Result<(Tensor, usize)> {
-        ensure!(
-            waveform.shape().len() == 1 && (1..=480000).contains(&waveform.numel()),
-            "ASR requires 1..=480000 mono 16-kHz samples"
-        );
-        let samples = waveform.numel().max(8000);
-        let valid = samples / 160;
-        let features = self
-            .core
-            .extract_padded(waveform, samples, valid.div_ceil(100) * 100, &mut |_, _| {})
-            .await?;
+        let samples = waveform.numel().max(Self::MIN_SAMPLES);
+        let (valid, padded) = Self::frame_counts(samples);
+        let features = self.core.extract_padded(waveform, samples, padded, |_, _| {}).await?;
         Ok((features, valid))
     }
 }

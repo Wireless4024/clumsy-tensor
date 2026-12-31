@@ -45,10 +45,10 @@ pub(crate) const DISCOVERY: crate::catalog::TaskFamily = crate::catalog::TaskFam
 };
 
 use super::qwen3_vl::{
-    LoadOptions,
     TextEncoder,
     vision::VisualFeatures,
 };
+use crate::ResidentOptions;
 use crate::chat::ChatTokenizer;
 use anyhow::{
     Context,
@@ -70,9 +70,9 @@ fn system_prompt() -> String {
 
 /// Exact token IDs, including the system context consumed by the encoder.
 pub struct Prompt {
-    tokens: Vec<U24>,
+    tokens: Box<[U24]>,
     system_tokens: usize,
-    image_ranges: Vec<Range<usize>>,
+    image_ranges: Box<[Range<usize>]>,
 }
 impl Prompt {
     pub fn tokens(&self) -> &[U24] {
@@ -94,12 +94,14 @@ impl Prompt {
 /// Checkpoint tokenizer/template assets; loading does not acquire model weights.
 pub struct PromptProcessor {
     tokenizer: ChatTokenizer,
-    system: Vec<U24>,
-    media_tokens: Vec<u32>,
+    system: Box<[U24]>,
+    media_tokens: Box<[u32]>,
 }
 impl PromptProcessor {
     pub fn load(directory: impl AsRef<Path>) -> Result<Self> {
-        let tokenizer = ChatTokenizer::load(directory)?;
+        Self::from_tokenizer(ChatTokenizer::load(directory)?)
+    }
+    fn from_tokenizer(tokenizer: ChatTokenizer) -> Result<Self> {
         let system = tokenizer.encode_system_prefix(SYSTEM)?;
         ensure!(
             !system.is_empty() && system == tokenizer.encode(&system_prompt())?,
@@ -113,10 +115,10 @@ impl PromptProcessor {
                     .token_to_id(token)
                     .with_context(|| format!("Qwen-Image 2.1 tokenizer lacks {token}"))
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Box<[_]>>>()?;
         Ok(Self {
             tokenizer,
-            system,
+            system: system.into(),
             media_tokens,
         })
     }
@@ -143,9 +145,9 @@ impl PromptProcessor {
             "Qwen-Image text conditioning does not accept image/video tokens"
         );
         Ok(Prompt {
-            tokens,
+            tokens: tokens.into(),
             system_tokens: self.system.len(),
-            image_ranges: Vec::new(),
+            image_ranges: Box::default(),
         })
     }
     /// Expand ordered reference placeholders in the checkpoint's raw template
@@ -198,21 +200,12 @@ impl PromptProcessor {
             .checked_add(total_rows - visual_rows.len())
             .context("reference prompt token count overflow")?;
         ensure!(expanded <= max_tokens, "conditioning prompt exceeds the context limit");
-        let mut expanded_tokens = Vec::with_capacity(expanded);
-        let mut image_ranges = Vec::with_capacity(visual_rows.len());
-        for token in tokens {
-            if token.get() == image_id {
-                let start = expanded_tokens.len();
-                expanded_tokens.extend(std::iter::repeat_n(token, visual_rows[image_ranges.len()]));
-                image_ranges.push(start..expanded_tokens.len());
-            } else {
-                expanded_tokens.push(token);
-            }
-        }
+        let (tokens, image_ranges) =
+            crate::image::expand_placeholders(&tokens, image_id, visual_rows.iter().copied(), expanded, None);
         Ok(Prompt {
-            tokens: expanded_tokens,
+            tokens: tokens.into(),
             system_tokens: self.system.len(),
-            image_ranges,
+            image_ranges: image_ranges.into(),
         })
     }
 }
@@ -221,8 +214,8 @@ impl PromptProcessor {
 /// User-role delimiters and the assistant prefix remain in the sequence.
 pub struct TextConditioning {
     hidden_states: Tensor,
-    tokens: Vec<U24>,
-    image_ranges: Vec<Range<usize>>,
+    tokens: Box<[U24]>,
+    image_ranges: Box<[Range<usize>]>,
 }
 impl TextConditioning {
     pub fn hidden_states(&self) -> &Tensor {
@@ -247,10 +240,8 @@ impl TextConditioner {
     pub fn new(encoder: TextEncoder, processor: PromptProcessor) -> Self {
         Self { encoder, processor }
     }
-    pub async fn load(directory: impl AsRef<Path>, device: Device, options: LoadOptions) -> Result<Self> {
-        if let Some(progress) = &options.progress {
-            progress.clear_memory();
-        }
+    pub async fn load(directory: impl AsRef<Path>, device: Device, options: ResidentOptions) -> Result<Self> {
+        options.reset();
         let directory = directory.as_ref();
         let processor = PromptProcessor::load(directory.join("processor"))?;
         let encoder = TextEncoder::load_with_options(directory.join("text_encoder"), device, options).await?;
@@ -314,7 +305,7 @@ pub(super) async fn encode_images_prompt(
 }
 
 async fn retain_conditioning(hidden: Tensor, prepared: Prompt) -> Result<TextConditioning> {
-    let tokens = prepared.conditioning_tokens().to_vec();
+    let tokens: Box<[_]> = prepared.conditioning_tokens().into();
     let hidden_states = hidden.narrow(0, prepared.system_tokens(), tokens.len())?.copy().await?;
     let image_ranges = prepared
         .image_ranges

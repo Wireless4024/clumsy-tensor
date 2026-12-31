@@ -1,8 +1,5 @@
 use super::*;
-use crate::memory::{
-    AllocationMemory,
-    MemoryShortfall,
-};
+use crate::memory::AllocationMemory;
 use clumsy_tensor::DeviceMemory;
 
 struct File(std::path::PathBuf);
@@ -104,33 +101,49 @@ async fn wgpu_placement_preserves_owners_and_checks_shared_capacity() -> Result<
     )?;
     assert!(report.accepted && !report.verified_fit);
     assert_eq!(report.phases[0].devices[0].shortfall_bytes, None);
-    let mut demand = placement.resident_memory_requirements()?;
-    assert!(demand.entries()[0].device.same_device(&first));
-    demand.add(&first.clone(), 4)?;
-    demand.add(&second, 12)?;
-    assert_eq!(demand.entries().len(), 2);
-    let unknown = demand.preflight()?;
-    assert!(!unknown.verified_fit());
+    let mut extras = crate::resource::Bundle::default();
+    let a = extras.backing("a", Arena::on(&first)?, 4);
+    let b = extras.backing("b", Arena::on(&second)?, 12);
+    extras.component("extra", [a, b])?;
+    let combined = || -> Result<_> {
+        let mut load = placement.resident_plan()?;
+        load.append(&extras)?;
+        Ok(load)
+    };
+    let mut calls = 0;
+    combined()?.admit(
+        &Default::default(),
+        Default::default(),
+        |_| {
+            calls += 1;
+            Ok(None)
+        },
+        |_, report| assert!(!report.verified_fit),
+    )?;
     if let MemoryDomain::Shared { backend, .. } = owner.domain {
         assert_eq!(backend, "wgpu");
         assert_eq!(owner.domain, second.memory_domain());
-        assert_eq!(unknown.devices.len(), 1);
-        let mut calls = 0;
-        let error = demand
-            .preflight_with(|device| {
-                assert!(device.same_device(&first));
-                calls += 1;
-                Ok(Capacity::Budget(31))
-            })
-            .unwrap_err();
         assert_eq!(calls, 1);
+        let error = combined()?
+            .admit(
+                &Default::default(),
+                Default::default(),
+                |_| Ok(Capacity::Budget(31)),
+                |_, _| {},
+            )
+            .unwrap_err();
         assert_eq!(
-            error.downcast_ref::<MemoryShortfall>().unwrap().report.devices[0].shortfall_bytes,
+            error.downcast_ref::<crate::resource::Denied>().unwrap().report.phases[0].devices[0].shortfall_bytes,
             Some(1)
         );
-        assert!(demand.preflight_with(|_| Ok(Capacity::Budget(32)))?.verified_fit());
+        combined()?.admit(
+            &Default::default(),
+            Default::default(),
+            |_| Ok(Capacity::Budget(32)),
+            |_, _| {},
+        )?;
     } else {
-        assert_eq!(unknown.devices.len(), 2);
+        assert_eq!(calls, 2);
     }
     assert_eq!(placement.stats()?.source.requested_bytes, 0);
 
@@ -185,26 +198,28 @@ async fn rejects_before_reading(configured: bool) -> Result<()> {
         vec![PlacementOwner::new("cpu", Device::Cpu, 24)],
     )?;
     let _layer = crate::linear(2, 2, placement.builder(DType::F32)?.pp("layer")).await?;
+    placement.resolve(None)?;
     let loader = if configured {
-        Some(
-            WeightLoader::new(
-                placement.clone(),
-                LoadOptions {
-                    slot_bytes: 16,
-                    slots_per_owner: 1,
-                },
-            )
-            .await?,
-        )
+        let admitted = placement.resident_plan()?.admit_weights()?;
+        let loader = WeightLoader::new(
+            placement.clone(),
+            LoadOptions {
+                slot_bytes: 16,
+                slots_per_owner: 1,
+            },
+        )?;
+        let error = admitted.materialize(|_, _, _, _| unreachable!()).await.unwrap_err();
+        assert!(error.to_string().contains("loading configuration changed"));
+        assert_eq!(placement.stats()?.source.requested_bytes, 0);
+        Some(loader)
     } else {
         None
     };
-    placement.resolve(None)?;
     let bundle = placement.resource_bundle()?;
     let loading = bundle
         .components
         .iter()
-        .find(|component| component.name == "loading")
+        .find(|component| component.name.as_ref() == "loading")
         .unwrap();
     assert_eq!(
         loading
@@ -228,10 +243,14 @@ async fn rejects_before_reading(configured: bool) -> Result<()> {
     if let Some(loader) = &loader {
         assert_eq!(loader.stats()?.staging_bytes, [0]);
     }
-    let reject = |requirements: &crate::memory::MemoryRequirements| {
-        assert_eq!(requirements.total_bytes(), 24);
-        requirements
-            .preflight_with(|_| {
+    let mut calls = 0;
+    let error = placement
+        .resident_plan()?
+        .admit(
+            &Default::default(),
+            Default::default(),
+            |_| {
+                calls += 1;
                 Ok(Some(AllocationMemory {
                     device: DeviceMemory {
                         free_bytes: 23,
@@ -239,27 +258,46 @@ async fn rejects_before_reading(configured: bool) -> Result<()> {
                     },
                     pool: None,
                 }))
-            })
-            .map(|_| ())
-    };
-    let mut observed = false;
-    let error = if let Some(loader) = &loader {
-        loader
-            .materialize_resident_checked(|_, _, _, _| observed = true, reject)
-            .await
-    } else {
-        placement
-            .materialize_resident_checked(|_, _, _, _| observed = true, reject)
-            .await
-    }
-    .unwrap_err();
-    assert!(error.downcast_ref::<MemoryShortfall>().is_some());
-    assert!(!observed);
+            },
+            |_, report| assert_eq!(report.phases[0].devices[0].additional_bytes, 24),
+        )
+        .unwrap_err();
+    assert_eq!(calls, 1);
+    assert!(error.downcast_ref::<crate::resource::Denied>().is_some());
     let stats = placement.stats()?;
     assert_eq!(stats.source.requested_bytes, 0);
     assert_eq!(stats.source.payload_bytes, 0);
     assert_eq!(stats.cache.allocated_bytes, [0]);
     assert!(stats.failure.is_none());
+    // One exact idle match reduces additional demand, not the detached
+    // footprint or a budget covering all live backing.
+    let pool = placement.inner.runtime.borrow().cache.pools[0].clone();
+    drop(pool.acquire(16, Device::Cpu.as_ref())?);
+    let denied = placement
+        .resident_plan()?
+        .admit(
+            &Default::default(),
+            Default::default(),
+            |_| Ok(crate::memory::Capacity::Budget(23)),
+            |bundle, report| {
+                assert_eq!(report.phases[0].devices[0].additional_bytes, 8);
+                assert_eq!(report.peak_host_bytes, 40);
+                let fresh = bundle
+                    .evaluate(
+                        &[crate::resource::Phase::new("return", bundle.all_components())],
+                        &[],
+                        Default::default(),
+                        |_| Ok(None),
+                    )
+                    .unwrap();
+                assert_eq!(fresh.phases[0].devices[0].additional_bytes, 24);
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        denied.downcast_ref::<crate::resource::Denied>().unwrap().report.phases[0].devices[0].shortfall_bytes,
+        Some(1)
+    );
     if let Some(loader) = &loader {
         assert_eq!(loader.stats()?.pending_replicas, 0);
         use std::{
@@ -270,12 +308,12 @@ async fn rejects_before_reading(configured: bool) -> Result<()> {
                 Waker,
             },
         };
-        let mut load = Box::pin(loader.materialize_resident());
+        let mut load = Box::pin(placement.materialize_resident());
         match load.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
             Poll::Ready(result) => result?,
             Poll::Pending => {
                 assert!(loader.stats()?.pending_replicas > 0);
-                assert_eq!(placement.resident_memory_requirements()?.total_bytes(), 0);
+                assert_eq!(placement.resident_plan()?.additional_bytes()?, 0);
                 load.await?;
             }
         }
@@ -283,7 +321,7 @@ async fn rejects_before_reading(configured: bool) -> Result<()> {
         placement.materialize_resident().await?;
     }
     assert_eq!(placement.stats()?.source.payload_bytes, 24);
-    assert_eq!(placement.resident_memory_requirements()?.total_bytes(), 0);
+    assert_eq!(placement.resident_plan()?.additional_bytes()?, 0);
     Ok(())
 }
 
@@ -327,16 +365,13 @@ async fn pageable_loading_backing(retained: bool) -> Result<()> {
     )?;
     let _layer = crate::linear(2, 2, placement.builder(DType::F32)?.pp("layer")).await?;
     let loader = if retained {
-        Some(
-            WeightLoader::new(
-                placement.clone(),
-                LoadOptions {
-                    slot_bytes: 16,
-                    slots_per_owner: 2,
-                },
-            )
-            .await?,
-        )
+        Some(WeightLoader::new(
+            placement.clone(),
+            LoadOptions {
+                slot_bytes: 16,
+                slots_per_owner: 2,
+            },
+        )?)
     } else {
         None
     };
@@ -390,14 +425,14 @@ async fn pageable_loading_backing(retained: bool) -> Result<()> {
         }
         loader.materialize_host().await?;
         assert_eq!(placement.stats()?.cache.host_bytes, 24);
-        loader.materialize_resident().await?;
+        placement.materialize_resident().await?;
         assert_eq!(loader.stats()?.staging_bytes, [0]);
     } else {
         placement.materialize_resident().await?;
     }
     assert_eq!(placement.stats()?.source.payload_bytes, 24);
     assert_eq!(placement.stats()?.cache.allocated_bytes, [24]);
-    assert_eq!(placement.resident_memory_requirements()?.total_bytes(), 0);
+    assert_eq!(placement.resident_plan()?.additional_bytes()?, 0);
     device.synchronize().await?;
     Ok(())
 }

@@ -56,24 +56,26 @@ impl Bf16RmsNorm {
             epsilon,
         })
     }
-    pub(crate) async fn load_final(config: RmsConfig<f32>, variables: VarBuilder) -> Result<Self> {
-        Self::load_affine(config, variables, Scale::Final).await
+    pub(crate) fn load_final(config: RmsConfig<f32>, variables: VarBuilder) -> impl Future<Output = Result<Self>> {
+        Self::load_affine(config, variables, Scale::Final)
     }
-    pub(crate) async fn load_offset(config: RmsConfig<f32>, variables: VarBuilder) -> Result<Self> {
-        Self::load_affine(config, variables, Scale::UnitOffset).await
+    pub(crate) fn load_offset(config: RmsConfig<f32>, variables: VarBuilder) -> impl Future<Output = Result<Self>> {
+        Self::load_affine(config, variables, Scale::UnitOffset)
     }
-    async fn load_affine(config: RmsConfig<f32>, variables: VarBuilder, scale: fn(Weight) -> Scale) -> Result<Self> {
-        variables
-            .with_group("rms_norm", async |v| {
-                Ok(Self {
-                    scale: scale(
-                        v.get_weight(&[config.hidden_size], "weight", Default::default())
-                            .await?,
-                    ),
-                    epsilon: rms_epsilon(f64::from(config.rms_norm_eps))?,
-                })
+    fn load_affine(
+        config: RmsConfig<f32>,
+        variables: VarBuilder,
+        scale: fn(Weight) -> Scale,
+    ) -> impl Future<Output = Result<Self>> {
+        variables.with_group("rms_norm", async move |v| {
+            Ok(Self {
+                scale: scale(
+                    v.get_weight(&[config.hidden_size], "weight", Default::default())
+                        .await?,
+                ),
+                epsilon: rms_epsilon(f64::from(config.rms_norm_eps))?,
             })
-            .await
+        })
     }
     pub(crate) fn weight(&self) -> &Weight {
         match &self.scale {

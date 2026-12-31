@@ -176,7 +176,8 @@ own the current BF16/FP8 admission rules.
 
 The [training/resume check](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/tests/smollm3_training.rs)
 shows the complete continuation and compares the next update with an
-uninterrupted run. [`sft_loss`](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/src/smollm/smollm3/training.rs)
-owns shifted-label and masking semantics; an all-masked example must be skipped.
+uninterrupted run. [`TransformerModel::sft_loss`](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/src/model.rs)
+scores text on fresh state and delegates shifting and masking to `causal_lm_loss`.
+Skip all-masked examples.
 See [strict optimizer resume](optimizers.md#named-state-and-strict-resume) for
 incomplete updates and state-policy compatibility.

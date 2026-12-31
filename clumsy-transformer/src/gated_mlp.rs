@@ -79,11 +79,8 @@ impl MlpConfig {
 }
 impl ModuleConfiguration for MlpConfig {
     type Module = Mlp;
-    async fn load(self, variables: VarBuilder) -> Result<Mlp> {
-        self.load_with(variables, async |input, output, v| {
-            linear_b(input, output, false, v).await
-        })
-        .await
+    fn load(self, variables: VarBuilder) -> impl Future<Output = Result<Mlp>> {
+        self.load_with(variables, |input, output, v| linear_b(input, output, false, v))
     }
 }
 impl<P: Module<Output = Tensor>> Mlp<P> {
@@ -125,7 +122,7 @@ impl SerializableModule for Mlp {
     fn config(&self) -> &Self::Config {
         &self.config
     }
-    async fn load(config: Self::Config, _: &ModuleRegistry, variables: VarBuilder) -> Result<Self> {
-        config.load(variables).await
+    fn load(config: Self::Config, _: &ModuleRegistry, variables: VarBuilder) -> impl Future<Output = Result<Self>> {
+        config.load(variables)
     }
 }

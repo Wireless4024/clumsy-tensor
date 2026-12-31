@@ -30,8 +30,8 @@ pub(super) fn null_clear() -> Value {
 }
 
 pub(super) fn device(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({"type":"string", "title":"Device", "pattern":"^\\s*(cpu|(cuda|hip)(\\([0-9]+\\))?)\\s*$",
-        "description":"cpu, cuda(index), or hip(index). Loading checks build support and available memory.",
+    json_schema!({"type":"string", "title":"Device", "pattern":"^\\s*(cpu|(cuda|hip)(:[0-9]+|\\([0-9]+\\))?)\\s*$",
+        "description":"cpu, cuda or hip. GPU indices accept cuda:0 or cuda(0), likewise for hip. Loading checks build support and available memory.",
         "x-widget":"device"})
 }
 pub(super) fn kv(_: &mut SchemaGenerator) -> Schema {
@@ -40,15 +40,25 @@ pub(super) fn kv(_: &mut SchemaGenerator) -> Schema {
         "description":"Null selects automatic KV. TurboQuant uses turboquant:KEY_BITS:VALUE_BITS. Architecture support is checked on load."})
 }
 pub(super) fn cache_mode(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({"type":"string", "enum":["resident","host","disk"], "title":"KV preservation",
+    use clumsy_transformer::decoder::CacheMode::{
+        Disk,
+        Host,
+        Resident,
+    };
+    json_schema!({"type":"string", "enum":[Resident,Host,Disk], "title":"KV preservation",
         "description":"Resident keeps KV only in its execution allocation. Host permits bounded CPU snapshots. Disk preserves encoded state through reusable staging into a managed directory."})
 }
 pub(super) fn host_backup_policy(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({"type":"string","enum":["pressure","early"],"title":"Cache backup policy",
+    use clumsy_transformer::decoder::HostBackupPolicy::{
+        Early,
+        Pressure,
+    };
+    json_schema!({"type":"string","enum":[Pressure,Early],"title":"Cache backup policy",
         "description":"Pressure preserves on demand. Early also backs up eligible idle contexts with bounded jobs and backing headroom. Applies to Host and Disk modes."})
 }
 pub(super) fn spec_type(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({"type":"string", "enum":["auto","none","draft-mtp","draft-dspark"], "title":"Drafter",
+    use clap::ValueEnum;
+    json_schema!({"type":"string", "enum": configuration::SpecType::value_variants(), "title":"Drafter",
         "description":"What proposes tokens ahead of the model for a lone greedy request. Auto uses the draft model when one is named, else the checkpoint's own drafting head, when the load can use it. None loads no drafter. Draft-mtp requires a multi-token prediction head and draft-dspark a DSpark draft model. FP8 KV or host or disk backing disables automatic drafting and rejects explicit drafters and draft models."})
 }
 pub(super) fn response() -> Response<ResponseBody> {
@@ -88,6 +98,46 @@ fn schemas() -> Value {
     }
     remove_defaults(&mut schemas);
     schemas
+}
+
+#[test]
+fn load_schema_enums_match_flags_and_saved_spellings() {
+    use clap::ValueEnum;
+    use clumsy_transformer::decoder::{
+        CacheMode,
+        HostBackupPolicy,
+    };
+    use configuration::SpecType;
+
+    let schema = schemas();
+    let fields = &schema["text"]["$defs"]["Overrides"]["properties"];
+    // Keep these matches exhaustive: a new decoder variant needs a form entry too.
+    let mut cache = [false; 3];
+    for name in fields["cache_mode"]["enum"].as_array().unwrap() {
+        let mode = name.as_str().unwrap().parse::<CacheMode>().unwrap();
+        assert_eq!(name, &json!(mode));
+        assert_eq!(name, &mode.to_string());
+        cache[match mode {
+            CacheMode::Resident => 0,
+            CacheMode::Host => 1,
+            CacheMode::Disk => 2,
+        }] = true;
+    }
+    assert!(cache.into_iter().all(|listed| listed));
+    let mut backup = [false; 2];
+    for name in fields["host_backup_policy"]["enum"].as_array().unwrap() {
+        let policy = name.as_str().unwrap().parse::<HostBackupPolicy>().unwrap();
+        assert_eq!(name, &json!(policy));
+        assert_eq!(name, &policy.to_string());
+        backup[match policy {
+            HostBackupPolicy::Pressure => 0,
+            HostBackupPolicy::Early => 1,
+        }] = true;
+    }
+    assert!(backup.into_iter().all(|listed| listed));
+    for variant in SpecType::value_variants() {
+        assert_eq!(json!(variant), variant.to_possible_value().unwrap().get_name());
+    }
 }
 
 #[test]

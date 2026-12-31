@@ -14,7 +14,7 @@ use crate::decoder::{
     ReplayStats,
     RequestId,
     ResumeContext,
-    Sampling,
+    Submission,
     TokenModel,
 };
 use crate::image::{
@@ -76,8 +76,17 @@ pub(crate) mod gguf;
 mod loading;
 mod registry;
 mod runtime;
-pub(crate) use loading::ResidentLoading;
-pub(crate) use loading::materialize_streaming;
+type ModelFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = Result<T>> + 'a>>;
+
+pub use loading::ResidentOptions;
+pub(crate) use loading::{
+    ComponentWeights,
+    ResidentLoading,
+    StreamingLoad,
+    TranscriptionSource,
+    text,
+    tower,
+};
 pub(crate) use registry::{
     AdapterFuture,
     Architecture,
@@ -102,6 +111,17 @@ pub(crate) use registry::{
 pub enum WeightSource {
     Pinned { budget: u64 },
     Disk,
+}
+impl WeightSource {
+    fn validate(self) -> Result<()> {
+        if let Self::Pinned { budget } = self {
+            ensure!(
+                budget > 0,
+                "pinned weights require a positive host budget; select Disk explicitly for disk streaming"
+            );
+        }
+        Ok(())
+    }
 }
 /// Hard default-device weight limit. KV, activations and host staging are separate.
 /// Two reusable slots overlap the current cluster with the incoming cluster.
@@ -143,9 +163,14 @@ pub enum Logits {
 /// not an input token. Convert external u32 IDs with `U24::checked` before calling.
 #[allow(async_fn_in_trait)]
 pub trait TransformerModel {
-    fn vocab_size(&self) -> usize;
-    fn max_seq_len(&self) -> usize;
     async fn forward(&self, tokens: &[U24], logits: Logits) -> Result<Tensor>;
+    /// Score a complete text sequence for supervised fine-tuning. Supply labels
+    /// aligned with the inputs; [`causal_lm_loss`] validates and shifts them once.
+    /// Skip all-masked sequences in optimizer loops.
+    async fn sft_loss(&self, tokens: &[U24], labels: &[U24]) -> Result<Tensor> {
+        let logits = self.forward(tokens, Logits::All).await?;
+        causal_lm_loss(&logits, labels).await
+    }
     /// Fresh-state execution of a family-prepared projected-image prompt.
     async fn forward_prepared(&self, _prompt: &PreparedPrompt, _logits: Logits) -> Result<Tensor> {
         anyhow::bail!("projected image input is not supported by this model")
@@ -161,12 +186,7 @@ pub async fn causal_lm_loss(logits: &Tensor, labels: &[U24]) -> Result<Tensor> {
         "labels must align with all-token logits"
     );
     let vocab = logits.layout().dim(1);
-    ensure!(
-        labels
-            .iter()
-            .all(|id| id.get() == U24::MAX || (id.get() as usize) < vocab),
-        "label outside model vocabulary"
-    );
+    crate::input::validate_labels(labels, vocab)?;
     let targets = labels
         .iter()
         .skip(1)
@@ -198,8 +218,10 @@ pub async fn causal_lm_loss(logits: &Tensor, labels: &[U24]) -> Result<Tensor> {
 /// policy changes waiting behavior without disabling the loader or streaming APIs.
 /// `weight_streaming` selects a hard default-device weight ceiling and overrides
 /// resident block sizing. Smol's decoder groups share one execution owner;
-/// explicit non-layer placement remains independent. Streaming requires a local
-/// async file runtime, uses eager execution and excludes KV/activation memory.
+/// explicit non-layer placement remains independent. Qwen3.5 rolls whole decoder
+/// layers on one owner, keeping the embedding, head and final norm resident.
+/// Streaming is eager text inference without a drafter. It requires a local
+/// async file runtime and excludes KV/activation memory from the weight budget.
 #[derive(Clone, Debug)]
 pub struct ModelLoadOptions {
     pub mode: LoadMode,
@@ -283,7 +305,9 @@ pub struct ModelLoadOptions {
 /// tokens the model scores within rounding of each other.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Drafter {
-    /// The checkpoint's own drafting head when this load can use it, else none.
+    /// Use the named donor if present. Otherwise Qwen3.5 prefers an embedded
+    /// DSpark over MTP, SmolLM3 checks only its one-step MTP, and Gemma 4
+    /// checks for its assistant. No compatible head means ordinary decoding.
     #[default]
     Auto,
     /// No drafter. A head in the checkpoint is not loaded and keeps no history.
@@ -338,7 +362,7 @@ impl Default for ModelLoadOptions {
             tuning_profile: None,
             lanes: None,
             kv_format: None,
-            weight_block_bytes: (!cfg!(feature = "unpacked-weights")).then_some(256 * 1024 * 1024),
+            weight_block_bytes: ResidentOptions::default().weight_block_bytes,
             weight_streaming: None,
             phase_memory: Default::default(),
             retained_host_bytes: 0,
@@ -391,10 +415,7 @@ impl ModelLoadOptions {
         if let Some(profile) = &self.placement_profile {
             return Ok(profile.weight_blocks);
         }
-        self.weight_block_bytes
-            .map(WeightBlocks::compact)
-            .transpose()
-            .context("invalid weight_block_bytes")
+        loading::weight_blocks(self.weight_block_bytes)
     }
     pub(crate) fn resolved_placement(&self) -> Result<PlacementProfile> {
         Ok(PlacementProfile {
@@ -537,12 +558,12 @@ impl ModelLoadOptions {
         }
         if self.activation_checkpointing {
             ensure!(
-                (config.downcast_ref::<crate::qwen::qwen3_5::Config>().is_some()
-                    || config.downcast_ref::<crate::gemma::gemma4::Config>().is_some())
+                capabilities.activation_checkpointing
                     && self.mode == LoadMode::Training
                     && adapted
                     && self.weight_streaming.is_none(),
-                "activation checkpointing requires resident Qwen3.5 or Gemma 4 LoRA training"
+                "activation checkpointing requires resident LoRA training on a supported architecture (got {})",
+                config.architecture()
             );
         }
         ensure!(
@@ -598,12 +619,11 @@ impl ModelLoadOptions {
                 streaming.budget_bytes > 0 && (2..=1024).contains(&streaming.slots),
                 "streamed weights require a positive budget and 2..1024 GPU slots"
             );
-            if let WeightSource::Pinned { budget } = streaming.source {
-                ensure!(
-                    budget > 0,
-                    "pinned weights require a positive host budget; select Disk explicitly for disk streaming"
-                );
-            }
+            streaming.source.validate()?;
+            ensure!(
+                matches!(self.drafting.drafter, Drafter::Auto | Drafter::None),
+                "explicit drafting requires resident weights"
+            );
         }
         if let Some(blocks) = self.resident_blocks()? {
             ensure!(
@@ -662,26 +682,23 @@ impl LoadedModel {
         model: M,
         placement: Placement,
         training: Option<VarStore>,
+        image_input: Option<Rc<dyn ImageInput>>,
         options: &ModelLoadOptions,
     ) -> Result<Self> {
         if let Some(progress) = &options.progress {
-            progress.stage("allocating_cache");
+            progress.stage(crate::progress::LoadStage::AllocatingCache);
         }
         Ok(Self {
             runtime: runtime::runtime(model, options.lanes).await?,
             placement,
             training,
-            image_input: None,
+            image_input,
         })
-    }
-    pub(crate) fn with_image_input(mut self, image_input: Option<Rc<dyn ImageInput>>) -> Self {
-        self.image_input = image_input;
-        self
     }
 }
 impl AutoTransformerModel {
     /// Load an HF config directory or a self-describing native checkpoint.
-    pub async fn load(path: impl AsRef<Path>, device: Device, lanes: DecoderConfig) -> Result<Self> {
+    pub fn load(path: impl AsRef<Path>, device: Device, lanes: DecoderConfig) -> impl Future<Output = Result<Self>> {
         Self::load_with_options(
             path,
             device,
@@ -690,7 +707,6 @@ impl AutoTransformerModel {
                 ..Default::default()
             },
         )
-        .await
     }
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "model.load_path"))]
     pub async fn load_with_options(path: impl AsRef<Path>, device: Device, options: ModelLoadOptions) -> Result<Self> {
@@ -734,7 +750,7 @@ impl AutoTransformerModel {
         let kv_format = options.validate(&config)?;
         if let Some(adapter) = options.adapter.take() {
             if let Some(progress) = &options.progress {
-                progress.stage("reading_adapter");
+                progress.stage(crate::progress::LoadStage::ReadingAdapter);
             }
             let (lora, factors) = config.read_adapter(&source, &adapter).await?;
             options.lora = Some(lora);
@@ -773,7 +789,7 @@ impl AutoTransformerModel {
         } = config.load(source, device, options, kv_format).await?;
         runtime.bind_cache_namespace(namespace)?;
         if let Some(progress) = &progress {
-            progress.stage("ready");
+            progress.stage(crate::progress::LoadStage::Ready);
         }
         log::info!(
             "model_ready architecture={architecture} model_type={model_type} elapsed_ms={}",
@@ -805,11 +821,7 @@ impl AutoTransformerModel {
             "native replay is currently qualified only for inference loads"
         );
         ensure!(
-            self.placement
-                .report()?
-                .groups
-                .iter()
-                .all(|group| group.residency == clumsy_nn::Residency::Resident),
+            self.placement.fully_resident()?,
             "Auto native replay currently requires resident weights"
         );
         let device = self.runtime.enable_native_replay(self.placement.clone())?;
@@ -860,8 +872,8 @@ impl AutoTransformerModel {
             .context("model was not loaded for training")?
             .parameters())
     }
-    pub async fn forward(&self, tokens: &[U24], logits: Logits) -> Result<Tensor> {
-        TransformerModel::forward(self, tokens, logits).await
+    pub fn forward(&self, tokens: &[U24], logits: Logits) -> impl Future<Output = Result<Tensor>> {
+        TransformerModel::forward(self, tokens, logits)
     }
     /// Collect bounded successful append/full-forward geometry. Keep a clone of
     /// the handle to snapshot outside generation; preparation is excluded. The
@@ -877,9 +889,6 @@ impl AutoTransformerModel {
         self.runtime.lanes_mut()?.set_workload_observer(observer.clone())?;
         self.workload = observer;
         Ok(())
-    }
-    pub async fn forward_prepared(&self, prompt: &PreparedPrompt, logits: Logits) -> Result<Tensor> {
-        TransformerModel::forward_prepared(self, prompt, logits).await
     }
     /// The allocated lanes' settings, with `max_host_bytes` resolved to
     /// `CacheBudget::Bytes` (zero for Resident). A format reset resolves the
@@ -1019,12 +1028,6 @@ impl AutoTransformerModel {
     }
 }
 impl TransformerModel for AutoTransformerModel {
-    fn vocab_size(&self) -> usize {
-        self.runtime.vocab_size()
-    }
-    fn max_seq_len(&self) -> usize {
-        self.runtime.max_seq_len()
-    }
     async fn forward(&self, tokens: &[U24], logits: Logits) -> Result<Tensor> {
         let output = with_tuning_context(self.tuning.as_ref(), || self.runtime.forward(tokens, logits)).await?;
         if let Some(observer) = &self.workload {
@@ -1080,11 +1083,11 @@ impl AutoGenerator {
     pub fn has_maintenance(&self) -> bool {
         self.inner.has_maintenance()
     }
-    pub async fn maintenance(&mut self) -> Result<()> {
-        self.inner.maintenance().await
+    pub fn maintenance(&mut self) -> impl Future<Output = Result<()>> {
+        self.inner.maintenance()
     }
-    pub async fn quiesce(&mut self) -> Result<()> {
-        self.inner.quiesce().await
+    pub fn quiesce(&mut self) -> impl Future<Output = Result<()>> {
+        self.inner.quiesce()
     }
     pub fn set_limits(&mut self, limits: crate::decoder::GenerationLimits) -> Result<()> {
         self.inner.set_limits(limits)
@@ -1109,41 +1112,13 @@ impl AutoGenerator {
     pub fn evict_prefix(&mut self, tokens: &[U24], retain_tokens: usize) -> usize {
         self.inner.evict_prefix(tokens, retain_tokens)
     }
-    pub fn submit(&mut self, prompt: Vec<U24>, max_new_tokens: u32) -> Result<RequestId> {
-        self.submit_with_sampling(prompt, max_new_tokens, Sampling::default())
+    /// Queue an independent text or prepared turn. Defaults to greedy decoding.
+    pub fn submit(&mut self, submission: Submission) -> Result<RequestId> {
+        self.inner.submit(submission)
     }
-    /// Submit an independent sampling stream; `submit` keeps greedy decoding.
-    pub fn submit_with_sampling(
-        &mut self,
-        prompt: Vec<U24>,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<RequestId> {
-        self.inner.submit(prompt, max_new_tokens, sampling)
-    }
-    pub fn submit_prepared(&mut self, prompt: PreparedPrompt, max_new_tokens: u32) -> Result<RequestId> {
-        self.submit_prepared_with_sampling(prompt, max_new_tokens, Sampling::default())
-    }
-    /// Retain a completed ordinary-text lane for continuation or detached export.
-    pub fn submit_retained(
-        &mut self,
-        prompt: Vec<U24>,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<(RequestId, GenerationContextId)> {
-        self.inner.submit_retained(prompt, max_new_tokens, sampling)
-    }
-    /// Retain text and optionally save an exact numerical checkpoint before
-    /// the template's generation suffix. See [`Self::resume_context_with_checkpoint`].
-    pub fn submit_retained_with_checkpoint(
-        &mut self,
-        prompt: Vec<U24>,
-        stable_prefix_tokens: usize,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<(RequestId, GenerationContextId)> {
-        self.inner
-            .submit_retained_with_checkpoint(prompt, stable_prefix_tokens, max_new_tokens, sampling)
+    /// Retain the completed lane for continuation, optionally checkpointing a stable prefix.
+    pub fn submit_retained(&mut self, submission: Submission) -> Result<(RequestId, GenerationContextId)> {
+        self.inner.submit_retained(submission)
     }
     /// Predict total owned host snapshot tensor payload after export, without copying.
     pub fn export_context_host_bytes(&self, context: GenerationContextId) -> Result<Option<u64>> {
@@ -1151,13 +1126,19 @@ impl AutoGenerator {
     }
     /// Export immutable CPU tensors without GPU ownership in the checkpoint.
     /// The source context remains usable until explicitly released or evicted.
-    pub async fn export_context(&mut self, context: GenerationContextId) -> Result<Option<GenerationCheckpoint>> {
-        self.inner.export_context(context).await
+    pub fn export_context(
+        &mut self,
+        context: GenerationContextId,
+    ) -> impl Future<Output = Result<Option<GenerationCheckpoint>>> {
+        self.inner.export_context(context)
     }
     /// Import after reloading the same immutable ModelLoadPlan. Both model
     /// generation and complete numerical representation are validated.
-    pub async fn import_context(&mut self, checkpoint: &GenerationCheckpoint) -> Result<GenerationContextId> {
-        self.inner.import_context(checkpoint).await
+    pub fn import_context<'a>(
+        &'a mut self,
+        checkpoint: &'a GenerationCheckpoint,
+    ) -> impl Future<Output = Result<GenerationContextId>> {
+        self.inner.import_context(checkpoint)
     }
     /// Additional prepared input allocations needed by an import.
     pub fn import_resources<C>(&self, checkpoint: &GenerationCheckpoint<C>) -> Result<clumsy_nn::resource::Bundle> {
@@ -1178,63 +1159,16 @@ impl AutoGenerator {
     }
     /// Restore the core with fresh IDs; the saved caller continuation remains
     /// available by reference even if this operation fails or is cancelled.
-    pub async fn import_request<C>(
-        &mut self,
-        checkpoint: &GenerationCheckpoint<C>,
-    ) -> Result<(RequestId, Option<GenerationContextId>)> {
-        self.inner.import_request(&checkpoint.core).await
+    pub fn import_request<'a, C>(
+        &'a mut self,
+        checkpoint: &'a GenerationCheckpoint<C>,
+    ) -> impl Future<Output = Result<(RequestId, Option<GenerationContextId>)>> {
+        self.inner.import_request(&checkpoint.core)
     }
-    pub fn submit_prepared_with_sampling(
-        &mut self,
-        prompt: PreparedPrompt,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<RequestId> {
-        self.inner.submit_prepared(prompt, max_new_tokens, sampling)
-    }
-    /// Retain the completed conditioned lane for a later text continuation.
-    pub fn submit_retained_prepared(
-        &mut self,
-        prompt: PreparedPrompt,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<(RequestId, GenerationContextId)> {
-        self.inner.submit_retained_prepared(prompt, max_new_tokens, sampling)
-    }
-    /// Also retain one image-complete stable prefix, within the decoder's host
-    /// snapshot budget, for templates that later rewrite their assistant preamble.
-    pub fn submit_retained_prepared_with_checkpoint(
-        &mut self,
-        prompt: PreparedPrompt,
-        stable_prefix_tokens: usize,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<(RequestId, GenerationContextId)> {
-        self.inner
-            .submit_retained_prepared_with_checkpoint(prompt, stable_prefix_tokens, max_new_tokens, sampling)
-    }
-    /// Resume from its complete committed prefix or an exact retained checkpoint.
-    pub fn resume_context(
-        &mut self,
-        context: GenerationContextId,
-        prompt: Vec<U24>,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<ResumeContext> {
-        self.inner.resume_context(context, prompt, max_new_tokens, sampling)
-    }
-    /// Reuse the complete lane when compatible, otherwise its exact stable
-    /// checkpoint; capture the next supplied boundary as prefill reaches it.
-    pub fn resume_context_with_checkpoint(
-        &mut self,
-        context: GenerationContextId,
-        prompt: Vec<U24>,
-        stable_prefix_tokens: usize,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<ResumeContext> {
-        self.inner
-            .resume_context_with_checkpoint(context, prompt, stable_prefix_tokens, max_new_tokens, sampling)
+    /// Reuse a compatible completed lane or its stable checkpoint. Supply the
+    /// full rendered tokens, not new projections. A capacity wait leaves the source intact.
+    pub fn resume_context(&mut self, context: GenerationContextId, submission: Submission) -> Result<ResumeContext> {
+        self.inner.resume_context(context, submission)
     }
     pub fn release_context(&mut self, context: GenerationContextId) -> bool {
         self.inner.release_context(context)
@@ -1292,14 +1226,14 @@ impl AutoSession<'_> {
     pub fn set_enabled(&mut self, enabled: bool) {
         self.lanes.set_enabled(self.lane, enabled).expect("session lane");
     }
-    pub async fn download(&mut self) -> Result<()> {
-        self.lanes.download(self.lane).await
+    pub fn download(&mut self) -> impl Future<Output = Result<()>> {
+        self.lanes.download(self.lane)
     }
-    pub async fn offload(&mut self) -> Result<()> {
-        self.lanes.offload(self.lane).await
+    pub fn offload(&mut self) -> impl Future<Output = Result<()>> {
+        self.lanes.offload(self.lane)
     }
-    pub async fn restore(&mut self) -> Result<()> {
-        self.lanes.restore(self.lane).await
+    pub fn restore(&mut self) -> impl Future<Output = Result<()>> {
+        self.lanes.restore(self.lane)
     }
     pub fn evict_host(&mut self) -> Result<()> {
         self.lanes.evict_host(self.lane)
@@ -1314,7 +1248,7 @@ impl AutoSession<'_> {
         with_tuning_context(self.tuning.as_ref(), || lanes.append(&inputs, Logits::Last)).await
     }
     /// Append a prepared prefill chunk; return the final-token logits row `[1, vocabulary]`.
-    pub async fn forward_prepared(&mut self, input: PreparedInput<'_>) -> Result<Tensor> {
+    pub async fn append_prepared(&mut self, input: PreparedInput<'_>) -> Result<Tensor> {
         let inputs = [PreparedLaneInput { lane: self.lane, input }];
         let lanes = &mut *self.lanes;
         with_tuning_context(self.tuning.as_ref(), || lanes.append_prepared(&inputs, Logits::Last)).await

@@ -34,7 +34,7 @@ async fn fixture(device: &Device, bias: bool, activation: Activation) -> Result<
         Device::Cpu,
         &registry,
         LoraConfig {
-            targets: vec!["proj".into()],
+            targets: Box::new(["proj".into()]),
             rank: 2,
             alpha: 3.,
         },
@@ -172,7 +172,7 @@ async fn frozen_base_keeps_input_derivatives_and_capture_replays_them() -> Resul
         Device::Cpu,
         &registry,
         LoraConfig {
-            targets: vec![String::new()],
+            targets: Box::new([Box::default()]),
             rank: 1,
             alpha: 3.,
         },

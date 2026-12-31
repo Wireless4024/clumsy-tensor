@@ -13,6 +13,7 @@ use clumsy_tensor::tuning::{
     WorkloadReport,
 };
 use clumsy_transformer::decoder::PreparationCase;
+use clumsy_transformer::decoder::Submission;
 use std::num::NonZeroUsize;
 
 fn prefill(report: &ModelProfileReport) -> &WorkloadReport {
@@ -41,7 +42,7 @@ async fn ordinary_generator_reuses_preparation_workload() -> Result<()> {
     model.prepare_inference(&cases).await?;
     assert!(prefill(&profile.report()).points.iter().any(|point| point.extent == 32));
     let mut generator = model.into_generator(NonZeroUsize::new(512).unwrap())?;
-    generator.submit(fixture::prompt(100, 11), 1)?;
+    generator.submit(Submission::new(fixture::prompt(100, 11), 1))?;
     let mut processed = 0;
     let mut emitted = 0;
     while !generator.is_idle() {

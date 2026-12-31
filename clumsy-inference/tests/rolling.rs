@@ -41,19 +41,19 @@ async fn check(device: Device) -> Result<()> {
     let base = metadata
         .groups
         .iter()
-        .filter(|g| g.kind != "decoder_layer")
+        .filter(|g| g.kind.as_ref() != "decoder_layer")
         .map(|g| g.weight_bytes)
         .sum::<u64>();
     let layer_bytes = metadata
         .groups
         .iter()
-        .filter(|g| g.kind == "decoder_layer")
+        .filter(|g| g.kind.as_ref() == "decoder_layer")
         .map(|g| g.weight_bytes)
         .sum::<u64>();
     let layer_capacity = metadata
         .groups
         .iter()
-        .filter(|g| g.kind == "decoder_layer")
+        .filter(|g| g.kind.as_ref() == "decoder_layer")
         .map(|g| g.weight_bytes + 16 * g.members.len() as u64)
         .max()
         .unwrap();
@@ -74,7 +74,7 @@ async fn check(device: Device) -> Result<()> {
                 .all(|c| c.groups.len() == 1 && c.capacity_bytes <= report.slot_allowance.unwrap())
         );
         assert!(report.placement.groups.iter().all(|g| g.residency
-            == if g.kind == "decoder_layer" {
+            == if g.kind.as_ref() == "decoder_layer" {
                 Residency::Streamed
             } else {
                 Residency::Resident
@@ -128,7 +128,7 @@ async fn check(device: Device) -> Result<()> {
                 0
             }
         );
-        rolling.placement().trim_evictable().await?;
+        rolling.placement().trim_evictable()?;
         assert_eq!(
             rolling.placement().stats()?.resident_weight_bytes["model"],
             report.resident_bytes["model"]

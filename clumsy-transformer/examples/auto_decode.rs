@@ -6,6 +6,7 @@ use anyhow::{
     ensure,
 };
 use clumsy_nn::Device;
+use clumsy_transformer::decoder::Submission;
 use clumsy_transformer::{
     AutoTransformerModel,
     ModelLoadOptions,
@@ -70,7 +71,7 @@ async fn main() -> Result<()> {
     .await?;
     // The generator reuses these lanes and applies the checkpoint's EOS policy.
     let mut generator = model.into_generator(NonZeroUsize::new(32).unwrap())?;
-    generator.submit(tokens, max_new_tokens)?;
+    generator.submit(Submission::new(tokens, max_new_tokens))?;
     let mut generated = Vec::new();
     let mut finish = None;
     while !generator.is_idle() {

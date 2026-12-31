@@ -16,6 +16,7 @@ use clumsy_tensor::operation::reduction::{
     Extremum,
     extreme_index,
 };
+use clumsy_transformer::decoder::Submission;
 use clumsy_transformer::{
     AutoTransformerModel,
     ImageFeatures,
@@ -31,7 +32,6 @@ use clumsy_transformer::{
         KvFormat,
         LaneInput,
         ResumeContext,
-        Sampling,
         TokenDecoder,
         TokenModel,
     },
@@ -397,10 +397,10 @@ async fn check_model<M: TokenModel<Observation: std::fmt::Display> + Transformer
     // Cancellation releases a partially consumed image; generation uses chunks
     // splitting both the image span and the final text tail.
     let mut batcher = ContinuousBatcher::new(model, decoder_config(), NonZeroUsize::new(3).unwrap()).await?;
-    let cancelled = batcher.submit_prepared(prompts[1].clone(), 2)?;
+    let cancelled = batcher.submit(Submission::prepared(prompts[1].clone(), 2))?;
     assert!(batcher.step().await?.tokens.is_empty());
     assert!(batcher.cancel(cancelled));
-    let request = batcher.submit_prepared(prompts[0].clone(), 2)?;
+    let request = batcher.submit(Submission::prepared(prompts[0].clone(), 2))?;
     assert!(batcher.step().await?.tokens.is_empty());
     // Detached features cross through CPU even for native model execution;
     // import must restore the model's device and exact preparation identity.
@@ -448,7 +448,7 @@ async fn check_model<M: TokenModel<Observation: std::fmt::Display> + Transformer
 
     // A completed generator keeps the same image-conditioned state as the
     // independently replayed session, including Qwen's rotary position delta.
-    let (retained_request, context) = batcher.submit_retained_prepared(prompts[0].clone(), 2, Sampling::default())?;
+    let (retained_request, context) = batcher.submit_retained(Submission::prepared(prompts[0].clone(), 2))?;
     let mut retained_tokens = Vec::new();
     let mut ticks = 0;
     while !batcher.is_idle() {
@@ -485,8 +485,7 @@ async fn check_model<M: TokenModel<Observation: std::fmt::Display> + Transformer
         .to_device(&Device::Cpu)
         .await?
         .as_slice::<u32>()?[0];
-    let ResumeContext::Submitted(continued) =
-        batcher.resume_context(context, rendered.clone(), 1, Sampling::default())?
+    let ResumeContext::Submitted(continued) = batcher.resume_context(context, Submission::new(rendered.clone(), 1))?
     else {
         anyhow::bail!("compatible image-conditioned context was not resumed");
     };
@@ -556,18 +555,15 @@ async fn check_template_checkpoint<M: TokenModel + TransformerModel>(
     .as_slice::<u32>()?[0];
     let mut batcher = ContinuousBatcher::new(model, decoder_config(), NonZeroUsize::new(24).unwrap()).await?;
     let (_, context) =
-        batcher.submit_retained_prepared_with_checkpoint(original.clone(), boundary, 1, Sampling::default())?;
+        batcher.submit_retained(Submission::prepared(original.clone(), 1).with_checkpoint(Some(boundary)))?;
     let split = batcher.step().await?;
     assert!(split.tokens.is_empty());
     assert_eq!(split.processed_tokens, boundary);
     assert!(batcher.decoder().usage().host_bytes > 0);
     assert_eq!(batcher.step().await?.tokens.len(), 1);
-    let ResumeContext::Submitted(request) = batcher.resume_context_with_checkpoint(
+    let ResumeContext::Submitted(request) = batcher.resume_context(
         context,
-        canonical.tokens().to_vec(),
-        canonical.tokens().len(),
-        1,
-        Sampling::default(),
+        Submission::new(canonical.tokens().to_vec(), 1).with_checkpoint(Some(canonical.tokens().len())),
     )?
     else {
         anyhow::bail!("image-complete template checkpoint was not resumed");
@@ -647,7 +643,7 @@ async fn check(family: &str, directory: &str, device: Device, backend: &str, tol
             }],
         )?;
         let mut independent = model.session(24)?;
-        independent.forward_prepared(varied.full()).await?;
+        independent.append_prepared(varied.full()).await?;
         let expected_next = independent.forward_with(&reference.continuation, Logits::Last).await?;
         let mut packed = TokenDecoder::new(&model, decoder_config()).await?;
         packed
@@ -760,12 +756,12 @@ async fn check(family: &str, directory: &str, device: Device, backend: &str, tol
         .await?;
     }
     let mut session = auto.session(0)?;
-    session.forward_prepared(prompts[0].chunk(0..4)?).await?;
-    let tail = session.forward_prepared(prompts[0].chunk(4..10)?).await?;
+    session.append_prepared(prompts[0].chunk(0..4)?).await?;
+    let tail = session.append_prepared(prompts[0].chunk(4..10)?).await?;
     compare_same(&full, &tail, "Auto prepared session/full").await?;
     session.reset();
     let mut generator = auto.into_generator(NonZeroUsize::new(3).unwrap())?;
-    let request = generator.submit_prepared(prompts[0].clone(), 1)?;
+    let request = generator.submit(Submission::prepared(prompts[0].clone(), 1))?;
     assert!(generator.step().await?.tokens.is_empty());
     let continuation = vec![3u8, 1, 4, 1, 5];
     let checkpoint = generator.export_request(request, 0, &continuation).await?;
@@ -797,21 +793,14 @@ async fn check(family: &str, directory: &str, device: Device, backend: &str, tol
     assert_eq!(emitted, [expected]);
     assert!(generator.is_idle());
     drop(checkpoint);
-    let (_, context) = generator.submit_retained_prepared_with_checkpoint(
-        prompts[0].clone(),
-        checkpoint_prefix,
-        1,
-        Sampling::default(),
-    )?;
+    let (_, context) = generator
+        .submit_retained(Submission::prepared(prompts[0].clone(), 1).with_checkpoint(Some(checkpoint_prefix)))?;
     while !generator.is_idle() {
         generator.step().await?;
     }
-    let ResumeContext::Submitted(request) = generator.resume_context_with_checkpoint(
+    let ResumeContext::Submitted(request) = generator.resume_context(
         context,
-        canonical.tokens().to_vec(),
-        canonical.tokens().len(),
-        1,
-        Sampling::default(),
+        Submission::new(canonical.tokens().to_vec(), 1).with_checkpoint(Some(canonical.tokens().len())),
     )?
     else {
         anyhow::bail!("Auto template checkpoint was not resumed");
@@ -941,7 +930,7 @@ async fn cpu_qwen_projected_q8_cache() -> Result<()> {
         }],
     )?;
     let mut session = model.session(24)?;
-    let logits = session.forward_prepared(prompt.full()).await?;
+    let logits = session.append_prepared(prompt.full()).await?;
     ensure!(
         values(&logits).await?.iter().all(|value| value.is_finite()),
         "nonfinite Q8 prefill"

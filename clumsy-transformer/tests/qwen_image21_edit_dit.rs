@@ -153,28 +153,15 @@ fn reference_cache_geometry() -> Result<()> {
         "axes_dims_rope":[16,56,56], "eps":1e-6, "causal_condition":true,
     }))?;
     let shape = |slots, geometry| ReferenceShape { slots, geometry };
-    assert_eq!(
-        config.references_prefix_cache_bytes(7, &[shape(2..4, [2, 4])])?,
-        13 * 2 * 256 * 4
-    );
-    assert_eq!(
-        config.references_prefix_cache_bytes(4, &[shape(0..1, [2, 2])])?,
-        7 * 2 * 256 * 4
-    );
-    assert_eq!(
-        config.references_prefix_cache_bytes(4, &[shape(3..4, [2, 2])])?,
-        7 * 2 * 256 * 4
-    );
+    assert_eq!(config.prefix_cache_bytes(7, &[shape(2..4, [2, 4])])?, 13 * 2 * 256 * 4);
+    assert_eq!(config.prefix_cache_bytes(4, &[shape(0..1, [2, 2])])?, 7 * 2 * 256 * 4);
+    assert_eq!(config.prefix_cache_bytes(4, &[shape(3..4, [2, 2])])?, 7 * 2 * 256 * 4);
     // Expanded reference rows are not rotary frame positions.
     assert_eq!(
-        config.references_prefix_cache_bytes(4097, &[shape(0..4096, [128, 128])])?,
+        config.prefix_cache_bytes(4097, &[shape(0..4096, [128, 128])])?,
         16385 * 2 * 256 * 4
     );
-    assert!(
-        config
-            .references_prefix_cache_bytes(8190, &[shape(0..1, [2, 2])])
-            .is_ok()
-    );
+    assert!(config.prefix_cache_bytes(8190, &[shape(0..1, [2, 2])]).is_ok());
     let reversed = Range {
         start: usize::MAX,
         end: 0,
@@ -191,22 +178,15 @@ fn reference_cache_geometry() -> Result<()> {
         (usize::MAX, 0..1, [2, 2]),
         (7, reversed, [2, 4]),
     ] {
-        assert!(
-            config
-                .references_prefix_cache_bytes(rows, &[shape(slots, geometry)])
-                .is_err()
-        );
+        assert!(config.prefix_cache_bytes(rows, &[shape(slots, geometry)]).is_err());
     }
+    assert_eq!(config.prefix_cache_bytes(7, &[])?, 7 * 2 * 256 * 4);
     assert_eq!(
-        config.references_prefix_cache_bytes(7, &[])?,
-        config.prefix_cache_bytes(7)?
-    );
-    assert_eq!(
-        config.references_prefix_cache_bytes(15, &[shape(2..4, [2, 4]), shape(7..13, [4, 6]),])?,
+        config.prefix_cache_bytes(15, &[shape(2..4, [2, 4]), shape(7..13, [4, 6]),])?,
         39 * 2 * 256 * 4
     );
     assert_eq!(
-        config.references_prefix_cache_bytes(13, &[shape(2..4, [2, 4]), shape(4..10, [4, 6]),])?,
+        config.prefix_cache_bytes(13, &[shape(2..4, [2, 4]), shape(4..10, [4, 6]),])?,
         37 * 2 * 256 * 4
     );
     for references in [
@@ -215,22 +195,18 @@ fn reference_cache_geometry() -> Result<()> {
         vec![shape(2..4, [2, 4]), shape(4..6, [4, 6])],
         vec![shape(2..4, [2, 4]), shape(10..16, [4, 6])],
     ] {
-        assert!(config.references_prefix_cache_bytes(15, &references).is_err());
+        assert!(config.prefix_cache_bytes(15, &references).is_err());
     }
     assert!(
         config
-            .references_prefix_cache_bytes(8, &[shape(0..2, [2, 4]), shape(2..8, [4, 6]),])
+            .prefix_cache_bytes(8, &[shape(0..2, [2, 4]), shape(2..8, [4, 6]),])
             .is_err()
     );
     // Each reference fits alone, but their combined frame advancement does not.
+    assert!(config.prefix_cache_bytes(8188, &[shape(0..2, [2, 4])]).is_ok());
     assert!(
         config
-            .references_prefix_cache_bytes(8188, &[shape(0..2, [2, 4])])
-            .is_ok()
-    );
-    assert!(
-        config
-            .references_prefix_cache_bytes(8188, &[shape(0..2, [2, 4]), shape(2..4, [2, 4]),])
+            .prefix_cache_bytes(8188, &[shape(0..2, [2, 4]), shape(2..4, [2, 4]),])
             .is_err()
     );
     Ok(())
@@ -308,7 +284,9 @@ async fn numerical(device: Device, backend: &str, multiple: Option<bool>, strict
         }
         let references = case.references(&images);
         assert_eq!(
-            model.references_prefix_cache_bytes(conditioning.layout().dim(0), &case.shapes())?,
+            model
+                .config()
+                .prefix_cache_bytes(conditioning.layout().dim(0), &case.shapes())?,
             case.retained_bytes
         );
         assert_eq!(case.steps.len(), 3);
@@ -320,7 +298,7 @@ async fn numerical(device: Device, backend: &str, multiple: Option<bool>, strict
         assert_eq!(latents.shape()[1..], case.target_geometry);
         let mut observed = BTreeMap::new();
         let (velocity, cache) = model
-            .prefill_with_references_observed(
+            .prefill_observed(
                 &latents,
                 &conditioning,
                 &references,
@@ -355,7 +333,7 @@ async fn numerical(device: Device, backend: &str, multiple: Option<bool>, strict
             }
         }
         let full = model
-            .velocity_with_references(&latents, &conditioning, &references, first.timestep)
+            .velocity(&latents, &conditioning, &references, first.timestep)
             .await?;
         same(&velocity, &full, "cache extraction preserves the full pass").await?;
         for step in &case.steps[1..] {
@@ -370,7 +348,7 @@ async fn numerical(device: Device, backend: &str, multiple: Option<bool>, strict
                 .await?;
             traces(&observed, &mut archive, &case, step, strict).await?;
             let full = model
-                .velocity_with_references(&latents, &conditioning, &references, step.timestep)
+                .velocity(&latents, &conditioning, &references, step.timestep)
                 .await?;
             compare(
                 &full,
@@ -407,7 +385,7 @@ async fn full_outputs(
 ) -> Result<(Tensor, Tensor)> {
     let mut full = None;
     let output = model
-        .velocity_with_references_observed(latents, conditioning, references, timestep, |name, tensor| {
+        .velocity_observed(latents, conditioning, references, timestep, |name, tensor| {
             if name == "proj_out" {
                 full = Some(tensor.clone());
             }
@@ -527,7 +505,7 @@ async fn contracts(device: Device) -> Result<()> {
     same(
         &velocity,
         &model
-            .velocity_with_references(&latents, &conditioning, &[case.reference(&strided)], 0.73)
+            .velocity(&latents, &conditioning, &[case.reference(&strided)], 0.73)
             .await?,
         "strided reference grid",
     )
@@ -538,7 +516,7 @@ async fn contracts(device: Device) -> Result<()> {
         let reference = ReferenceImage { latents: &image, slots };
         assert!(
             model
-                .velocity_with_references(&latents, &conditioning, &[reference], 0.5)
+                .velocity(&latents, &conditioning, &[reference], 0.5)
                 .await
                 .is_err()
         );
@@ -551,7 +529,7 @@ async fn contracts(device: Device) -> Result<()> {
     ] {
         assert!(
             model
-                .velocity_with_references(&latents, &conditioning, &[case.reference(&invalid)], 0.5)
+                .velocity(&latents, &conditioning, &[case.reference(&invalid)], 0.5)
                 .await
                 .is_err()
         );
@@ -559,7 +537,7 @@ async fn contracts(device: Device) -> Result<()> {
     if !matches!(device, Device::Cpu) {
         assert!(
             model
-                .velocity_with_references(
+                .velocity(
                     &latents,
                     &conditioning,
                     &[case.reference(&image.to_device(&Device::Cpu).await?)],
@@ -571,7 +549,7 @@ async fn contracts(device: Device) -> Result<()> {
     }
     assert!(
         model
-            .prefill_with_references(
+            .prefill(
                 &latents,
                 &conditioning,
                 &[case.reference(&image)],
@@ -592,7 +570,7 @@ async fn contracts(device: Device) -> Result<()> {
     let image_alias = source_image.to_tensor();
     let text_alias = source_text.to_tensor();
     let (_, cache) = model
-        .prefill_with_references(
+        .prefill(
             &latents,
             &text_alias,
             &[case.reference(&image_alias)],
@@ -655,7 +633,7 @@ async fn contracts(device: Device) -> Result<()> {
             prefix.velocity(manual.sample(), timestep).await?
         } else {
             let (prediction, prefix) = model
-                .prefill_with_references(
+                .prefill(
                     manual.sample(),
                     &conditioning,
                     &[case.reference(&image)],
@@ -772,7 +750,7 @@ async fn multiple_contracts(device: Device) -> Result<()> {
     same(
         &velocity,
         &model
-            .velocity_with_references(
+            .velocity(
                 &latents,
                 &conditioning,
                 &[
@@ -792,7 +770,7 @@ async fn multiple_contracts(device: Device) -> Result<()> {
     let acquisitions = model.placement().stats()?.outer_acquisitions;
     assert!(
         model
-            .velocity_with_references(
+            .velocity(
                 &latents,
                 &conditioning,
                 &[references[1].clone(), references[0].clone()],
@@ -803,7 +781,7 @@ async fn multiple_contracts(device: Device) -> Result<()> {
     );
     assert!(
         model
-            .velocity_with_references(
+            .velocity(
                 &latents,
                 &conditioning,
                 &[
@@ -821,7 +799,7 @@ async fn multiple_contracts(device: Device) -> Result<()> {
     let invalid = images[1].to_dtype(DType::F32).await?;
     assert!(
         model
-            .velocity_with_references(
+            .velocity(
                 &latents,
                 &conditioning,
                 &[
@@ -838,7 +816,7 @@ async fn multiple_contracts(device: Device) -> Result<()> {
     );
     assert!(
         model
-            .prefill_with_references(&latents, &conditioning, &references, 0.41, case.retained_bytes - 1)
+            .prefill(&latents, &conditioning, &references, 0.41, case.retained_bytes - 1)
             .await
             .is_err()
     );
@@ -856,7 +834,7 @@ async fn multiple_contracts(device: Device) -> Result<()> {
     let mut mutable_text = TensorMut::copy(&conditioning).await?;
     let text_alias = mutable_text.to_tensor();
     let (_, cache) = model
-        .prefill_with_references(
+        .prefill(
             &latents,
             &text_alias,
             &case.references(&aliases),
@@ -898,7 +876,7 @@ async fn multiple_contracts(device: Device) -> Result<()> {
             prefix.velocity(manual.sample(), timestep).await?
         } else {
             let (prediction, retained) = model
-                .prefill_with_references(
+                .prefill(
                     manual.sample(),
                     &conditioning,
                     &references,

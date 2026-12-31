@@ -1,5 +1,6 @@
 //! Immutable demand cache. Admission is atomic at group granularity.
 use super::{
+    Eviction,
     Group,
     Runtime,
     blocks::Block,
@@ -137,7 +138,7 @@ impl Replica {
 #[derive(Clone, Debug, Serialize)]
 pub struct CacheEntry {
     pub name: std::rc::Rc<str>,
-    pub owner: String,
+    pub owner: std::sync::Arc<str>,
     pub state: ResidencyState,
     pub bytes: u64,
     pub generation: u64,
@@ -205,6 +206,17 @@ impl Cache {
             loading_bytes: vec![0; count],
         }
     }
+    /// Count actual destinations (ready and in flight) plus idle pool backing.
+    /// Reservations without a destination are admission claims, not allocations.
+    pub(super) fn charge(&mut self, owner: usize, allocated: u64) -> Result<()> {
+        let physical = allocated
+            .checked_add(self.pools[owner].stats().cached_bytes as u64)
+            .context("physical cache extent overflow")?;
+        ensure!(physical <= self.budgets[owner], "physical cache budget exceeded");
+        let peak = &mut self.stats.peak_allocated_bytes[owner];
+        *peak = (*peak).max(physical);
+        Ok(())
+    }
     pub fn snapshot(&self, blocks: &[Block]) -> CacheStats {
         let mut stats = self.stats.clone();
         stats.reused_allocations = 0;
@@ -218,6 +230,25 @@ impl Cache {
         stats.staging_bytes = self.source_buffer.len() as u64;
         stats
     }
+}
+pub(super) fn protected_bytes(blocks: &[Block], owner: usize) -> Result<u64> {
+    blocks
+        .iter()
+        .filter(|b| b.owner == owner && b.replica.protected)
+        .try_fold(0u64, |n, b| n.checked_add(b.bytes as u64))
+        .context("protected block extent overflow")
+}
+pub(super) fn unit_bytes(blocks: &[Block], ids: impl IntoIterator<Item = usize>) -> Result<u64> {
+    ids.into_iter()
+        .filter(|&i| !blocks[i].replica.protected)
+        .try_fold(0u64, |n, i| n.checked_add(blocks[i].bytes as u64))
+        .context("group block extent overflow")
+}
+pub(super) fn host_payload(blocks: &[Block]) -> Result<u64> {
+    blocks
+        .iter()
+        .try_fold(0u64, |n, b| n.checked_add(b.used as u64))
+        .context("host payload extent overflow")
 }
 pub(super) fn live_bytes(blocks: &[Block], owner: usize) -> u64 {
     blocks
@@ -239,6 +270,16 @@ pub(super) fn evictable(blocks: &[Block], groups: &[Group], block: usize, owner:
         && slot.tensor.as_ref().is_some_and(Tensor::is_storage_unique)
 }
 impl Runtime {
+    /// Publish only after the entire batch has passed its fallible checks.
+    pub(super) fn publish(&mut self, block: usize, value: Tensor) {
+        let slot = &mut self.blocks[block].replica;
+        if slot.loads != 0 {
+            self.cache.stats.reloads += 1;
+        }
+        slot.loads += 1;
+        slot.tensor = Some(value);
+        slot.state = ResidencyState::Ready;
+    }
     pub(super) fn configure_cache(
         &mut self,
         owners: &[super::PlacementOwner],
@@ -270,19 +311,8 @@ impl Runtime {
             stage
         };
         let synchronous_staging = stage as u64;
-        let stage = if let Some(loading) = &self.loading {
-            if host_limit != 0 {
-                let payload = self
-                    .blocks
-                    .iter()
-                    .try_fold(0u64, |n, b| n.checked_add(b.used as u64))
-                    .context("host payload extent overflow")?;
-                ensure!(
-                    payload <= host_limit,
-                    "retained loader source needs {payload} bytes, host limit is {host_limit}; select disk mode explicitly for bounded staging"
-                );
-            }
-            loading.validate(&self.groups, &self.entries, host_limit != 0)?
+        let stage = if let Some(loading) = self.loading() {
+            loading.validate(self, host_limit)?
         } else {
             stage
         };
@@ -292,28 +322,16 @@ impl Runtime {
                 "source/upload staging needs {stage} bytes, limit is {limit}"
             );
         }
-        let mut protected = vec![0u64; owners.len()];
-        for block in &self.blocks {
-            if block.replica.protected {
-                protected[block.owner] = protected[block.owner]
-                    .checked_add(block.bytes as u64)
-                    .context("protected block extent overflow")?;
-            }
-        }
+        let protected = (0..owners.len())
+            .map(|owner| protected_bytes(&self.blocks, owner))
+            .collect::<Result<Vec<_>>>()?;
         for (owner, &bytes) in protected.iter().enumerate() {
             ensure!(
                 bytes <= budgets[owner],
                 "protected resident/deferred weights exceed owner budget"
             );
             for group in self.groups.iter().filter(|g| g.owner == owner) {
-                let extra = group
-                    .blocks
-                    .iter()
-                    .filter(|&&block| !self.blocks[block].replica.protected)
-                    .try_fold(0u64, |n, &block| {
-                        n.checked_add(self.blocks[block].bytes as u64)
-                            .context("group block extent overflow")
-                    })?;
+                let extra = unit_bytes(&self.blocks, group.blocks.iter().copied())?;
                 ensure!(
                     extra <= budgets[owner] - bytes,
                     "group plus protected weight blocks exceeds owner budget (including padding)"
@@ -338,7 +356,7 @@ impl Runtime {
         }
         // Escaped handles may have submitted work after their original group ended.
         // Prove completion before returning any now-unique backing to TensorPool.
-        super::drain_owner(device)?;
+        device.drain()?;
         for &block in blocks {
             ensure!(
                 evictable(&self.blocks, &self.groups, block, owner),
@@ -365,9 +383,10 @@ impl Runtime {
         Ok(())
     }
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "placement.prepare_group"))]
-    pub(super) async fn prepare_group(&mut self, id: usize, device: &Device) -> Result<()> {
+    pub(super) async fn prepare_group(&mut self, id: usize, inner: &super::Inner) -> Result<()> {
         self.ready()?;
         let owner = self.groups[id].owner;
+        let device = &inner.owners[owner].device;
         let required = self.groups[id].blocks.clone();
         log::trace!(
             "group_prepare_begin group={id} owner={owner} device={device:?} blocks={}",
@@ -375,7 +394,7 @@ impl Runtime {
         );
         let absent = required.iter().any(|&i| self.blocks[i].replica.tensor.is_none());
         ensure!(
-            !absent || self.loading.is_none(),
+            !absent || matches!(self.mode, super::Mode::Synchronous),
             "group is not ready; acquire it through its WeightLoader before synchronous execution"
         );
         if absent && let Some(limit) = self.cache.staging_limit {
@@ -391,54 +410,49 @@ impl Runtime {
                 "group_loading group={id} owner={owner} blocks={} bytes={missing_bytes}",
                 missing.len()
             );
-            let mut tickets = Vec::new();
-            for &block in &missing {
-                tickets.push((block, self.blocks[block].replica.reserve()?));
-            }
-            self.cache.stats.reserved_bytes[owner] = missing_bytes;
+            // This path holds exclusive access across awaits. Keep the batch
+            // local so cancellation leaves no orphaned cache reservations.
             // Loading is the cold arm of every group acquisition. The erased
             // future keeps the archive and file-system futures out of the
             // layout of each forward future that can reach this group.
             let loaded = async {
-                let mut loaded = Vec::new();
-                let mut pending = 0u64;
-                for (block, ticket) in tickets.iter().copied() {
-                    self.blocks[block].replica.state = ResidencyState::Loading;
-                    let available = self.cache.budgets[owner] - live_bytes(&self.blocks, owner) - pending;
-                    let value = self.load_cached(block, device, available).await?;
-                    pending += self.blocks[block].bytes as u64;
-                    let allocated =
-                        live_bytes(&self.blocks, owner) + pending + self.cache.pools[owner].stats().cached_bytes as u64;
-                    ensure!(allocated <= self.cache.budgets[owner], "physical cache budget exceeded");
-                    self.cache.stats.peak_allocated_bytes[owner] =
-                        self.cache.stats.peak_allocated_bytes[owner].max(allocated);
-                    loaded.push((block, ticket, value));
+                let load = super::DirectLoad {
+                    runtime: self,
+                    releases: &inner.releases,
+                };
+                let runtime = &mut *load.runtime;
+                let mut loaded = Vec::with_capacity(missing.len());
+                let mut allocated = live_bytes(&runtime.blocks, owner);
+                for &block in &missing {
+                    let generation = runtime.blocks[block]
+                        .replica
+                        .generation
+                        .checked_add(1)
+                        .context("replica generation overflow")?;
+                    let available = runtime.cache.budgets[owner] - allocated;
+                    let value = runtime.load_cached(block, device, available).await?;
+                    allocated += runtime.blocks[block].bytes as u64;
+                    runtime.cache.charge(owner, allocated)?;
+                    loaded.push((block, generation, value));
                 }
                 // Uploads precede consumers on this owner stream. The outer
                 // execution lease proves completion before eviction/reuse.
-                for (block, ticket, _) in &loaded {
-                    self.blocks[*block].replica.check_publish(*ticket)?;
-                }
                 Ok::<_, crate::Error>(loaded)
             }
             .boxed_local()
             .await;
-            self.cache.stats.reserved_bytes[owner] = 0;
+            // An earlier lease may have failed its fence during the load.
+            self.ready()?;
             match loaded {
                 Ok(loaded) => {
-                    for (block, _, tensor) in loaded {
-                        let slot = &mut self.blocks[block].replica;
-                        if slot.loads != 0 {
-                            self.cache.stats.reloads += 1;
-                        }
-                        slot.loads += 1;
-                        slot.tensor = Some(tensor);
-                        slot.state = ResidencyState::Ready;
+                    for (block, generation, tensor) in loaded {
+                        self.blocks[block].replica.generation = generation;
+                        self.publish(block, tensor);
                     }
                     self.loaded_groups += 1;
                 }
                 Err(error) => {
-                    for (block, _) in tickets {
+                    for block in missing {
                         self.blocks[block].replica.state = ResidencyState::Failed;
                     }
                     self.failure = Some(format!("group load: {error:#}"));
@@ -472,32 +486,20 @@ impl Runtime {
             .filter(|&&i| self.blocks[i].replica.tensor.is_some())
             .map(|&i| self.blocks[i].bytes as u64)
             .sum::<u64>();
-        let future_protected = self
-            .blocks
-            .iter()
-            .enumerate()
-            .filter(|(i, block)| {
-                let slot = &block.replica;
-                block.owner == owner
-                    && slot.protected
-                    && slot.tensor.is_none()
-                    && slot.state == ResidencyState::Absent
-                    && !missing.contains(i)
-            })
-            .map(|(_, block)| block.bytes as u64)
-            .sum::<u64>();
-        let mut needed = live_bytes(&self.blocks, owner)
-            .checked_add(self.cache.stats.reserved_bytes[owner])
-            .and_then(|n| n.checked_add(missing_bytes))
-            .and_then(|n| n.checked_add(future_protected))
+        // Protected blocks already have a permanent claim, including deferred
+        // ones. Charge every other backing once, even when pending or shared.
+        let claimed = self.blocks.iter().enumerate().filter_map(|(i, b)| {
+            (b.owner == owner && (b.replica.state != ResidencyState::Absent || required.contains(&i))).then_some(i)
+        });
+        let mut needed = self.cache.protected_bytes[owner]
+            .checked_add(unit_bytes(&self.blocks, claimed)?)
             .context("admission byte overflow")?;
-        let mut candidates = if self.units.is_empty() {
-            (0..self.blocks.len())
+        let mut candidates = match &self.eviction {
+            Eviction::PerBlock => (0..self.blocks.len())
                 .filter(|i| !required.contains(i) && evictable(&self.blocks, &self.groups, *i, owner))
                 .map(|i| vec![i])
-                .collect::<Vec<_>>()
-        } else {
-            self.units
+                .collect::<Vec<_>>(),
+            Eviction::Units { groups, .. } => groups
                 .iter()
                 .filter_map(|&id| {
                     let group = &self.groups[id];
@@ -524,7 +526,7 @@ impl Runtime {
                         .collect::<Vec<_>>();
                     (!ready.is_empty()).then_some(ready)
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>(),
         };
         candidates.sort_by_key(|unit| {
             (
@@ -536,23 +538,28 @@ impl Runtime {
             )
         });
         let fits_slots = |evictions: &[usize]| {
-            let Some((slot_owner, limit)) = self.rolling_slots.filter(|(o, _)| *o == owner) else {
+            let Eviction::Units {
+                groups,
+                rolling_slots: Some((slot_owner, limit)),
+            } = &self.eviction
+            else {
                 return true;
             };
-            let count = self
-                .units
+            if *slot_owner != owner {
+                return true;
+            }
+            let count = groups
                 .iter()
                 .filter(|&&id| {
                     let group = &self.groups[id];
-                    if group.owner != slot_owner {
+                    if group.owner != owner {
                         return false;
                     }
                     // Shared canonical backing can make several logical units ready
                     // at once. It is charged by byte admission, not duplicate slots.
                     let independent = group.blocks.iter().any(|&block| {
                         !self.blocks[block].replica.protected
-                            && !self
-                                .units
+                            && !groups
                                 .iter()
                                 .any(|&other| other != id && self.groups[other].blocks.contains(&block))
                     });
@@ -575,7 +582,7 @@ impl Runtime {
                         })
                 })
                 .count();
-            count <= limit
+            count <= *limit
         };
         let mut evictions = Vec::new();
         for unit in candidates {
@@ -613,7 +620,6 @@ impl Runtime {
         let shape = value.shape(&self.entries).into_owned();
         let first = value.members[0];
         let info = self.entries[first].info.clone();
-        let source = self.entries[first].source.clone();
         let started = log::log_enabled!(log::Level::Trace).then(std::time::Instant::now);
         log::trace!(
             "weight_load_begin weight={} owner={owner} device={device:?} bytes={count} capacity={capacity} host_hit={}",
@@ -642,22 +648,17 @@ impl Runtime {
             log::trace!("weight_read_begin weight={} bytes={count} packed={packed}", info.name);
             if packed {
                 self.cache.source_buffer[..count].fill(0);
-                for &entry in &self.blocks[block].members {
-                    let value = &self.entries[entry];
-                    let offset = value.slots[owner].expect("packed source slot").offset;
-                    self.source
-                        .read_value_at(&value.source, &mut self.cache.source_buffer, offset)
-                        .await?;
-                    value.info.storage_format().validate_bytes(
-                        &self.cache.source_buffer[offset..offset + value.source.len()],
-                        &value.info.shape,
-                    )?;
-                }
-            } else {
+            }
+            for &entry in &self.blocks[block].members {
+                let value = &self.entries[entry];
+                let offset = value.slots[owner].expect("planned source slot").offset;
                 self.source
-                    .read_value_at(&source, &mut self.cache.source_buffer, 0)
+                    .read_value_at(&value.source, &mut self.cache.source_buffer, offset)
                     .await?;
-                format.validate_bytes(&self.cache.source_buffer[..source.len()], &shape)?;
+                value.info.storage_format().validate_bytes(
+                    &self.cache.source_buffer[offset..offset + value.source.len()],
+                    &value.info.shape,
+                )?;
             }
             log::trace!(
                 "weight_read_done weight={} elapsed_ms={:?}",

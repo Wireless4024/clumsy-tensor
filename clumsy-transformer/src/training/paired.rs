@@ -5,6 +5,7 @@ use super::{
     PreparedSequence,
     Truncation,
 };
+use crate::TransformerModel;
 use crate::{
     AutoTransformerModel,
     Logits,
@@ -111,8 +112,7 @@ impl TrainingSample {
     pub async fn loss(&self, model: &AutoTransformerModel, limits: ImageRequestLimits) -> Result<Tensor> {
         let sequence = &self.sequence;
         let Some(image) = &self.image else {
-            let logits = model.forward(&sequence.input_ids, Logits::All).await?;
-            return causal_lm_loss(&logits, &sequence.labels).await;
+            return model.sft_loss(&sequence.input_ids, &sequence.labels).await;
         };
         let owner = model
             .image_input()

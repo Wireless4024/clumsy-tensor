@@ -235,7 +235,7 @@ impl Writer {
     pub(super) fn create(directory: &Path, header: &Header) -> Result<Self> {
         let path = path(directory, header.epoch);
         let created = OpenOptions::new().append(true).create_new(true).open(&path);
-        let file = match created {
+        let mut file = match created {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 let reason = format!(
@@ -247,11 +247,8 @@ impl Writer {
             Err(error) => return Err(error).with_context(|| format!("create {}", path.display())),
         };
         let line = format!("{}\n", serde_json::to_string(header)?);
-        let written = (&file).write_all(line.as_bytes()).and_then(|()| file.sync_all());
-        written.with_context(|| format!("write {}", path.display()))?;
-        File::open(directory)
-            .and_then(|directory| directory.sync_all())
-            .with_context(|| format!("sync {}", directory.display()))?;
+        gang::write_record(&mut file, line.as_bytes(), directory)
+            .with_context(|| format!("write {}", path.display()))?;
         Ok(Self {
             file: Arc::new(file),
             path,

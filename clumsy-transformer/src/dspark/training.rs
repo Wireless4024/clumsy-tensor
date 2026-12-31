@@ -6,7 +6,6 @@ use super::{
     Config,
     Drafter,
     History,
-    d2t_width,
     target_ids,
 };
 use anyhow::{
@@ -93,11 +92,9 @@ impl Trainer {
     pub async fn load(source: impl AsRef<Path>, device: Device) -> Result<Self> {
         let source = source.as_ref().to_path_buf();
         let config: Config = clumsy_nn::Sidecar::Config.json(source.join("config.json"))?;
-        config.validate()?;
-        let target_vocab = config.transformer_layer_config.policy.vocab_size;
+        let shape = config.validate()?;
         let mut archive = SourceArchive::open(&source).await?;
-        let draft_vocab = config.draft_vocab_size.unwrap_or(target_vocab);
-        let offsets = match d2t_width(target_vocab, draft_vocab, archive.tensors().contains_key("d2t"))? {
+        let offsets = match shape.d2t_width(archive.tensors().contains_key("d2t"))? {
             Some(width) => {
                 let offsets = archive.load_tensor("d2t", &Device::Cpu).await?;
                 ensure!(
@@ -108,10 +105,10 @@ impl Trainer {
             }
             None => None,
         };
-        let host_ids = target_ids(offsets.as_ref(), target_vocab)?;
-        let draft_ids = inverse_ids(&host_ids, target_vocab)?;
+        let host_ids = target_ids(offsets.as_ref(), shape.target)?;
+        let draft_ids = inverse_ids(&host_ids, shape.target)?;
         let placement = Placement::new(archive, vec![PlacementOwner::new("dspark", device.clone(), u64::MAX)])?;
-        let drafter = Drafter::build(placement.builder(DType::BF16)?, &config, Some(host_ids)).await?;
+        let drafter = Drafter::build(placement.builder(DType::BF16)?, &config, shape, Some(host_ids)).await?;
         placement.resolve(None)?;
         let store = placement.materialize_training().await?;
         Ok(Self {

@@ -1,15 +1,17 @@
 //! Representative inference runs over temporary lanes in the existing decoder.
 use super::{
-    Append,
     CacheState,
     Lane,
     LaneInput,
     ReplayStats,
     TokenDecoder,
+    TokenLane,
     TokenModel,
+    generation::greedy_indices,
     workload::{
         Traffic,
         WorkloadRole,
+        WorkloadRoute,
     },
 };
 use anyhow::{
@@ -22,14 +24,9 @@ use clumsy_nn::tuning::{
     with_workload_step,
 };
 use clumsy_nn::{
-    Device,
     Result,
     Tensor,
     U24,
-};
-use clumsy_tensor::operation::reduction::{
-    Extremum,
-    extreme_index_on_owner,
 };
 
 /// One representative text workload, executed before the next case begins.
@@ -52,21 +49,12 @@ pub enum PreparationPhase {
     BatchedFeedback,
 }
 
-/// Input geometry before a step. Context is committed KV length, independent of
-/// the newly appended tokens and the number of active lanes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PreparationLane {
-    pub lane: u32,
-    pub new_tokens: usize,
-    pub context_tokens: u32,
-}
-
 /// Per-lane facts remain explicit for ragged input; no summed/flattened row count
 /// substitutes for a declared model input axis.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparationStep {
     pub phase: PreparationPhase,
-    pub lanes: Vec<PreparationLane>,
+    pub lanes: Vec<TokenLane>,
 }
 impl PreparationStep {
     // Called only by the active, non-bypassed profile scope. Physical lane IDs
@@ -80,8 +68,12 @@ impl PreparationStep {
         let axis = self
             .lanes
             .first()
-            .filter(|first| self.lanes.iter().all(|lane| lane.new_tokens == first.new_tokens))
-            .map(|first| ("tokens".to_owned(), first.new_tokens as u64));
+            .filter(|first| {
+                self.lanes
+                    .iter()
+                    .all(|lane| lane.shape.new_tokens == first.shape.new_tokens)
+            })
+            .map(|first| ("tokens".to_owned(), u64::from(first.shape.new_tokens)));
         let mut context = vec![
             ("batch".to_owned(), self.lanes.len().to_string()),
             ("route".to_owned(), route.to_owned()),
@@ -89,7 +81,10 @@ impl PreparationStep {
                 "kv_context".to_owned(),
                 format!(
                     "{:?}",
-                    self.lanes.iter().map(|lane| lane.context_tokens).collect::<Vec<_>>()
+                    self.lanes
+                        .iter()
+                        .map(|lane| lane.shape.context_tokens)
+                        .collect::<Vec<_>>()
                 ),
             ),
         ];
@@ -98,7 +93,7 @@ impl PreparationStep {
                 "new_tokens".to_owned(),
                 format!(
                     "{:?}",
-                    self.lanes.iter().map(|lane| lane.new_tokens).collect::<Vec<_>>()
+                    self.lanes.iter().map(|lane| lane.shape.new_tokens).collect::<Vec<_>>()
                 ),
             ));
         }
@@ -165,8 +160,8 @@ impl<M: TokenModel> TokenDecoder<'_, M> {
                     && lane.resident
                     && lane.prefix.is_none()
                     && lane.prepared.is_none()
-                    && lane.snapshot.is_none()
                     && lane.checkpoint.is_none()
+                    && lane.anchor.is_none()
             })
             .map(|(index, _)| index as u32)
             .collect::<Vec<_>>();
@@ -190,9 +185,7 @@ impl<M: TokenModel> TokenDecoder<'_, M> {
                     "preparation prompt and feedback exceed decoder context"
                 );
                 ensure!(
-                    prompt
-                        .iter()
-                        .all(|token| (token.get() as usize) < self.model.vocab_size()),
+                    crate::input::tokens_in_vocab(prompt, self.model.vocab_size()),
                     "preparation token outside model vocabulary"
                 );
                 total = total
@@ -284,12 +277,7 @@ impl<'decoder, 'model, M: TokenModel> TemporaryLanes<'decoder, 'model, M> {
                 || async {
                     let logits = self
                         .decoder
-                        .append_inner(
-                            &inputs,
-                            &[],
-                            Append::Supplied(crate::Logits::Last, None::<fn(M::Observation, &Tensor)>),
-                            Traffic::Preparation(WorkloadRole::Supplied),
-                        )
+                        .append_scheduled(&inputs, &[], Traffic::Preparation(WorkloadRole::Supplied))
                         .await?;
                     if case.decode_steps > 0 {
                         Ok(Some(greedy_tokens(&logits).await?))
@@ -318,15 +306,12 @@ impl<'decoder, 'model, M: TokenModel> TemporaryLanes<'decoder, 'model, M> {
                     tokens: std::slice::from_ref(token),
                 })
                 .collect::<Vec<_>>();
-            let (phase, append) = if self.lanes.len() == 1 {
+            let phase = if WorkloadRole::Generated.route(inputs.len()) == WorkloadRoute::Generated {
                 report.generated_steps += 1;
-                (PreparationPhase::GeneratedFeedback, Append::Generated)
+                PreparationPhase::GeneratedFeedback
             } else {
                 report.batched_feedback_steps += 1;
-                (
-                    PreparationPhase::BatchedFeedback,
-                    Append::Supplied(crate::Logits::Last, None::<fn(M::Observation, &Tensor)>),
-                )
+                PreparationPhase::BatchedFeedback
             };
             let step = self.step(phase, &inputs);
             next = with_workload_step(
@@ -334,7 +319,7 @@ impl<'decoder, 'model, M: TokenModel> TemporaryLanes<'decoder, 'model, M> {
                 || async {
                     let logits = self
                         .decoder
-                        .append_inner(&inputs, &[], append, Traffic::Preparation(WorkloadRole::Generated))
+                        .append_scheduled(&inputs, &[], Traffic::Preparation(WorkloadRole::Generated))
                         .await?;
                     greedy_tokens(&logits).await
                 },
@@ -347,14 +332,23 @@ impl<'decoder, 'model, M: TokenModel> TemporaryLanes<'decoder, 'model, M> {
     }
 
     fn step(&self, phase: PreparationPhase, inputs: &[LaneInput<'_>]) -> PreparationStep {
+        let role = if phase == PreparationPhase::Prefill {
+            WorkloadRole::Supplied
+        } else {
+            WorkloadRole::Generated
+        };
         PreparationStep {
             phase,
             lanes: inputs
                 .iter()
-                .map(|input| PreparationLane {
-                    lane: input.lane,
-                    new_tokens: input.tokens.len(),
-                    context_tokens: self.decoder.lanes[input.lane as usize].tokens.len() as u32,
+                .map(|input| {
+                    TokenLane::new(
+                        input.lane,
+                        role,
+                        self.decoder.lanes[input.lane as usize].tokens.len() as u32,
+                        input.tokens.len(),
+                        false,
+                    )
                 })
                 .collect(),
         }
@@ -373,9 +367,7 @@ impl<M: TokenModel> Drop for TemporaryLanes<'_, '_, M> {
 }
 
 async fn greedy_tokens(logits: &Tensor) -> Result<Vec<U24>> {
-    extreme_index_on_owner(logits, 1, Extremum::Max, true)
-        .await?
-        .to_device(&Device::Cpu)
+    greedy_indices(logits)
         .await?
         .as_slice::<u32>()?
         .iter()

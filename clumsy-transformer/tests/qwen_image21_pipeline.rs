@@ -10,6 +10,7 @@ use clumsy_nn::{
 };
 use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::creation;
+use clumsy_transformer::ResidentOptions;
 use clumsy_transformer::{
     progress::LoadProgress,
     qwen::{
@@ -26,10 +27,7 @@ use clumsy_transformer::{
             scheduler::DenoisingSession,
             vae::Decoder,
         },
-        qwen3_vl::{
-            LoadOptions,
-            TextEncoder,
-        },
+        qwen3_vl::TextEncoder,
     },
 };
 use std::cell::Cell;
@@ -82,7 +80,7 @@ async fn manual(sources: Sources, device: &Device) -> Result<Tensor> {
         sources.text_encoder.config,
         sources.text_encoder.weights,
         device.clone(),
-        LoadOptions::default(),
+        ResidentOptions::default(),
     )
     .await?;
     let conditioner = TextConditioner::new(encoder, sources.processor);
@@ -95,7 +93,7 @@ async fn manual(sources: Sources, device: &Device) -> Result<Tensor> {
         sources.transformer.config,
         sources.transformer.weights,
         device.clone(),
-        LoadOptions::default(),
+        ResidentOptions::default(),
     )
     .await?;
     let mut session = DenoisingSession::new(
@@ -117,10 +115,10 @@ async fn manual(sources: Sources, device: &Device) -> Result<Tensor> {
         sources.decoder.config,
         sources.decoder.weights,
         device.clone(),
-        LoadOptions::default(),
+        ResidentOptions::default(),
     )
     .await?;
-    let rgba = decoder.decode(&latents).await?;
+    let rgba = decoder.decode(&latents, Default::default()).await?;
     drop(decoder);
     drop(latents);
     device.synchronize().await?;
@@ -130,10 +128,10 @@ async fn composition(device: Device, first: Sources, second: Sources, quantized:
     let expected = to_le_bytes(&manual(first, &device).await?).await?;
     device.synchronize().await?;
     let baseline = used(&device)?;
-    let mut pipeline = Pipeline::new(second, device.clone(), LoadOptions::default())?;
+    let mut pipeline = Pipeline::new(second, device.clone(), ResidentOptions::default())?;
     let mut events = Vec::new();
     let actual = pipeline
-        .generate_observed(PROMPT, initial(&device).await?, options(), |event| {
+        .generate(PROMPT, initial(&device).await?, options(), |event| {
             events.push(event);
             Ok(())
         })
@@ -172,7 +170,7 @@ async fn composition(device: Device, first: Sources, second: Sources, quantized:
                     .backings
                     .iter()
                     .enumerate()
-                    .filter(|(_, backing)| backing.name == "request/transfer_staging")
+                    .filter(|(_, backing)| backing.name.as_ref() == "request/transfer_staging")
                     .collect::<Vec<_>>();
                 assert_eq!(staged.len(), usize::from(staging != 0));
                 if let Some((id, backing)) = staged.first() {
@@ -185,7 +183,7 @@ async fn composition(device: Device, first: Sources, second: Sources, quantized:
                         bundle
                             .components
                             .iter()
-                            .find(|component| component.name == "request")
+                            .find(|component| component.name.as_ref() == "request")
                             .unwrap()
                             .backings
                             .contains(id)
@@ -197,7 +195,7 @@ async fn composition(device: Device, first: Sources, second: Sources, quantized:
                     bundle
                         .backings
                         .iter()
-                        .find(|b| b.name == format!("request/{name}"))
+                        .find(|b| b.name.as_ref() == format!("request/{name}"))
                         .unwrap()
                         .bytes
                 };
@@ -285,7 +283,9 @@ async fn composition(device: Device, first: Sources, second: Sources, quantized:
         "request retains native allocation after its output is dropped"
     );
     // Reuse the exact owner and captured sources; no component stays resident.
-    let again = pipeline.generate(PROMPT, initial(&device).await?, options()).await?;
+    let again = pipeline
+        .generate(PROMPT, initial(&device).await?, options(), |_| Ok(()))
+        .await?;
     assert_eq!(to_le_bytes(&again).await?, expected);
     println!(
         "PIPELINE_COMPOSITION {device:?} q8={quantized} rgba_bytes={} different=0",
@@ -315,7 +315,7 @@ async fn cpu_pipeline_rejection_and_retry() -> Result<()> {
     let mut pipeline = Pipeline::new(
         sources().await?,
         Device::Cpu,
-        LoadOptions {
+        ResidentOptions {
             phase_memory: clumsy_nn::resource::MemoryPolicy {
                 host_bytes: Some(64 * 1024 * 1024),
                 ..Default::default()
@@ -328,7 +328,7 @@ async fn cpu_pipeline_rejection_and_retry() -> Result<()> {
     invalid.max_prefix_cache_bytes -= 1;
     assert!(
         pipeline
-            .generate(PROMPT, initial(&Device::Cpu).await?, invalid)
+            .generate(PROMPT, initial(&Device::Cpu).await?, invalid, |_| Ok(()))
             .await
             .is_err()
     );
@@ -338,7 +338,7 @@ async fn cpu_pipeline_rejection_and_retry() -> Result<()> {
     invalid.steps = 1;
     assert!(
         pipeline
-            .generate(PROMPT, initial(&Device::Cpu).await?, invalid)
+            .generate(PROMPT, initial(&Device::Cpu).await?, invalid, |_| Ok(()))
             .await
             .is_err()
     );
@@ -346,7 +346,7 @@ async fn cpu_pipeline_rejection_and_retry() -> Result<()> {
     invalid.max_tokens = 1;
     assert!(
         pipeline
-            .generate(PROMPT, initial(&Device::Cpu).await?, invalid)
+            .generate(PROMPT, initial(&Device::Cpu).await?, invalid, |_| Ok(()))
             .await
             .is_err()
     );
@@ -354,14 +354,19 @@ async fn cpu_pipeline_rejection_and_retry() -> Result<()> {
     invalid.decode.max_attention_score_bytes = 31;
     assert!(
         pipeline
-            .generate(PROMPT, initial(&Device::Cpu).await?, invalid)
+            .generate(PROMPT, initial(&Device::Cpu).await?, invalid, |_| Ok(()))
             .await
             .is_err()
     );
     let aliased = initial(&Device::Cpu).await?;
-    assert!(pipeline.generate(PROMPT, aliased.clone(), options()).await.is_err());
+    assert!(
+        pipeline
+            .generate(PROMPT, aliased.clone(), options(), |_| Ok(()))
+            .await
+            .is_err()
+    );
     let f32 = aliased.to_dtype(DType::F32).await?;
-    assert!(pipeline.generate(PROMPT, f32, options()).await.is_err());
+    assert!(pipeline.generate(PROMPT, f32, options(), |_| Ok(())).await.is_err());
     assert!(progress.snapshot().resource_bundle.is_none());
     drop(aliased);
     let parent = creation::full(BF16::from_f32(0.), &[512 * 1024], &Device::Cpu).await?;
@@ -371,7 +376,10 @@ async fn cpu_pipeline_rejection_and_retry() -> Result<()> {
     drop(parent);
     assert!(region.is_storage_unique());
     assert_eq!(region.storage().num_bytes(), 1024);
-    let error = pipeline.generate(PROMPT, region, options()).await.unwrap_err();
+    let error = pipeline
+        .generate(PROMPT, region, options(), |_| Ok(()))
+        .await
+        .unwrap_err();
     assert!(error.to_string().contains("independent copy"), "{error:#}");
     assert!(progress.snapshot().resource_bundle.is_none());
     // An ordinary strided view still reports its complete parent storage.
@@ -379,7 +387,7 @@ async fn cpu_pipeline_rejection_and_retry() -> Result<()> {
     let view = parent.narrow(1, 0, 2)?;
     drop(parent);
     let error = pipeline
-        .generate_observed(PROMPT, view, options(), |event| {
+        .generate(PROMPT, view, options(), |event| {
             if let Event::Admitted {
                 phase: Phase::Conditioning,
                 bundle,
@@ -390,7 +398,7 @@ async fn cpu_pipeline_rejection_and_retry() -> Result<()> {
                     bundle
                         .backings
                         .iter()
-                        .find(|b| b.name == "request/initial_latents")
+                        .find(|b| b.name.as_ref() == "request/initial_latents")
                         .unwrap()
                         .bytes,
                     2048
@@ -404,15 +412,15 @@ async fn cpu_pipeline_rejection_and_retry() -> Result<()> {
     assert_eq!(error.to_string(), "checked full view backing");
     let mut incompatible = sources().await?;
     incompatible.transformer.config.context_in_dim *= 2;
-    assert!(Pipeline::new(incompatible, Device::Cpu, LoadOptions::default()).is_err());
+    assert!(Pipeline::new(incompatible, Device::Cpu, ResidentOptions::default()).is_err());
     let mut incompatible = sources().await?;
     incompatible.transformer.config.out_channels = 32;
-    assert!(Pipeline::new(incompatible, Device::Cpu, LoadOptions::default()).is_err());
+    assert!(Pipeline::new(incompatible, Device::Cpu, ResidentOptions::default()).is_err());
     invalid = options();
     invalid.workspace.denoising = 64 * 1024 * 1024;
     let mut events = Vec::new();
     let error = pipeline
-        .generate_observed(PROMPT, initial(&Device::Cpu).await?, invalid, |event| {
+        .generate(PROMPT, initial(&Device::Cpu).await?, invalid, |event| {
             events.push(event_name(&event));
             Ok(())
         })
@@ -432,7 +440,7 @@ async fn cpu_pipeline_rejection_and_retry() -> Result<()> {
         "denied DiT must not load any payload group"
     );
     let denied = snapshot.memory_admission.unwrap();
-    assert_eq!(denied.phases[0].name, "denoising");
+    assert_eq!(denied.phases[0].name.as_ref(), "denoising");
     let denoising_base = denied.peak_host_bytes - invalid.workspace.denoising;
     assert!(
         snapshot
@@ -440,11 +448,11 @@ async fn cpu_pipeline_rejection_and_retry() -> Result<()> {
             .unwrap()
             .backings
             .iter()
-            .any(|b| b.name == "request/prefix_kv")
+            .any(|b| b.name.as_ref() == "request/prefix_kv")
     );
     assert_eq!(
         pipeline
-            .generate(PROMPT, initial(&Device::Cpu).await?, options())
+            .generate(PROMPT, initial(&Device::Cpu).await?, options(), |_| Ok(()))
             .await?
             .shape(),
         &[4, 32, 64]
@@ -455,7 +463,7 @@ async fn cpu_pipeline_rejection_and_retry() -> Result<()> {
     let mut bounded = Pipeline::new(
         sources().await?,
         Device::Cpu,
-        LoadOptions {
+        ResidentOptions {
             phase_memory: clumsy_nn::resource::MemoryPolicy {
                 host_bytes: Some(limit),
                 ..Default::default()
@@ -465,7 +473,7 @@ async fn cpu_pipeline_rejection_and_retry() -> Result<()> {
     )?;
     let mut encoder_bytes = 0;
     bounded
-        .generate_observed(PROMPT, initial(&Device::Cpu).await?, bounded_options, |event| {
+        .generate(PROMPT, initial(&Device::Cpu).await?, bounded_options, |event| {
             match event {
                 Event::Loaded {
                     phase: Phase::Conditioning,
@@ -516,7 +524,7 @@ async fn cpu_pipeline_rejects_in_memory_checkpoints() -> Result<()> {
         let result = Pipeline::new(
             sources,
             Device::Cpu,
-            LoadOptions {
+            ResidentOptions {
                 retained_host_bytes: retained,
                 phase_memory: clumsy_nn::resource::MemoryPolicy {
                     host_bytes: Some(3 * retained),
@@ -537,8 +545,13 @@ async fn cpu_pipeline_rejects_in_memory_checkpoints() -> Result<()> {
 }
 
 async fn failures(device: Device) -> Result<()> {
-    let mut pipeline = Pipeline::new(sources().await?, device.clone(), LoadOptions::default())?;
-    let expected = to_le_bytes(&pipeline.generate(PROMPT, initial(&device).await?, options()).await?).await?;
+    let mut pipeline = Pipeline::new(sources().await?, device.clone(), ResidentOptions::default())?;
+    let expected = to_le_bytes(
+        &pipeline
+            .generate(PROMPT, initial(&device).await?, options(), |_| Ok(()))
+            .await?,
+    )
+    .await?;
     device.synchronize().await?;
     let baseline = used(&device)?;
     for stop in [
@@ -555,7 +568,7 @@ async fn failures(device: Device) -> Result<()> {
         "release Decoding",
     ] {
         let error = pipeline
-            .generate_observed(PROMPT, initial(&device).await?, options(), |event| {
+            .generate(PROMPT, initial(&device).await?, options(), |event| {
                 ensure!(event_name(&event) != stop, "injected observer failure at {stop}");
                 Ok(())
             })
@@ -566,7 +579,12 @@ async fn failures(device: Device) -> Result<()> {
         println!("PIPELINE_FAILURE_CLEANUP {device:?} {stop}");
     }
     assert_eq!(
-        to_le_bytes(&pipeline.generate(PROMPT, initial(&device).await?, options()).await?).await?,
+        to_le_bytes(
+            &pipeline
+                .generate(PROMPT, initial(&device).await?, options(), |_| Ok(()))
+                .await?
+        )
+        .await?,
         expected
     );
     Ok(())
@@ -595,14 +613,19 @@ fn cancellations(device: Device) -> Result<()> {
         Pipeline::new(
             sources().await?,
             device.clone(),
-            LoadOptions {
+            ResidentOptions {
                 progress: Some(progress.clone()),
                 ..Default::default()
             },
         )
     })?;
     let expected = clumsy_runtime::block_on(async {
-        to_le_bytes(&pipeline.generate(PROMPT, initial(&device).await?, options()).await?).await
+        to_le_bytes(
+            &pipeline
+                .generate(PROMPT, initial(&device).await?, options(), |_| Ok(()))
+                .await?,
+        )
+        .await
     })?;
     clumsy_runtime::block_on(device.synchronize())?;
     let baseline = used(&device)?;
@@ -616,7 +639,7 @@ fn cancellations(device: Device) -> Result<()> {
         let latents = clumsy_runtime::block_on(initial(&device))?;
         let reached = Cell::new(false);
         clumsy_runtime::block_on(async {
-            let mut future = std::pin::pin!(pipeline.generate_observed(PROMPT, latents, options(), |event| {
+            let mut future = std::pin::pin!(pipeline.generate(PROMPT, latents, options(), |event| {
                 reached.set(if stop == "partial load" {
                     matches!(
                         event,
@@ -655,7 +678,12 @@ fn cancellations(device: Device) -> Result<()> {
         println!("PIPELINE_CANCEL_CLEANUP {device:?} {stop}");
     }
     let retried = clumsy_runtime::block_on(async {
-        to_le_bytes(&pipeline.generate(PROMPT, initial(&device).await?, options()).await?).await
+        to_le_bytes(
+            &pipeline
+                .generate(PROMPT, initial(&device).await?, options(), |_| Ok(()))
+                .await?,
+        )
+        .await
     })?;
     assert_eq!(retried, expected);
     Ok(())
@@ -695,7 +723,7 @@ async fn pipeline_rejects_packed_vae_at_construction() -> Result<()> {
     store.save(&path).await?;
     let mut sources = sources().await?;
     sources.decoder.weights = SourceArchive::open(path).await?;
-    let err = Pipeline::new(sources, Device::Cpu, LoadOptions::default())
+    let err = Pipeline::new(sources, Device::Cpu, ResidentOptions::default())
         .err()
         .expect("packed VAE admitted");
     assert!(err.to_string().contains("dense BF16 VAE"), "{err:#}");

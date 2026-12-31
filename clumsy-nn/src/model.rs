@@ -41,8 +41,9 @@ pub use inventory::PlacementInventory;
 pub use sidecar::Sidecar;
 
 pub const MODEL_METADATA_KEY: &str = "clumsy.model.v1";
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum LoadMode {
+    #[default]
     Inference,
     Training,
 }
@@ -144,14 +145,14 @@ impl Model {
     }
 
     /// Construct missing state with layer defaults and an explicit shared RNG.
-    pub async fn build(
+    pub fn build(
         spec: ModelSpec,
         store: VarStore,
         device: Device,
         registry: &ModuleRegistry,
         rng: crate::Rng,
-    ) -> Result<Self> {
-        Self::construct(spec, store, device, registry, Some(rng)).await
+    ) -> impl Future<Output = Result<Self>> {
+        Self::construct(spec, store, device, registry, Some(rng))
     }
     async fn construct(
         spec: ModelSpec,

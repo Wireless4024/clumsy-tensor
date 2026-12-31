@@ -4,8 +4,11 @@ use super::super::*;
 use super::SpeechResult;
 use base64::Engine;
 use clumsy_transformer::qwen::qwen3_tts::{
+    SAMPLE_RATE,
+    SAMPLES_PER_FRAME,
     SynthesisChunk,
     SynthesisSummary,
+    Synthesizer,
 };
 use std::{
     future::Future,
@@ -24,7 +27,7 @@ const EVENT_ENVELOPE: usize = 1024;
 const META_BYTES: usize = 8192;
 
 fn pcm_bytes(chunk_frames: usize) -> usize {
-    chunk_frames * 1920 * 2
+    chunk_frames * SAMPLES_PER_FRAME * size_of::<i16>()
 }
 fn event_bytes(chunk_frames: usize) -> usize {
     pcm_bytes(chunk_frames).div_ceil(3) * 4 + EVENT_ENVELOPE
@@ -53,9 +56,9 @@ impl Producer {
     }
 
     pub(super) fn check_summary(&self, summary: &SynthesisSummary) -> Result<(), ApiError> {
-        if summary.sample_rate != 24_000
+        if summary.sample_rate != SAMPLE_RATE
             || summary.frames == 0
-            || summary.frames.checked_mul(1920) != Some(self.sample_offset)
+            || summary.frames.checked_mul(SAMPLES_PER_FRAME) != Some(self.sample_offset)
             || summary.samples != self.sample_offset
             || self.seed != Some(summary.seed)
         {
@@ -67,25 +70,18 @@ impl Producer {
     }
 
     pub(super) async fn send(&mut self, chunk: SynthesisChunk) -> Result<(), ApiError> {
-        let samples = chunk.frames.checked_mul(1920);
-        if chunk.frames == 0
-            || chunk.frames > self.chunk_frames
-            || samples != Some(chunk.samples.len())
-            || chunk.samples.capacity() > self.chunk_frames * 1920
-            || chunk.sample_rate != 24_000
+        // The waveform owns exact-size PCM. The channel owns the negotiated
+        // limit, order and wire reservation for this particular stream.
+        if chunk.waveform.frames() > self.chunk_frames
             || chunk.sample_offset != self.sample_offset
             || self.seed.is_some_and(|seed| seed != chunk.seed)
-            || !chunk
-                .samples
-                .iter()
-                .all(|sample| sample.is_finite() && sample.abs() <= 1.)
         {
             return Err(ApiError::internal("invalid native speech stream chunk"));
         }
         let next_offset = self
             .sample_offset
-            .checked_add(chunk.samples.len())
-            .filter(|&samples| samples <= 300 * 1920)
+            .checked_add(chunk.waveform.samples().len())
+            .filter(|&samples| samples <= Synthesizer::MAX_SAMPLES)
             .ok_or_else(|| ApiError::internal("speech stream sample extent overflow"))?;
         let seed = chunk.seed;
         clumsy_runtime::time::timeout(self.stall_timeout, async {
@@ -95,8 +91,8 @@ impl Producer {
                 .acquire_owned()
                 .await
                 .map_err(|_| ApiError::cancelled())?;
-            let mut raw = Vec::with_capacity(chunk.samples.len() * 2);
-            for &sample in &chunk.samples {
+            let mut raw = Vec::with_capacity(pcm_bytes(chunk.waveform.frames()));
+            for &sample in chunk.waveform.samples() {
                 raw.extend_from_slice(&pcm16(sample).to_le_bytes());
             }
             if !self.sse {
@@ -250,16 +246,15 @@ fn pcm16(sample: f32) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clumsy_transformer::qwen::qwen3_tts::Waveform;
     use std::future::poll_fn;
 
     fn chunk(frame: usize) -> SynthesisChunk {
         let mut samples = vec![0.; 1920];
         samples[..5].copy_from_slice(&[-1., -0.5, 0., 0.5, 1.]);
         SynthesisChunk {
-            samples,
-            sample_rate: 24_000,
+            waveform: Waveform::new(&samples, 1).unwrap(),
             sample_offset: frame * 1920,
-            frames: 1,
             seed: 721,
         }
     }
@@ -374,8 +369,9 @@ mod tests {
                 result,
             );
             let mut invalid = chunk(0);
-            invalid.samples[0] = f32::NAN;
+            invalid.waveform = Waveform::new(&[0.; 2 * SAMPLES_PER_FRAME], 2)?;
             assert!(producer.send(invalid).await.is_err());
+            assert!(producer.send(chunk(1)).await.is_err());
             producer.send(chunk(0)).await?;
             let pcm = poll_fn(|cx| body.poll(cx)).await.unwrap()?;
             assert_eq!(pcm.len(), 3840);
@@ -408,8 +404,7 @@ mod tests {
             let (mut producer, mut body) =
                 channel(sse, 16, budget.reserve(reservation_bytes(16))?, cancel, None, result);
             let mut samples = chunk(0);
-            samples.frames = 16;
-            samples.samples = vec![1.; 16 * 1920];
+            samples.waveform = Waveform::new(&vec![1.; 16 * SAMPLES_PER_FRAME], 16)?;
             producer.send(samples).await?;
             let bytes = poll_fn(|cx| body.poll(cx)).await.unwrap()?;
             assert!(bytes.len() <= event_bytes(16));

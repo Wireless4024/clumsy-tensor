@@ -117,17 +117,16 @@ impl Config {
     }
 
     pub fn cache_bytes(&self, positions: usize) -> Result<u64> {
-        [
-            self.num_hidden_layers,
+        clumsy_nn::resource::bytes(
             2,
-            positions,
-            self.num_key_value_heads,
-            self.head_dim,
-        ]
-        .into_iter()
-        .try_fold(2u64, |bytes, n| bytes.checked_mul(n as u64))
-        .filter(|&bytes| bytes <= isize::MAX as u64)
-        .context("Qwen KV byte extent overflow")
+            &[
+                self.num_hidden_layers,
+                2,
+                positions,
+                self.num_key_value_heads,
+                self.head_dim,
+            ],
+        )
     }
 }
 
@@ -135,7 +134,7 @@ impl Config {
 /// failed appends can leave private tail writes, which the next append overwrites.
 pub(crate) struct Cache {
     kv: Bf16PagedKv,
-    blocks: Vec<u32>,
+    blocks: Box<[u32]>,
     pub position: usize,
     capacity: usize,
 }
@@ -244,11 +243,16 @@ pub(crate) struct Transformer {
     replay: bool,
 }
 impl Transformer {
-    pub(crate) async fn paired_rotary(&self, start: usize, count: usize, device: &Device) -> Result<Rotary> {
-        Rotary::paired(&self.frequencies.inverse, start, count, device).await
+    pub(crate) fn paired_rotary(
+        &self,
+        start: usize,
+        count: usize,
+        device: &Device,
+    ) -> impl Future<Output = Result<Rotary>> {
+        Rotary::paired(&self.frequencies.inverse, start, count, device)
     }
-    pub async fn load(v: VarBuilder, c: &Config, rope: &Rope) -> Result<Self> {
-        Self::load_with_norm_dtypes(v, c, rope, DType::BF16, None).await
+    pub fn load(v: VarBuilder, c: &Config, rope: &Rope) -> impl Future<Output = Result<Self>> {
+        Self::load_with_norm_dtypes(v, c, rope, DType::BF16, None)
     }
     /// Packed archives keep normalization vectors dense in their stored dtype.
     pub async fn load_with_norm_dtypes(

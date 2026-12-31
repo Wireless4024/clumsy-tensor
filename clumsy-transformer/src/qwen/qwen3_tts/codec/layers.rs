@@ -123,7 +123,10 @@ impl StreamingConv {
     pub(super) fn forward(&self, input: &Tensor) -> impl Future<Output = Result<Tensor>> {
         self.layer.forward_single(input)
     }
-    pub(super) async fn forward_stream(&self, input: &Tensor, state: &mut ConvState) -> Result<Tensor> {
+    pub(super) async fn forward_with_history(&self, input: &Tensor, state: Option<&mut ConvState>) -> Result<Tensor> {
+        let Some(state) = state else {
+            return self.forward(input).await;
+        };
         let prefix = state.previous.as_ref().map_or(0, |value| value.layout().dim(2));
         let joined = if let Some(previous) = &state.previous {
             shape::cat(&[previous, input], 2).await?
@@ -182,29 +185,11 @@ impl ConvNeXt {
     pub(super) async fn forward(
         &self,
         input: &Tensor,
+        state: Option<&mut ConvState>,
         name: &str,
         observe: &mut impl FnMut(&str, &Tensor),
     ) -> Result<Tensor> {
-        let x = self.conv.forward(input).await?;
-        self.finish(input, x, name, observe).await
-    }
-    pub(super) async fn forward_stream(
-        &self,
-        input: &Tensor,
-        state: &mut ConvState,
-        name: &str,
-        observe: &mut impl FnMut(&str, &Tensor),
-    ) -> Result<Tensor> {
-        let x = self.conv.forward_stream(input, state).await?;
-        self.finish(input, x, name, observe).await
-    }
-    async fn finish(
-        &self,
-        input: &Tensor,
-        x: Tensor,
-        name: &str,
-        observe: &mut impl FnMut(&str, &Tensor),
-    ) -> Result<Tensor> {
+        let x = self.conv.forward_with_history(input, state).await?;
         observe(&format!("{name}.dwconv"), &x);
         let x = self
             .norm
@@ -231,15 +216,14 @@ pub(super) struct Snake {
     width: usize,
 }
 impl Snake {
-    pub(super) async fn load(v: VarBuilder, width: usize) -> Result<Self> {
-        v.with_group("snake", async |v| {
+    pub(super) fn load(v: VarBuilder, width: usize) -> impl Future<Output = Result<Self>> {
+        v.with_group("snake", async move |v| {
             Ok(Self {
                 alpha: dense_weight(&v, &[width], "alpha").await?,
                 beta: dense_weight(&v, &[width], "beta").await?,
                 width,
             })
         })
-        .await
     }
     pub(super) async fn forward(&self, input: &Tensor) -> Result<Tensor> {
         let alpha = self.alpha.acquire().await?;
@@ -288,11 +272,7 @@ impl Residual {
     ) -> Result<Tensor> {
         let x = self.act1.forward(input).await?;
         observe(&format!("{name}.act1"), &x);
-        let x = if let Some(state) = state {
-            self.conv1.forward_stream(&x, state).await?
-        } else {
-            self.conv1.forward(&x).await?
-        };
+        let x = self.conv1.forward_with_history(&x, state).await?;
         observe(&format!("{name}.conv1"), &x);
         let x = self.act2.forward(&x).await?;
         observe(&format!("{name}.act2"), &x);
@@ -335,34 +315,16 @@ impl VocoderBlock {
     pub(super) async fn forward(
         &self,
         input: &Tensor,
-        name: &str,
-        observe: &mut impl FnMut(&str, &Tensor),
-    ) -> Result<Tensor> {
-        self.forward_inner(input, None, name, observe).await
-    }
-    pub(super) async fn forward_stream(
-        &self,
-        input: &Tensor,
-        state: &mut VocoderState,
-        name: &str,
-        observe: &mut impl FnMut(&str, &Tensor),
-    ) -> Result<Tensor> {
-        self.forward_inner(input, Some(state), name, observe).await
-    }
-    async fn forward_inner(
-        &self,
-        input: &Tensor,
         mut state: Option<&mut VocoderState>,
         name: &str,
         observe: &mut impl FnMut(&str, &Tensor),
     ) -> Result<Tensor> {
         let x = self.act.forward(input).await?;
         observe(&format!("{name}.block.0"), &x);
-        let mut x = if let Some(state) = state.as_deref_mut() {
-            self.upsample.forward_stream(&x, &mut state.upsample).await?
-        } else {
-            self.upsample.forward(&x).await?
-        };
+        let mut x = self
+            .upsample
+            .forward_with_history(&x, state.as_deref_mut().map(|s| &mut s.upsample))
+            .await?;
         observe(&format!("{name}.block.1"), &x);
         for (i, residual) in self.residuals.iter().enumerate() {
             x = residual

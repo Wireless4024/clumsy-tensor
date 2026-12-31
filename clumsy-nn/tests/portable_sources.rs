@@ -475,17 +475,18 @@ async fn same_plain_checkpoint_runs_on_all_three_owners() -> Result<()> {
 async fn state_checkpoints_reject_old_groups_and_ordinary_buffer_loading_stays_strict() -> Result<()> {
     let f = plain_fixture("state-legacy")?;
     let vb = VarBuilder::from_archive(SourceArchive::open(&f.0).await?, DType::F32, Device::Cpu);
-    vb.with_group("runtime", async |group| {
-        group.get_buffer(&[2], "proj.bias", Init::Zeros).await?;
-        let mut buffer = group.get_buffer_mut(&[2], "proj.bias", Init::Zeros).await?;
-        buffer.fill(7f32).await?;
-        assert_eq!(group.get_existing("proj.bias").await?.as_slice::<f32>()?, [7., 7.]);
-        group.get_existing("shared.weight").await?;
-        Ok(())
-    })
-    .await?;
+    vb.clone()
+        .with_group("runtime", async |group| {
+            group.get_buffer(&[2], "proj.bias", Init::Zeros).await?;
+            let mut buffer = group.get_buffer_mut(&[2], "proj.bias", Init::Zeros).await?;
+            buffer.fill(7f32).await?;
+            assert_eq!(group.get_existing("proj.bias").await?.as_slice::<f32>()?, [7., 7.]);
+            group.get_existing("shared.weight").await?;
+            Ok(())
+        })
+        .await?;
     assert_eq!(
-        vb.residency_groups()?[0].members,
+        vb.residency_groups()?[0].members.as_ref(),
         ["shared.weight"].map(std::rc::Rc::from)
     );
     let store = VarStore::new();

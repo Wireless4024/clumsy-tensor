@@ -16,6 +16,7 @@ use clumsy_nn::{
     DType,
     Device,
     Linear,
+    Placement,
     Result,
     SourceArchive,
     Tensor,
@@ -23,6 +24,57 @@ use clumsy_nn::{
     Weight,
 };
 use clumsy_tensor::operation::shape;
+
+// Both standalone towers expose the same inherent loader. Their sidecar
+// types differ, but processor validation must precede opening weights.
+macro_rules! standalone_loader {
+    ($config:ty, $processor:ty) => {
+        pub async fn load(directory: impl AsRef<std::path::Path>, device: Device) -> Result<Self> {
+            let directory = directory.as_ref();
+            let (config, weights) = crate::pretrained::open_sidecar_directory(directory, |json| {
+                let config = <$config>::from_json(json)?;
+                config.validate_processor(&<$processor>::load(directory)?)?;
+                Ok(config)
+            })
+            .await?;
+            Self::from_archive(config, weights, device, u64::MAX).await
+        }
+    };
+}
+pub(crate) use standalone_loader;
+
+pub(crate) async fn load_inference<M>(
+    source: SourceArchive<'_>,
+    device: Device,
+    weight_budget: u64,
+    declare: impl AsyncFnOnce(Placement, Device) -> Result<M>,
+) -> Result<M> {
+    crate::ResidentOptions {
+        weight_budget,
+        ..Default::default()
+    }
+    .begin(clumsy_nn::LoadMode::Inference)?
+    .component("vision", source, &device)?
+    .load_with(
+        &Default::default(),
+        |_| Ok(()),
+        |placement| declare(placement, device),
+        async |model, _| Ok(model),
+    )
+    .await
+}
+
+/// Hold all the image component's groups until completion, including errors.
+pub(crate) async fn execute<T>(
+    placement: &Placement,
+    device: &Device,
+    forward: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let execution = placement.prepare_execution(device).await?;
+    let result = forward.await;
+    execution.finish().await?;
+    result
+}
 
 pub(crate) async fn linear(input: usize, output: usize, bias: bool, variables: VarBuilder) -> Result<Linear> {
     let layer = clumsy_nn::linear_b(input, output, bias, variables).await?;

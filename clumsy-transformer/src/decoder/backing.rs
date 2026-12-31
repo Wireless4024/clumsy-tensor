@@ -16,6 +16,7 @@ use clumsy_nn::{
 use std::{
     cell::{
         Cell,
+        OnceCell,
         RefCell,
     },
     collections::HashMap,
@@ -84,7 +85,7 @@ impl Hash for CopyKey {
 pub(super) enum CopyValue {
     History(EncodedHistory),
     Parameters(EncodedParameters),
-    Recurrent(Vec<Option<Vec<StoredTensor>>>),
+    Recurrent(Box<[Option<Box<[StoredTensor]>>]>),
     Prepared(crate::PreparedPrompt),
 }
 impl CopyValue {
@@ -125,8 +126,15 @@ pub struct BackingUsage {
     pub evicted_bytes: u64,
     pub failures: u64,
 }
+impl BackingUsage {
+    pub(super) fn occupied(&self) -> u64 {
+        // Both charges draw on the same bounded budget.
+        self.retained_bytes + self.reserved_bytes
+    }
+}
 struct Budget {
-    parent: RefCell<Option<Rc<Budget>>>,
+    // Cells and charges must follow a join without retaining the store that owns them.
+    parent: OnceCell<Rc<Budget>>,
     limit: Cell<u64>,
     retained: Cell<u64>,
     reserved: Cell<u64>,
@@ -134,15 +142,12 @@ struct Budget {
     failures: Cell<u64>,
 }
 impl Budget {
-    fn root(value: &Rc<Self>) -> Rc<Self> {
-        let mut root = value.clone();
-        loop {
-            let parent = root.parent.borrow().clone();
-            match parent {
-                Some(parent) => root = parent,
-                None => return root,
-            }
+    fn root(self: &Rc<Self>) -> &Rc<Self> {
+        let mut root = self;
+        while let Some(parent) = root.parent.get() {
+            root = parent;
         }
+        root
     }
 }
 pub(super) struct AllocationCharge {
@@ -151,8 +156,16 @@ pub(super) struct AllocationCharge {
 }
 impl Drop for AllocationCharge {
     fn drop(&mut self) {
-        let budget = Budget::root(&self.budget);
+        let budget = self.budget.root();
         budget.retained.set(budget.retained.get() - self.bytes);
+    }
+}
+impl AllocationCharge {
+    fn retain(self: &Rc<Self>, file: &clumsy_nn::FileBacking) {
+        file.retain(self.clone());
+        if let Some(record) = file.owner().downcast_ref::<super::disk::Record>() {
+            record.charge(self.clone());
+        }
     }
 }
 enum Value {
@@ -191,11 +204,9 @@ impl CopyCell {
 }
 impl Drop for CopyCell {
     fn drop(&mut self) {
-        let budget = Budget::root(&self.budget);
-        match self.value.get_mut() {
-            Value::Pending => budget.reserved.set(budget.reserved.get() - self.bytes),
-            Value::Ready { .. } => (),
-            Value::Retryable(_) => (),
+        if matches!(self.value.get_mut(), Value::Pending) {
+            let budget = self.budget.root();
+            budget.reserved.set(budget.reserved.get() - self.bytes);
         }
     }
 }
@@ -248,11 +259,11 @@ impl CopyWriter {
         let Some((first, _)) = values.first() else {
             return Ok(());
         };
-        let budget = Budget::root(&first.lease.0.budget);
+        let budget = first.lease.0.budget.root();
         let mut reserved = 0u64;
         for (writer, _) in &values {
             ensure!(
-                Rc::ptr_eq(&budget, &Budget::root(&writer.lease.0.budget))
+                Rc::ptr_eq(budget, writer.lease.0.budget.root())
                     && matches!(*writer.lease.0.value.borrow(), Value::Pending),
                 "host copy publication owner mismatch"
             );
@@ -284,15 +295,15 @@ impl CopyWriter {
         ensure!(actual == reserved, "host copy allocation differs from reservation");
         budget.reserved.set(budget.reserved.get() - reserved);
         budget.retained.set(budget.retained.get() + actual);
-        let charge = Rc::new(AllocationCharge { budget, bytes: actual });
+        let charge = Rc::new(AllocationCharge {
+            budget: budget.clone(),
+            bytes: actual,
+        });
         let mut completed = Vec::new();
         for (mut writer, value) in values {
             for bytes in value.stored() {
                 if let Some(file) = bytes.file_backing() {
-                    file.retain(charge.clone());
-                    if let Some(record) = file.owner().downcast_ref::<super::disk::Record>() {
-                        record.charge(charge.clone());
-                    }
+                    charge.retain(file);
                 }
             }
             *writer.lease.0.value.borrow_mut() = Value::Ready {
@@ -315,7 +326,7 @@ impl CopyWriter {
             return;
         }
         let cell = &self.lease.0;
-        let budget = Budget::root(&cell.budget);
+        let budget = cell.budget.root();
         budget.reserved.set(budget.reserved.get() - cell.bytes);
         budget.failures.set(budget.failures.get() + 1);
         *cell.value.borrow_mut() = Value::Retryable(reason);
@@ -329,7 +340,7 @@ impl Drop for CopyWriter {
     }
 }
 struct Store {
-    parent: RefCell<Option<BackingStore>>,
+    parent: OnceCell<BackingStore>,
     budget: Rc<Budget>,
     index: RefCell<HashMap<CopyKey, Weak<CopyCell>>>,
     retained: RefCell<Vec<Rc<CopyCell>>>,
@@ -348,18 +359,17 @@ impl BackingStore {
         // Detaching a caller must not retire the directory or file reservations
         // while a blocking open/metadata operation still owns its descriptor.
         clumsy_runtime::spawn(async move {
-            let backend = super::disk::DiskBackend::open(&config).await?;
             let mut store = Self::new(config.capacity_bytes);
             let inner = Rc::get_mut(&mut store.0).expect("new backing owner");
-            inner.disk = Some(backend);
             inner.inputs = Some(Self::new(config.host_bytes));
+            inner.disk = Some(super::disk::DiskBackend::open(config).await?);
             store.0.disk.as_ref().unwrap().load(&store).await?;
             Ok(store)
         })
         .await?
     }
     pub fn is_disk(&self) -> bool {
-        self.root().0.disk.is_some()
+        self.disk_backend().is_some()
     }
     /// Retained CPU payload only; reusable I/O staging is charged separately by
     /// the decoder's resource declaration.
@@ -367,35 +377,36 @@ impl BackingStore {
         self.input_store().usage()
     }
     pub fn clear_unused_host(&self) {
-        if self.is_disk() {
-            self.input_store().clear_unused();
-        } else {
-            self.clear_unused();
-        }
+        self.input_store().clear_unused();
     }
     pub fn disk_usage(&self) -> Option<BackingUsage> {
-        self.is_disk().then(|| self.usage())
+        let store = &self.root().0;
+        store.disk.as_ref().map(|_| store.usage())
     }
     pub fn disk_status(&self) -> Option<serde_json::Value> {
-        self.0.disk.as_ref().map(|disk| disk.status(self.usage()))
+        let store = &self.root().0;
+        store.disk.as_ref().map(|disk| disk.status(store.usage()))
     }
     pub(super) fn observe_io(&self, queue: &clumsy_nn::TransferQueue) {
-        if let Some(disk) = &self.0.disk {
+        if let Some(disk) = self.disk_backend() {
             disk.observe_io(queue);
         }
     }
     pub(super) fn disk_backend(&self) -> Option<&super::disk::DiskBackend> {
-        self.0.disk.as_ref()
+        self.root().0.disk.as_ref()
     }
-    pub(super) fn input_store(&self) -> Self {
-        self.0.inputs.clone().unwrap_or_else(|| self.clone())
+    pub(super) fn input_store(&self) -> &Self {
+        let root = self.root();
+        root.0.inputs.as_ref().unwrap_or(root)
     }
     pub(super) fn lookup_disk(&self, tokens: &[clumsy_nn::U24]) -> Option<super::state::StateCheckpoint> {
-        self.0.disk.as_ref()?.lookup(tokens, self)
+        let root = self.root();
+        root.0.disk.as_ref()?.lookup(tokens, root)
     }
     pub(super) fn charge_file(&self, file: &clumsy_nn::FileBacking) -> Result<()> {
-        self.make_room(file.bytes())?;
-        let budget = self.0.budget.clone();
+        let store = &self.root().0;
+        store.make_room(file.bytes())?;
+        let budget = store.budget.clone();
         budget.retained.set(budget.retained.get() + file.bytes());
         budget
             .peak
@@ -404,10 +415,7 @@ impl BackingStore {
             budget,
             bytes: file.bytes(),
         });
-        file.retain(charge.clone());
-        if let Some(record) = file.owner().downcast_ref::<super::disk::Record>() {
-            record.charge(charge);
-        }
+        charge.retain(file);
         Ok(())
     }
     pub(super) fn adopt(&self, value: CopyValue) -> Result<CopyLease> {
@@ -425,24 +433,13 @@ impl BackingStore {
                 charges.push(charge);
             }
         }
-        let cell = Rc::new(CopyCell {
-            value: RefCell::new(Value::Ready { value, charges }),
-            budget: self.0.budget.clone(),
-            bytes,
-            age: Cell::new(0),
-            waiters: RefCell::new(Vec::new()),
-        });
-        self.touch(&cell);
-        if bytes != 0 {
-            self.0.retained.borrow_mut().push(cell.clone());
-        }
-        Ok(CopyLease(cell))
+        Ok(self.root().0.insert(bytes, Value::Ready { value, charges }))
     }
     pub fn new(capacity_bytes: u64) -> Self {
         Self(Rc::new(Store {
-            parent: RefCell::new(None),
+            parent: OnceCell::new(),
             budget: Rc::new(Budget {
-                parent: RefCell::new(None),
+                parent: OnceCell::new(),
                 limit: Cell::new(capacity_bytes),
                 retained: Cell::new(0),
                 reserved: Cell::new(0),
@@ -459,34 +456,24 @@ impl BackingStore {
         }))
     }
     pub fn usage(&self) -> BackingUsage {
-        if let Some(parent) = self.0.parent.borrow().clone() {
-            return parent.usage();
-        }
-        BackingUsage {
-            capacity_bytes: self.0.budget.limit.get(),
-            retained_bytes: self.0.budget.retained.get(),
-            reserved_bytes: self.0.budget.reserved.get(),
-            peak_bytes: self.0.budget.peak.get(),
-            objects: self.0.retained.borrow().len(),
-            failures: self.0.budget.failures.get(),
-            ..self.0.counters.get()
-        }
+        self.root().0.usage()
+    }
+    pub(super) fn budget(&self) -> super::CacheBudget {
+        super::CacheBudget::Bytes(self.root().0.budget.limit.get())
     }
     pub fn clear_unused(&self) {
-        if let Some(parent) = self.0.parent.borrow().clone() {
-            return parent.clear_unused();
-        }
-        if let Some(disk) = &self.0.disk {
+        let store = &self.root().0;
+        if let Some(disk) = &store.disk {
             disk.clear_unused();
         }
-        if let Some(inputs) = &self.0.inputs {
+        if let Some(inputs) = &store.inputs {
             inputs.clear_unused();
         }
-        self.0
+        store
             .retained
             .borrow_mut()
             .retain(|cell| Rc::strong_count(cell) != 1 || cell.status() == BackingStatus::Pending);
-        self.prune();
+        store.prune();
     }
     /// Bytes that cannot be reclaimed by releasing the supplied decoder-owned
     /// leases. External checkpoints and submitted producers retain their budget.
@@ -542,15 +529,12 @@ impl BackingStore {
             total.saturating_add(bytes.saturating_sub(covered))
         })
     }
-    fn root(&self) -> Self {
-        let mut root = self.clone();
-        loop {
-            let parent = root.0.parent.borrow().clone();
-            match parent {
-                Some(parent) => root = parent,
-                None => return root,
-            }
+    fn root(&self) -> &Self {
+        let mut root = self;
+        while let Some(parent) = root.0.parent.get() {
+            root = parent;
         }
+        root
     }
     pub(super) fn same_owner(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.root().0, &other.root().0)
@@ -567,13 +551,8 @@ impl BackingStore {
             root.0.disk.is_none() && other.0.disk.is_none(),
             "disk checkpoint must retain its original managed store"
         );
-        let capacity = root.usage().capacity_bytes;
-        let required = root
-            .usage()
-            .retained_bytes
-            .saturating_add(root.usage().reserved_bytes)
-            .saturating_add(other.usage().retained_bytes)
-            .saturating_add(other.usage().reserved_bytes);
+        let capacity = root.0.budget.limit.get();
+        let required = root.0.used().saturating_add(other.0.used());
         if required > capacity {
             // Do not evict reusable copies for a join that cannot fit even after eviction.
             let protected = root
@@ -589,8 +568,8 @@ impl BackingStore {
             root.clear_unused();
             other.clear_unused();
         }
-        let left = root.usage();
-        let right = other.usage();
+        let left = root.0.usage();
+        let right = other.0.usage();
         let retained = left
             .retained_bytes
             .checked_add(right.retained_bytes)
@@ -614,7 +593,7 @@ impl BackingStore {
             .peak
             .set(left.peak_bytes.max(right.peak_bytes).max(required));
         root.0.budget.failures.set(left.failures + right.failures);
-        *other.0.budget.parent.borrow_mut() = Some(root.0.budget.clone());
+        assert!(other.0.budget.parent.set(root.0.budget.clone()).is_ok());
         other.0.budget.retained.set(0);
         other.0.budget.reserved.set(0);
         root.0
@@ -631,19 +610,15 @@ impl BackingStore {
         stats.joined += added.joined;
         stats.misses += added.misses;
         stats.evicted_bytes += added.evicted_bytes;
-        stats.failures += added.failures;
         root.0.counters.set(stats);
-        *other.0.parent.borrow_mut() = Some(root.clone());
+        assert!(other.0.parent.set(root.clone()).is_ok());
         Ok(())
     }
     pub(super) fn set_capacity(&self, bytes: u64) -> Result<()> {
-        if let Some(parent) = self.0.parent.borrow().clone() {
-            return parent.set_capacity(bytes);
-        }
-        let old = self.0.budget.limit.get();
-        self.0.budget.limit.set(bytes);
-        if let Err(error) = self.make_room(0) {
-            self.0.budget.limit.set(old);
+        let store = &self.root().0;
+        let old = store.budget.limit.replace(bytes);
+        if let Err(error) = store.make_room(0) {
+            store.budget.limit.set(old);
             return Err(error);
         }
         Ok(())
@@ -654,10 +629,10 @@ impl BackingStore {
         queue: &clumsy_nn::TransferQueue,
     ) -> Result<(crate::PreparedPrompt, CopyLease)> {
         let owner = self.input_store();
-        let (lease, writer) =
-            owner.request(CopyKey::prepared(prompt.backing_identity()), prompt.checkpoint_bytes()?)?;
+        let bytes = prompt.checkpoint_bytes()?;
+        let (lease, writer) = owner.request(CopyKey::prepared(prompt.backing_identity()), bytes)?;
         if let Some(writer) = writer {
-            let permit = queue.reserve(prompt.checkpoint_bytes()?)?;
+            let permit = queue.reserve(bytes)?;
             let prompt = prompt.clone();
             let queue = queue.clone();
             permit
@@ -678,83 +653,113 @@ impl BackingStore {
         };
         Ok((value, lease))
     }
-    fn prune(&self) {
-        self.0
-            .index
-            .borrow_mut()
-            .retain(|key, value| key.owner.strong_count() != 0 && value.strong_count() != 0);
-    }
-    fn touch(&self, cell: &CopyCell) {
-        let age = self.0.clock.get().saturating_add(1);
-        self.0.clock.set(age);
-        cell.age.set(age);
-    }
     pub(super) fn lookup(&self, key: &CopyKey) -> Option<CopyLease> {
-        if let Some(parent) = self.0.parent.borrow().clone() {
-            return parent.lookup(key);
-        }
-        if key.owner.strong_count() == 0 {
-            return None;
-        }
-        let cell = self.0.index.borrow().get(key)?.upgrade()?;
-        self.touch(&cell);
-        Some(CopyLease(cell))
+        self.root().0.lookup(key)
     }
     pub(super) fn missing_bytes(&self, key: &CopyKey, bytes: u64) -> Result<u64> {
-        if let Some(lease) = self.lookup(key)
-            && matches!(lease.status(), BackingStatus::Ready | BackingStatus::Pending)
-        {
-            ensure!(lease.0.bytes == bytes, "host copy identity has incompatible extent");
-            return Ok(0);
-        }
-        Ok(bytes)
+        Ok(if self.root().0.available(key, bytes)?.is_some() {
+            0
+        } else {
+            bytes
+        })
     }
     pub(super) fn alias(&self, key: CopyKey, lease: &CopyLease) {
-        if let Some(parent) = self.0.parent.borrow().clone() {
-            return parent.alias(key, lease);
-        }
-        self.0.index.borrow_mut().insert(key, Rc::downgrade(&lease.0));
-        if self.0.index.borrow().len() > self.0.retained.borrow().len().saturating_mul(4) + 64 {
-            self.prune();
-        }
+        self.root().0.alias(key, lease);
     }
     pub(super) fn request(&self, key: CopyKey, bytes: u64) -> Result<(CopyLease, Option<CopyWriter>)> {
-        if let Some(parent) = self.0.parent.borrow().clone() {
-            return parent.request(key, bytes);
-        }
-        let failures = self.0.budget.failures.get();
-        if self.0.cleaned_failures.replace(failures) != failures {
-            self.0
+        let store = &self.root().0;
+        let failures = store.budget.failures.get();
+        if store.cleaned_failures.replace(failures) != failures {
+            store
                 .retained
                 .borrow_mut()
                 .retain(|cell| cell.status() != BackingStatus::Retryable);
-            self.prune();
+            store.prune();
         }
-        if let Some(lease) = self.lookup(&key) {
-            match lease.status() {
-                BackingStatus::Pending | BackingStatus::Ready => {
-                    ensure!(lease.0.bytes == bytes, "host copy identity has incompatible extent");
-                    let mut stats = self.0.counters.get();
-                    if lease.status() == BackingStatus::Pending {
-                        stats.joined += 1;
-                    } else {
-                        stats.hits += 1;
-                    }
-                    self.0.counters.set(stats);
-                    return Ok((lease, None));
-                }
-                BackingStatus::Retryable => (),
+        let mut stats = store.counters.get();
+        if let Some(lease) = store.available(&key, bytes)? {
+            if lease.status() == BackingStatus::Pending {
+                stats.joined += 1;
+            } else {
+                stats.hits += 1;
             }
+            store.counters.set(stats);
+            return Ok((lease, None));
         }
-        self.make_room(bytes)?;
-        let budget = &self.0.budget;
+        store.make_room(bytes)?;
+        let budget = &store.budget;
         budget.reserved.set(budget.reserved.get() + bytes);
         budget
             .peak
             .set(budget.peak.get().max(budget.retained.get() + budget.reserved.get()));
+        let lease = store.insert(bytes, Value::Pending);
+        store.alias(key, &lease);
+        let mut stats = store.counters.get();
+        stats.misses += 1;
+        store.counters.set(stats);
+        let writer = CopyWriter {
+            lease: lease.clone(),
+            done: false,
+        };
+        Ok((lease, Some(writer)))
+    }
+    pub(super) fn evict_one(&self) -> bool {
+        self.root().0.evict_one()
+    }
+}
+
+impl Store {
+    fn used(&self) -> u64 {
+        self.budget.retained.get() + self.budget.reserved.get()
+    }
+    fn usage(&self) -> BackingUsage {
+        BackingUsage {
+            capacity_bytes: self.budget.limit.get(),
+            retained_bytes: self.budget.retained.get(),
+            reserved_bytes: self.budget.reserved.get(),
+            peak_bytes: self.budget.peak.get(),
+            objects: self.retained.borrow().len(),
+            failures: self.budget.failures.get(),
+            ..self.counters.get()
+        }
+    }
+    fn prune(&self) {
+        self.index
+            .borrow_mut()
+            .retain(|key, value| key.owner.strong_count() != 0 && value.strong_count() != 0);
+    }
+    fn touch(&self, cell: &CopyCell) {
+        let age = self.clock.get().saturating_add(1);
+        self.clock.set(age);
+        cell.age.set(age);
+    }
+    fn lookup(&self, key: &CopyKey) -> Option<CopyLease> {
+        if key.owner.strong_count() == 0 {
+            return None;
+        }
+        let cell = self.index.borrow().get(key)?.upgrade()?;
+        self.touch(&cell);
+        Some(CopyLease(cell))
+    }
+    fn available(&self, key: &CopyKey, bytes: u64) -> Result<Option<CopyLease>> {
+        if let Some(lease) = self.lookup(key)
+            && matches!(lease.status(), BackingStatus::Ready | BackingStatus::Pending)
+        {
+            ensure!(lease.0.bytes == bytes, "host copy identity has incompatible extent");
+            return Ok(Some(lease));
+        }
+        Ok(None)
+    }
+    fn alias(&self, key: CopyKey, lease: &CopyLease) {
+        self.index.borrow_mut().insert(key, Rc::downgrade(&lease.0));
+        if self.index.borrow().len() > self.retained.borrow().len().saturating_mul(4) + 64 {
+            self.prune();
+        }
+    }
+    fn insert(&self, bytes: u64, value: Value) -> CopyLease {
         let cell = Rc::new(CopyCell {
-            value: RefCell::new(Value::Pending),
-            budget: budget.clone(),
+            value: RefCell::new(value),
+            budget: self.budget.clone(),
             bytes,
             age: Cell::new(0),
             waiters: RefCell::new(Vec::new()),
@@ -763,43 +768,27 @@ impl BackingStore {
         // Empty recurrence inventories carry boundary metadata but no payload.
         // Keep them only for active consumers, never an unbounded zero-cost LRU.
         if bytes != 0 {
-            self.0.retained.borrow_mut().push(cell.clone());
+            self.retained.borrow_mut().push(cell.clone());
         }
-        let lease = CopyLease(cell);
-        self.alias(key, &lease);
-        let mut stats = self.0.counters.get();
-        stats.misses += 1;
-        self.0.counters.set(stats);
-        let writer = CopyWriter {
-            lease: lease.clone(),
-            done: false,
-        };
-        Ok((lease, Some(writer)))
+        CopyLease(cell)
     }
     fn make_room(&self, bytes: u64) -> Result<()> {
         loop {
-            let required = self
-                .0
-                .budget
-                .retained
-                .get()
-                .checked_add(self.0.budget.reserved.get())
-                .and_then(|used| used.checked_add(bytes))
-                .context("host copy extent overflow")?;
-            if required <= self.0.budget.limit.get() {
+            let required = self.used().checked_add(bytes).context("host copy extent overflow")?;
+            if required <= self.budget.limit.get() {
                 return Ok(());
             }
             if !self.evict_one() {
                 return Err(CapacityError::BackingBudget {
                     required_bytes: required,
-                    capacity_bytes: self.0.budget.limit.get(),
+                    capacity_bytes: self.budget.limit.get(),
                 }
                 .into());
             }
         }
     }
-    pub(super) fn evict_one(&self) -> bool {
-        let mut retained = self.0.retained.borrow_mut();
+    fn evict_one(&self) -> bool {
+        let mut retained = self.retained.borrow_mut();
         let victim = retained
             .iter()
             .enumerate()
@@ -808,14 +797,14 @@ impl BackingStore {
             .map(|(i, _)| i);
         let Some(victim) = victim else {
             drop(retained);
-            return self.0.disk.as_ref().is_some_and(super::disk::DiskBackend::evict_one);
+            return self.disk.as_ref().is_some_and(super::disk::DiskBackend::evict_one);
         };
         let removed = retained.swap_remove(victim);
-        let mut stats = self.0.counters.get();
-        let before = self.0.budget.retained.get();
+        let mut stats = self.counters.get();
+        let before = self.budget.retained.get();
         drop(removed);
-        stats.evicted_bytes += before - self.0.budget.retained.get();
-        self.0.counters.set(stats);
+        stats.evicted_bytes += before - self.budget.retained.get();
+        self.counters.set(stats);
         true
     }
 }

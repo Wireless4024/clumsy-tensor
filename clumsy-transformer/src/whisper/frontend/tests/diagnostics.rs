@@ -101,7 +101,7 @@ async fn diagnose(device: Device, backend: &str) -> Result<()> {
         "unexpected frontend fixture tolerance"
     );
     let mut archive = SourceArchive::open(fixture().join(reference.tensor_file)).await?;
-    let bank = Tensor::from_vec(crate::whisper::mel_filters(80)?, &[80, 201])?
+    let bank = Tensor::from_vec(crate::mel_filters(80)?, &[80, 201])?
         .to_device(&device)
         .await?;
     let mut frontend = WhisperFrontend::new(bank).await?;

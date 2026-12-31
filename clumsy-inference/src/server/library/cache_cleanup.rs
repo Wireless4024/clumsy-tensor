@@ -54,7 +54,7 @@ impl Identity {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Member {
     path: Box<str>,
@@ -65,7 +65,7 @@ struct Member {
     identity: Option<Identity>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Plan {
     alias: Box<str>,
@@ -222,7 +222,7 @@ fn hardlinked(metadata: &Metadata) -> bool {
 impl Plan {
     pub fn new(record: &Record, records: &[Record]) -> Result<Self> {
         ensure!(
-            record.owned_cache.is_none() && !Path::new(&record.source.model).is_absolute(),
+            record.shared_cache(),
             "this cleanup applies only to shared Hugging Face cache selections"
         );
         let library = record
@@ -247,12 +247,7 @@ impl Plan {
             .context("no pinned revision was captured")?;
         let layout = Layout::new(&cache_dir, &record.source.model, revision)?;
         layout.validate()?;
-        if let Some(snapshot) = record
-            .prepared
-            .as_ref()
-            .and_then(|value| value["snapshot_path"].as_str())
-        {
-            let selected = Path::new(snapshot);
+        if let Some(selected) = record.snapshot_path() {
             ensure!(
                 lexical(selected)? == layout.snapshot
                     || selected.canonicalize().ok().as_ref() == Some(&layout.snapshot),
@@ -289,14 +284,14 @@ impl Plan {
                 (None, None)
             };
             members.push(Member {
-                path: file.path.clone().into(),
+                path: file.path.clone(),
                 bytes: file.bytes,
                 blob,
                 identity,
             });
         }
         let mut plan = Self {
-            alias: record.id.clone().into(),
+            alias: record.id.clone(),
             cache_dir,
             repository: record.source.model.clone().into(),
             revision: revision.into(),
@@ -355,7 +350,7 @@ impl Plan {
     fn validate_binding(&self, records: &[Record]) -> Result<()> {
         let current = records
             .iter()
-            .find(|record| record.id == *self.alias)
+            .find(|record| record.id == self.alias)
             .context("cache alias no longer exists")?;
         ensure!(
             current.owned_cache.is_none()
@@ -379,7 +374,7 @@ impl Plan {
                 && library.files.iter().all(|file| self
                     .members
                     .iter()
-                    .any(|member| member.path.as_ref() == file.path && member.bytes == file.bytes)),
+                    .any(|member| member.path == file.path && member.bytes == file.bytes)),
             "cache alias file selection changed"
         );
         Ok(())
@@ -648,11 +643,11 @@ fn same_cache(record: &Record, cache: &Path, source: &str) -> Result<bool> {
 fn protection(plan: &Plan, layout: &Layout, member: &Member, records: &[Record]) -> Result<Option<String>> {
     let pointer = layout.pointer(&member.path)?;
     let blob = member.blob.as_ref().map(|blob| layout.blob(blob)).transpose()?;
-    for record in records.iter().filter(|record| record.id != *plan.alias) {
+    for record in records.iter().filter(|record| record.id != plan.alias) {
         if record.source.model == *plan.repository && same_cache(record, &plan.cache_dir, &record.source.model)? {
             if let Some(library) = &record.library {
                 if record.source.revision.as_deref() == Some(&*plan.revision)
-                    && library.files.iter().any(|file| file.path == *member.path)
+                    && library.files.iter().any(|file| file.path == member.path)
                 {
                     return Ok(Some(format!("Keep: alias @{} also selects this file.", record.id)));
                 }
@@ -706,11 +701,11 @@ fn protection(plan: &Plan, layout: &Layout, member: &Member, records: &[Record])
         }
         // A captured remote manifest is the exact reference set. Its prepared
         // snapshot root may also contain another alias's unrelated component.
-        if record.library.is_some() && !Path::new(&record.source.model).is_absolute() {
+        if record.library.is_some() && !record.source.is_local() {
             continue;
         }
         let model = Path::new(&record.source.model);
-        let model = model.is_absolute().then(|| {
+        let model = record.source.is_local().then(|| {
             let folder = record.source.subfolder.as_deref().unwrap_or_default();
             if folder.is_empty() {
                 model.to_path_buf()
@@ -724,11 +719,7 @@ fn protection(plan: &Plan, layout: &Layout, member: &Member, records: &[Record])
             .as_deref()
             .map(Path::new)
             .filter(|path| path.is_absolute());
-        let prepared = record
-            .prepared
-            .as_ref()
-            .and_then(|value| value["local_path"].as_str())
-            .map(Path::new);
+        let prepared = record.local_path();
         for (consumer, component) in model
             .as_deref()
             .into_iter()
@@ -840,7 +831,11 @@ mod tests {
                 source: serde_json::from_value(json!({"model":"owner/repo","revision":revision,
                     "subfolder":"","cache_dir":self.0}))?,
                 images: false,
-                prepared: Some(json!({"snapshot_path":layout.snapshot,"local_path":layout.snapshot})),
+                prepared: Some(profiles::models::Preparation {
+                    snapshot_path: Some(layout.snapshot.clone()),
+                    local_path: Some(layout.snapshot.clone()),
+                    ..Default::default()
+                }),
                 capabilities: None,
                 owned_cache: None,
                 acquisition: None,
@@ -854,7 +849,7 @@ mod tests {
                             bytes: *bytes,
                         })
                         .collect(),
-                    entrypoint: String::new(),
+                    entrypoint: Box::default(),
                     requested_revision: "main".into(),
                 }),
             })

@@ -68,7 +68,16 @@ async fn one_clip_projector_qat() -> Result<()> {
         .await?
         .load_tensor("features", &device)
         .await?;
-    let model = Model::load_for_projector_qat(&base, device.clone(), format).await?;
+    let model = Model::load_with_options(
+        &base,
+        device.clone(),
+        LoadOptions {
+            mode: clumsy_nn::LoadMode::Training,
+            projector_qat: Some(format),
+            ..Default::default()
+        },
+    )
+    .await?;
     let params = model.parameters()?;
     assert_eq!(params.len(), 1);
     let master = params.get(WEIGHT)?.variable().tensor().clone();
@@ -162,7 +171,7 @@ async fn packed_projector_cannot_supply_an_acoustic_weight() -> Result<()> {
         .err()
         .context("ASR admitted a packed acoustic weight via the projector")?;
     ensure!(
-        err.to_string().contains("packed ASR projector must not be shared"),
+        err.to_string().contains("must not be shared with another weight"),
         "{err:#}"
     );
     Ok(())
@@ -173,7 +182,15 @@ async fn packed_projector_cannot_supply_an_acoustic_weight() -> Result<()> {
 async fn one_clip_transcript_gradients() -> Result<()> {
     let root = PathBuf::from(std::env::var("CLUMSY_ASR_TRAINING_FIXTURE")?);
     let device = Device::from_env()?;
-    let model = Model::load_for_training(root.join("model"), device.clone(), None).await?;
+    let model = Model::load_with_options(
+        root.join("model"),
+        device.clone(),
+        LoadOptions {
+            mode: clumsy_nn::LoadMode::Training,
+            ..Default::default()
+        },
+    )
+    .await?;
     let mut reference = SourceArchive::open(root.join("transcript.safetensors")).await?;
     let mel = reference.load_tensor("features", &device).await?;
     let audio = model.encode(&mel, 50).await.context("encoding the fixed mel frames")?;
@@ -275,12 +292,21 @@ async fn one_clip_decoder_block_replay_matches_eager() -> Result<()> {
                 "model.language_model.layers.0.self_attn.q_proj",
                 "model.language_model.layers.0.mlp.down_proj",
             ]
-            .map(str::to_owned)
-            .to_vec(),
+            .map(Box::<str>::from)
+            .into(),
             rank: 4,
             alpha: 8.,
         };
-        let mut model = Model::load_for_training(root.join("model"), device.clone(), Some(adapters)).await?;
+        let mut model = Model::load_with_options(
+            root.join("model"),
+            device.clone(),
+            LoadOptions {
+                mode: clumsy_nn::LoadMode::Training,
+                lora: Some(adapters),
+                ..Default::default()
+            },
+        )
+        .await?;
         model.set_activation_checkpointing(replayed)?;
         let input = model
             .prepare_embeddings(&transcript_prompt(), &model.encode(&mel, 50).await?)
@@ -299,10 +325,17 @@ async fn one_clip_decoder_block_replay_matches_eager() -> Result<()> {
     };
     replay::same(&run(false).await?, &run(true).await?)?;
     anyhow::ensure!(
-        Model::load_for_training(root.join("model"), device, None)
-            .await?
-            .set_activation_checkpointing(true)
-            .is_err(),
+        Model::load_with_options(
+            root.join("model"),
+            device,
+            LoadOptions {
+                mode: clumsy_nn::LoadMode::Training,
+                ..Default::default()
+            }
+        )
+        .await?
+        .set_activation_checkpointing(true)
+        .is_err(),
         "a full-weight training load has no replayed layers"
     );
     Ok(())
@@ -323,11 +356,20 @@ async fn one_clip_projector_lora() -> Result<()> {
         to_le_bytes(&transcript_logits(&base, &base.encode(&mel, 50).await?).await?).await?
     };
     let config = LoraConfig {
-        targets: vec![TARGET.into()],
+        targets: Box::new([TARGET.into()]),
         rank: 4,
         alpha: 8.,
     };
-    let model = Model::load_for_training(root.join("model"), device.clone(), Some(config.clone())).await?;
+    let model = Model::load_with_options(
+        root.join("model"),
+        device.clone(),
+        LoadOptions {
+            mode: clumsy_nn::LoadMode::Training,
+            lora: Some(config.clone()),
+            ..Default::default()
+        },
+    )
+    .await?;
     let params = model.parameters()?;
     assert_eq!(
         params.iter().map(|p| p.name()).collect::<Vec<_>>(),

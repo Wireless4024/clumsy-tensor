@@ -81,7 +81,7 @@ impl ModuleImpl for Activation {
     fn parameter_names() -> &'static [&'static str] {
         &["input"]
     }
-    async fn forward_impl_t(&self, [x]: &Self::Parameters, _: bool) -> Result<Tensor> {
-        self.apply(x, None).await
+    fn forward_impl_t(&self, [x]: &Self::Parameters, _: bool) -> impl Future<Output = Result<Tensor>> {
+        self.apply(x, None)
     }
 }

@@ -16,7 +16,13 @@ use anyhow::{
     Context,
     ensure,
 };
-use clumsy_nn::Result;
+use clumsy_nn::{
+    Result,
+    resource::{
+        add,
+        bytes,
+    },
+};
 use serde::{
     Deserialize,
     Serialize,
@@ -162,9 +168,12 @@ impl Config {
     }
     /// No allocation or device work: use before accepting a preparation phase.
     pub fn validate_samples(&self, samples: usize, sample_rate: u32) -> Result<usize> {
+        let frames = super::frontend::Frontend::validate_samples(samples, sample_rate)?;
+        self.validate_frames(frames)
+    }
+
+    pub(super) fn validate_frames(&self, frames: usize) -> Result<usize> {
         self.validate()?;
-        super::frontend::Frontend::validate_samples(samples, sample_rate)?;
-        let frames = samples / HOP_LENGTH;
         ensure!(
             frames > self.maximum_padding()?,
             "speaker reference is too short for reflect-padded TDNN layers"
@@ -181,23 +190,18 @@ impl Config {
     pub fn working_bytes(&self, samples: usize) -> Result<u64> {
         let frames = self.validate_samples(samples, self.sample_rate)?;
         let aggregate = *self.enc_channels.last().expect("validated channels");
-        let frontend = [
+        add(&[
             bytes(4, &[samples + 2 * PADDING, 4])?,
             bytes(4, &[N_FFT / 2 + 1, frames, 8])?,
             bytes(4, &[self.mel_dim, frames, 5])?,
             bytes(4, &[self.mel_dim, N_FFT / 2 + 1, 2])?,
             bytes(4, &[N_FFT, 4])?,
-        ];
-        let encoder = [
             self.widened_convolution_bytes()?,
             bytes(4, &[frames, aggregate, 30])?,
             bytes(4, &[frames, self.enc_attention_channels, 6])?,
             bytes(4, &[self.enc_dim, 4])?,
             bytes(4, &[self.maximum_padding()?, aggregate, 4])?,
-        ];
-        frontend.into_iter().chain(encoder).try_fold(0u64, |total, n| {
-            total.checked_add(n).context("speaker workspace overflow")
-        })
+        ])
     }
     /// One convolution's widened parameters can overlap its input/output work.
     /// Physical BF16 weights remain charged by the ordinary placement owner.
@@ -205,13 +209,12 @@ impl Config {
         let width = self.enc_channels[0];
         let aggregate = *self.enc_channels.last().expect("validated channels");
         let last = self.enc_channels.len() - 1;
-        let mut maximum = bytes(4, &[width, self.mel_dim, self.enc_kernel_sizes[0]])?
-            .checked_add(bytes(4, &[width])?)
-            .context("speaker convolution workspace overflow")?;
+        let mut maximum = add(&[
+            bytes(4, &[width, self.mel_dim, self.enc_kernel_sizes[0]])?,
+            bytes(4, &[width])?,
+        ])?;
         let mut charge = |input: usize, output: usize, kernel: usize| -> Result<()> {
-            let size = bytes(4, &[output, input, kernel])?
-                .checked_add(bytes(4, &[output])?)
-                .context("speaker convolution workspace overflow")?;
+            let size = add(&[bytes(4, &[output, input, kernel])?, bytes(4, &[output])?])?;
             maximum = maximum.max(size);
             Ok(())
         };
@@ -235,14 +238,6 @@ impl Config {
             .max(bytes(4, &[self.mel_dim, N_FFT / 2 + 1])?)
             .max(bytes(4, &[2 * self.maximum_padding()?.max(PADDING)])?))
     }
-}
-pub(crate) fn bytes(width: u64, shape: &[usize]) -> Result<u64> {
-    shape.iter().try_fold(width, |value, &dimension| {
-        value
-            .checked_mul(dimension as u64)
-            .filter(|&n| n <= isize::MAX as u64)
-            .context("speaker tensor exceeds addressable storage")
-    })
 }
 
 #[test]

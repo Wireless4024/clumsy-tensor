@@ -75,7 +75,7 @@ async fn submitted_dma_survives_reset_and_owner_cancellation_then_retires() -> R
             }])
             .await?;
         reference.download(0).await?;
-        checkpoint_bytes(reference.lanes[0].snapshot.as_ref().unwrap())?
+        checkpoint_bytes(reference.lanes[0].checkpoint.as_ref().unwrap())?
     };
     let mut retirement = None;
     for cancel_owner in [false, true] {
@@ -128,7 +128,7 @@ async fn submitted_dma_survives_reset_and_owner_cancellation_then_retires() -> R
                 .await?;
             let saved = job.await?.into_result()?;
             assert_eq!(saved.tokens(), [U24::new(1), U24::new(4)]);
-            assert_eq!(checkpoint_bytes(&saved.snapshot)?, expected);
+            assert_eq!(checkpoint_bytes(&saved.checkpoint)?, expected);
             assert!(decoder.publish_download(saved).is_err());
             assert_eq!(decoder.lanes[0].tokens, [U24::new(3), U24::new(5)]);
             decoder.reset(0)?;

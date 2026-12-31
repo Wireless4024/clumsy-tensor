@@ -172,9 +172,9 @@ an acknowledged API boundary; automatic server parking remains separate. See
 [complete encoded checkpoints](../docs/src/models/decoding.md#complete-encoded-checkpoints).
 
 
-Ordinary generation resets completed lanes. `submit_retained` and
-`submit_retained_prepared` return opaque handles for evictable completed lanes.
-Their `_with_checkpoint` variants can save an earlier stable prefix.
+Ordinary generation resets completed lanes. `submit_retained(submission)` returns
+request and context IDs for text or prepared prompts. Use
+`submission.with_checkpoint(Some(prefix_tokens))` to save an earlier stable prefix.
 `resume_context` accepts the full rendered token sequence and reuses only exact
 committed state, preserving any image condition and model positions. `release_context` also
 cleans queued/running state. This whole-lane continuation is separate from global

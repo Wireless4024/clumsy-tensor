@@ -115,7 +115,7 @@ async fn packed_cycle(device: Device, label: &str) -> Result<()> {
     assert!(stats.cache.reused_allocations >= 4);
     assert_eq!(stats.cache.peak_allocated_bytes, [64]);
     assert_eq!(stats.cache.reserved_bytes, [0]);
-    p.trim_evictable().await?;
+    p.trim_evictable()?;
     assert_eq!(p.stats()?.cache.allocated_bytes, [0]);
     Ok(())
 }
@@ -156,9 +156,12 @@ async fn packed_padding_preflight_and_oversized_fallback() -> Result<()> {
 #[clumsy_compute_macros::test]
 async fn compact_resident_blocks_charge_populated_extents_and_preserve_limits() -> Result<()> {
     let f = Fixture::new("compact-resident")?;
-    let (p, mut map) = Placement::from_spec_with_packing(SourceArchive::open(&f.0).await?, Device::Cpu, "", Some(64))?;
+    let mut map = PlacementProfile {
+        weight_blocks: Some(WeightBlocks::compact(64)?),
+        ..Default::default()
+    };
+    let p = Placement::from_profile(SourceArchive::open(&f.0).await?, Device::Cpu, &map, None)?;
     let layers = layers(&p).await?;
-    assert_eq!(map.weight_blocks, Some(WeightBlocks::compact(64)?));
     map.weight_budgets.insert("cpu".into(), 72);
     assert!(
         p.resolve(Some(&map)).is_err(),
@@ -170,7 +173,7 @@ async fn compact_resident_blocks_charge_populated_extents_and_preserve_limits() 
     let report = p.resolve(Some(&map))?;
     assert_eq!(report.weight_bytes["cpu"], 72);
     assert_eq!(report.weight_budgets["cpu"], 80);
-    assert_eq!(p.resident_memory_requirements()?.total_bytes(), 80);
+    assert_eq!(p.resident_plan()?.additional_bytes()?, 80);
     assert_eq!(
         report.blocks.iter().map(|block| block.bytes).collect::<Vec<_>>(),
         [56, 24]
@@ -198,12 +201,10 @@ async fn compact_resident_blocks_charge_populated_extents_and_preserve_limits() 
     p.materialize_resident().await?;
     assert_eq!(p.stats()?.source.payload_bytes, 72);
     assert_eq!(p.stats()?.cache.allocated_bytes, [80]);
-    assert_eq!(p.resident_memory_requirements()?.total_bytes(), 0);
-    for bytes in [0, u64::MAX] {
-        assert!(
-            Placement::from_spec_with_packing(SourceArchive::open(&f.0).await?, Device::Cpu, "", Some(bytes)).is_err()
-        );
-    }
+    assert_eq!(p.resident_plan()?.additional_bytes()?, 0);
+    assert!(WeightBlocks::compact(0).is_err());
+    map.weight_blocks = Some(WeightBlocks::compact(u64::MAX)?);
+    assert!(Placement::from_profile(SourceArchive::open(&f.0).await?, Device::Cpu, &map, None).is_err());
     Ok(())
 }
 #[clumsy_compute_macros::test]
@@ -220,7 +221,11 @@ async fn compact_source_budget_includes_declared_leading_regions() -> Result<()>
             None,
         )?,
     )?;
-    let (p, map) = Placement::from_spec_with_packing(SourceArchive::open(&f.0).await?, Device::Cpu, "", Some(64))?;
+    let map = PlacementProfile {
+        weight_blocks: Some(WeightBlocks::compact(64)?),
+        ..Default::default()
+    };
+    let p = Placement::from_profile(SourceArchive::open(&f.0).await?, Device::Cpu, &map, None)?;
     let full = StateInfo {
         name: "whole".into(),
         role: Role::Parameter,
@@ -272,7 +277,11 @@ async fn compact_source_budget_ignores_unused_numerical_types() -> Result<()> {
         )?,
     )?;
     for block in [None, Some(64)] {
-        let (p, map) = Placement::from_spec_with_packing(SourceArchive::open(&f.0).await?, Device::Cpu, "", block)?;
+        let map = PlacementProfile {
+            weight_blocks: block.map(WeightBlocks::compact).transpose()?,
+            ..Default::default()
+        };
+        let p = Placement::from_profile(SourceArchive::open(&f.0).await?, Device::Cpu, &map, None)?;
         let layer = linear_b(1, 1, false, p.builder(DType::F32)?.pp("layer")).await?;
         p.resolve(Some(&map))?;
         p.materialize_resident().await?;
@@ -326,7 +335,7 @@ async fn cycle(device: Device, label: &str) -> Result<()> {
     assert!(stats.cache.evictions > 0 && stats.cache.reloads > 0 && stats.cache.reused_allocations > 0);
     assert_eq!(stats.cache.hit_bytes, 2 * 24);
     // Layers still exist; dropping replica owners really returns/releases backing.
-    p.trim_evictable().await?;
+    p.trim_evictable()?;
     assert_eq!(p.stats()?.resident_weight_bytes["compute"], 0);
     assert_eq!(p.stats()?.cache.allocated_bytes, [0]);
     assert_eq!(
@@ -413,7 +422,7 @@ async fn protected_state_and_staging_caps_are_checked_before_loading() -> Result
         .filter(|e| e.name.starts_with("a."))
         .collect::<Vec<_>>();
     assert!(a.iter().all(|e| e.state == ResidencyState::Ready && e.generation == 1));
-    p.trim_evictable().await?;
+    p.trim_evictable()?;
     assert_eq!(p.stats()?.resident_weight_bytes["compute"], 24);
     let too_small = f.cache(23, Device::Cpu).await?;
     let _ = layers_for_one(&too_small).await?;
@@ -472,7 +481,7 @@ async fn pinned_host_cache_recycles_within_budget() -> Result<()> {
             assert_eq!(p.stats()?.source.payload_bytes, 72);
             assert_eq!(p.stats()?.cache.host_hit_bytes, 72);
         }
-        p.trim_evictable().await?;
+        p.trim_evictable()?;
         assert_eq!(p.stats()?.resident_weight_bytes["compute"], 0);
     }
     Ok(())
@@ -523,7 +532,7 @@ async fn explicit_trim_failure_prevents_subsequent_cached_acquisition() -> Resul
             Device::Hip(gpu) => pending_error!(gpu),
             _ => unreachable!(),
         }
-        assert!(p.trim_evictable().await.is_err());
+        assert!(p.trim_evictable().is_err());
         let stats = p.stats()?;
         assert_eq!(stats.cache.evictions, 0);
         assert_eq!(stats.resident_weight_bytes["compute"], 24);

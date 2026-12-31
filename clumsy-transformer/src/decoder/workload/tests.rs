@@ -51,7 +51,7 @@ fn bounded_joint_representatives_age_and_retain_real_pairs() -> Result<()> {
     record(&observer, &b);
     let snapshot = observer.snapshot();
     assert_eq!(snapshot.entries.len(), 1);
-    assert_eq!(snapshot.entries[0].shape.lanes, b);
+    assert_eq!(snapshot.entries[0].shape.lanes.as_ref(), b);
     assert_eq!(snapshot.entries[0].counts.samples(), 6);
     // Same marginals, different lane pairing: a separate joint bucket.
     record(&observer, &[lane(Supplied, 0, 2), lane(Generated, 13, 1)]);
@@ -195,7 +195,7 @@ fn bounded_reload_validates_identity_policy_and_geometry() -> Result<()> {
     record(&restored, &[lane(WorkloadRole::Generated, 11, 1)]);
     assert_eq!(restored.snapshot(), observer.snapshot());
     let mut other = identity.clone();
-    other.model.push('x');
+    other.model = format!("{}x", other.model).into();
     assert!(WorkloadObserver::from_json(&other, config, &json).is_err());
     assert!(
         WorkloadObserver::from_json(
@@ -217,7 +217,7 @@ fn bounded_reload_validates_identity_policy_and_geometry() -> Result<()> {
             3 => bad.entries[0].shape.lanes[0].context_tokens = u32::MAX,
             4 => bad.entries[0].shape.lanes[0].new_tokens = 2,
             5 => bad.entries.push(bad.entries[0].clone()),
-            6 => bad.entries[0].shape.lanes = vec![lane(WorkloadRole::Generated, 1, 1); 65],
+            6 => bad.entries[0].shape.lanes = vec![lane(WorkloadRole::Generated, 1, 1); 65].into(),
             _ => unreachable!(),
         }
         assert!(bad.to_json().is_err(), "saved invalid snapshot {mutation}");
@@ -275,7 +275,7 @@ fn seed(lanes: Vec<WorkloadLane>) -> WorkloadShape {
         },
         all_logits: false,
         conditioned: false,
-        lanes,
+        lanes: lanes.into(),
     }
 }
 
@@ -440,13 +440,13 @@ fn invalid_seed_inputs_fail_before_materialization() -> Result<()> {
     for mutation in 0..7 {
         let mut bad = valid.clone();
         match mutation {
-            0 => bad.lanes.clear(),
+            0 => bad.lanes = Box::default(),
             1 => bad.lanes[0].new_tokens = 0,
             2 => bad.lanes[0].context_tokens = u32::MAX,
             3 => bad.lanes[0].new_tokens = 1025,
             4 => bad.lanes[0].role = WorkloadRole::Generated,
             5 => bad.route = WorkloadRoute::Generated,
-            _ => bad.lanes = vec![bad.lanes[0]; 65],
+            _ => bad.lanes = vec![bad.lanes[0]; 65].into(),
         }
         assert!(
             snapshot.plan_with_seeds(budget, &[bad], None).is_err(),

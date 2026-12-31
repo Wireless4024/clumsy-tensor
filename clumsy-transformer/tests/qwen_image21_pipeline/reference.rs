@@ -4,9 +4,9 @@ use super::{
     Device,
     Event,
     GenerateOptions,
-    LoadOptions,
     Phase,
     Pipeline,
+    ResidentOptions,
     Result,
     SourceArchive,
     Sources,
@@ -25,7 +25,7 @@ use clumsy_nn::{
 use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_transformer::qwen::image2_1::{
     scheduler::model_timestep,
-    vae::DecodeOptions,
+    vae::AttentionOptions,
 };
 use serde::Deserialize;
 
@@ -151,7 +151,7 @@ async fn check(device: Device, backend: &str, first: Sources, second: Sources, q
         first.text_encoder.config,
         first.text_encoder.weights,
         device.clone(),
-        LoadOptions::default(),
+        ResidentOptions::default(),
     )
     .await?;
     let conditioner = TextConditioner::new(encoder, first.processor);
@@ -187,7 +187,7 @@ async fn check(device: Device, backend: &str, first: Sources, second: Sources, q
         first.transformer.config,
         first.transformer.weights,
         device.clone(),
-        LoadOptions::default(),
+        ResidentOptions::default(),
     )
     .await?;
     // Compose the public cache and Euler APIs so velocities can be observed.
@@ -196,6 +196,7 @@ async fn check(device: Device, backend: &str, first: Sources, second: Sources, q
         .prefill(
             &initial,
             conditioning.hidden_states(),
+            &[],
             reference.model_timesteps[0],
             CACHE_BYTES,
         )
@@ -238,6 +239,7 @@ async fn check(device: Device, backend: &str, first: Sources, second: Sources, q
             .prefill(
                 &expected_initial,
                 &expected_text,
+                &[],
                 reference.model_timesteps[0],
                 CACHE_BYTES,
             )
@@ -288,12 +290,12 @@ async fn check(device: Device, backend: &str, first: Sources, second: Sources, q
         first.decoder.config,
         first.decoder.weights,
         device.clone(),
-        LoadOptions::default(),
+        ResidentOptions::default(),
     )
     .await?;
     let mut observed = Vec::new();
     let rgba = decoder
-        .decode_observed(&latents, DecodeOptions::default(), |name, tensor| {
+        .decode_observed(&latents, AttentionOptions::default(), |name, tensor| {
             if DECODE_KEYS.contains(&name) {
                 observed.push((name.to_owned(), tensor.clone()));
             }
@@ -311,7 +313,7 @@ async fn check(device: Device, backend: &str, first: Sources, second: Sources, q
     let expected_final = answers.load_tensor(&format!("samples.{STEPS}"), &device).await?;
     let mut observed = Vec::new();
     decoder
-        .decode_observed(&expected_final, DecodeOptions::default(), |name, tensor| {
+        .decode_observed(&expected_final, AttentionOptions::default(), |name, tensor| {
             if DECODE_KEYS.contains(&name) {
                 observed.push((name.to_owned(), tensor.clone()));
             }
@@ -339,7 +341,7 @@ async fn check(device: Device, backend: &str, first: Sources, second: Sources, q
     drop(rgba);
     device.synchronize().await?;
 
-    let mut pipeline = Pipeline::new(second, device.clone(), LoadOptions::default())?;
+    let mut pipeline = Pipeline::new(second, device.clone(), ResidentOptions::default())?;
     let options = GenerateOptions {
         steps: STEPS,
         max_tokens: 256,
@@ -348,7 +350,7 @@ async fn check(device: Device, backend: &str, first: Sources, second: Sources, q
     let mut completed = 0;
     let mut admitted = 0;
     let output = pipeline
-        .generate_observed(
+        .generate(
             &reference.prompt,
             answers.load_tensor("initial", &device).await?.copy().await?,
             options,

@@ -26,7 +26,11 @@ use clumsy_transformer::decoder::{
     Sampling,
 };
 use clumsy_transformer::pretrained;
-use clumsy_transformer::progress::LoadProgress;
+use clumsy_transformer::progress::{
+    LoadProgress,
+    LoadStage,
+    LoadStatus,
+};
 use clumsy_transformer::{
     AutoGenerator,
     HubRuntime,
@@ -89,13 +93,14 @@ use tokio::sync::{
     mpsc,
     oneshot,
 };
+mod attempts;
 mod audio_speech;
 mod audio_transcription;
 mod auth;
-mod catalog;
 mod chat_completions;
 mod configuration;
 mod controls;
+mod downloads;
 mod embeddings;
 mod engine;
 mod extensions;
@@ -143,10 +148,12 @@ use engine::{
     Metrics,
     Output,
     Prepared,
+    RequestPhase,
 };
 use lane::Managed;
 use lifecycle::{
     Controller,
+    ControllerState,
     ModelState,
 };
 use sessions::{
@@ -193,90 +200,29 @@ pub(crate) struct Serve {
     listen: SocketAddr,
     #[arg(long)]
     served_model_name: Option<String>,
-    /// Managed phase limits as JSON: host_bytes, pinned_bytes, device_headroom_bytes.
-    /// Omission inherits saved limits; '{}' resets them. Byte counts, resident loading only.
-    #[arg(long, value_parser = configuration::parse_phase_memory)]
-    phase_memory: Option<clumsy_nn::resource::MemoryPolicy>,
-    /// Workload tuning as JSON: mode off/observe/prepare/bypass, effort plans/parameters,
-    /// max_cases, max_tokens and max_lanes. Omission inherits saved settings.
-    #[arg(long, value_parser = tuning::Options::parse)]
-    tuning: Option<tuning::Options>,
-    #[arg(long, default_value_t = configuration::LoadOptions::default().device)]
-    device: DeviceSelector,
+    #[command(flatten)]
+    load: configuration::LoadFlags,
     /// Pack immutable weights into compact blocks up to this size in MiB.
     /// Larger tensors stay dedicated; zero keeps individual allocations.
-    #[arg(long,default_value_t=configuration::LoadOptions::default().weight_block_mib,value_parser=clap::value_parser!(u64).range(..=(isize::MAX as u64/(1024*1024))))]
+    #[arg(long, default_value_t = configuration::LoadOptions::default().weight_block_mib,
+        value_parser = clap::value_parser!(u64).range(..=configuration::MAX_MIB))]
     weight_block_mib: u64,
     /// Group-prefix placement; overrides CLUMSY_PLACEMENT when supplied.
     #[arg(long)]
     placement: Option<String>,
     /// Stream weights within this device-weight limit; excludes KV/activations.
-    #[arg(long,value_parser=clap::value_parser!(u64).range(1..=(isize::MAX as u64/(1024*1024))))]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=configuration::MAX_MIB))]
     weight_budget_mib: Option<u64>,
     /// Reusable device weight slots, each filled with consecutive fitting layers.
-    #[arg(long,default_value_t=configuration::LoadOptions::default().weight_slots,value_parser=clap::value_parser!(u32).range(2..=1024))]
+    #[arg(long, default_value_t = configuration::MIN_SLOTS, value_parser = clap::value_parser!(u32)
+        .range(i64::from(configuration::MIN_SLOTS)..=i64::from(configuration::MAX_SLOTS)))]
     weight_slots: u32,
     /// Retain compact pinned source weights within this host limit.
-    #[arg(long,value_parser=clap::value_parser!(u64).range(1..=(isize::MAX as u64/(1024*1024))),conflicts_with="disk_weights")]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=configuration::MAX_MIB), conflicts_with = "disk_weights")]
     host_weight_budget_mib: Option<u64>,
     /// Stream from checkpoint files using bounded staging, without host retention.
     #[arg(long)]
     disk_weights: bool,
-    /// Attention KV format: bf16, fp8, q8_0 or turboquant:K:V. Omit for the model/build default.
-    #[arg(long)]
-    kv_format: Option<KvFormat>,
-    /// Shared persistent KV/recurrent bytes; omit for automatic lanes × context sizing.
-    #[arg(long)]
-    max_cache_bytes: Option<u64>,
-    /// Retained host payload; disk mode uses this independently for prepared inputs.
-    #[arg(long)]
-    max_host_bytes: Option<u64>,
-    /// Managed KV directory; used only with --cache-mode disk.
-    #[arg(long)]
-    disk_cache_dir: Option<PathBuf>,
-    /// Managed disk payload budget; required with --cache-mode disk.
-    #[arg(long)]
-    max_disk_bytes: Option<u64>,
-    /// Managed payload file limit; Unix admission also leaves process headroom.
-    #[arg(long, default_value_t = configuration::LoadOptions::default().max_disk_files)]
-    max_disk_files: usize,
-    #[arg(long, default_value_t = configuration::LoadOptions::default().cache_mode)]
-    cache_mode: clumsy_transformer::decoder::CacheMode,
-    /// Host preservation: pressure, or bounded early backup of idle contexts.
-    #[arg(long, default_value_t = configuration::LoadOptions::default().host_backup_policy)]
-    host_backup_policy: clumsy_transformer::decoder::HostBackupPolicy,
-    /// Aggregate tokens per model step, including decode tokens.
-    #[arg(long, default_value_t = configuration::LoadOptions::default().max_batch_tokens)]
-    max_batch_tokens: usize,
-    /// Maximum prompt tokens waiting in the generator queue.
-    #[arg(long, default_value_t = configuration::LoadOptions::default().max_queued_tokens)]
-    max_queued_tokens: usize,
-    /// Context limit; defaults to the smaller of 4096 and the model's limit.
-    #[arg(long)]
-    max_seq_len: Option<u32>,
-    /// Handover output allowance; prompt/template overhead is reserved separately.
-    #[arg(long, default_value_t = configuration::LoadOptions::default().compaction_max_tokens)]
-    compaction_max_tokens: u32,
-    #[arg(long, default_value_t = configuration::LoadOptions::default().lanes)]
-    lanes: u32,
-    #[arg(long, default_value_t = configuration::LoadOptions::default().prefill_chunk_size)]
-    prefill_chunk_size: std::num::NonZeroUsize,
-    /// Drafter for a lone greedy request: auto uses the draft model when one is named, else the
-    /// checkpoint's MTP head when available. FP8 KV or off-device KV backing disables automatic
-    /// drafting and rejects explicit drafters and draft models.
-    #[arg(long, value_enum, default_value_t = configuration::SpecType::Auto)]
-    spec_type: configuration::SpecType,
-    /// Most tokens the drafter proposes per round, 1 to 16 [default: 4 for a DSpark draft model, 2
-    /// for a Qwen3.5 MTP head or a Gemma 4 assistant]. A SmolLM3 MTP head always proposes 1.
-    #[arg(long = "spec-draft-n-max")]
-    spec_draft_n_max: Option<usize>,
-    /// Local draft model: a DSpark draft model directory, or a dense checkpoint whose MTP head drafts
-    /// for a model that carries none, such as a GGUF file; an empty value removes a saved one.
-    #[arg(
-        long = "spec-draft-model",
-        value_parser = clap::builder::TypedValueParser::map(clap::builder::OsStringValueParser::new(), PathBuf::from)
-    )]
-    spec_draft_model: Option<PathBuf>,
     /// Includes body readers, preprocessing, compaction, queued and running work.
     #[arg(long, default_value_t = 16)]
     max_pending_requests: usize,
@@ -310,12 +256,12 @@ impl Serve {
             StreamingOverrides,
             StreamingSource,
         };
-        let explicit = |name: &str| matches.value_source(name) == Some(clap::parser::ValueSource::CommandLine);
+        let explicit = |name| configuration::explicit(matches, name);
         let source = if self.disk_weights {
             Some(StreamingSource::Disk)
         } else {
             self.host_weight_budget_mib
-                .map(|budget_mib| StreamingSource::Pinned { budget_mib })
+                .map(|host_budget_mib| StreamingSource::Pinned { host_budget_mib })
         };
         Some(LoadRequest {
             registered: false,
@@ -329,30 +275,6 @@ impl Serve {
             served_model_name: self.served_model_name.clone(),
             generation: None,
             overrides: Overrides {
-                tuning: self.tuning.map(Some),
-                phase_memory: self.phase_memory.map(Some),
-                device: explicit("device").then_some(self.device),
-                max_seq_len: explicit("max_seq_len").then_some(self.max_seq_len),
-                kv_format: explicit("kv_format").then_some(self.kv_format),
-                max_cache_bytes: explicit("max_cache_bytes").then_some(self.max_cache_bytes),
-                max_host_bytes: explicit("max_host_bytes").then_some(self.max_host_bytes),
-                disk_cache_dir: explicit("disk_cache_dir").then_some(self.disk_cache_dir.clone()),
-                max_disk_bytes: explicit("max_disk_bytes").then_some(self.max_disk_bytes),
-                max_disk_files: explicit("max_disk_files").then_some(self.max_disk_files),
-                cache_mode: explicit("cache_mode").then_some(self.cache_mode),
-                host_backup_policy: explicit("host_backup_policy").then_some(self.host_backup_policy),
-                max_batch_tokens: explicit("max_batch_tokens").then_some(self.max_batch_tokens),
-                max_queued_tokens: explicit("max_queued_tokens").then_some(self.max_queued_tokens),
-                lanes: explicit("lanes").then_some(self.lanes),
-                prefill_chunk_size: explicit("prefill_chunk_size").then_some(self.prefill_chunk_size),
-                spec_type: explicit("spec_type").then_some(self.spec_type),
-                spec_draft_n_max: self.spec_draft_n_max,
-                spec_draft_model: explicit("spec_draft_model").then(|| {
-                    self.spec_draft_model
-                        .clone()
-                        .filter(|path| !path.as_os_str().is_empty())
-                }),
-                compaction_max_tokens: explicit("compaction_max_tokens").then_some(self.compaction_max_tokens),
                 revision: explicit("revision").then(|| self.revision.clone()),
                 subfolder: explicit("subfolder").then(|| self.subfolder.clone()),
                 weight_block_mib: explicit("weight_block_mib").then_some(self.weight_block_mib),
@@ -360,12 +282,12 @@ impl Serve {
                     .placement
                     .clone()
                     .map(|value| Some(PlacementOverride::Inline(value))),
-                weight_streaming: StreamingOverrides {
+                weight_streaming: StreamingOverrides::Cli {
                     budget_mib: self.weight_budget_mib,
                     slots: explicit("weight_slots").then_some(self.weight_slots),
                     source,
-                    ..Default::default()
                 },
+                ..Overrides::from_cli(&self.load, matches)
             },
         })
     }
@@ -626,14 +548,40 @@ struct Ready {
     model_max_seq_len: usize,
     images: Option<Rc<dyn clumsy_transformer::image::ImageInput>>,
 }
-#[derive(Default, Serialize)]
+struct CacheStatus {
+    mode: clumsy_transformer::decoder::CacheMode,
+    usage: clumsy_transformer::decoder::CacheUsage,
+    host_store: clumsy_transformer::decoder::BackingUsage,
+    disk_store: Option<Value>,
+    generation: clumsy_transformer::decoder::GenerationUsage,
+}
+impl CacheStatus {
+    fn wire(&self) -> Value {
+        let cache = self.usage;
+        json!({"allocated_bytes":cache.allocated_bytes,"host_bytes":cache.host_bytes,
+            "host_reserved_bytes":cache.host_reserved_bytes,"transfer_bytes":cache.transfer_bytes,
+            "staging_bytes":cache.staging_bytes,"host_store":self.host_store,"disk_store":self.disk_store,
+            "capacity_blocks":cache.capacity_blocks,"live_blocks":cache.live_blocks,"cached_blocks":cache.cached_blocks,
+            "live_references":cache.live_references,"reused_tokens":cache.reused_tokens,
+            "mode":self.mode,"generation":self.generation})
+    }
+}
+#[derive(Default)]
 struct RuntimeStatus {
     active_lanes: usize,
     queued_requests: usize,
-    weight_memory: Value,
-    cache: Value,
-    recent: VecDeque<Metrics>,
-    memory_admission: Option<clumsy_nn::resource::Report>,
+    weight_memory: Option<clumsy_nn::PlacementStats>,
+    cache: Option<CacheStatus>,
+    recent: VecDeque<Rc<RefCell<tools::Accounting>>>,
+    memory_admission: Option<Rc<clumsy_nn::resource::Report>>,
+}
+impl RuntimeStatus {
+    fn wire(&self, loading: Option<&clumsy_nn::resource::Report>) -> Value {
+        json!({"active_lanes":self.active_lanes,"queued_requests":self.queued_requests,
+            "weight_memory":self.weight_memory,"cache":self.cache.as_ref().map(CacheStatus::wire),
+            "recent":self.recent.iter().map(|row|row.borrow().metrics()).collect::<Vec<_>>(),
+            "memory_admission":loading.or(self.memory_admission.as_deref())})
+    }
 }
 /// Process state is independent of the selected model. In particular, request
 /// IDs and conversation text survive changing the default instance.
@@ -720,7 +668,6 @@ struct Service {
     phase: Cell<ModelState>,
     configuration: RefCell<Value>,
     model: String,
-    cache_dir: Option<PathBuf>,
     /// Immutable paths retained by this load, including models selected via aliases.
     source_paths: Box<[PathBuf]>,
     accepts_images: bool,
@@ -762,8 +709,6 @@ impl Service {
         configuration: Value,
     ) -> Rc<Self> {
         let instance_id = shared.serial();
-        let progress = LoadProgress::default();
-        progress.stage("starting");
         Rc::new(Self {
             tuning: tuning::State::new(options.tuning),
             resources: resources::State::new(options.phase_memory),
@@ -772,9 +717,8 @@ impl Service {
             phase: Cell::new(ModelState::Loading),
             configuration: RefCell::new(configuration),
             model: options.served_id(),
-            cache_dir: source.and_then(|source| source.cache_dir.clone()),
             source_paths: source
-                .map(|source| lifecycle::source_paths(source, options))
+                .map(|source| source.storage_paths(Some(options)))
                 .unwrap_or_default(),
             accepts_images: options.images,
             cache_mode: options.cache_mode,
@@ -789,7 +733,7 @@ impl Service {
             compaction: RefCell::new(None),
             ready: RefCell::new(None),
             device: RefCell::new(None),
-            progress,
+            progress: LoadProgress::default(),
             status: RefCell::new(RuntimeStatus::default()),
             pending_histories: Rc::new(RefCell::new(HashMap::new())),
             json_buffers: RefCell::new(simd_json::Buffers::default()),
@@ -808,14 +752,7 @@ impl Service {
         })
     }
     fn admit(&self) -> std::result::Result<Rc<Admission>, ApiError> {
-        if !matches!(
-            self.phase.get(),
-            ModelState::Loading
-                | ModelState::Ready
-                | ModelState::Releasing
-                | ModelState::Released
-                | ModelState::Reloading
-        ) {
+        if !self.phase.get().admits() {
             return Err(ApiError::unavailable());
         }
         Admission::for_model(&self.shared, &self.accepted)
@@ -824,29 +761,21 @@ impl Service {
         let usage = self.host_cache_usage();
         usage.retained_bytes.saturating_add(usage.reserved_bytes)
     }
-    fn host_cache_usage(&self) -> clumsy_transformer::decoder::BackingUsage {
-        self.host_cache
+    fn checkpoint_store(&self) -> Option<clumsy_transformer::decoder::BackingStore> {
+        self.suspended
             .borrow()
-            .clone()
-            .or_else(|| {
-                self.suspended
-                    .borrow()
-                    .as_ref()
-                    .map(|checkpoint| checkpoint.backing_store())
-            })
+            .as_ref()
+            .map(|checkpoint| checkpoint.backing_store())
+    }
+    fn backing_store(&self) -> Option<clumsy_transformer::decoder::BackingStore> {
+        self.host_cache.borrow().clone().or_else(|| self.checkpoint_store())
+    }
+    fn host_cache_usage(&self) -> clumsy_transformer::decoder::BackingUsage {
+        self.backing_store()
             .map_or_else(Default::default, |store| store.host_usage())
     }
     fn disk_cache_status(&self) -> Option<Value> {
-        self.host_cache
-            .borrow()
-            .clone()
-            .or_else(|| {
-                self.suspended
-                    .borrow()
-                    .as_ref()
-                    .map(|checkpoint| checkpoint.backing_store())
-            })
-            .and_then(|store| store.disk_status())
+        self.backing_store().and_then(|store| store.disk_status())
     }
     async fn drain_transfers(&self) {
         let retirement = self.copy_retirement.borrow().clone();
@@ -867,12 +796,31 @@ impl Service {
             pending: self.pending_admissions.clone(),
         })
     }
-    fn fail(&self, error: impl Into<String>) {
+    fn clear_worker(&self) {
         self.ready.borrow_mut().take();
         self.device.borrow_mut().take();
+        let mut status = self.status.borrow_mut();
+        status.active_lanes = 0;
+        status.queued_requests = 0;
+        status.cache = None;
+        status.weight_memory = None;
+    }
+    fn set_phase(&self, phase: ModelState) {
+        match phase {
+            ModelState::Error | ModelState::Released => self.clear_worker(),
+            // Retirement closes admission first. Only the owner may drop the
+            // device after cancelling the worker and draining transfers.
+            ModelState::Retired => {
+                self.ready.borrow_mut().take();
+            }
+            ModelState::Reloading => self.progress.stage(LoadStage::Pending),
+            ModelState::Loading | ModelState::Ready | ModelState::Releasing => {}
+        }
+        self.phase.set(phase);
+        self.changed.notify_waiters();
+    }
+    fn fail(&self, error: impl Into<String>) {
         self.compaction.borrow_mut().take();
-        self.clear_numerical_status();
-        self.phase.set(ModelState::Error);
         for permit in self
             .pending_admissions
             .borrow_mut()
@@ -882,19 +830,26 @@ impl Service {
             permit.release();
         }
         self.progress.failed(error.into());
-        self.changed.notify_waiters();
+        self.set_phase(ModelState::Error);
     }
     fn ready(&self) -> std::result::Result<Ready, ApiError> {
         self.ready.borrow().clone().ok_or_else(ApiError::unavailable)
     }
     fn status(&self) -> Value {
         let load = self.progress.snapshot();
-        if matches!(self.phase.get(), ModelState::Loading | ModelState::Reloading)
-            && matches!(load.stage.as_str(), "checking_memory" | "loading_weights")
-            && let Some(report) = &load.memory_admission
-        {
-            self.status.borrow_mut().memory_admission = Some(report.clone());
-        }
+        let phase = self.phase.get();
+        // A preflight can be visible before the loader returns (or is dropped).
+        // Observing it must not change the result of the next observation.
+        let loading = load.memory_admission.as_ref().filter(|_| {
+            matches!(phase, ModelState::Loading | ModelState::Reloading)
+                && matches!(
+                    load.stage,
+                    LoadStage::CheckingMemory | LoadStage::LoadingWeights | LoadStage::AllocatingCache
+                )
+        });
+        let runtime = self.status.borrow().wire(loading);
+        let mut progress = json!(load);
+        progress["stage"] = phase.wire_stage(load.stage);
         let memory = self
             .device
             .borrow()
@@ -904,26 +859,24 @@ impl Service {
                 json!({"free_bytes":memory.free_bytes,"total_bytes":memory.total_bytes,
                 "used_bytes":memory.total_bytes.saturating_sub(memory.free_bytes)})
             });
-        json!({"model":self.model,"instance_id":self.instance_id,"state":self.phase.get(),
+        json!({"model":self.model,"instance_id":self.instance_id,
             "tuning": self.tuning.status(),
             "worker_generation":self.worker_generation.get(),
-            "ready":self.phase.get()==ModelState::Ready,"load":load,
+            "ready":phase==ModelState::Ready,"load":progress,
             "device":self.device.borrow().as_ref().map(ToString::to_string),"device_memory":memory,
-            "max_seq_len":self.max_seq_len.get(),"compaction":&*self.compaction.borrow(),"lanes":self.lanes,"accepted_requests":self.accepted.get(),
-            "request_capacity":self.capacity,"uptime_seconds":self.started.elapsed().as_secs_f64(),
-            "runtime":&*self.status.borrow(),"sessions":self.sessions.borrow().list(),"configuration":&*self.configuration.borrow()})
+            "max_seq_len":self.max_seq_len.get(),"compaction":&*self.compaction.borrow(),"lanes":self.lanes,
+            "runtime":runtime,"configuration":&*self.configuration.borrow()})
     }
-    fn record(&self, metrics: Metrics) {
-        let mut status = self.status.borrow_mut();
-        if let Some(old) = status
-            .recent
-            .iter_mut()
-            .find(|old| old.request_id == metrics.request_id)
-        {
-            *old = metrics;
-        } else {
-            status.recent.push_front(metrics);
-            status.recent.truncate(32);
+    /// History retains the accounting handle, never the operation or its permit.
+    /// Late cleanup therefore contributes observations without rewriting outcomes.
+    fn publish(&self, row: &Rc<RefCell<tools::Accounting>>, phase: RequestPhase) {
+        row.borrow_mut().publish(phase);
+        if phase == RequestPhase::Queued || phase.terminal() {
+            let mut status = self.status.borrow_mut();
+            if phase == RequestPhase::Queued || !status.recent.iter().any(|prior| Rc::ptr_eq(prior, row)) {
+                status.recent.push_front(row.clone());
+                status.recent.truncate(32);
+            }
         }
     }
 }
@@ -940,8 +893,9 @@ pub(crate) async fn run(options: Serve, matches: &clap::ArgMatches) -> Result<()
     );
     ensure!(!options.no_http || options.model.is_some(), "--no-http requires MODEL");
     ensure!(
-        (1..=65536).contains(&options.max_pending_requests),
-        "request capacity must be between 1 and 65536"
+        (1..=configuration::MAX_REQUESTS).contains(&options.max_pending_requests),
+        "request capacity must be between 1 and {}",
+        configuration::MAX_REQUESTS
     );
     ensure!(
         !options.save_profile || options.model.is_some(),
@@ -1049,7 +1003,7 @@ pub(crate) async fn run(options: Serve, matches: &clap::ArgMatches) -> Result<()
                 },
             }
         }
-        if options.no_http && controller.state() == "error" {
+        if options.no_http && controller.state() == ControllerState::Model(ModelState::Error) {
             anyhow::bail!("inference service stopped after an error; see the diagnostics");
         }
         Ok(())
@@ -1155,15 +1109,22 @@ async fn load_text_model(
                 .await?;
             if service.tuning.active() {
                 let identity = selection.request()?;
+                // Preserve the workload key, including the slot default when streaming is off.
+                let (budget, slots, host, disk) = match options.streaming {
+                    None => (None, configuration::MIN_SLOTS, None, false),
+                    Some(configuration::Streaming::Disk { budget_mib, slots }) => (Some(budget_mib), slots, None, true),
+                    Some(configuration::Streaming::Pinned { budget_mib, slots, host_budget_mib }) =>
+                        (Some(budget_mib), slots, Some(host_budget_mib), false),
+                };
                 let mut workload = json!({
                     "source": identity.model, "revision": resolved_revision,
                     "subfolder": selection.subfolder(),
                     "metadata": plan.source_metadata()?,
                     "kv_format": kv_format.to_string(), "images": options.images,
-                    "weight_budget_mib": options.weight_budget_mib,
-                    "weight_slots": options.weight_slots,
-                    "host_weight_budget_mib": options.host_weight_budget_mib,
-                    "disk_weights": options.disk_weights,
+                    "weight_budget_mib": budget,
+                    "weight_slots": slots,
+                    "host_weight_budget_mib": host,
+                    "disk_weights": disk,
                 });
                 // Adapted projections run more operations than their base, so the adapter
                 // belongs to the identity. Without one the key is absent and the identity
@@ -1183,7 +1144,7 @@ async fn load_text_model(
                     capacity_bytes: options.max_disk_bytes.context("disk cache capacity missing")?,
                     capacity_files: options.max_disk_files,
                     host_bytes: lanes.host_capacity(0)?,
-                    namespace: format!("{}:{}", plan.disk_cache_identity().await?, options.device),
+                    namespace: format!("{}:{}", plan.disk_cache_identity().await?, options.device).into(),
                 })
             } else { None };
             let recipe = Rc::new(residency::Recipe {
@@ -1273,8 +1234,8 @@ async fn load_text_model(
     Ok((generator, receiver))
 }
 
-async fn body(request: Request<Incoming>) -> std::result::Result<hyper::body::Bytes, ApiError> {
-    body_limit(request, BODY_LIMIT).await
+fn body(request: Request<Incoming>) -> impl Future<Output = std::result::Result<hyper::body::Bytes, ApiError>> {
+    body_limit(request, BODY_LIMIT)
 }
 async fn body_limit(request: Request<Incoming>, limit: usize) -> std::result::Result<hyper::body::Bytes, ApiError> {
     clumsy_runtime::time::timeout(

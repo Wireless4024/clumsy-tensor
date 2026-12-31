@@ -82,7 +82,7 @@ pub struct AdamWOptions {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MomentFormat {
     Dense,
-    Bnb8 { block_size: u32, codebook_sha256: String },
+    Bnb8 { block_size: u32, codebook_sha256: Box<str> },
 }
 impl MomentPolicy {
     pub(super) fn resolve(self, variable: &NamedVar, bnb8_supported: bool) -> MomentFormat {

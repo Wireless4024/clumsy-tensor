@@ -15,7 +15,8 @@ use clumsy_nn::{
 async fn fresh_normalization_parameters_have_exact_declared_dtype_and_values() -> Result<()> {
     for dtype in [DType::BF16, DType::F32, DType::F64] {
         let rng = Rng::new(42);
-        let variables = VarBuilder::from_store(VarStore::new(), dtype, Device::Cpu).with_rng(rng.clone());
+        let store = VarStore::new();
+        let variables = VarBuilder::from_store(store.clone(), dtype, Device::Cpu).with_rng(rng.clone());
         let rms = rms_norm(3, 1e-6, variables.pp("rms")).await?;
         let weight = rms.weight().as_tensor()?;
         assert_eq!(weight.dtype(), dtype);
@@ -27,6 +28,14 @@ async fn fresh_normalization_parameters_have_exact_declared_dtype_and_values() -
         }
         {
             let layer = layer_norm(3, 1e-6, variables.pp("layer")).await?;
+            assert_eq!(
+                store.named_parameter("layer.bias")?.policy().decay,
+                clumsy_nn::ParameterDecay::Disabled
+            );
+            assert_eq!(
+                store.named_parameter("layer.weight")?.policy().decay,
+                clumsy_nn::ParameterDecay::Inherit
+            );
             let weight = layer.weight().as_tensor()?;
             let bias = layer.bias().as_tensor()?;
             assert_eq!(weight.dtype(), dtype);

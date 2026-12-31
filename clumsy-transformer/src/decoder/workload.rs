@@ -79,13 +79,13 @@ impl WorkloadConfig {
 /// only propose experiments: they never authorize sharing measured recipes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkloadIdentity {
-    pub model: String,
+    pub model: Box<str>,
     pub lane_count: u32,
     pub max_seq_len: u32,
     pub block_size: u32,
 }
 impl WorkloadIdentity {
-    pub fn new(model: impl Into<String>, decoder: DecoderConfig) -> Self {
+    pub fn new(model: impl Into<Box<str>>, decoder: DecoderConfig) -> Self {
         Self {
             model: model.into(),
             lane_count: decoder.lane_count,
@@ -120,11 +120,49 @@ pub enum WorkloadRoute {
     Generated,
     Forward,
 }
+impl WorkloadRole {
+    /// Only a single feedback lane takes the generated-token entry. For a
+    /// mixed batch the first role suffices: every multi-lane call is batched.
+    pub(super) fn route(self, lanes: usize) -> WorkloadRoute {
+        if self == Self::Generated && lanes == 1 {
+            WorkloadRoute::Generated
+        } else {
+            WorkloadRoute::Append
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkloadLane {
     pub role: WorkloadRole,
     pub context_tokens: u32,
     pub new_tokens: u32,
+}
+/// Physical binding and conditioning are execution facts, not snapshot keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TokenLane {
+    pub lane: u32,
+    pub shape: WorkloadLane,
+    pub conditioned: bool,
+}
+impl TokenLane {
+    pub(super) fn new(
+        lane: u32,
+        role: WorkloadRole,
+        context_tokens: u32,
+        new_tokens: usize,
+        conditioned: bool,
+    ) -> Self {
+        Self {
+            lane,
+            shape: WorkloadLane {
+                role,
+                context_tokens,
+                new_tokens: new_tokens as u32,
+            },
+            conditioned,
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkloadShape {
@@ -133,7 +171,7 @@ pub struct WorkloadShape {
     /// A prepared/conditioned input cannot be reconstructed from text lengths.
     pub conditioned: bool,
     /// Preserve pairings and execution order, without physical lane/request IDs.
-    pub lanes: Vec<WorkloadLane>,
+    pub lanes: Box<[WorkloadLane]>,
 }
 
 impl WorkloadShape {
@@ -158,7 +196,7 @@ impl WorkloadShape {
         }
         ensure!(
             self.route != WorkloadRoute::Generated
-                || (self.lanes.len() == 1 && self.lanes[0].role == WorkloadRole::Generated && !self.all_logits),
+                || (self.lanes[0].role.route(self.lanes.len()) == self.route && !self.all_logits),
             "invalid generated route"
         );
         ensure!(
@@ -392,7 +430,7 @@ pub struct PlannedWorkload {
     /// Original decayed bucket counts for observed cases; zero for seed-only
     /// cases. Seed selection never changes or invents observed frequency.
     pub counts: WorkloadCounts,
-    pub prompt_lengths: Vec<u32>,
+    pub prompt_lengths: Box<[u32]>,
     pub prefill_chunk_size: NonZeroUsize,
     pub decode_steps: u32,
 }
@@ -405,14 +443,11 @@ impl PlannedWorkload {
                 .all(|lane| lane.role == WorkloadRole::Supplied && lane.context_tokens == 0);
         // Preparation routes single feedback through Generated, and multiple
         // lanes through Append. Preserve that distinction in a proposed case.
-        let decode = (if shape.lanes.len() == 1 {
-            shape.route == WorkloadRoute::Generated
-        } else {
-            shape.route == WorkloadRoute::Append
-        }) && shape
-            .lanes
-            .iter()
-            .all(|lane| lane.role == WorkloadRole::Generated && lane.context_tokens > 0 && lane.new_tokens == 1);
+        let decode = shape.route == WorkloadRole::Generated.route(shape.lanes.len())
+            && shape
+                .lanes
+                .iter()
+                .all(|lane| lane.role == WorkloadRole::Generated && lane.context_tokens > 0 && lane.new_tokens == 1);
         if shape.conditioned || shape.all_logits || !(initial || decode) {
             return None;
         }
@@ -420,7 +455,7 @@ impl PlannedWorkload {
             .lanes
             .iter()
             .map(|lane| if initial { lane.new_tokens } else { lane.context_tokens })
-            .collect::<Vec<_>>();
+            .collect::<Box<[_]>>();
         Some(Self {
             shape: shape.clone(),
             origin: PlannedWorkloadOrigin::Seed,
@@ -605,7 +640,7 @@ impl WorkloadObserver {
                     route,
                     all_logits,
                     conditioned,
-                    lanes: lanes.to_vec(),
+                    lanes: lanes.into(),
                 },
                 counts: WorkloadCounts::default(),
             });
@@ -656,15 +691,17 @@ pub(super) enum Traffic<'a> {
     Supplied,
     Scheduled(&'a dyn Fn(usize) -> WorkloadRole),
     Preparation(WorkloadRole),
+    Drafted(usize),
 }
 impl Traffic<'_> {
     pub fn collect(&self) -> bool {
-        !matches!(self, Self::Preparation(_))
+        matches!(self, Self::Scheduled(_) | Self::Supplied)
     }
     pub fn role(&self, index: usize) -> WorkloadRole {
         match self {
             Self::Scheduled(role) => role(index),
             Self::Preparation(role) => *role,
+            Self::Drafted(_) => WorkloadRole::Generated,
             Self::Supplied => WorkloadRole::Supplied,
         }
     }

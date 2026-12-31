@@ -2,6 +2,7 @@
 //! Preparation metadata is a past observation, not proof that files still exist.
 //! Only allocations created here authorize removal; caller paths remain external.
 use super::super::configuration;
+use super::super::library::cache_cleanup::Plan;
 use super::catalog::{
     Selection,
     SourceRequest,
@@ -12,15 +13,17 @@ use std::collections::BTreeSet;
 const MODEL_FORMAT: &str = "clumsy.inference.models.v1";
 const MODEL_FILE: &str = "models.json";
 const MAX_MODELS: usize = 1024;
-pub(super) const MANAGED_DIRECTORY: &str = "model-cache";
 
 impl SourceRequest {
+    pub fn is_local(&self) -> bool {
+        Path::new(&self.model).is_absolute()
+    }
     /// A captured request stores absolute local paths and relative Hub IDs.
     /// Admission and removal must agree even when an ID has a local namesake.
-    pub fn storage_paths(&self) -> Vec<PathBuf> {
+    pub(in crate::server) fn storage_paths(&self, load: Option<&configuration::LoadOptions>) -> Box<[PathBuf]> {
         let mut paths = Vec::new();
         let local = Path::new(&self.model);
-        let mut hub = !local.is_absolute();
+        let mut hub = !self.is_local();
         if !hub {
             paths.push(local.to_owned());
             if let Some(folder) = self.subfolder.as_deref().filter(|folder| !folder.is_empty()) {
@@ -30,13 +33,28 @@ impl SourceRequest {
         if let Some(adapter) = self.adapter.as_deref().map(Path::new) {
             if adapter.is_absolute() {
                 paths.push(adapter.to_owned());
+                // Reopening a record must not reclassify its inputs or require
+                // them to exist. A live load also needs the actual PEFT lookups.
+                if load.is_some() {
+                    if adapter.is_dir() {
+                        paths.extend(adapter_files(adapter));
+                    } else if adapter.is_file() {
+                        paths.push(adapter.with_file_name(clumsy_nn::peft::CONFIG));
+                    }
+                }
             } else {
                 hub = true;
             }
         }
         paths.extend(cache_for(hub, self.cache_dir.as_deref()));
         paths.extend(self.chat_assets.iter().cloned());
-        paths
+        // Drafts (including resolved aliases) and disk backing belong to a
+        // live load, not the acquisition record. Keep relative lookup paths
+        // and symlinks intact for the storage owner's removal checks.
+        if let Some(load) = load {
+            paths.extend(load.spec_draft_model.iter().chain(&load.disk_cache_dir).cloned());
+        }
+        paths.into_boxed_slice()
     }
 }
 
@@ -51,9 +69,9 @@ pub(crate) use storage::{
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OwnedCache {
-    pub key: String,
+    pub key: Box<str>,
     #[serde(default)]
-    pub removing: bool,
+    removing: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,10 +84,35 @@ pub(crate) enum AcquisitionPhase {
     Cancelled,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum JobPhase {
+    Running,
+    Cancelling,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+impl JobPhase {
+    pub fn active(self) -> bool {
+        matches!(self, Self::Running | Self::Cancelling)
+    }
+}
+impl From<JobPhase> for AcquisitionPhase {
+    fn from(phase: JobPhase) -> Self {
+        match phase {
+            JobPhase::Running | JobPhase::Cancelling => Self::Running,
+            JobPhase::Succeeded => Self::Succeeded,
+            JobPhase::Failed => Self::Failed,
+            JobPhase::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Acquisition {
-    pub id: String,
+    pub id: Box<str>,
     pub phase: AcquisitionPhase,
     pub resolved_revision: Option<String>,
     pub error: Option<String>,
@@ -96,19 +139,19 @@ pub(crate) enum LibraryKind {
 #[serde(deny_unknown_fields)]
 pub(crate) struct LibrarySource {
     pub kind: LibraryKind,
-    pub file: Option<String>,
+    pub file: Option<Box<str>>,
     /// The exact acquisition set; cache readiness checks every member and size.
     pub files: Box<[LibraryFile]>,
     /// Repository-relative file or directory opened by this alias; empty is root.
-    pub entrypoint: String,
+    pub entrypoint: Box<str>,
     /// Keep the user's ref alongside the pinned commit used by retries.
-    pub requested_revision: String,
+    pub requested_revision: Box<str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LibraryFile {
-    pub path: String,
+    pub path: Box<str>,
     pub bytes: u64,
 }
 
@@ -119,14 +162,59 @@ pub(crate) fn valid_library_path(path: &str) -> bool {
     path.len() <= 2048 && !path.contains([':', '*', '?', '[', ']']) && clumsy_nn::is_asset_path(path)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Operation {
+    Export,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Availability {
+    Local,
+    Downloaded,
+}
+
+/// The preparation is also a wire document. Keep opaque inventory and report
+/// fields intact; facts used for decisions are decoded once, not on every poll.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Preparation {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation: Option<Operation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub availability: Option<Availability>,
+    // Text preparation includes an explicit null for local files; other shapes omit the key.
+    #[serde(
+        default,
+        deserialize_with = "configuration::provided",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resolved_revision: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapter_resolved_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_removal: Option<Box<Plan>>,
+    #[serde(flatten)]
+    pub details: serde_json::Map<String, Value>,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum RemovalIntent<'a> {
+    Owned(&'a OwnedCache),
+    Shared(&'a Plan),
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Record {
-    pub id: String,
+    pub id: Box<str>,
     pub source: SourceRequest,
     #[serde(default)]
     pub images: bool,
-    pub prepared: Option<Value>,
+    pub prepared: Option<Preparation>,
     pub capabilities: Option<Value>,
     #[serde(default)]
     pub owned_cache: Option<OwnedCache>,
@@ -136,6 +224,32 @@ pub(crate) struct Record {
     pub library: Option<LibrarySource>,
 }
 impl Record {
+    /// The v1 file stores these in different places because only shared-cache
+    /// deletion needs an exact, durable list of files and identities.
+    pub fn removal(&self) -> Option<RemovalIntent<'_>> {
+        if let Some(owned) = self.owned_cache.as_ref().filter(|owned| owned.removing) {
+            return Some(RemovalIntent::Owned(owned));
+        }
+        self.prepared
+            .as_ref()?
+            .cache_removal
+            .as_deref()
+            .map(RemovalIntent::Shared)
+    }
+    pub fn shared_cache(&self) -> bool {
+        self.owned_cache.is_none() && !self.source.is_local()
+    }
+    pub fn exported(&self) -> bool {
+        self.prepared
+            .as_ref()
+            .is_some_and(|p| p.operation == Some(Operation::Export))
+    }
+    pub fn local_path(&self) -> Option<&Path> {
+        self.prepared.as_ref()?.local_path.as_deref()
+    }
+    pub fn snapshot_path(&self) -> Option<&Path> {
+        self.prepared.as_ref()?.snapshot_path.as_deref()
+    }
     fn validate(&self) -> Result<()> {
         ensure!(
             !self.source.model.trim().is_empty(),
@@ -201,7 +315,7 @@ impl Record {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Stored {
-    format: String,
+    format: Box<str>,
     records: Vec<Record>,
     /// Unaliased managed files remain discoverable and can be registered again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -215,16 +329,106 @@ pub(crate) struct Registry {
     records: Vec<Record>,
     retained: Vec<Record>,
 }
+/// A record holds an attempt's source when the two are equal up to pinning:
+/// the model's revision and a Hub adapter's are each the one the attempt
+/// requested or the commit it resolved, which a finished download records.
+pub(crate) fn source_matches(
+    source: &SourceRequest,
+    current: &SourceRequest,
+    revision: Option<&str>,
+    adapter_revision: Option<&str>,
+) -> bool {
+    let mut pinned = source.clone();
+    if revision.is_some() && current.revision.as_deref() == revision {
+        pinned.revision.clone_from(&current.revision);
+    }
+    if adapter_revision.is_some() && current.adapter_revision.as_deref() == adapter_revision {
+        pinned.adapter_revision.clone_from(&current.adapter_revision);
+    }
+    pinned == *current
+}
+
+pub(crate) enum AttemptUpdate<'a> {
+    Download {
+        source: &'a SourceRequest,
+        revision: Option<String>,
+        prepared: Option<&'a Preparation>,
+    },
+    Export(Option<&'a Value>),
+}
+
 impl Registry {
+    /// A download may have been superseded. An export owns an exclusive durable
+    /// reservation through publication, so a missing binding is an error there.
+    pub fn record_attempt(
+        &mut self,
+        model: &str,
+        id: &str,
+        phase: JobPhase,
+        error: Option<&str>,
+        update: AttemptUpdate<'_>,
+    ) -> Result<()> {
+        let current = self.get(model).filter(|record| {
+            record
+                .acquisition
+                .as_ref()
+                .is_some_and(|attempt| attempt.id.as_ref() == id)
+        });
+        let Some(mut record) = current.cloned() else {
+            ensure!(
+                matches!(update, AttemptUpdate::Download { .. }),
+                "export reservation disappeared or was rebound"
+            );
+            return Ok(());
+        };
+        let attempt = record.acquisition.as_mut().expect("matched acquisition");
+        match update {
+            AttemptUpdate::Download {
+                source,
+                revision,
+                prepared,
+            } => {
+                let adapter = prepared.and_then(|p| p.adapter_resolved_revision.as_deref());
+                if !source_matches(source, &record.source, attempt.resolved_revision.as_deref(), adapter) {
+                    return Ok(());
+                }
+                if let Some(revision) = &revision {
+                    record.source.revision = Some(revision.clone());
+                }
+                if let Some(adapter) = adapter {
+                    record.source.adapter_revision = Some(adapter.to_owned());
+                }
+                attempt.resolved_revision = revision;
+                record.prepared = prepared.cloned();
+            }
+            AttemptUpdate::Export(Some(result)) => {
+                let prepared = record.prepared.as_mut().context("export metadata disappeared")?;
+                prepared.local_path = Some(PathBuf::from(&record.source.model));
+                prepared.details.insert("report".into(), result.clone());
+            }
+            AttemptUpdate::Export(None) => {}
+        }
+        attempt.phase = phase.into();
+        attempt.error = error.map(str::to_owned);
+        self.upsert(record)
+    }
+
     pub fn open(root: Option<&Path>) -> Result<Self> {
         let (mut records, retained) = match root
-            .map(|root| read_optional(&root.join(MODEL_FILE)))
+            .map(|root| {
+                read_versioned::<Stored>(
+                    &root.join(MODEL_FILE),
+                    MODEL_FORMAT,
+                    |s| &s.format,
+                    None,
+                    |e| anyhow::Error::from(e).context("parse registered models"),
+                    |_| "unsupported registered model format".into(),
+                )
+            })
             .transpose()?
             .flatten()
         {
-            Some(json) => {
-                let stored: Stored = serde_json::from_str(&json).context("parse registered models")?;
-                ensure!(stored.format == MODEL_FORMAT, "unsupported registered model format");
+            Some(stored) => {
                 ensure!(
                     stored.records.len() <= MAX_MODELS,
                     "model registry exceeds {MAX_MODELS} records"
@@ -246,7 +450,7 @@ impl Registry {
                         .as_ref()
                         .context("retained files require managed storage")?;
                     ensure!(
-                        record.library.is_some() && !owned.removing && keys.insert(&owned.key),
+                        record.library.is_some() && record.removal().is_none() && keys.insert(&owned.key),
                         "invalid retained library allocation"
                     );
                     ensure!(
@@ -288,7 +492,7 @@ impl Registry {
     }
 
     pub fn get(&self, id: &str) -> Option<&Record> {
-        self.records.iter().find(|record| record.id == id)
+        self.records.iter().find(|record| record.id.as_ref() == id)
     }
 
     #[cfg(test)]
@@ -296,10 +500,7 @@ impl Registry {
         let record = self
             .get(id)
             .with_context(|| format!("unknown registered model {id:?}"))?;
-        ensure!(
-            !record.owned_cache.as_ref().is_some_and(|owned| owned.removing),
-            "model removal is pending"
-        );
+        ensure!(record.removal().is_none(), "model removal is pending");
         Selection::captured(self.root.as_deref(), &record.source)
     }
 
@@ -309,9 +510,9 @@ impl Registry {
         record.validate()?;
         self.validate_storage(&record)?;
         if let Some(previous) = self.get(&record.id) {
-            if let Some(pending) = previous.prepared.as_ref().and_then(|value| value.get("cache_removal")) {
+            if let Some(pending @ RemovalIntent::Shared(_)) = previous.removal() {
                 ensure!(
-                    record.prepared.as_ref().and_then(|value| value.get("cache_removal")) == Some(pending),
+                    record.removal() == Some(pending),
                     "pending cache removal intent cannot be replaced"
                 );
             }
@@ -319,13 +520,13 @@ impl Registry {
                 previous.owned_cache == record.owned_cache,
                 "model cache ownership cannot be replaced"
             );
-            if let Some(owned) = &previous.owned_cache {
+            if previous.owned_cache.is_some() {
                 ensure!(
                     previous.source.model == record.source.model
                         && previous.source.cache_dir == record.source.cache_dir,
                     "remove the owned model before rebinding its source or cache"
                 );
-                ensure!(!owned.removing, "model removal is pending");
+                ensure!(previous.removal().is_none(), "model removal is pending");
             }
         } else if let Some(owned) = &record.owned_cache {
             ensure!(
@@ -339,7 +540,7 @@ impl Registry {
         }
         let model = Path::new(&record.source.model);
         if let Some(root) = &self.root
-            && model.is_absolute()
+            && record.source.is_local()
         {
             ensure_separate_profile(root, model)?;
             if model.is_dir()
@@ -369,15 +570,16 @@ impl Registry {
         if let Some(root) = &self.root {
             let stored = Stored {
                 format: MODEL_FORMAT.into(),
-                records: records.clone(),
-                retained: retained.clone(),
+                records,
+                retained,
             };
-            let json = serde_json::to_string_pretty(&stored)? + "\n";
+            let json = pretty(&stored)?;
             fs::create_dir_all(root).context("create model registry directory")?;
             write_atomic(&root.join(MODEL_FILE), &json)?;
+            (self.records, self.retained) = (stored.records, stored.retained);
+        } else {
+            (self.records, self.retained) = (records, retained);
         }
-        self.records = records;
-        self.retained = retained;
         Ok(())
     }
 
@@ -411,7 +613,11 @@ impl Registry {
                 adapter_revision: None,
             },
             images: false,
-            prepared: Some(json!({"operation":"export", "conversion":description})),
+            prepared: Some(Preparation {
+                operation: Some(Operation::Export),
+                details: [("conversion".into(), description)].into_iter().collect(),
+                ..Default::default()
+            }),
             capabilities: None,
             owned_cache: Some(OwnedCache {
                 key: allocation.key().into(),
@@ -427,7 +633,7 @@ impl Registry {
                 kind: LibraryKind::File,
                 file: None,
                 files: Box::default(),
-                entrypoint: String::new(),
+                entrypoint: Box::default(),
                 requested_revision: "local".into(),
             }),
         };
@@ -450,20 +656,14 @@ impl Registry {
     pub fn forget_library(&mut self, id: &str) -> Result<()> {
         let record = self.get(id).context("unknown library alias")?;
         ensure!(
-            record
-                .prepared
-                .as_ref()
-                .is_none_or(|prepared| prepared.get("cache_removal").is_none()),
+            !matches!(record.removal(), Some(RemovalIntent::Shared(_))),
             "cache file removal is pending; retry it before removing the alias"
         );
         ensure!(
             record.library.is_some(),
             "use model management for this registered model"
         );
-        ensure!(
-            !record.owned_cache.as_ref().is_some_and(|owned| owned.removing),
-            "file removal is pending"
-        );
+        ensure!(record.removal().is_none(), "file removal is pending");
         ensure!(
             !record
                 .acquisition
@@ -473,34 +673,26 @@ impl Registry {
         );
         let mut retained = self.retained.clone();
         if let Some(owned) = &record.owned_cache
-            && !self
-                .records
-                .iter()
-                .any(|other| other.id != id && other.owned_cache.as_ref().is_some_and(|cache| cache.key == owned.key))
+            && !self.records.iter().any(|other| {
+                other.id.as_ref() != id && other.owned_cache.as_ref().is_some_and(|cache| cache.key == owned.key)
+            })
         {
             ensure!(retained.len() < MAX_MODELS, "too many retained library allocations");
             retained.push(record.clone());
         }
         self.publish_with_retained(
-            self.records.iter().filter(|record| record.id != id).cloned().collect(),
+            self.records
+                .iter()
+                .filter(|record| record.id.as_ref() != id)
+                .cloned()
+                .collect(),
             retained,
         )
     }
 
-    /// The caller has finished the selected shared-cache plan. Retain its intent
-    /// until this atomic publication so interrupted unlinking remains retryable.
-    pub fn finish_cache_remove(&mut self, id: &str) -> Result<()> {
-        let record = self.get(id).context("unknown library alias")?;
-        ensure!(
-            record.library.is_some()
-                && record.owned_cache.is_none()
-                && record
-                    .prepared
-                    .as_ref()
-                    .is_some_and(|prepared| prepared.get("cache_removal").is_some()),
-            "shared-cache removal was not started"
-        );
-        self.publish(self.records.iter().filter(|record| record.id != id).cloned().collect())
+    pub fn begin_cache_remove(&mut self, mut record: Record, plan: &Plan) -> Result<()> {
+        record.prepared.get_or_insert_with(Preparation::default).cache_removal = Some(Box::new(plan.clone()));
+        self.upsert(record)
     }
 
     pub fn restore_library(&mut self, key: &str, alias: &str) -> Result<()> {
@@ -514,7 +706,12 @@ impl Registry {
         let mut retained = self.retained.clone();
         let index = retained
             .iter()
-            .position(|record| record.owned_cache.as_ref().is_some_and(|owned| owned.key == key))
+            .position(|record| {
+                record
+                    .owned_cache
+                    .as_ref()
+                    .is_some_and(|owned| owned.key.as_ref() == key)
+            })
             .context("unknown retained storage")?;
         let mut record = retained.remove(index);
         record.id = alias.into();
@@ -547,7 +744,7 @@ impl Registry {
     fn validate_paths(&self, source: &SourceRequest, permitted: Option<&Path>) -> Result<()> {
         let Some(root) = &self.root else { return Ok(()) };
         let managed = root.join(MANAGED_DIRECTORY);
-        for path in &source.storage_paths() {
+        for path in &source.storage_paths(None) {
             if storage::within(path, &managed)? {
                 ensure!(
                     permitted
@@ -572,9 +769,10 @@ impl Registry {
     /// Record whose managed cache already holds `model`: the model's own
     /// registration first, then any other record of it.
     fn managed_base(&self, model: &str) -> Option<&Record> {
-        self.get(model).into_iter().chain(&self.records).find(|record| {
-            record.source.model == model && record.owned_cache.as_ref().is_some_and(|owned| !owned.removing)
-        })
+        self.get(model)
+            .into_iter()
+            .chain(&self.records)
+            .find(|record| record.source.model == model && record.owned_cache.is_some() && record.removal().is_none())
     }
 
     /// Resolve a pure load request before retiring the current numerical owner.
@@ -606,7 +804,6 @@ impl Registry {
             source.cache_dir = base.source.cache_dir.clone();
         }
         let owned = if let Some(owned) = previous.and_then(|record| record.owned_cache.clone()) {
-            ensure!(!owned.removing, "model removal is pending");
             let previous = previous.unwrap();
             ensure!(
                 previous.source.model == source.model,
@@ -634,13 +831,13 @@ impl Registry {
             images: false,
             prepared: None,
             capabilities: None,
-            owned_cache: owned.clone(),
+            owned_cache: owned,
             acquisition: None,
             library: None,
         };
         self.validate_storage(&record)?;
-        if let Some(owned) = owned {
-            ensure!(!owned.removing, "model removal is pending");
+        if let Some(owned) = record.owned_cache.as_ref() {
+            ensure!(record.removal().is_none(), "model removal is pending");
             Removal::new(self.root.as_deref().unwrap(), &owned.key)?.validate(false)?;
         }
         Ok(source)
@@ -814,21 +1011,27 @@ impl Registry {
             self.root.as_deref().context("owned storage requires profiles")?,
             &owned.key,
         )?;
-        removal.validate(owned.removing)?;
-        let shared = self
-            .records
-            .iter()
-            .any(|record| record.id != id && record.owned_cache.as_ref().is_some_and(|other| other.key == owned.key));
-        ensure!(!owned.removing || !shared, "pending removal acquired another reference");
+        let pending = matches!(record.removal(), Some(RemovalIntent::Owned(_)));
+        removal.validate(pending)?;
+        let shared = self.records.iter().any(|record| {
+            record.id.as_ref() != id && record.owned_cache.as_ref().is_some_and(|other| other.key == owned.key)
+        });
+        ensure!(!pending || !shared, "pending removal acquired another reference");
         if shared {
-            self.publish(self.records.iter().filter(|record| record.id != id).cloned().collect())?;
+            self.publish(
+                self.records
+                    .iter()
+                    .filter(|record| record.id.as_ref() != id)
+                    .cloned()
+                    .collect(),
+            )?;
             return Ok(RemovePlan::AliasRemoved);
         }
-        if !owned.removing {
+        if !pending {
             let mut records = self.records.clone();
             records
                 .iter_mut()
-                .find(|record| record.id == id)
+                .find(|record| record.id.as_ref() == id)
                 .unwrap()
                 .owned_cache
                 .as_mut()
@@ -839,19 +1042,30 @@ impl Registry {
         Ok(RemovePlan::Cache(removal.after_tombstone()))
     }
 
+    /// The worker has completed the persisted plan. Shared files can remain
+    /// referenced elsewhere; an owned allocation must be gone in its entirety.
     pub fn finish_remove(&mut self, id: &str) -> Result<()> {
         let record = self.get(id).context("unknown registered model")?;
-        let owned = record
-            .owned_cache
-            .as_ref()
-            .context("model files are externally managed")?;
-        ensure!(owned.removing, "model removal was not started");
-        let removal = Removal::new(
-            self.root.as_deref().context("owned storage requires profiles")?,
-            &owned.key,
-        )?;
-        ensure!(!removal.validate(true)?, "owned cache still exists");
-        self.publish(self.records.iter().filter(|record| record.id != id).cloned().collect())
+        match record.removal().context("model removal was not started")? {
+            RemovalIntent::Owned(owned) => {
+                let removal = Removal::new(
+                    self.root.as_deref().context("owned storage requires profiles")?,
+                    &owned.key,
+                )?;
+                ensure!(!removal.validate(true)?, "owned cache still exists");
+            }
+            RemovalIntent::Shared(_) => ensure!(
+                record.library.is_some() && record.shared_cache(),
+                "shared-cache removal was not started"
+            ),
+        }
+        self.publish(
+            self.records
+                .iter()
+                .filter(|record| record.id.as_ref() != id)
+                .cloned()
+                .collect(),
+        )
     }
 }
 

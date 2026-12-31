@@ -27,6 +27,7 @@ impl<B, P> PlacedLayer<B, P> {
         build: impl AsyncFnOnce(VarBuilder, &P) -> Result<B>,
     ) -> Result<Self> {
         let (group, body) = variables
+            .clone()
             .with_group(kind, async |v| {
                 let group = v.execution_group()?.context("missing layer group")?;
                 Ok((group, build(v, &policy).await?))

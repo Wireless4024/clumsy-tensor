@@ -18,7 +18,6 @@ use clumsy_transformer::{
     ModelLoadOptions,
     PretrainedOptions,
     PretrainedSource,
-    TransformerModel,
     decoder::{
         DecoderConfig,
         KvFormat,
@@ -71,14 +70,17 @@ async fn main() -> Result<()> {
             },
         )
         .await?;
-    ensure!(model.vocab_size() >= 2, "workload requires at least two tokens");
+    ensure!(
+        model.config().vocab_size() >= 2,
+        "workload requires at least two tokens"
+    );
     let mut model = match mode.as_str() {
         "replay" => model.with_native_replay().await?,
         "eager" => model.without_native_replay(),
         _ => model,
     };
     let prompt = (0..prompt_tokens)
-        .map(|i| U24::new(1 + i % (model.vocab_size() as u32 - 1)))
+        .map(|i| U24::new(1 + i % (model.config().vocab_size() as u32 - 1)))
         .collect::<Vec<_>>();
     let mut samples = Vec::new();
     let mut final_tokens = Vec::new();
@@ -94,7 +96,9 @@ async fn main() -> Result<()> {
         device.synchronize().await?;
         prefill_samples.push(start.elapsed().as_secs_f64() * 1e6);
         for step in 0..steps {
-            let token = [U24::new(1 + (step + prompt_tokens) % (model.vocab_size() as u32 - 1))];
+            let token = [U24::new(
+                1 + (step + prompt_tokens) % (model.config().vocab_size() as u32 - 1),
+            )];
             let inputs = (0..batch)
                 .map(|lane| LaneInput { lane, tokens: &token })
                 .collect::<Vec<_>>();

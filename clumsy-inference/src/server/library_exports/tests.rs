@@ -1,3 +1,4 @@
+use super::super::profiles::models::AcquisitionPhase;
 use super::*;
 use clumsy_nn::{
     ExportPlan,
@@ -73,14 +74,9 @@ impl Directory {
         std::fs::create_dir_all(&root)?;
         Ok(Self(root.canonicalize()?))
     }
-    fn manager(&self) -> Result<Exports> {
-        Ok(Exports::new(
-            Rc::new(RefCell::new(profiles::models::Registry::open(Some(
-                &self.0.join("profiles"),
-            ))?)),
-            Rc::new(Cell::new(false)),
-            Rc::new(Notify::new()),
-        ))
+    fn controller(&self) -> Result<Rc<Controller>> {
+        let shared = Shared::new(Some(self.0.join("profiles")), 2, None, oneshot::channel().0);
+        Ok(Controller::new(shared)?.0)
     }
 }
 #[cfg(feature = "ggml")]
@@ -116,7 +112,12 @@ async fn terminal(exports: &Exports, id: &str) -> Value {
 #[clumsy_compute_macros::test]
 async fn worker_cancellation_does_not_block_server_and_keeps_reservation_until_join() -> Result<()> {
     let directory = Directory::new()?;
-    let exports = directory.manager()?;
+    let controller = directory.controller()?;
+    let exports = &controller.exports;
+    controller.removing.set(true);
+    assert_eq!(exports.admit().unwrap_err().code, "export_busy");
+    assert_eq!(controller.downloads.admit().unwrap_err().code, "model_removal_busy");
+    controller.removing.set(false);
     let (started, ready) = oneshot::channel();
     let (release, wait) = std::sync::mpsc::channel();
     exports.start_with(
@@ -133,7 +134,18 @@ async fn worker_cancellation_does_not_block_server_and_keeps_reservation_until_j
         },
     )?;
     ready.await?;
-    assert!(exports.active());
+    // A held conversion and a local download own independent slots. Both
+    // exclude removal until their worker has actually retired.
+    let selection = profiles::catalog::Selection::resolve(
+        controller.profiles_root.as_deref(),
+        &serde_json::from_value(json!({"model":"test/model","offline":true}))?,
+    )?;
+    controller
+        .downloads
+        .start("download".into(), downloads::Target::text(None, selection))?;
+    assert!(exports.active().is_some() && controller.downloads.active().is_some());
+    controller.downloads.shutdown().await;
+    assert!(controller.acquiring());
     assert_eq!(exports.cancel("first-job")?["state"], "cancelling");
     assert!(
         exports
@@ -148,11 +160,11 @@ async fn worker_cancellation_does_not_block_server_and_keeps_reservation_until_j
     // The worker is still held at its synchronous boundary. A server runtime
     // timer remains serviceable and cancellation retains the admission slot.
     clumsy_runtime::time::sleep(Duration::from_millis(1)).await;
-    assert!(exports.active());
+    assert!(controller.acquiring());
     release.send(())?;
-    let finished = terminal(&exports, "first-job").await;
+    let finished = terminal(exports, "first-job").await;
     assert_eq!(finished["state"], "cancelled");
-    assert!(!exports.active());
+    assert!(!controller.acquiring());
     let models = exports.models.borrow();
     let record = models.get("encoded").unwrap();
     assert_eq!(record.acquisition.as_ref().unwrap().phase, AcquisitionPhase::Cancelled);
@@ -165,7 +177,8 @@ async fn worker_cancellation_does_not_block_server_and_keeps_reservation_until_j
 #[clumsy_compute_macros::test]
 async fn published_output_is_persisted_and_new_alias_survives_restart() -> Result<()> {
     let directory = Directory::new()?;
-    let exports = directory.manager()?;
+    let controller = directory.controller()?;
+    let exports = &controller.exports;
     let input = directory.0.join("input.safetensors");
     std::fs::write(&input, b"source is unchanged")?;
     exports.start_with(
@@ -179,13 +192,16 @@ async fn published_output_is_persisted_and_new_alias_survives_restart() -> Resul
             Ok(json!({"index":request.output,"tensors":1,"quantized_tensors":1,"payload_bytes":16}))
         },
     )?;
-    let result = terminal(&exports, "published-job").await;
+    let result = terminal(exports, "published-job").await;
     assert_eq!(result["state"], "succeeded");
     assert_eq!(std::fs::read(&input)?, b"source is unchanged");
     let reopened = profiles::models::Registry::open(Some(&directory.0.join("profiles")))?;
     let record = reopened.get("encoded").unwrap();
     assert_eq!(record.acquisition.as_ref().unwrap().phase, AcquisitionPhase::Succeeded);
-    assert_eq!(record.prepared.as_ref().unwrap()["report"]["quantized_tensors"], 1);
+    assert_eq!(
+        record.prepared.as_ref().unwrap().details["report"]["quantized_tensors"],
+        1
+    );
     assert!(library::complete_path(record).is_some());
     assert!(
         exports

@@ -28,18 +28,20 @@
 use crate::decoder::replay::{
     self,
     DecodeOutput,
+    RowStates,
 };
 use crate::decoder::{
     CacheLayout,
-    CacheState,
     DecoderStep,
     DeviceProposals,
     HistoryId,
     HistoryPool,
+    HostInput,
     KvFormat,
     LaneStep,
     LaneStorage,
     ModelSession,
+    PackedRows,
     Proposals,
     RecurrentId,
     StateSpec,
@@ -50,16 +52,24 @@ use crate::gated_mlp::{
     Mlp,
     MlpConfig,
 };
+use crate::model::text::{
+    self,
+    Declared,
+    TextLoad,
+    TextModel,
+    decoder_scope,
+};
+use crate::model::tower::{
+    self,
+    Tower,
+};
 use crate::model::{
     AdapterFuture,
     Architecture,
-    LoadedModel,
     Logits,
     ModelCapabilities,
     ModelConfig,
-    ModelLoadFuture,
     ModelLoadOptions,
-    ResidentLoading,
     TransformerConfig,
     TransformerModel,
 };
@@ -88,7 +98,6 @@ use anyhow::{
 use clumsy_nn::{
     DType,
     Device,
-    KvSequence,
     Linear,
     LoadMode,
     Module,
@@ -120,18 +129,18 @@ pub mod mesh;
 mod mtp;
 mod observation;
 mod speculator;
-use crate::draft_layer::{
+use crate::decoder::drafting::{
     DraftInputs,
     DraftLayer,
+    EmbeddedHeads,
+    HeadMetadata,
+    HeadState,
 };
 pub use observation::{
     ForwardPoint,
     StatePoint,
 };
-use speculator::{
-    HeadMetadata,
-    Speculator,
-};
+use speculator::Speculator;
 pub mod peft;
 pub mod vision;
 pub use image::ImageProcessor;
@@ -165,12 +174,7 @@ pub struct ImageInputConfig {
 }
 /// Optional visual construction metadata. Retaining this configuration does not
 /// allocate visual weights or qualify an unsupported tower for image loading.
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-pub struct ImageModelConfig {
-    pub vision: VisionConfig,
-    pub start_token_id: Option<u32>,
-    pub end_token_id: Option<u32>,
-}
+pub type ImageModelConfig = tower::ImageModelConfig<VisionConfig>;
 /// One projected image and its original patch grid `[1, height, width]`.
 pub struct Image {
     pub features: ImageFeatures,
@@ -178,7 +182,7 @@ pub struct Image {
 }
 struct ImageContext {
     config: Config,
-    positions: Vec<[u32; 3]>,
+    positions: Box<[[u32; 3]]>,
     next_position: u32,
 }
 /// Dense text geometry with optional visual construction metadata. Ordinary
@@ -378,7 +382,7 @@ impl Config {
             self.embedding.hidden_size,
             ImageContext {
                 config: self.projected_config(),
-                positions,
+                positions: positions.into(),
                 next_position: next,
             },
         )
@@ -423,29 +427,21 @@ pub(super) static ARCHITECTURE: Architecture = Architecture {
     model_type: "qwen3_5_text",
     capabilities: ModelCapabilities {
         training: true,
+        activation_checkpointing: true,
+        projection_encoding: true,
         generation: true,
         default_kv_format: KvFormat::BUILD_DEFAULT,
         inference_adapters: true,
+        streamed_weights: true,
         ..ModelCapabilities::INFERENCE_ONLY
     },
     parse: |json| Ok(Config::from_json(json)?.into()),
 };
-impl From<Config> for TransformerConfig {
-    fn from(config: Config) -> Self {
-        Self::new(config, &ARCHITECTURE)
-    }
-}
-impl crate::ArchiveConfig for Config {
-    fn from_archive(source: &SourceArchive<'_>) -> Result<Self> {
-        ARCHITECTURE.read_config(source, Self::from_json)
-    }
-    #[cfg(feature = "ggml")]
-    fn from_gguf_archive(source: &clumsy_nn::GgufArchive<'_>) -> Result<Self> {
-        ARCHITECTURE.check_gguf(source)?;
-        Self::read_gguf_geometry(source)
-    }
-}
+text::archive_config!(Config::read_gguf_geometry);
 impl ModelConfig for Config {
+    fn layer_count(&self) -> usize {
+        self.decoder.num_hidden_layers
+    }
     fn adopt_mtp(
         &self,
         target: &mut SourceArchive<'_>,
@@ -458,41 +454,14 @@ impl ModelConfig for Config {
         );
         Ok(())
     }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-    fn to_json(&self) -> Result<serde_json::Value> {
-        Ok(serde_json::to_value(self)?)
-    }
-    fn checkpoint_json(&self, images: bool) -> Result<serde_json::Value> {
-        let mut config = self.clone();
-        if !images {
-            config.decoder.image_model = None;
-        }
-        Ok(serde_json::to_value(config)?)
-    }
-    fn image_asset_filename(&self) -> Option<&'static str> {
-        self.decoder.image_model.as_ref().map(|_| "preprocessor_config.json")
-    }
-    fn supports_image_training(&self) -> bool {
-        self.decoder.image_model.is_some()
-    }
-    fn vocab_size(&self) -> usize {
-        self.embedding.vocab_size
-    }
-    fn max_seq_len(&self) -> usize {
-        self.decoder.max_position_embeddings
-    }
-    fn supports(&self) -> Result<()> {
-        supports(self)
-    }
+    text::text_config!(Model, "preprocessor_config.json");
     fn read_adapter<'a>(
         &'a self,
         weights: &'a SourceArchive<'_>,
         adapter: &'a crate::AdapterSource,
     ) -> AdapterFuture<'a> {
         Box::pin(async move {
-            let decoder = decoder_scope(weights, crate::vision::stored_state(weights)?.as_deref())?;
+            let decoder = decoder_scope(weights)?;
             let layout = WeightLayout::from_archive(weights)?;
             adapter
                 .file()
@@ -504,145 +473,17 @@ impl ModelConfig for Config {
                 .await
         })
     }
-    fn load<'a>(
-        &'a self,
-        source: SourceArchive<'a>,
-        device: Device,
-        options: ModelLoadOptions,
-        kv_format: KvFormat,
-    ) -> ModelLoadFuture<'a> {
-        Box::pin(async move {
-            ensure!(
-                !source.uses_gguf_layout()?
-                    || options.mode == LoadMode::Inference
-                    || options.lora.is_some()
-                    || !options.weight_qat.is_empty(),
-                "GGUF base weights cannot be trained"
-            );
-            let image_setup = if let Some(options) = &options.images {
-                ensure!(
-                    !source.is_gguf(),
-                    "Qwen image input requires a safetensors visual tower"
-                );
-                let metadata = self
-                    .decoder
-                    .image_model
-                    .as_ref()
-                    .context("Qwen visual configuration is missing")?;
-                let assets = options
-                    .assets
-                    .as_ref()
-                    .context("Qwen image processor assets are missing")?
-                    .clone();
-                let processor = ImageProcessor::from_json(serde_json::from_str(assets.processor_json())?)?;
-                metadata.vision.validate_processor(&processor)?;
-                let image = self.validate_image_input()?;
-                ensure!(
-                    metadata.vision.tower.merger.out_hidden_size == self.embedding.hidden_size
-                        && metadata.vision.tower.merger.spatial_merge_size == image.spatial_merge_size,
-                    "Qwen visual/text geometry mismatch"
-                );
-                let start = metadata
-                    .start_token_id
-                    .context("Qwen vision_start_token_id is missing")?;
-                let end = metadata.end_token_id.context("Qwen vision_end_token_id is missing")?;
-                ensure!(
-                    [start, end, image.image_token_id]
-                        .iter()
-                        .all(|&id| (id as usize) < self.embedding.vocab_size),
-                    "Qwen image token is outside the vocabulary"
-                );
-                Some((
-                    metadata.vision.clone(),
-                    processor,
-                    assets,
-                    crate::image::ImageTokens {
-                        vocab_size: self.embedding.vocab_size,
-                        image: image.image_token_id,
-                        start,
-                        end,
-                        image_text: "<|image_pad|>",
-                        start_text: "<|vision_start|>",
-                        end_text: "<|vision_end|>",
-                        template_has_wrappers: true,
-                    },
-                ))
-            } else {
-                None
-            };
-            let loading = ResidentLoading::new(&source, &device, &options);
-            let paired_training = image_setup.is_some() && options.mode == LoadMode::Training;
-            let mut model = Model::declare(
-                self.clone(),
-                source,
-                device.clone(),
-                u64::MAX,
-                kv_format,
-                paired_training,
-                &options,
-            )
-            .await?;
-            model.activation_checkpointing = options.activation_checkpointing;
-            let placement = model.placement().clone();
-            let image_input = if let Some((vision, processor, assets, tokens)) = image_setup {
-                let encoder = VisionEncoder::declare(vision, placement.clone(), device).await?;
-                Some(crate::image::ImageModel::bind(
-                    ImageRuntime {
-                        config: self.clone(),
-                        processor,
-                        encoder,
-                    },
-                    tokens,
-                    assets,
-                )?)
-            } else {
-                None
-            };
-            let profile = options.resolved_placement()?;
-            let training = loading
-                .materialize(&placement, Some(&profile), || {
-                    model.state_spec(model.kv_format).map(|(spec, _, _)| spec)
-                })
-                .await?;
-            if options.mode == LoadMode::Inference {
-                model.select_decode_replay()?;
-            }
-            Ok(LoadedModel::new(model, placement, training, &options)
-                .await?
-                .with_image_input(image_input))
-        })
-    }
 }
 
-struct ImageRuntime {
-    config: Config,
-    processor: ImageProcessor,
-    encoder: VisionEncoder,
-}
-impl crate::image::ImageBackend for ImageRuntime {
-    fn max_context_tokens(&self) -> usize {
-        self.config.decoder.max_position_embeddings
-    }
-    fn plan(&self, sizes: &[[usize; 2]]) -> Result<crate::image::ImagePlan> {
-        self.processor.plan(sizes)
-    }
-    async fn encode(&self, images: &[crate::image::RgbImage], max_output_bytes: usize) -> Result<Vec<Tensor>> {
-        self.encoder
-            .encode(
-                &self
-                    .processor
-                    .prepare(images, self.encoder.device(), max_output_bytes)
-                    .await?,
-            )
-            .await
-    }
-    fn prepare(
+tower::image_backend!();
+impl Config {
+    fn prepare_features(
         &self,
         tokens: Vec<U24>,
         features: Vec<ImageFeatures>,
         geometry: &[crate::image::ImageGeometry],
     ) -> Result<PreparedPrompt> {
-        self.config.prepare_prompt(
+        self.prepare_prompt(
             tokens,
             features
                 .into_iter()
@@ -655,13 +496,104 @@ impl crate::image::ImageBackend for ImageRuntime {
         )
     }
 }
+
+impl TextModel for Model {
+    type Config = Config;
+    type Deferred = ();
+    async fn declare_text(
+        config: Config,
+        source: SourceArchive<'_>,
+        device: Device,
+        load: &TextLoad<'_>,
+    ) -> Result<(Declared<Self>, Self::Deferred)> {
+        let options = load.options;
+        if options.weight_streaming.is_some() {
+            ensure!(
+                load.profile.as_deref().is_some_and(PlacementProfile::fully_resident),
+                "Qwen rolling requires a resident base placement; only decoder layers can roll"
+            );
+        }
+        ensure!(
+            !source.uses_gguf_layout()?
+                || options.mode == LoadMode::Inference
+                || options.lora.is_some()
+                || !options.weight_qat.is_empty(),
+            "GGUF base weights cannot be trained"
+        );
+        let setup = Tower::prepare(
+            &source,
+            config.decoder.image_model.as_ref(),
+            options,
+            ImageProcessor::from_json,
+            |metadata, processor| {
+                metadata.vision.validate_processor(processor)?;
+                let image = config.validate_image_input()?;
+                ensure!(
+                    metadata.vision.tower.merger.out_hidden_size == config.embedding.hidden_size
+                        && metadata.vision.tower.merger.spatial_merge_size == image.spatial_merge_size,
+                    "Qwen visual/text geometry mismatch"
+                );
+                let start = metadata
+                    .start_token_id
+                    .context("Qwen vision_start_token_id is missing")?;
+                let end = metadata.end_token_id.context("Qwen vision_end_token_id is missing")?;
+                Ok((
+                    crate::image::ImageTokens {
+                        vocab_size: config.embedding.vocab_size,
+                        image: image.image_token_id,
+                        start,
+                        end,
+                        image_text: "<|image_pad|>",
+                        start_text: "<|vision_start|>",
+                        end_text: "<|vision_end|>",
+                        template_has_wrappers: true,
+                    },
+                    metadata.vision.clone(),
+                ))
+            },
+        )?;
+        let model = Self::declare(
+            config,
+            source,
+            device.clone(),
+            load.weight_budget,
+            load.format,
+            setup.is_some() && options.mode == LoadMode::Training,
+            options,
+        )
+        .await?;
+        let placement = model.placement.clone();
+        let image_input = Tower::bind(setup, &model.config, &placement, device, VisionEncoder::declare).await?;
+        Ok((
+            Declared {
+                model,
+                placement,
+                image_input,
+            },
+            (),
+        ))
+    }
+    fn state(&self) -> Result<StateSpec> {
+        self.state_spec(self.kv_format).map(|(spec, ..)| spec)
+    }
+    async fn select_replay(&mut self, _: &Placement) -> Result<()> {
+        self.select_decode_replay()
+    }
+    async fn stream(&mut self, load: crate::model::StreamingLoad<'_>) -> Result<()> {
+        let lengths = streaming::window_lengths(&self.config.decoder.layer_types);
+        let groups = self.layers.iter().map(|layer| layer.group.clone()).collect::<Vec<_>>();
+        self.streaming = Some(
+            load.materialize(
+                &groups,
+                |placement, profile, slots| placement.resolve_rolling(profile, &groups, slots, lengths),
+                || self.state(),
+            )
+            .await?,
+        );
+        Ok(())
+    }
+}
 impl TransformerModel for Model {
-    fn vocab_size(&self) -> usize {
-        self.config().embedding.vocab_size
-    }
-    fn max_seq_len(&self) -> usize {
-        self.config().decoder.max_position_embeddings
-    }
     fn forward(&self, tokens: &[U24], logits: Logits) -> impl Future<Output = Result<Tensor>> {
         self.forward_sequence(tokens, None, logits)
     }
@@ -686,63 +618,8 @@ pub struct Model {
     replay_weights: bool,
     native_replay: bool,
 }
-/// Scope of the text decoder in the selected source: `model.language_model`
-/// where the weights are those of the multimodal model, `model` for a text-only
-/// checkpoint or a GGUF.
-fn decoder_scope(source: &SourceArchive<'_>, state: Option<&clumsy_nn::SavedState>) -> Result<&'static str> {
-    let embedding = "model.language_model.embed_tokens.weight";
-    // GGUF exposes both decoder prefixes for the same tensor. The alias in a
-    // full GGUF-layout checkpoint is not evidence of a separate text tower.
-    if source.tensors().contains_key(embedding)
-        || (state.is_some_and(|state| state.aliases.contains_key(embedding)) && !source.uses_gguf_layout()?)
-    {
-        Ok("model.language_model")
-    } else {
-        Ok("model")
-    }
-}
 impl Model {
-    pub async fn load(path: impl AsRef<Path>, device: Device) -> Result<Self> {
-        Self::load_with_placement(path, device, u64::MAX, None).await
-    }
-    /// The existing PlacementProfile selects residency and host-byte retention.
-    /// The weight budget excludes activations and request state.
-    pub async fn load_with_placement(
-        path: impl AsRef<Path>,
-        device: Device,
-        weight_budget: u64,
-        profile: Option<&PlacementProfile>,
-    ) -> Result<Self> {
-        let (config, weights) = crate::open_archive::<Config>(path).await?;
-        Self::from_archive(config, weights, device, weight_budget, profile).await
-    }
-    pub async fn from_archive(
-        config: Config,
-        source: SourceArchive<'_>,
-        device: Device,
-        weight_budget: u64,
-        profile: Option<&PlacementProfile>,
-    ) -> Result<Self> {
-        let options = crate::model::ModelLoadOptions::default();
-        let loading = crate::model::ResidentLoading::new(&source, &device, &options);
-        let mut model = Self::declare(
-            config,
-            source,
-            device,
-            weight_budget,
-            ARCHITECTURE.capabilities.default_kv_format,
-            false,
-            &options,
-        )
-        .await?;
-        loading
-            .materialize(&model.placement, profile, || {
-                model.state_spec(model.kv_format).map(|(spec, _, _)| spec)
-            })
-            .await?;
-        model.select_decode_replay()?;
-        Ok(model)
-    }
+    text::placed_loader!();
     async fn declare(
         config: Config,
         mut source: SourceArchive<'_>,
@@ -762,7 +639,7 @@ impl Model {
         if paired_training {
             crate::vision::require_dense_training_source(&source, state.as_deref())?;
         }
-        let prefix = decoder_scope(&source, state.as_deref())?;
+        let prefix = decoder_scope(&source)?;
         let mut delta_dtypes = Vec::new();
         for (index, kind) in config.decoder.layer_types.iter().enumerate() {
             let mut dtypes = [DType::BF16; 3];
@@ -798,8 +675,8 @@ impl Model {
                 // A DSpark draft model's ID offsets are decoded on the host.
                 |name| name.strip_prefix(crate::dspark::SCOPE) == Some("d2t"),
             );
-        let drafting = (options.mode == LoadMode::Inference).then_some(options.drafting);
-        let head = HeadMetadata::read(&mut source, drafting)?;
+        let head = HeadMetadata::read(&mut source, options, EmbeddedHeads::DsparkThenMtp, mtp::Mtp::reads)
+            .context("parse the attached DSpark configuration")?;
         let placement = Placement::from_archive(
             source.into_owned(),
             vec![PlacementOwner::new("model", device.clone(), weight_budget)],
@@ -831,7 +708,7 @@ impl Model {
             );
         }
         let norm = load_norm(config.norm, variables.pp("norm"), layout).await?;
-        let speculator = head.attach(&root, &config).await?;
+        let speculator = Speculator::attach(head, &root, &config).await?;
         let layers = layers
             .into_iter()
             .enumerate()
@@ -847,7 +724,7 @@ impl Model {
             embedding,
             lm_head,
             layers,
-            activation_checkpointing: false,
+            activation_checkpointing: options.activation_checkpointing,
             norm,
             speculator,
             streaming: None,
@@ -856,11 +733,8 @@ impl Model {
         })
     }
     fn select_decode_replay(&mut self) -> Result<()> {
-        self.native_replay = self.replay_weights
-            && !matches!(self.device, Device::Cpu)
-            && !self.is_rolling()
-            && crate::model::graph_capture_enabled()?
-            && self.placement.is_resident_on(&self.device)?;
+        self.native_replay =
+            replay::eligible(&self.device, &self.placement, !self.is_rolling() && self.replay_weights)?;
         Ok(())
     }
     pub fn config(&self) -> &Config {
@@ -907,22 +781,10 @@ struct Rows {
     /// Recurrent state after each row.
     recurrent: Vec<Tensor>,
 }
-struct RowStates {
-    id: RecurrentId,
-    history: Tensor,
-    recurrent: Vec<Tensor>,
-}
-struct LayerInput {
+struct LayerInput<'a> {
     hidden: Tensor,
     rotary: Rotary,
-    last: Option<Box<[u32]>>,
-    max_len: u32,
-}
-struct Speculation<'a> {
-    layers: &'a [usize],
-    proposals: Option<&'a DeviceProposals>,
-    hidden: Vec<Option<Tensor>>,
-    states: Vec<RowStates>,
+    rows: PackedRows<'a>,
 }
 /// One lane's block evaluated as consecutive decode steps. It retains every
 /// row's recurrent results, so [`Cache::keep_rows`] can publish any prefix
@@ -934,10 +796,13 @@ pub struct SpeculativeBlock {
     /// Next-token logits for every input row.
     pub logits: Tensor,
     /// Outputs of the requested layers in request order, one row per input token.
-    pub hidden: Vec<Tensor>,
+    pub hidden: Box<[Tensor]>,
+    state: SpeculativeState,
+}
+struct SpeculativeState {
     lane: usize,
     rows: usize,
-    states: Vec<RowStates>,
+    states: Box<[RowStates]>,
     /// The forward that produced this block; see [`Cache::keep_rows`].
     forward: u64,
     /// The storage epoch that forward staged into.
@@ -952,34 +817,14 @@ pub struct Cache {
     #[cfg(any(feature = "cuda", feature = "hip"))]
     replay: replay::DecodeReplay,
     state: LaneStorage,
-    layers: Vec<LayerState>,
+    layers: Box<[LayerState]>,
     /// Stamp of the latest forward on this cache, unique across caches.
     forward: u64,
     draft: speculator::Drafting,
 }
-#[cfg(any(feature = "cuda", feature = "hip"))]
-impl replay::ReplayCache for Cache {
-    fn replay(&mut self) -> &mut replay::DecodeReplay {
-        &mut self.replay
-    }
-}
-impl CacheState for Cache {
-    fn storage(&self) -> &LaneStorage {
-        &self.state
-    }
-    fn storage_mut(&mut self) -> &mut LaneStorage {
-        &mut self.state
-    }
-    #[cfg(any(feature = "cuda", feature = "hip"))]
-    fn replay_stats(&self) -> crate::decoder::ReplayStats {
-        self.replay.stats
-    }
-    #[cfg(any(feature = "cuda", feature = "hip"))]
-    fn reset_execution(&mut self) {
-        self.replay.invalidate();
-        self.draft.recording = None;
-    }
-}
+replay::decoder_cache!(Cache, |cache| {
+    cache.draft.recording = None;
+});
 impl Cache {
     fn past(&self, index: usize, step: &LaneStep<'_>) -> Result<Option<RecurrentState>> {
         match self.layers[index] {
@@ -1009,7 +854,10 @@ impl Cache {
     /// committed, rolled back or reset, is rejected.
     /// Attention history past those rows stays provisional: the next step starts
     /// at the kept end and overwrites it. Publication remains the caller's commit.
-    pub async fn keep_rows(&mut self, block: &SpeculativeBlock, rows: usize) -> Result<()> {
+    pub fn keep_rows(&mut self, block: &SpeculativeBlock, rows: usize) -> impl Future<Output = Result<()>> {
+        self.keep_states(&block.state, rows)
+    }
+    async fn keep_states(&mut self, block: &SpeculativeState, rows: usize) -> Result<()> {
         ensure!(
             block.forward == self.forward && block.epoch == self.state.epoch(),
             "speculative block is not the latest uncommitted forward on this cache"
@@ -1029,7 +877,7 @@ impl Cache {
     }
 }
 impl Model {
-    fn state_spec(&self, format: KvFormat) -> Result<(StateSpec, Vec<LayerState>, Option<HistoryId>)> {
+    fn state_spec(&self, format: KvFormat) -> Result<(StateSpec, Box<[LayerState]>, Option<HistoryId>)> {
         let c = &self.config;
         let mut spec = StateSpec::default();
         let mut layers = Vec::new();
@@ -1045,30 +893,41 @@ impl Model {
             } else {
                 LayerState::Recurrent(spec.recurrent(vec![
                     StateTensor {
-                        dims: vec![
+                        dims: Box::new([
                             1,
                             c.delta.linear_num_key_heads * c.delta.linear_key_head_dim * 2
                                 + c.delta.linear_num_value_heads * c.delta.linear_value_head_dim,
                             c.delta.linear_conv_kernel_dim,
-                        ],
+                        ]),
                         dtype: DType::BF16,
                         device: self.device.clone(),
                     },
                     StateTensor {
-                        dims: vec![
+                        dims: Box::new([
                             1,
                             c.delta.linear_num_value_heads,
                             c.delta.linear_key_head_dim,
                             c.delta.linear_value_head_dim,
-                        ],
+                        ]),
                         dtype: DType::F32,
                         device: self.device.clone(),
                     },
                 ]))
             });
         }
-        let draft = self.speculator.declare(&mut spec, c, &self.device, format);
-        Ok((spec, layers, draft))
+        let draft = match self.speculator.declare(&mut spec, &self.device, |spec| {
+            spec.history_with_format(
+                self.device.clone(),
+                c.attention.num_key_value_heads,
+                c.attention.head_dim,
+                None,
+                format,
+            )
+        }) {
+            HeadState::None => None,
+            HeadState::Mtp(id) | HeadState::Dspark(id) => Some(id),
+        };
+        Ok((spec, layers.into(), draft))
     }
 }
 type Observer<'a> = &'a mut dyn FnMut(ForwardPoint, &Tensor);
@@ -1077,10 +936,10 @@ impl TokenModel for Model {
     type Cache = Cache;
     type Observation = ForwardPoint;
     fn vocab_size(&self) -> usize {
-        self.config.embedding.vocab_size
+        self.config.vocab_size()
     }
     fn max_seq_len(&self) -> usize {
-        self.config.decoder.max_position_embeddings
+        self.config.max_seq_len()
     }
     fn eos_token(&self) -> Option<U24> {
         Some(U24::new(self.config.decoder.eos_token_id))
@@ -1095,8 +954,8 @@ impl TokenModel for Model {
     fn prepared_device(&self) -> Option<&Device> {
         Some(&self.device)
     }
-    async fn allocate_cache(&self, layout: CacheLayout) -> Result<Cache> {
-        self.allocate_cache_with_format(layout, self.kv_format).await
+    fn allocate_cache(&self, layout: CacheLayout) -> impl Future<Output = Result<Cache>> {
+        self.allocate_cache_with_format(layout, self.kv_format)
     }
     async fn allocate_cache_with_format(&self, layout: CacheLayout, format: KvFormat) -> Result<Cache> {
         let (spec, layers, history) = self.state_spec(format)?;
@@ -1137,22 +996,24 @@ impl TokenModel for Model {
     fn draft_capacity(&self) -> usize {
         self.speculator.limit()
     }
-    async fn draft(&self, cache: &mut Cache, step: &DecoderStep<'_>, count: usize) -> Result<Option<Proposals>> {
-        match self.speculator.propose(self, cache, step, count).await? {
-            Some(ids) => Ok(Some(ids.for_table(&self.embedding).await?)),
-            None => Ok(None),
-        }
+    fn draft(
+        &self,
+        cache: &mut Cache,
+        step: &DecoderStep<'_>,
+        count: usize,
+    ) -> impl Future<Output = Result<Option<Proposals>>> {
+        self.speculator.propose(self, cache, step, count)
     }
-    async fn forward_drafted(
+    fn forward_drafted(
         &self,
         cache: &mut Cache,
         step: &DecoderStep<'_>,
         ids: Option<&DeviceProposals>,
-    ) -> Result<Tensor> {
-        self.forward_block(cache, step, ids).await
+    ) -> impl Future<Output = Result<Tensor>> {
+        self.forward_block(cache, step, ids)
     }
-    async fn keep_drafted(&self, cache: &mut Cache, tokens: &[U24]) -> Result<()> {
-        self.keep_block(cache, tokens).await
+    fn keep_drafted(&self, cache: &mut Cache, tokens: &[U24]) -> impl Future<Output = Result<()>> {
+        self.keep_block(cache, tokens)
     }
     async fn forward_batch(
         &self,
@@ -1161,24 +1022,36 @@ impl TokenModel for Model {
         logits: crate::Logits,
         mut observe: Option<impl FnMut(ForwardPoint, &Tensor)>,
     ) -> Result<Tensor> {
-        self.speculator.settle(self, cache, step).await?;
-        self.forward_cached(
-            step.lanes,
-            cache,
-            logits,
-            observe.as_mut().map(|f| f as Observer<'_>),
-            None,
-            None,
-        )
-        .await
-    }
-    async fn forward_generated_token(&self, cache: &mut Cache, step: &DecoderStep<'_>) -> Result<Tensor> {
-        self.speculator.settle(self, cache, step).await?;
-        self.forward_cached(step.lanes, cache, Logits::Last, None, Some(step), None)
+        self.forward_ordinary(cache, step, logits, observe.as_mut().map(|f| f as Observer<'_>), false)
             .await
+    }
+    fn forward_generated_token(
+        &self,
+        cache: &mut Cache,
+        step: &DecoderStep<'_>,
+    ) -> impl Future<Output = Result<Tensor>> {
+        self.forward_ordinary(cache, step, Logits::Last, None, true)
     }
 }
 impl Model {
+    async fn forward_ordinary(
+        &self,
+        cache: &mut Cache,
+        step: &DecoderStep<'_>,
+        logits: Logits,
+        observe: Option<Observer<'_>>,
+        generated: bool,
+    ) -> Result<Tensor> {
+        self.speculator.settle(self, cache, step).await?;
+        let output = self
+            .forward_cached(cache, step, logits, observe, generated, None, None)
+            .await?;
+        // A replay refreshes draft features on every launch, not just at capture.
+        if let [lane] = step.lanes {
+            self.speculator.record(cache, lane, &output.hidden).await?;
+        }
+        Ok(output.logits)
+    }
     /// Evaluate the single cached text lane of `step` as consecutive decode
     /// steps: row `i` sees the committed prefix and the rows before it, and its
     /// DeltaNet recurrence is the single-token formula, not the chunked one
@@ -1187,13 +1060,13 @@ impl Model {
     /// `layers` selects layer outputs by zero-based decoder layer index; the
     /// layer count selects the final normalized hidden state the head reads.
     /// Rejects caches with coupled row scales before staging any writes.
-    pub async fn forward_speculative(
+    pub fn forward_speculative(
         &self,
         cache: &mut Cache,
         step: &DecoderStep<'_>,
         layers: &[usize],
-    ) -> Result<SpeculativeBlock> {
-        self.verify_block(cache, step, layers, None).await
+    ) -> impl Future<Output = Result<SpeculativeBlock>> {
+        self.verify_block(cache, step, layers, None)
     }
     async fn verify_block(
         &self,
@@ -1202,10 +1075,7 @@ impl Model {
         layers: &[usize],
         proposals: Option<&DeviceProposals>,
     ) -> Result<SpeculativeBlock> {
-        ensure!(
-            cache.state.supports_drafted_prefix(),
-            "speculative verification requires independent row scales"
-        );
+        cache.state.require_drafted_prefix()?;
         let [lane] = step.lanes else {
             anyhow::bail!("speculative evaluation takes one lane");
         };
@@ -1217,27 +1087,19 @@ impl Model {
             layers.iter().all(|&layer| layer <= self.layers.len()),
             "requested output of an unknown layer"
         );
-        let mut speculation = Speculation {
-            layers,
-            proposals,
-            hidden: vec![None; layers.len()],
-            states: Vec::new(),
-        };
-        let logits = self
-            .forward_cached(step.lanes, cache, Logits::All, None, Some(step), Some(&mut speculation))
+        let output = self
+            .forward_cached(cache, step, Logits::All, None, false, Some(layers), proposals)
             .await?;
         Ok(SpeculativeBlock {
-            logits,
-            hidden: speculation
-                .hidden
-                .into_iter()
-                .collect::<Option<_>>()
-                .context("requested layer output was not produced")?,
-            lane: lane.lane as usize,
-            rows: lane.tokens.len() + proposals.map_or(0, DeviceProposals::count),
-            states: speculation.states,
-            forward: cache.forward,
-            epoch: cache.state.epoch(),
+            logits: output.logits,
+            hidden: output.hidden,
+            state: SpeculativeState {
+                lane: lane.lane as usize,
+                rows: lane.tokens.len() + proposals.map_or(0, DeviceProposals::count),
+                states: output.rows,
+                forward: cache.forward,
+                epoch: cache.state.epoch(),
+            },
         })
     }
     // A fresh sequence shares the layer loop, but its future need not carry
@@ -1248,26 +1110,16 @@ impl Model {
         prepared: Option<&PreparedPrompt>,
         logits: Logits,
     ) -> Result<Tensor> {
-        if let Some(prompt) = prepared {
-            self.validate_prompt(prompt)?;
-        }
-        let lanes = [LaneStep {
-            lane: 0,
-            position: 0,
-            tokens,
-            blocks: &[],
-            prepared,
-            prepared_prefix: None,
-        }];
-        let input = self.prepare_layers(&lanes, logits, false, None, &mut None).await?;
+        let lanes = [LaneStep::fresh(tokens, prepared, &[])];
+        let input = self.prepare_layers(&lanes, false, None, &mut None).await?;
         let output = self
             .forward_layers(
-                &lanes,
+                &input.rows,
                 None,
                 input.hidden,
                 &input.rotary,
                 &[],
-                input.last.as_deref(),
+                input.rows.selection(logits),
                 None,
                 None,
                 None,
@@ -1276,42 +1128,23 @@ impl Model {
         debug_assert!(output.next.is_empty());
         Ok(output.logits)
     }
-    async fn prepare_layers(
+    async fn prepare_layers<'a>(
         &self,
-        lanes: &[LaneStep<'_>],
-        logits: Logits,
+        lanes: &'a [LaneStep<'a>],
         cached_decode: bool,
         proposals: Option<&DeviceProposals>,
         observe: &mut Option<Observer<'_>>,
-    ) -> Result<LayerInput> {
+    ) -> Result<LayerInput<'a>> {
         let model = self;
         let c = &model.config;
-        ensure!(!lanes.is_empty(), "Qwen batch is empty");
-        ensure!(
-            proposals.is_none() || matches!(lanes, [lane] if lane.tokens.len() == 1 && lane.prepared.is_none()),
-            "device proposals need one text anchor"
-        );
-        let mut tokens = Vec::new();
-        let mut positions = Vec::new();
-        let mut last = Vec::with_capacity(lanes.len());
-        let mut max_len = 0;
-        for lane in lanes {
-            let end = lane
-                .position
-                .checked_add(u32::try_from(
-                    lane.tokens.len() + proposals.map_or(0, DeviceProposals::count),
-                )?)
-                .context("context length overflow")?;
-            ensure!(
-                !lane.tokens.is_empty() && end as usize <= c.decoder.max_position_embeddings,
-                "empty input or context limit exceeded"
-            );
-            if let Some(prompt) = lane.prepared {
-                self.validate_prompt(prompt)?;
-                lane.validate_prepared_tokens(c.embedding.vocab_size)?;
+        let HostInput {
+            tokens,
+            positions,
+            rows,
+        } = HostInput::new(self, lanes, proposals, Some(0), |prompt, range, positions| {
+            if let Some(prompt) = prompt {
                 let context = prompt.context::<ImageContext>()?;
-                tokens.extend(prompt.lookup_tokens(lane.position as usize, lane.tokens, U24::new(0)));
-                for position in lane.position..end {
+                for position in range {
                     positions.push(if let Some(&axes) = context.positions.get(position as usize) {
                         axes
                     } else {
@@ -1322,16 +1155,10 @@ impl Model {
                     });
                 }
             } else {
-                ensure!(
-                    lane.tokens.iter().all(|t| (t.get() as usize) < c.embedding.vocab_size),
-                    "token outside Qwen vocabulary"
-                );
-                tokens.extend_from_slice(lane.tokens);
-                positions.extend((lane.position..end).map(|position| [position; 3]));
+                positions.extend(range.map(|position| [position; 3]));
             }
-            last.push(u32::try_from(positions.len() - 1)?);
-            max_len = max_len.max(end);
-        }
+            Ok(())
+        })?;
         let hidden = match proposals {
             Some(ids) => {
                 let TokenTable::Dense(table) = &model.embedding else {
@@ -1347,17 +1174,12 @@ impl Model {
             if lanes.iter().any(|lane| lane.prepared.is_some()) {
                 observe(
                     ForwardPoint::Positions,
-                    &Tensor::from_slice_on(
-                        &positions.iter().flatten().copied().collect::<Vec<_>>(),
-                        &[positions.len(), 3],
-                        &model.device,
-                    )
-                    .await?,
+                    &Tensor::from_slice_on(positions.as_flattened(), &[positions.len(), 3], &model.device).await?,
                 );
             }
         }
         if !model.is_rolling() {
-            model.placement.trim_evictable().await?;
+            model.placement.trim_evictable()?;
         }
         let rotary = Rotary::mrope(
             &model.rotary,
@@ -1367,54 +1189,45 @@ impl Model {
             cached_decode,
         )
         .await?;
-        Ok(LayerInput {
-            hidden,
-            rotary,
-            last: (logits == Logits::Last).then(|| last.into_boxed_slice()),
-            max_len,
-        })
+        Ok(LayerInput { hidden, rotary, rows })
     }
     async fn forward_cached(
         &self,
-        lanes: &[LaneStep<'_>],
         cache: &mut Cache,
+        step: &DecoderStep<'_>,
         logits: Logits,
         mut observe: Option<Observer<'_>>,
-        feedback: Option<&DecoderStep<'_>>,
-        speculation: Option<&mut Speculation<'_>>,
-    ) -> Result<Tensor> {
+        generated: bool,
+        outputs: Option<&[usize]>,
+        proposals: Option<&DeviceProposals>,
+    ) -> Result<DecodeOutput> {
         static FORWARDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         // Every forward restages recurrence and may overwrite replayed outputs.
         cache.forward = FORWARDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let proposals = speculation.as_ref().and_then(|s| s.proposals);
+        let lanes = step.lanes;
         // A speculative block keeps the ordinary rotary tables for all its rows.
-        let cached_decode = feedback.is_some() && speculation.is_none() && matches!(lanes, [lane] if lane.position > 0);
-        let LayerInput {
-            hidden,
-            rotary,
-            last,
-            max_len,
-        } = self
-            .prepare_layers(lanes, logits, cached_decode, proposals, &mut observe)
+        let cached_decode = generated && matches!(lanes, [lane] if lane.position > 0);
+        let LayerInput { hidden, rotary, rows } = self
+            .prepare_layers(lanes, cached_decode, proposals, &mut observe)
             .await?;
         #[cfg(any(feature = "cuda", feature = "hip"))]
-        if self.native_replay
-            && cached_decode
-            && lanes[0].prepared.is_none()
-            && lanes[0].tokens.len() == 1
-            && let Some(step) = feedback
-        {
-            let replayed = replay::run_block(
+        if self.native_replay && (outputs.is_some() || (generated && replay::text_feedback(step))) {
+            return replay::run_block(
                 cache,
                 step,
+                &rows,
                 &hidden,
                 &rotary.tables(),
                 Some(&self.placement),
-                None,
+                outputs,
                 async |cache, input| {
-                    let rotary = Rotary::split(input.parameters[0].to_tensor(), input.parameters[1].to_tensor(), true);
+                    let rotary = Rotary::split(
+                        input.parameters[0].to_tensor(),
+                        input.parameters[1].to_tensor(),
+                        cached_decode,
+                    );
                     self.forward_layers(
-                        lanes,
+                        &rows,
                         Some(cache),
                         input.hidden.to_tensor(),
                         &rotary,
@@ -1422,92 +1235,24 @@ impl Model {
                         None,
                         None,
                         Some(&input.past),
-                        None,
+                        outputs,
                     )
                     .await
                 },
             )
-            .await?;
-            // Record the fresh rows after every launch, not just while capturing the graph.
-            self.speculator.record(cache, &lanes[0], &replayed.hidden).await?;
-            return Ok(replayed.logits);
+            .await;
         }
-        #[cfg(any(feature = "cuda", feature = "hip"))]
-        let mut speculation = speculation;
-        #[cfg(any(feature = "cuda", feature = "hip"))]
-        if self.native_replay
-            && let (Some(step), Some(speculation)) = (feedback, speculation.as_deref_mut())
-        {
-            let layers = speculation.layers;
-            let replayed = replay::run_block(
-                cache,
-                step,
-                &hidden,
-                &rotary.tables(),
-                Some(&self.placement),
-                Some(layers),
-                async |cache, input| {
-                    let rotary = Rotary::split(input.parameters[0].to_tensor(), input.parameters[1].to_tensor(), false);
-                    let mut rows = Speculation {
-                        layers,
-                        proposals,
-                        hidden: vec![None; layers.len()],
-                        states: Vec::new(),
-                    };
-                    let mut output = self
-                        .forward_layers(
-                            lanes,
-                            Some(cache),
-                            input.hidden.to_tensor(),
-                            &rotary,
-                            &input.batches,
-                            None,
-                            None,
-                            Some(&input.past),
-                            Some(&mut rows),
-                        )
-                        .await?;
-                    output.hidden = rows
-                        .hidden
-                        .into_iter()
-                        .collect::<Option<_>>()
-                        .context("requested layer output was not produced")?;
-                    output.rows = rows
-                        .states
-                        .into_iter()
-                        .map(|state| (state.id, state.history, state.recurrent))
-                        .collect();
-                    Ok(output)
-                },
-            )
-            .await?;
-            speculation.hidden = replayed.hidden.into_iter().map(Some).collect();
-            speculation.states = replayed
-                .rows
-                .into_iter()
-                .map(|(id, history, recurrent)| RowStates { id, history, recurrent })
-                .collect();
-            return Ok(replayed.logits);
-        }
-        let sequences = lanes
-            .iter()
-            .map(|lane| KvSequence {
-                position: lane.position,
-                count: lane.tokens.len() + proposals.map_or(0, DeviceProposals::count),
-                blocks: lane.blocks,
-            })
-            .collect::<Vec<_>>();
-        let batches = cache.state.prepare_histories(&sequences, max_len).await?;
+        let batches = rows.prepare(&cache.state).await?;
         let layers = self.forward_layers(
-            lanes,
+            &rows,
             Some(cache),
             hidden,
             &rotary,
             &batches,
-            last.as_deref(),
+            rows.selection(logits),
             observe,
             None,
-            speculation,
+            outputs,
         );
         let output = if !self.is_rolling() {
             self.placement.execute_eager(&self.device, layers).await?
@@ -1515,14 +1260,11 @@ impl Model {
             layers.await?
         };
         debug_assert!(output.next.is_empty(), "eager forward stages recurrence directly");
-        if let [lane] = lanes {
-            self.speculator.record(cache, lane, &output.hidden).await?;
-        }
-        Ok(output.logits)
+        Ok(output)
     }
     async fn forward_layers(
         &self,
-        lanes: &[LaneStep<'_>],
+        layout: &PackedRows<'_>,
         mut cache: Option<&mut Cache>,
         hidden: Tensor,
         rotary: &Rotary,
@@ -1530,27 +1272,27 @@ impl Model {
         last: Option<&[u32]>,
         mut observe: Option<Observer<'_>>,
         bound: Option<&replay::RecurrentInputs>,
-        mut speculation: Option<&mut Speculation<'_>>,
+        outputs: Option<&[usize]>,
     ) -> Result<DecodeOutput> {
         let model = self;
         let c = &self.config;
         let trim = !self.is_rolling() && bound.is_none();
         let mut next = Vec::new();
-        let extra = speculation
-            .as_ref()
-            .and_then(|s| s.proposals)
-            .map_or(0, DeviceProposals::count);
-        let counts: Vec<_> = lanes.iter().map(|lane| lane.tokens.len() + extra).collect();
+        let lanes = layout.lanes;
+        let counts: Vec<_> = layout.counts().collect();
+        let mut states = Vec::new();
         let checkpoint = self.activation_checkpointing && cache.is_none() && observe.is_none() && bound.is_none();
         let drafted = model.speculator.active()
             && cache.is_some()
-            && speculation.is_none()
+            && outputs.is_none()
             && matches!(lanes, [lane] if lane.prepared.is_none());
         let inputs = model.speculator.inputs();
-        let mut tapped = drafted.then(|| inputs.capture());
+        let mut tapped = outputs
+            .map(DraftInputs::Layers)
+            .or_else(|| drafted.then_some(inputs))
+            .map(DraftInputs::capture);
         // Explicit diagnostic requests need not match the attached head's layers.
-        let attached_layers =
-            matches!((inputs, speculation.as_ref()), (DraftInputs::Layers(ids), Some(block)) if ids == block.layers);
+        let requested = outputs.filter(|&layers| !matches!(inputs, DraftInputs::Layers(ids) if ids == layers));
         let mut start = 0;
         let mut run = async |cluster: usize, hidden: Tensor| -> Result<Tensor> {
             let end = match &model.streaming {
@@ -1584,10 +1326,10 @@ impl Model {
                     })
                     .collect::<Result<Vec<_>>>()?;
                 let history = cache.as_mut().and_then(|cache| match cache.layers[index] {
-                    LayerState::History(id) => Some((&mut cache.state.pools[id.pool], id.layer, &batches[id.pool])),
+                    LayerState::History(id) => Some(cache.state.history_mut(id, batches)),
                     LayerState::Recurrent(_) => None,
                 });
-                let mut rows = speculation.is_some().then(Rows::default);
+                let mut rows = outputs.is_some().then(Rows::default);
                 let (output, state) = if checkpoint {
                     let output = layer
                         .group
@@ -1623,26 +1365,23 @@ impl Model {
                 };
                 let hidden = output;
                 if let Some(slots) = &mut tapped {
-                    layer.capture_output(&hidden, slots);
-                }
-                if let Some(speculation) = &mut speculation {
                     if let (Some(cache), Some(rows)) = (&cache, rows)
                         && let (LayerState::Recurrent(id), Some(history)) = (&cache.layers[index], rows.history)
                     {
-                        speculation.states.push(RowStates {
+                        states.push(RowStates {
                             id: *id,
                             history,
-                            recurrent: rows.recurrent,
+                            recurrent: rows.recurrent.into(),
                         });
                     }
-                    if attached_layers {
-                        layer.capture_output(&hidden, &mut speculation.hidden);
-                    } else {
-                        for (slot, &layer) in speculation.layers.iter().enumerate() {
+                    if let Some(layers) = requested {
+                        for (slot, &layer) in layers.iter().enumerate() {
                             if layer == index {
-                                speculation.hidden[slot] = Some(hidden.clone());
+                                slots[slot] = Some(hidden.clone());
                             }
                         }
+                    } else {
+                        layer.capture_output(&hidden, slots);
                     }
                 }
                 if let Some(states) = state {
@@ -1667,10 +1406,10 @@ impl Model {
                     let LayerState::History(id) = cache.layers[index] else {
                         unreachable!()
                     };
-                    for lane in lanes {
+                    for (lane, &count) in lanes.iter().zip(&counts) {
                         let [key, value] = cache
                             .state
-                            .history(id, lane.blocks, 0, lane.position as usize + lane.tokens.len() + extra)
+                            .history(id, lane.blocks, 0, lane.position as usize + count)
                             .await?;
                         observe(
                             ForwardPoint::State(index, StatePoint::Keys),
@@ -1686,7 +1425,7 @@ impl Model {
                     observe(ForwardPoint::LayerOutput(index), &hidden);
                 }
                 if trim {
-                    model.placement.trim_evictable().await?;
+                    model.placement.trim_evictable()?;
                 }
                 Ok(hidden)
             })
@@ -1701,26 +1440,14 @@ impl Model {
         };
         // Select before norm unless the attached head needs every normalized row.
         let hidden = if let Some(slots) = &mut tapped
+            && drafted
             && inputs.final_norm()
         {
             let rows = model.norm.forward_single(&hidden).await?;
             slots[0] = Some(rows.clone());
-            let selected = match last {
-                Some(last) => {
-                    rows.index_select(&Tensor::from_slice_on(last, &[last.len()], &model.device).await?, 0)
-                        .await?
-                }
-                None => rows,
-            };
-            selected.into()
+            crate::decoder::select_rows(rows, last, &model.device).await?.into()
         } else {
-            let hidden = if let Some(last) = last {
-                hidden
-                    .index_select(&Tensor::from_slice_on(last, &[last.len()], &model.device).await?, 0)
-                    .await?
-            } else {
-                hidden
-            };
+            let hidden = crate::decoder::select_rows(hidden, last, &model.device).await?;
             model.norm.projection(&hidden, rotary.cached_decode()).await?
         };
         let logits = hidden
@@ -1728,15 +1455,15 @@ impl Model {
                 if let Some(observe) = &mut observe {
                     observe(ForwardPoint::FinalNorm, hidden);
                 }
-                if let Some(speculation) = &mut speculation {
-                    for (slot, &layer) in speculation.layers.iter().enumerate() {
+                if let (Some(layers), Some(slots)) = (outputs, &mut tapped) {
+                    for (slot, &layer) in layers.iter().enumerate() {
                         if layer == model.layers.len() {
-                            speculation.hidden[slot] = Some(hidden.clone());
+                            slots[slot] = Some(hidden.clone());
                         }
                     }
                 }
                 if trim {
-                    model.placement.trim_evictable().await?;
+                    model.placement.trim_evictable()?;
                 }
                 model.lm_head.forward_single(hidden).await
             })
@@ -1745,11 +1472,12 @@ impl Model {
             observe(ForwardPoint::Logits, &logits);
         }
         if trim {
-            model.placement.trim_evictable().await?;
+            model.placement.trim_evictable()?;
         }
         let mut output = DecodeOutput::new(logits, next);
+        output.rows = states.into();
         if let Some(slots) = tapped {
-            output.hidden = DraftInputs::collect(slots)?.into_vec();
+            output.hidden = DraftInputs::collect(slots)?;
         }
         Ok(output)
     }
@@ -1780,20 +1508,19 @@ enum Mixer {
     Delta(Delta),
 }
 impl PlacedLayer {
-    async fn load(
+    fn load(
         variables: VarBuilder,
         c: &Config,
         index: usize,
         delta_dtypes: [DType; 3],
         layout: WeightLayout,
-    ) -> Result<Self> {
+    ) -> impl Future<Output = Result<Self>> {
         Self::new(
             variables,
             "decoder_layer",
             LayerWeights { delta_dtypes, layout },
-            async |v, p| Layer::build(&v, c, index, p.delta_dtypes, p.layout).await,
+            async move |v, p| Layer::build(&v, c, index, p.delta_dtypes, p.layout).await,
         )
-        .await
     }
 
     async fn checkpoint(

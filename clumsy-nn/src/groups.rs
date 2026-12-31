@@ -30,9 +30,9 @@ use std::{
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResidencyGroup {
-    pub id: String,
-    pub kind: String,
-    pub members: Vec<Rc<str>>,
+    pub id: Rc<str>,
+    pub kind: Rc<str>,
+    pub members: Box<[Rc<str>]>,
 }
 
 /// Shared local declaration registry for VarStore and custom Backend owners.
@@ -43,8 +43,8 @@ pub struct ResidencyGroups {
 }
 #[derive(Debug, Default)]
 struct Declarations {
-    complete: BTreeMap<String, ResidencyGroup>,
-    unfinished: BTreeMap<String, bool>,
+    complete: BTreeMap<Rc<str>, ResidencyGroup>,
+    unfinished: BTreeMap<Rc<str>, bool>,
 }
 impl ResidencyGroups {
     pub fn new() -> Self {
@@ -60,16 +60,16 @@ impl ResidencyGroups {
         );
         Ok(state.complete.values().cloned().collect())
     }
-    pub(crate) fn begin(&self, id: &str, kind: String) -> Result<GroupDeclaration> {
+    pub(crate) fn begin(&self, id: Rc<str>, kind: Rc<str>) -> Result<GroupDeclaration> {
         ensure!(!kind.is_empty(), "residency group kind cannot be empty");
         let mut state = self.state.try_borrow_mut().context("group declarations are borrowed")?;
         ensure!(
-            state.unfinished.get(id) != Some(&true),
+            state.unfinished.get(&id) != Some(&true),
             "residency group {id:?} is already being declared"
         );
-        state.unfinished.insert(id.into(), true);
+        state.unfinished.insert(id.clone(), true);
         let scope = Rc::new(GroupScope {
-            id: id.into(),
+            id,
             kind,
             members: RefCell::new(BTreeSet::new()),
             open: Cell::new(true),
@@ -84,8 +84,8 @@ impl ResidencyGroups {
 }
 #[derive(Debug)]
 pub(crate) struct GroupScope {
-    id: String,
-    kind: String,
+    id: Rc<str>,
+    kind: Rc<str>,
     members: RefCell<BTreeSet<Rc<str>>>,
     open: Cell<bool>,
     failed: Cell<bool>,

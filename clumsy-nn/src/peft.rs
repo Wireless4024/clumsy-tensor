@@ -79,9 +79,7 @@ const EMPTY_MAPPINGS: &[&str] = &["rank_pattern", "alpha_pattern"];
 pub struct AdapterFile(Rc<Inner>);
 struct Inner {
     layout: Layout,
-    rank: usize,
-    alpha: f64,
-    modules: Vec<String>,
+    config: LoraConfig,
     weights: SourceArchive<'static>,
 }
 impl std::fmt::Debug for AdapterFile {
@@ -255,46 +253,48 @@ impl AdapterFile {
         layout: Layout,
         rank: usize,
         alpha: f64,
-        modules: Vec<String>,
+        modules: Box<[Box<str>]>,
     ) -> Result<Self> {
-        LoraConfig {
-            targets: modules.clone(),
+        let config = LoraConfig {
+            targets: modules,
             rank,
             alpha,
-        }
-        .check()?;
+        };
+        config.check()?;
         Ok(Self(Rc::new(Inner {
             layout,
-            rank,
-            alpha,
-            modules,
+            config,
             weights,
         })))
     }
+    /// Exact projection names and scale from the captured header, without reading factors.
+    pub fn config(&self) -> &LoraConfig {
+        &self.0.config
+    }
     pub fn rank(&self) -> usize {
-        self.0.rank
+        self.config().rank
     }
     /// The alpha whose ratio to the rank is the adapter's scale. For an rsLoRA
     /// adapter this is not the configured `lora_alpha`: PEFT scales that one by
     /// `1 / sqrt(r)`, so the value here is chosen to give the same F32 scale.
     pub fn alpha(&self) -> f64 {
-        self.0.alpha
+        self.config().alpha
     }
     /// HF module paths of the adapted projections, as the adapter names them.
-    pub fn modules(&self) -> &[String] {
-        &self.0.modules
+    pub fn modules(&self) -> &[Box<str>] {
+        &self.config().targets
     }
     /// Check each factor pair against its base Linear's (input, output) widths
     /// using only the captured archive header.
     pub fn validate_linear_shapes(&self, mut widths: impl FnMut(&str) -> Result<(usize, usize)>) -> Result<()> {
         let inner = &*self.0;
-        for module in &inner.modules {
+        for module in self.modules() {
             let (input, output) = widths(module)?;
             for (factor, expected) in inner
                 .layout
                 .factors
                 .iter()
-                .zip([[inner.rank, input], [output, inner.rank]])
+                .zip(self.config().factor_shapes(input, output))
             {
                 let name = format!("{}{module}.{factor}.weight", inner.layout.prefix);
                 let shape = inner.weights.tensors()[name.as_str()].shape.as_ref();
@@ -308,12 +308,29 @@ impl AdapterFile {
     }
     /// Read F32 factors using exact local model names, without a model registry.
     pub async fn read(&self) -> Result<(LoraConfig, LoraFactors)> {
-        self.read_mapped(|name| Ok(name.to_owned())).await
+        Ok((self.config().clone(), self.read_factors().await?))
+    }
+    /// Read the factors for the exact scopes in [`Self::config`] after admission.
+    pub fn read_factors(&self) -> impl Future<Output = Result<LoraFactors>> {
+        self.read_targets(self.modules())
     }
     /// Read every factor as an F32 host copy, with each module path mapped by
     /// `scope` onto the projection scope the receiving model declares. Whether
     /// those scopes exist and fit is checked by the load that installs them.
     pub async fn read_mapped(&self, scope: impl Fn(&str) -> Result<String>) -> Result<(LoraConfig, LoraFactors)> {
+        let config = LoraConfig {
+            targets: self
+                .modules()
+                .iter()
+                .map(|module| scope(module).map(String::into_boxed_str))
+                .collect::<Result<_>>()?,
+            rank: self.rank(),
+            alpha: self.alpha(),
+        };
+        let factors = self.read_targets(&config.targets).await?;
+        Ok((config, factors))
+    }
+    async fn read_targets(&self, targets: &[Box<str>]) -> Result<LoraFactors> {
         let inner = &*self.0;
         inner
             .weights
@@ -322,9 +339,7 @@ impl AdapterFile {
             .context("the adapter file changed after it was resolved")?;
         let mut weights = inner.weights.fork();
         let mut factors = LoraFactors::new();
-        let mut targets = Vec::with_capacity(inner.modules.len());
-        for module in &inner.modules {
-            let target = scope(module)?;
+        for (module, target) in self.modules().iter().zip(targets) {
             let mut pair = Vec::with_capacity(2);
             for factor in inner.layout.factors {
                 let stored = weights
@@ -337,27 +352,19 @@ impl AdapterFile {
                 pair.push(stored.to_dtype(DType::F32).await?);
             }
             factors
-                .insert(target.clone(), &pair[0], &pair[1])
+                .insert(target.as_ref(), &pair[0], &pair[1])
                 .await
                 .with_context(|| format!("adapter module {module}"))?;
-            targets.push(target);
         }
-        Ok((
-            LoraConfig {
-                targets,
-                rank: inner.rank,
-                alpha: inner.alpha,
-            },
-            factors,
-        ))
+        Ok(factors)
     }
     /// Cache compatibility of the interpreted configuration and the captured
     /// factor file generation, in the sense of
     /// [`SourceArchive::file_generation_identity`]: no payload is hashed.
     pub async fn identity(&self) -> Result<Value> {
         Ok(serde_json::json!({
-            "rank": self.0.rank,
-            "alpha": self.0.alpha,
+            "rank": self.rank(),
+            "alpha": self.alpha(),
             "weights": self.0.weights.file_generation_identity().await?,
         }))
     }
@@ -431,7 +438,7 @@ fn interpret(config: &serde_json::Map<String, Value>) -> Result<(usize, f64)> {
 
 /// Module paths of an adapter file that holds nothing but complete Linear
 /// factor pairs of the configured rank. Headers only.
-fn modules(weights: &SourceArchive<'_>, rank: usize, layout: &Layout) -> Result<Vec<String>> {
+fn modules(weights: &SourceArchive<'_>, rank: usize, layout: &Layout) -> Result<Box<[Box<str>]>> {
     let mut found = BTreeMap::<&str, [Option<&[usize]>; 2]>::new();
     for (name, tensor) in weights.tensors() {
         if layout.scalar_alphas
@@ -494,7 +501,7 @@ fn modules(weights: &SourceArchive<'_>, rank: usize, layout: &Layout) -> Result<
                 "adapter module {module} has factors of shape {a:?} and {b:?}; {CONFIG} sets r = {rank}, and \
                  per-module ranks are not read"
             );
-            Ok(module.to_owned())
+            Ok(module.into())
         })
         .collect()
 }

@@ -14,6 +14,7 @@ use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
 };
+use clumsy_transformer::TransformerModel;
 use clumsy_transformer::{
     AutoTransformerModel,
     ModelLoadOptions,

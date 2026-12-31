@@ -17,7 +17,6 @@ use clumsy_nn::{
     DType,
     Device,
     Placement,
-    PlacementOwner,
     Result,
     SourceArchive,
     Tensor,
@@ -137,33 +136,15 @@ impl Config {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct LoadOptions {
-    pub weight_budget: u64,
-    pub weight_block_bytes: Option<u64>,
-    pub phase_memory: clumsy_nn::resource::MemoryPolicy,
-    pub retained_host_bytes: u64,
+    pub resident: crate::ResidentOptions,
     /// Already-live peer models. Their backing remains charged to host limits
     /// but does not require a second device allocation.
     pub retained_resources: clumsy_nn::resource::Bundle,
     /// Execution owners for peer devices absent from this model's placement.
     pub retained_devices: Vec<Device>,
     pub workspace_bytes: u64,
-    pub progress: Option<crate::progress::LoadProgress>,
-}
-impl Default for LoadOptions {
-    fn default() -> Self {
-        Self {
-            weight_budget: u64::MAX,
-            weight_block_bytes: crate::ModelLoadOptions::default().weight_block_bytes,
-            phase_memory: Default::default(),
-            retained_host_bytes: 0,
-            retained_resources: Default::default(),
-            retained_devices: Vec::new(),
-            workspace_bytes: 0,
-            progress: None,
-        }
-    }
 }
 
 /// Parameters to optimize through the last-token pooled [`Model::encode`].
@@ -208,7 +189,7 @@ impl Model {
         train: TrainingWeights,
     ) -> Result<Self> {
         let (config, source) = source::open_local(directory.as_ref(), weights).await?;
-        let mut policy = crate::ModelLoadOptions {
+        let mut policy = crate::model::ComponentWeights {
             mode: clumsy_nn::LoadMode::Training,
             ..Default::default()
         };
@@ -223,7 +204,7 @@ impl Model {
                 policy.weight_qat_format = Some(format);
             }
         }
-        Self::from_archive_admitted(config, source, device, LoadOptions::default(), policy, |placement| {
+        Self::from_archive_admitted(config, source, device, &Default::default(), policy, |placement| {
             if full {
                 for backing in placement.resource_bundle()?.backings {
                     for weight in backing.members {
@@ -249,7 +230,7 @@ impl Model {
             config,
             source,
             device.clone(),
-            options.clone(),
+            &options.resident,
             Default::default(),
             |placement| {
                 source::admit_resources(
@@ -257,7 +238,7 @@ impl Model {
                     &device,
                     &options,
                     false,
-                    options.retained_host_bytes,
+                    options.resident.retained_host_bytes,
                     options.workspace_bytes,
                 )
             },
@@ -268,12 +249,12 @@ impl Model {
         config: Config,
         source: SourceArchive<'_>,
         device: Device,
-        options: LoadOptions,
-        policy: crate::ModelLoadOptions,
+        options: &crate::ResidentOptions,
+        policy: crate::model::ComponentWeights,
         admit: impl FnOnce(&Placement) -> Result<()>,
     ) -> Result<Self> {
         config.supports()?;
-        options.phase_memory.validate()?;
+        let load = options.begin(policy.mode)?;
         ensure!(options.weight_budget > 0, "embedding weight budget must be positive");
         let (table_dtype, packed_table) = dense::weight_info(&source, "embed_tokens.weight")?;
         ensure!(
@@ -282,72 +263,57 @@ impl Model {
         );
         let final_dtype = dense::norm_dtype(&source, "norm.weight")?;
         let norms = dense::norm_dtypes(&source, "", config.backbone.num_hidden_layers)?;
-        let policy = crate::ModelLoadOptions {
-            weight_block_bytes: options.weight_block_bytes,
-            phase_memory: options.phase_memory,
-            retained_host_bytes: options.retained_host_bytes,
-            progress: options.progress,
-            ..policy
-        };
-        if let Some(progress) = &policy.progress {
-            progress.clear_memory();
-        }
-        let loading = crate::model::ResidentLoading::new(&source, &device, &policy);
-        let placement = Placement::from_archive(
-            source.into_owned(),
-            vec![PlacementOwner::new(
-                "qwen3_embedding",
-                device.clone(),
-                options.weight_budget,
-            )],
-        )?;
-        if let Some(config) = &policy.lora {
-            placement.configure_lora(config)?;
-        }
-        placement.configure_qat_projections(&policy.weight_qat, policy.weight_qat_format)?;
-        let variables = placement.builder(DType::BF16)?;
-        let embedding = variables
-            .pp("embed_tokens")
-            .with_group("embedding", async |v| config.embedding.table(packed_table, v).await)
-            .await?;
-        ensure!(
-            config.embedding.hidden_size == config.backbone.hidden_size,
-            "inconsistent Qwen3 embedding width"
-        );
-        config.dimensions(None)?;
-        let transformer = dense::Transformer::load_with_norm_dtypes(
-            variables,
-            &config.backbone,
-            &config.rope,
-            final_dtype,
-            Some(&norms),
-        )
-        .await?;
-        let training = loading
-            .materialize_admitted(&placement, None, || Ok(crate::decoder::StateSpec::default()), admit)
-            .await?
-            .map(|store| {
-                #[cfg(feature = "ggml")]
-                if !policy.weight_qat.is_empty() {
-                    return Training::Qat(store);
-                }
-                if policy.lora.is_some() {
-                    Training::Lora(store)
-                } else {
-                    Training::Dense(store)
-                }
-            });
-        if let Some(progress) = &policy.progress {
-            progress.stage("ready");
-        }
-        Ok(Self {
-            config,
-            device,
-            placement,
-            embedding,
-            transformer,
-            training,
-        })
+        load.component("qwen3_embedding", source, &device)?
+            .load_with(
+                &policy,
+                admit,
+                async |placement| {
+                    if policy.weight_qat.is_empty() {
+                        placement.configure_qat_projections(&[], None)?;
+                    }
+                    let variables = placement.builder(DType::BF16)?;
+                    let embedding = variables
+                        .pp("embed_tokens")
+                        .with_group("embedding", |v| config.embedding.table(packed_table, v))
+                        .await?;
+                    ensure!(
+                        config.embedding.hidden_size == config.backbone.hidden_size,
+                        "inconsistent Qwen3 embedding width"
+                    );
+                    config.dimensions(None)?;
+                    let transformer = dense::Transformer::load_with_norm_dtypes(
+                        variables,
+                        &config.backbone,
+                        &config.rope,
+                        final_dtype,
+                        Some(&norms),
+                    )
+                    .await?;
+                    Ok(Self {
+                        config,
+                        device,
+                        placement,
+                        embedding,
+                        transformer,
+                        training: None,
+                    })
+                },
+                async |mut model, training| {
+                    model.training = training.map(|store| {
+                        #[cfg(feature = "ggml")]
+                        if !policy.weight_qat.is_empty() {
+                            return Training::Qat(store);
+                        }
+                        if policy.lora.is_some() {
+                            Training::Lora(store)
+                        } else {
+                            Training::Dense(store)
+                        }
+                    });
+                    Ok(model)
+                },
+            )
+            .await
     }
     pub fn config(&self) -> &Config {
         &self.config
@@ -410,8 +376,8 @@ impl Model {
         source::resident_resources(&self.placement, &self.device)
     }
     /// Return the final-normalized hidden state of the last unpadded token.
-    pub async fn encode(&self, tokens: &[U24]) -> Result<Tensor> {
-        self.encode_observed(tokens, |_, _| {}).await
+    pub fn encode(&self, tokens: &[U24]) -> impl Future<Output = Result<Tensor>> {
+        self.encode_observed(tokens, |_, _| {})
     }
     /// Observe the ordinary dense stages without changing pooling or arithmetic.
     /// With activation checkpointing on, a replayed layer reports its output but not its interior values.
@@ -421,26 +387,22 @@ impl Model {
             "embedding token count outside model context"
         );
         ensure!(
-            tokens
-                .iter()
-                .all(|t| (t.get() as usize) < self.config.embedding.vocab_size),
+            crate::input::tokens_in_vocab(tokens, self.config.embedding.vocab_size),
             "embedding token outside vocabulary"
         );
-        let execution = self.placement.prepare_execution(&self.device).await?;
-        let result = async {
-            let input = self.embedding.lookup(tokens, &self.device).await?;
-            observe("embed_tokens", &input);
-            let output = self
-                .transformer
-                .forward(&input, &self.config.backbone, None, &mut observe)
-                .await?;
-            output
-                .narrow(0, tokens.len() - 1, 1)?
-                .reshape(&[self.config.embedding.hidden_size])
-        }
-        .await;
-        execution.finish().await?;
-        result
+        self.placement
+            .execute(&self.device, async {
+                let input = self.embedding.lookup(tokens, &self.device).await?;
+                observe("embed_tokens", &input);
+                let output = self
+                    .transformer
+                    .forward(&input, &self.config.backbone, None, &mut observe)
+                    .await?;
+                output
+                    .narrow(0, tokens.len() - 1, 1)?
+                    .reshape(&[self.config.embedding.hidden_size])
+            })
+            .await
     }
     pub async fn embedding(&self, tokens: &[U24], dimensions: Option<usize>) -> Result<Vec<f32>> {
         let dimensions = self.config.dimensions(dimensions)?;

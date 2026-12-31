@@ -699,7 +699,7 @@ use clumsy_nn::{
 };
 use clumsy_tensor::QuantizedFormat;
 use clumsy_tensor::autograd::{backward, BackwardMode};
-use clumsy_transformer::{decoder::KvFormat, smollm::smollm3::Model};
+use clumsy_transformer::{TransformerModel, decoder::KvFormat, smollm::smollm3::Model};
 
 let source = SourceArchive::open(original_dense_checkpoint).await?;
 let (variables, parameters) =

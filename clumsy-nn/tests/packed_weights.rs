@@ -198,7 +198,7 @@ async fn mixed(device: Device, label: &str) -> Result<()> {
     assert!(payload < 4096);
     assert_eq!(p.stats()?.cache.host_bytes, payload);
     assert_eq!(p.stats()?.cache.staging_bytes, 0);
-    p.trim_evictable().await?;
+    p.trim_evictable()?;
     assert_eq!(p.stats()?.cache.allocated_bytes, [0]);
     let reads = p.stats()?.source.payload_bytes;
     for weight in &weights {
@@ -228,8 +228,7 @@ async fn concurrent(device: Device, label: &str, retained: bool, slots: usize) -
             slot_bytes: 2048,
             slots_per_owner: slots,
         },
-    )
-    .await?;
+    )?;
     let mut profile = policy();
     if retained {
         profile.host_cache_bytes = 4096;
@@ -285,7 +284,7 @@ async fn concurrent(device: Device, label: &str, retained: bool, slots: usize) -
     }
     if retained {
         let bytes = p.stats()?.source.payload_bytes;
-        p.trim_evictable().await?;
+        p.trim_evictable()?;
         for weight in &weights {
             loader.acquire(weight).await?.finish().await?;
         }
@@ -314,16 +313,13 @@ fn invalid_encoded_member_prevents_whole_block_publication() -> Result<()> {
         for concurrent in [false, true] {
             let (p, weights, _) = f.placement(Device::Cpu).await?;
             let loader = if concurrent {
-                Some(
-                    WeightLoader::new(
-                        p.clone(),
-                        LoadOptions {
-                            slot_bytes: 2048,
-                            slots_per_owner: 1,
-                        },
-                    )
-                    .await?,
-                )
+                Some(WeightLoader::new(
+                    p.clone(),
+                    LoadOptions {
+                        slot_bytes: 2048,
+                        slots_per_owner: 1,
+                    },
+                )?)
             } else {
                 None
             };

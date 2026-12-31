@@ -81,8 +81,8 @@ impl<'a, M: TokenModel> ModelSession<'a, M> {
     /// the `forward_with(tokens, Logits::Last)` result.
     /// Empty, out-of-vocabulary or over-context input fails before execution; a
     /// backend failure leaves provisional slots uncommitted without advancing.
-    pub async fn forward(&mut self, tokens: &[U24]) -> Result<Tensor> {
-        self.forward_with(tokens, Logits::Last).await
+    pub fn forward(&mut self, tokens: &[U24]) -> impl Future<Output = Result<Tensor>> {
+        self.forward_with(tokens, Logits::Last)
     }
     /// Append tokens and return the selected rows: `[tokens, vocabulary]` for
     /// `Logits::All`, `[1, vocabulary]` for `Logits::Last`.
@@ -95,12 +95,12 @@ impl<'a, M: TokenModel> ModelSession<'a, M> {
     /// `forward` with synchronous, read-only observations of the same execution.
     /// Clone a tensor in the callback to retain it for later asynchronous
     /// readback. Observations are provisional until the whole forward succeeds.
-    pub async fn forward_observed(
+    pub fn forward_observed(
         &mut self,
         tokens: &[U24],
         observe: impl FnMut(M::Observation, &Tensor),
-    ) -> Result<Tensor> {
-        self.forward_with_observed(tokens, Logits::Last, observe).await
+    ) -> impl Future<Output = Result<Tensor>> {
+        self.forward_with_observed(tokens, Logits::Last, observe)
     }
     /// `forward_with` with the observations of [`Self::forward_observed`].
     pub async fn forward_with_observed(
@@ -115,11 +115,11 @@ impl<'a, M: TokenModel> ModelSession<'a, M> {
             .await
     }
     /// Append a prepared chunk and return the final token's logits.
-    pub async fn forward_prepared(&mut self, input: crate::PreparedInput<'_>) -> Result<Tensor> {
-        self.forward_prepared_with(input, Logits::Last).await
+    pub fn append_prepared(&mut self, input: crate::PreparedInput<'_>) -> impl Future<Output = Result<Tensor>> {
+        self.append_prepared_with(input, Logits::Last)
     }
     /// Append a prepared chunk with the same row selection as [`Self::forward_with`].
-    pub async fn forward_prepared_with(&mut self, input: crate::PreparedInput<'_>, logits: Logits) -> Result<Tensor> {
+    pub async fn append_prepared_with(&mut self, input: crate::PreparedInput<'_>, logits: Logits) -> Result<Tensor> {
         self.model.validate_prompt(input.prompt)?;
         ensure!(
             input.prompt.tokens().len() <= self.context_limit && input.range.start == self.len(),

@@ -73,16 +73,17 @@ pub(super) async fn unload_model(
 }
 
 pub(super) fn health(service: &Controller) -> Response<ResponseBody> {
-    let state = service.state();
-    let status = service.status();
+    let selected = service.selected();
+    let state = selected.state;
+    let ready = state == ControllerState::Model(ModelState::Ready);
     json_response(
-        if state == "ready" {
+        if ready {
             StatusCode::OK
         } else {
             StatusCode::SERVICE_UNAVAILABLE
         },
-        json!({"status":if state == "ready" { "ok" } else { state }, "state":state,
-            "model":status["model"],"instance_id":status["instance_id"],"stage":status["load"]["stage"]}),
+        json!({"status":if ready { json!("ok") } else { json!(state) }, "state":state,
+            "model":selected.model(),"instance_id":selected.instance_id(),"stage":selected.wire_stage()}),
     )
 }
 pub(super) fn list_sessions(service: &Controller) -> Response<ResponseBody> {

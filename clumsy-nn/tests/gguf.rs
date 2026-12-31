@@ -380,7 +380,7 @@ async fn qwen35_delta_names_survive_full_native_export() -> Result<()> {
         archive.tensor(packed)?
     ));
     let source = archive.into_inference_weight_source()?.into_owned();
-    let placement = Placement::from_profile_with_budget(source.fork(), Device::Cpu, &Default::default(), None)?;
+    let placement = Placement::from_profile(source.fork(), Device::Cpu, &Default::default(), None)?;
     placement.configure_qat_projections(&[projection.into()], None)?;
     let builder = placement.builder(DType::BF16)?;
     clumsy_nn::linear_b(32, 1, false, builder.pp(projection)).await?;
@@ -1406,12 +1406,9 @@ async fn phase_bundle_uses_ggml_q8_backing_and_shared_packed_blocks() -> Result<
         let weight = &bundle.backings[bundle.components[0].backings[0]];
         assert_eq!(weight.bytes, physical);
         assert_eq!(weight.members.iter().map(|m| m.payload_bytes).sum::<u64>(), 68);
-        assert!(
-            weight
-                .members
-                .iter()
-                .all(|m| m.dtype == DType::BF16 && m.encoding == Some(QuantizedFormat::Q8_0) && m.shape == [1, 32])
-        );
+        assert!(weight.members.iter().all(|m| m.dtype == DType::BF16
+            && m.encoding == Some(QuantizedFormat::Q8_0)
+            && m.shape.as_ref() == [1, 32]));
         let denied = bundle.evaluate(
             &[Phase::new("load", bundle.all_components())],
             &[],
@@ -1436,7 +1433,7 @@ async fn phase_bundle_uses_ggml_q8_backing_and_shared_packed_blocks() -> Result<
         assert_eq!(a.storage().num_bytes(), 34);
         a.finish().await?;
         b.finish().await?;
-        assert_eq!(placement.resident_memory_requirements()?.total_bytes(), 0);
+        assert_eq!(placement.resident_plan()?.additional_bytes()?, 0);
         assert_eq!(serde_json::to_value(placement.resource_bundle()?)?, snapshot);
     }
     Ok(())
@@ -1492,7 +1489,7 @@ async fn backend_shares_existing_store_and_builds_quantized_linear() -> Result<(
         [dot + 3., dot + 4.]
     );
     assert_eq!(
-        store.residency_groups()?[0].members,
+        store.residency_groups()?[0].members.as_ref(),
         ["archive.weight", "proj.bias"].map(std::rc::Rc::<str>::from)
     );
     vb.set_metadata("step", &7u32)?;
@@ -1639,17 +1636,22 @@ async fn qat_master_expands_only_a_source_sized_budget() -> Result<()> {
         .into_inference_weight_source()?
         .into_owned();
     for limit in [None, Some(97)] {
-        let placement = Placement::from_profile_with_budget(source.fork(), Device::Cpu, &Default::default(), limit)?;
+        let placement = Placement::from_profile(source.fork(), Device::Cpu, &Default::default(), limit)?;
         placement.configure_qat_projections(&["q".into()], None)?;
         let builder = placement.builder(DType::BF16)?;
-        let _q = clumsy_nn::linear_b(32, 1, false, builder.pp("q")).await?;
         let _k = clumsy_nn::linear_b(32, 1, false, builder.pp("k")).await?;
+        // Load the master last so no later allocation can reuse its temporary Q8_0 block.
+        let _q = clumsy_nn::linear_b(32, 1, false, builder.pp("q")).await?;
         // One 64-byte BF16 master and one frozen 34-byte Q8_0 block.
         let result = placement.resolve(None);
         if limit.is_none() {
             let report = result?;
             assert_eq!(report.weight_bytes["cpu"], 98);
             assert_eq!(report.weight_budgets["cpu"], 98);
+            placement.materialize_training().await?;
+            let cache = placement.stats()?.cache;
+            assert_eq!(cache.allocated_bytes, [98]);
+            assert_eq!(cache.peak_allocated_bytes, [98]);
         } else {
             assert!(result.unwrap_err().to_string().contains("budget"));
             assert_eq!(placement.stats()?.source.payload_bytes, 0);
@@ -1666,7 +1668,7 @@ async fn qat_replacements_account_for_both_sources_and_patch_only_selected_bytes
     let (bytes, _) = file(&[("q.weight", vec![1, 32], 8, q8()), ("k.weight", vec![1, 32], 8, q8())]);
     std::fs::write(&base, &bytes)?;
     let source = GgufArchive::open(&base).await?.into_inference_weight_source()?;
-    let placement = Placement::from_profile_with_budget(source.fork(), Device::Cpu, &Default::default(), None)?;
+    let placement = Placement::from_profile(source.fork(), Device::Cpu, &Default::default(), None)?;
     placement.configure_qat_projections(&["q".into()], None)?;
     let builder = placement.builder(DType::BF16)?;
     for name in ["q", "k"] {

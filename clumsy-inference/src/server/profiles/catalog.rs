@@ -94,19 +94,25 @@ impl Serialize for Selection {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Catalog {
-    format: String,
+    format: Box<str>,
     sources: Vec<Source>,
 }
 impl Catalog {
     fn read(directory: &Path) -> Result<Self> {
-        let Some(json) = read_optional(&directory.join(CATALOG_FILE))? else {
+        let Some(catalog) = read_versioned::<Self>(
+            &directory.join(CATALOG_FILE),
+            CATALOG_FORMAT,
+            |c| &c.format,
+            None,
+            |e| anyhow::Error::from(e).context("parse source catalog"),
+            |_| "unsupported source catalog format".into(),
+        )?
+        else {
             return Ok(Self {
                 format: CATALOG_FORMAT.into(),
                 sources: Vec::new(),
             });
         };
-        let catalog: Self = serde_json::from_str(&json).context("parse source catalog")?;
-        ensure!(catalog.format == CATALOG_FORMAT, "unsupported source catalog format");
         ensure!(
             catalog.sources.len() <= MAX_LOCATIONS,
             "source catalog exceeds {MAX_LOCATIONS} locations"
@@ -168,7 +174,7 @@ impl Selection {
         // not prevent acquiring files that can be loaded with corrected settings.
         #[derive(Deserialize)]
         struct SourcePreferences {
-            format: String,
+            format: Box<str>,
             source: Option<Source>,
         }
         let saved = read_settings::<SourcePreferences>(path, |s| &s.format)?;
@@ -304,7 +310,7 @@ impl Selection {
             } else {
                 SourceKind::Hub
             },
-            id: self.model.identifier().into_owned(),
+            id: self.model.identifier().into(),
             revision: Some(self.revision().into()),
             subfolder: Some(self.subfolder().into()),
         }
@@ -342,7 +348,7 @@ impl Selection {
 
     pub async fn acquire_adapter(&self, progress: LoadProgress) -> Result<Option<AdapterSource>> {
         let Some(adapter) = &self.adapter else { return Ok(None) };
-        progress.stage("resolving_adapter");
+        progress.stage(clumsy_transformer::progress::LoadStage::ResolvingAdapter);
         AdapterSource::from_source(self.transfer(adapter, progress))
             .await
             .map(Some)
@@ -398,10 +404,7 @@ impl Selection {
         }
         catalog.sources.push(source);
         fs::create_dir_all(directory).context("create source catalog directory")?;
-        write_atomic(
-            &directory.join(CATALOG_FILE),
-            &(serde_json::to_string_pretty(&catalog)? + "\n"),
-        )
+        write_atomic(&directory.join(CATALOG_FILE), &pretty(&catalog)?)
     }
 }
 
@@ -431,7 +434,7 @@ pub(crate) fn discover(root: Option<&Path>) -> Result<Vec<Value>> {
     let mut result = Vec::new();
     let mut pending: Vec<_> = directories(root)?
         .into_iter()
-        .filter(|path| path.file_name().is_none_or(|name| name != models::MANAGED_DIRECTORY))
+        .filter(|path| path.file_name().is_none_or(|name| name != MANAGED_DIRECTORY))
         .rev()
         .map(|path| (path, 1))
         .collect();
@@ -473,7 +476,7 @@ pub(crate) fn discover(root: Option<&Path>) -> Result<Vec<Value>> {
             .into_iter()
             .map(|source| {
                 let location_available = match source.kind {
-                    SourceKind::Local => Some(Path::new(&source.id).exists()),
+                    SourceKind::Local => Some(Path::new(source.id.as_ref()).exists()),
                     SourceKind::Hub => None,
                 };
                 json!({"source":source,"location_available":location_available,"availability":"unchecked"})

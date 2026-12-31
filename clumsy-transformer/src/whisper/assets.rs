@@ -16,6 +16,7 @@
 // Changes: fixed Whisper Slaney geometry, checked metadata, bounded greedy
 // English controls and explicit raw-token versus text decoding.
 use super::Config;
+use crate::audio;
 use anyhow::{
     Context,
     ensure,
@@ -30,9 +31,6 @@ use tokenizers::{
         ReplacePattern,
     },
 };
-
-pub(super) const SAMPLE_RATE: usize = 16_000;
-pub(super) const MAX_SAMPLES: usize = 480_000;
 
 /// The supported short-form processor contract. As in the upstream processor,
 /// the mel bank is constructed from these settings, not an obsolete serialized
@@ -70,22 +68,19 @@ impl ProcessorConfig {
             "Whisper frontend supports 80 or 128 mel filters"
         );
         ensure!(
-            self.sampling_rate == SAMPLE_RATE && self.hop_length == 160 && self.n_fft == 400 && self.chunk_length == 30,
-            "Whisper requires 16 kHz, FFT 400, hop 160 and a 30-second chunk"
-        );
-        ensure!(
             self.padding_side == "right" && self.padding_value == 0.0 && self.dither == 0.0,
             "Whisper requires right zero padding and no dither"
         );
-        ensure!(
-            self.n_samples.is_none_or(|n| n == MAX_SAMPLES) && self.nb_max_frames.is_none_or(|n| n == 3000),
-            "Whisper processor frame/sample limits disagree"
-        );
-        Ok(())
+        audio::validate_geometry(
+            self.sampling_rate,
+            self.hop_length,
+            self.n_fft,
+            self.chunk_length,
+            self.n_samples,
+            self.nb_max_frames,
+        )
     }
 }
-
-pub use crate::audio::mel_filters;
 
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct Generation {
@@ -185,12 +180,6 @@ impl Generation {
             !self.suppress_tokens.contains(&self.eos_token_id),
             "Whisper EOS cannot be permanently suppressed"
         );
-        ensure!(
-            self.forced_decoder_ids
-                .as_ref()
-                .is_none_or(|ids| ids.is_empty() || ids.as_slice() == [(1, self.no_timestamps_token_id)]),
-            "unsupported Whisper forced decoder tokens; English no-timestamps controls are required"
-        );
         Ok(())
     }
     pub fn prefix(&self) -> [u32; 2] {
@@ -198,23 +187,10 @@ impl Generation {
     }
 
     pub fn next(&self, scores: &[f32], first: bool) -> Result<u32> {
-        ensure!(
-            scores.iter().all(|value| value.is_finite()),
-            "Whisper produced non-finite logits"
-        );
-        let mut best = None;
-        for (index, &score) in scores.iter().enumerate() {
-            let id = u32::try_from(index).context("Whisper vocabulary exceeds u32")?;
-            if self.suppress_tokens.contains(&id) || (first && self.begin_suppress_tokens.contains(&id)) {
-                continue;
-            }
-            // Torch argmax chooses the lowest index on a tie.
-            if best.is_none_or(|(_, previous)| score > previous) {
-                best = Some((id, score));
-            }
-        }
-        best.map(|(id, _)| id)
-            .context("all Whisper vocabulary tokens are suppressed")
+        crate::selection::greedy(scores, |id, score| {
+            ensure!(score.is_finite(), "Whisper produced non-finite logits");
+            Ok(self.suppress_tokens.contains(&id) || (first && self.begin_suppress_tokens.contains(&id)))
+        })
     }
 }
 
@@ -357,7 +333,10 @@ mod tests {
         };
         assert_eq!(generation.next(&[9.0, 2.0, 4.0, 2.0], true)?, 1);
         assert_eq!(generation.next(&[9.0, 2.0, 4.0, 2.0], false)?, 2);
-        assert!(generation.next(&[f32::NAN], false).is_err());
+        assert_eq!(generation.next(&[9., -0., 4., 0.], true)?, 1);
+        assert!(generation.next(&[f32::NAN, 1.], false).is_err());
+        assert!(generation.next(&[0., 1., f32::NEG_INFINITY], true).is_err());
+        assert!(generation.next(&[1.], false).is_err());
         assert!(generation.next(&[], false).is_err());
         Ok(())
     }

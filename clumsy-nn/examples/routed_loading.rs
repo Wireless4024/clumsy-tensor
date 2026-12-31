@@ -50,8 +50,7 @@ fn main() -> clumsy_nn::Result<()> {
                 slot_bytes: 16,
                 slots_per_owner: 2,
             },
-        )
-        .await?;
+        )?;
         if mode == "pipeline-copy" {
             loader.enable_copy_stream()?;
         }

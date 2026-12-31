@@ -85,7 +85,7 @@ execution behavior, not trained image quality.
 Enable text-prefix reuse before the first advance:
 
 ```rust,ignore
-let bytes = transformer.prefix_cache_bytes(conditioning.hidden_states().layout().dim(0))?;
+let bytes = transformer.config().prefix_cache_bytes(conditioning.hidden_states().layout().dim(0), &[])?;
 let mut session = DenoisingSession::new(
     &transformer, conditioning.hidden_states(), initial_latents, &config, 40,
 )?.with_prefix_cache(bytes)?;

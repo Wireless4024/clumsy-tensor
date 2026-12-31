@@ -905,8 +905,12 @@ impl<'a> SourceArchive<'a> {
     }
     /// Internal staging owners can lend their Vec slot, avoiding a second payload
     /// buffer. Cancellation empties the slot if the runtime still owns its buffer.
-    pub(crate) async fn read_owned_range(&mut self, range: &SourceRange, destination: &mut Vec<u8>) -> Result<()> {
-        self.read_owned_range_at(range, destination, 0).await
+    pub(crate) fn read_owned_range(
+        &mut self,
+        range: &SourceRange,
+        destination: &mut Vec<u8>,
+    ) -> impl Future<Output = Result<()>> {
+        self.read_owned_range_at(range, destination, 0)
     }
     /// Preserve the full owned buffer while filling one packed destination range.
     pub(crate) async fn read_owned_range_at(
@@ -1034,20 +1038,25 @@ fn parse_header(bytes: &[u8]) -> Result<Metadata> {
     Ok(metadata)
 }
 
-pub(crate) fn unique_map<'de, D: Deserializer<'de>, V: DeserializeOwned>(
+pub(crate) fn unique_map<'de, D: Deserializer<'de>, K: DeserializeOwned + Ord + fmt::Display, V: DeserializeOwned>(
     parser: D,
-) -> std::result::Result<BTreeMap<String, V>, D::Error> {
-    struct Unique<V>(std::marker::PhantomData<V>);
-    impl<'de, V: DeserializeOwned> Visitor<'de> for Unique<V> {
-        type Value = BTreeMap<String, V>;
+) -> std::result::Result<BTreeMap<K, V>, D::Error> {
+    struct Unique<K, V>(std::marker::PhantomData<(K, V)>);
+    impl<'de, K: DeserializeOwned + Ord + fmt::Display, V: DeserializeOwned> Visitor<'de> for Unique<K, V> {
+        type Value = BTreeMap<K, V>;
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.write_str("an object with unique keys")
         }
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
             let mut values = BTreeMap::new();
-            while let Some((key, value)) = map.next_entry::<String, V>()? {
-                if values.insert(key.clone(), value).is_some() {
-                    return Err(serde::de::Error::custom(format!("duplicate key {key}")));
+            while let Some((key, value)) = map.next_entry::<K, V>()? {
+                match values.entry(key) {
+                    std::collections::btree_map::Entry::Occupied(entry) => {
+                        return Err(serde::de::Error::custom(format!("duplicate key {}", entry.key())));
+                    }
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(value);
+                    }
                 }
             }
             Ok(values)

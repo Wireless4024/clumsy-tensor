@@ -82,7 +82,7 @@ impl Mtp {
             "layers.0.",
         ]
         .iter()
-        .any(|scope| name["mtp.".len()..].starts_with(scope))
+        .any(|scope| name.starts_with(scope))
     }
     /// The head keeps its checkpoint's names and norm convention whatever
     /// layout the model's own weights have, because a GGUF import takes it from
@@ -165,7 +165,7 @@ impl Mtp {
             "expected one BF16 final hidden row per MTP input token"
         );
         ensure!(
-            lane.tokens.iter().all(|t| (t.get() as usize) < c.embedding.vocab_size),
+            crate::input::tokens_in_vocab(lane.tokens, c.embedding.vocab_size),
             "token outside Qwen vocabulary"
         );
         let end = (lane.position as usize)
@@ -204,7 +204,7 @@ impl Mtp {
             hidden = last;
             position += u32::try_from(n)?;
         }
-        model.placement.trim_evictable().await?;
+        model.placement.trim_evictable()?;
         match drafts.as_slice() {
             [single] => Ok(single.clone()),
             _ => shape::cat(&drafts, 0).await,
@@ -252,7 +252,7 @@ impl Mtp {
             blocks,
         }];
         let batches = cache.state.prepare_histories(&sequences, stop).await?;
-        let history = Some((&mut cache.state.pools[id.pool], id.layer, &batches[id.pool]));
+        let history = Some(cache.state.history_mut(id, &batches));
         let past = [None];
         let (output, _) = self
             .layer

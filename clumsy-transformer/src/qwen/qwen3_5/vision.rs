@@ -21,11 +21,11 @@ use crate::qwen::vision::{
     Geometry,
     Tower,
 };
+use crate::vision;
 use anyhow::ensure;
 use clumsy_nn::{
     Device,
     Placement,
-    PlacementOwner,
     Result,
     SourceArchive,
     Tensor,
@@ -34,7 +34,6 @@ use serde::{
     Deserialize,
     Serialize,
 };
-use std::path::Path;
 
 /// Dense Qwen3.5 vision configuration. Read the composite checkpoint JSON with
 /// [`Self::from_json`]; the paired loader matches the projector to its text tower.
@@ -94,16 +93,7 @@ pub struct VisionEncoder {
     tower: Tower,
 }
 impl VisionEncoder {
-    pub async fn load(directory: impl AsRef<Path>, device: Device) -> Result<Self> {
-        let directory = directory.as_ref();
-        let (config, weights) = crate::pretrained::open_sidecar_directory(directory, |json| {
-            let config = VisionConfig::from_json(json)?;
-            config.validate_processor(&ImageProcessor::load(directory)?)?;
-            Ok(config)
-        })
-        .await?;
-        Self::from_archive(config, weights, device, u64::MAX).await
-    }
+    vision::standalone_loader!(VisionConfig, ImageProcessor);
     pub async fn from_archive(
         config: VisionConfig,
         source: SourceArchive<'_>,
@@ -111,17 +101,10 @@ impl VisionEncoder {
         weight_budget: u64,
     ) -> Result<Self> {
         ensure!(!source.is_gguf(), "Qwen vision requires safetensors weights");
-        let options = crate::model::ModelLoadOptions::default();
-        let loading = crate::model::ResidentLoading::new(&source, &device, &options);
-        let placement = Placement::from_archive(
-            source.into_owned(),
-            vec![PlacementOwner::new("vision", device.clone(), weight_budget)],
-        )?;
-        let model = Self::declare(config, placement.clone(), device).await?;
-        loading
-            .materialize(&placement, None, || Ok(crate::decoder::StateSpec::default()))
-            .await?;
-        Ok(model)
+        vision::load_inference(source, device, weight_budget, |placement, device| {
+            Self::declare(config, placement, device)
+        })
+        .await
     }
     pub(super) async fn declare(config: VisionConfig, placement: Placement, device: Device) -> Result<Self> {
         config.supports()?;
@@ -137,8 +120,8 @@ impl VisionEncoder {
     pub fn placement(&self) -> &Placement {
         self.tower.placement()
     }
-    pub async fn encode(&self, images: &PreparedImages) -> Result<Vec<Tensor>> {
-        self.encode_observed(images, |_, _| {}).await
+    pub fn encode(&self, images: &PreparedImages) -> impl Future<Output = Result<Vec<Tensor>>> {
+        self.encode_observed(images, |_, _| {})
     }
     /// Observe named intermediate tensors without transferring them to the host.
     /// Retaining observer handles retains their memory; ordinary encode drops

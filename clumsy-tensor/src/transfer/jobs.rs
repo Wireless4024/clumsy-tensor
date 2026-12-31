@@ -180,13 +180,13 @@ impl TransferQueue {
     pub fn stats(&self) -> TransferStats {
         self.0.stats.get()
     }
-    /// Per-pool physical file routes. Registration is lazy and does no work for
-    /// ordinary resident or host-only execution.
-    pub fn file_io_stats(&self) -> Vec<clumsy_runtime::fs::IoStats> {
+    /// One snapshot per pool in stable device order. Pools without a lazy file
+    /// registration report zero so a later registration cannot shift another pool.
+    pub fn file_io_stats(&self) -> Box<[clumsy_runtime::fs::IoStats]> {
         self.0
             .copies
             .iter()
-            .filter_map(|copy| copy.buffers.registered().map(|r| r.io_stats()))
+            .map(|copy| copy.buffers.registered().map(|r| r.io_stats()).unwrap_or_default())
             .collect()
     }
     pub fn observation_identity(&self) -> Weak<()> {

@@ -25,11 +25,12 @@ use clumsy_tensor::operation::loss::{
     cross_entropy,
 };
 use clumsy_tensor::operation::shape;
+use clumsy_transformer::qwen::qwen3_tts::codec::Codes;
 use clumsy_transformer::qwen::qwen3_tts::generator::{
     CodeFrame,
     Config,
     FinishReason,
-    GreedyOptions,
+    GenerationOptions,
     LoadOptions,
     Model,
     TextProcessor,
@@ -241,7 +242,16 @@ async fn codec_head_qat_checks_aliased_predictor_storage() -> Result<()> {
             }
         }
         store.save(&file).await?;
-        let model = Model::load_for_codec_head_qat(&file, Device::Cpu, clumsy_nn::QuantizedFormat::Q8_0).await;
+        let model = Model::load_with_options(
+            &file,
+            Device::Cpu,
+            LoadOptions {
+                mode: clumsy_nn::LoadMode::Training,
+                codec_head_qat: Some(clumsy_nn::QuantizedFormat::Q8_0),
+                ..Default::default()
+            },
+        )
+        .await;
         if packed {
             let error = model.err().context("accepted a packed predictor through an alias")?;
             ensure!(
@@ -389,15 +399,15 @@ fn preset_frame() -> Result<(PathBuf, Prompt, CodeFrame)> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires the seeded CustomVoice checkpoint and prompt/frame metadata"]
 async fn fixed_frame_adapters() -> Result<()> {
-    use clumsy_transformer::qwen::qwen3_tts::generator::Voice;
+    use clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice;
     let (path, prompt, frame) = preset_frame()?;
     let ids = prompt.tokens.iter().copied().map(U24::new).collect::<Vec<_>>();
     let device = Device::from_env()?;
-    let base = Model::load(&path, device.clone()).await?;
+    let base = Model::load_with_options(&path, device.clone(), Default::default()).await?;
     for (scope, predictor) in [("talker.codec_head", false), ("talker.code_predictor.lm_head.0", true)] {
         let forward = async |model: &Model| {
             let condition = model
-                .condition(&ids, Voice::Preset(&prompt.speaker), &prompt.language)
+                .condition(&ids, TokenizedVoice::Preset(&prompt.speaker), &prompt.language)
                 .await?;
             let talker = model.forward_talker(condition.embeddings()).await?;
             let last = talker.hidden.layout().dim(0) - 1;
@@ -411,7 +421,16 @@ async fn fixed_frame_adapters() -> Result<()> {
             }
         };
         let baseline = forward(&base).await?;
-        let model = Model::load_for_training(&path, device.clone(), Some(lora::config(scope))).await?;
+        let model = Model::load_with_options(
+            &path,
+            device.clone(),
+            LoadOptions {
+                mode: clumsy_nn::LoadMode::Training,
+                lora: Some(lora::config(scope)),
+                ..Default::default()
+            },
+        )
+        .await?;
         lora::qualify(scope, model.parameters()?, &baseline, async || forward(&model).await).await?;
     }
     Ok(())
@@ -422,7 +441,7 @@ async fn fixed_frame_adapters() -> Result<()> {
 #[ignore = "requires the seeded CustomVoice checkpoint and prompt/frame metadata"]
 async fn fixed_frame_semantic_head_round_trips() -> Result<()> {
     use clumsy_tensor::QuantizedFormat::Q8_0;
-    use clumsy_transformer::qwen::qwen3_tts::generator::Voice;
+    use clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice;
     const HEAD: &str = "talker.codec_head.weight";
     let (path, prompt, frame) = preset_frame()?;
     let ids = prompt.tokens.iter().copied().map(U24::new).collect::<Vec<_>>();
@@ -430,7 +449,7 @@ async fn fixed_frame_semantic_head_round_trips() -> Result<()> {
     let target = Tensor::from_slice_on(&[U24::new(frame.codes()[0])], &[1], &device).await?;
     let forward = async |model: &Model| -> Result<(Vec<u8>, Tensor)> {
         let condition = model
-            .condition(&ids, Voice::Preset(&prompt.speaker), &prompt.language)
+            .condition(&ids, TokenizedVoice::Preset(&prompt.speaker), &prompt.language)
             .await?;
         let logits = model.forward_talker(condition.embeddings()).await?.logits;
         Ok((
@@ -438,7 +457,7 @@ async fn fixed_frame_semantic_head_round_trips() -> Result<()> {
             logits.narrow(0, logits.layout().dim(0) - 1, 1)?,
         ))
     };
-    let base = Model::load(&path, device.clone()).await?;
+    let base = Model::load_with_options(&path, device.clone(), Default::default()).await?;
     let (preset, bare) = forward(&base).await?;
     let bare = to_le_bytes(&bare).await?;
     let config = lora::config("talker.codec_head");
@@ -447,9 +466,27 @@ async fn fixed_frame_semantic_head_round_trips() -> Result<()> {
     std::fs::create_dir(&dir.0)?;
     for qat in [false, true] {
         let model = if qat {
-            Model::load_for_codec_head_qat(&path, device.clone(), clumsy_nn::QuantizedFormat::Q8_0).await?
+            Model::load_with_options(
+                &path,
+                device.clone(),
+                LoadOptions {
+                    mode: clumsy_nn::LoadMode::Training,
+                    codec_head_qat: Some(clumsy_nn::QuantizedFormat::Q8_0),
+                    ..Default::default()
+                },
+            )
+            .await?
         } else {
-            Model::load_for_training(&path, device.clone(), Some(config.clone())).await?
+            Model::load_with_options(
+                &path,
+                device.clone(),
+                LoadOptions {
+                    mode: clumsy_nn::LoadMode::Training,
+                    lora: Some(config.clone()),
+                    ..Default::default()
+                },
+            )
+            .await?
         };
         let params = model.parameters()?;
         assert_eq!(params.len(), if qat { 1 } else { 2 });
@@ -514,13 +551,21 @@ async fn fixed_frame_semantic_head_round_trips() -> Result<()> {
                     info.name
                 );
             }
-            Model::load(&file, device.clone()).await?
+            Model::load_with_options(&file, device.clone(), Default::default()).await?
         } else {
             let adapter = dir.0.join("factors");
             let factors = clumsy_nn::LoraFactors::from_parameters(&config, &params).await?;
             clumsy_nn::peft::save(&adapter, &config, &factors, None, None).await?;
             let file = clumsy_nn::peft::AdapterFile::open(&adapter).await?;
-            Model::load_with_adapter(&path, device.clone(), &file).await?
+            Model::load_with_options(
+                &path,
+                device.clone(),
+                LoadOptions {
+                    adapter: Some(file),
+                    ..Default::default()
+                },
+            )
+            .await?
         };
         assert!(frozen.parameters().is_err());
         assert_eq!(frozen.config(), base.config());
@@ -539,7 +584,7 @@ async fn fixed_frame_semantic_head_round_trips() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires the seeded CustomVoice checkpoint and prompt/frame metadata"]
 async fn fixed_frame_talker_block_replay_matches_eager() -> Result<()> {
-    use clumsy_transformer::qwen::qwen3_tts::generator::Voice;
+    use clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice;
     let root = std::env::var_os("CLUMSY_TTS_TRAINING_FIXTURE")
         .map(PathBuf::from)
         .unwrap_or_else(|| fixtures::fixture("qwen3_tts_custom_voice"));
@@ -565,15 +610,24 @@ async fn fixed_frame_talker_block_replay_matches_eager() -> Result<()> {
                 "talker.model.layers.0.self_attn.q_proj",
                 "talker.model.layers.0.mlp.down_proj",
             ]
-            .map(str::to_owned)
-            .to_vec(),
+            .map(Box::<str>::from)
+            .into(),
             rank: 4,
             alpha: 8.,
         };
-        let mut model = Model::load_for_training(root.join("model"), device.clone(), Some(adapters)).await?;
+        let mut model = Model::load_with_options(
+            root.join("model"),
+            device.clone(),
+            LoadOptions {
+                mode: clumsy_nn::LoadMode::Training,
+                lora: Some(adapters),
+                ..Default::default()
+            },
+        )
+        .await?;
         model.set_activation_checkpointing(replayed)?;
         let condition = model
-            .condition(&ids, Voice::Preset(&prompt.speaker), &prompt.language)
+            .condition(&ids, TokenizedVoice::Preset(&prompt.speaker), &prompt.language)
             .await?;
         let mut names = Vec::new();
         model
@@ -582,7 +636,7 @@ async fn fixed_frame_talker_block_replay_matches_eager() -> Result<()> {
         replay::observed(&names, "layers.0", &[], replayed)?;
         replay::trajectory(model.parameters()?, &device, async || {
             let condition = model
-                .condition(&ids, Voice::Preset(&prompt.speaker), &prompt.language)
+                .condition(&ids, TokenizedVoice::Preset(&prompt.speaker), &prompt.language)
                 .await?;
             let talker = model.forward_talker(condition.embeddings()).await?;
             let logits = talker.logits.narrow(0, talker.hidden.layout().dim(0) - 1, 1)?;
@@ -593,7 +647,7 @@ async fn fixed_frame_talker_block_replay_matches_eager() -> Result<()> {
     };
     replay::same(&run(false).await?, &run(true).await?)?;
     ensure!(
-        Model::load(root.join("model"), device)
+        Model::load_with_options(root.join("model"), device, Default::default())
             .await?
             .set_activation_checkpointing(true)
             .is_err(),
@@ -611,7 +665,15 @@ async fn fixed_frame_backward() -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| fixtures::fixture("qwen3_tts_custom_voice"));
     let device = Device::from_env()?;
-    let model = Model::load_for_training(root.join("model"), device.clone(), None).await?;
+    let model = Model::load_with_options(
+        root.join("model"),
+        device.clone(),
+        LoadOptions {
+            mode: clumsy_nn::LoadMode::Training,
+            ..Default::default()
+        },
+    )
+    .await?;
     let reference: Reference = serde_json::from_slice(&std::fs::read(root.join("reference-bf16-cuda.json"))?)?;
     let prompt = reference
         .prompts
@@ -624,7 +686,7 @@ async fn fixed_frame_backward() -> Result<()> {
         .find(|p| p.name == "frame")
         .context("missing reference frame")?;
     let ids = prompt.tokens.iter().copied().map(U24::new).collect::<Vec<_>>();
-    let voice = clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset(&prompt.speaker);
+    let voice = clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice::Preset(&prompt.speaker);
     let condition = model.condition(&ids, voice, &prompt.language).await?;
     let talker = model.forward_talker(condition.embeddings()).await?;
     let last = talker.hidden.layout().dim(0) - 1;
@@ -837,7 +899,15 @@ async fn fixed_frame_overfit() -> Result<()> {
     let frame = CodeFrame::new(codes)?;
     let ids: Vec<_> = prompt.tokens.iter().copied().map(U24::new).collect();
     let device = Device::from_env()?;
-    let model = Model::load_for_training(root.join("model"), device.clone(), None).await?;
+    let model = Model::load_with_options(
+        root.join("model"),
+        device.clone(),
+        LoadOptions {
+            mode: clumsy_nn::LoadMode::Training,
+            ..Default::default()
+        },
+    )
+    .await?;
     let labels = Tensor::from_slice_on(&codes.map(U24::new), &[16], &device).await?;
     let mut optimizer = AdamW::new(
         model.parameters()?,
@@ -851,7 +921,7 @@ async fn fixed_frame_overfit() -> Result<()> {
     let mut baseline = (0., 0.);
     const UPDATES: usize = 64;
     for step in 0..=UPDATES {
-        let voice = clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset(&prompt.speaker);
+        let voice = clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice::Preset(&prompt.speaker);
         let condition = model.condition(&ids, voice, &prompt.language).await?;
         let talker = model.forward_talker(condition.embeddings()).await?;
         let last = talker.hidden.layout().dim(0) - 1;
@@ -938,7 +1008,7 @@ async fn check(root: &Path, checkpoint: &Path, device: Device, strict: bool, see
         "incomplete CustomVoice references"
     );
     let mut answers = SourceArchive::open(root.join(reference.tensor_file)).await?;
-    let model = Model::load(checkpoint, device.clone()).await?;
+    let model = Model::load_with_options(checkpoint, device.clone(), Default::default()).await?;
     let processor = TextProcessor::load(checkpoint, model.config())?;
     let serialized_processor = TextProcessor::load(root.join("processor"), model.config())?;
     assert!(processor.encode(" \n\t ").is_err());
@@ -990,7 +1060,7 @@ async fn check(root: &Path, checkpoint: &Path, device: Device, strict: bool, see
         let conditioning = model
             .condition(
                 &ids,
-                clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset(&prompt.speaker),
+                clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice::Preset(&prompt.speaker),
                 &prompt.language,
             )
             .await?;
@@ -1008,7 +1078,7 @@ async fn check(root: &Path, checkpoint: &Path, device: Device, strict: bool, see
             model
                 .condition(
                     &ids,
-                    clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset("missing"),
+                    clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice::Preset("missing"),
                     "english"
                 )
                 .await
@@ -1036,7 +1106,7 @@ async fn check(root: &Path, checkpoint: &Path, device: Device, strict: bool, see
             model
                 .condition(
                     &ids,
-                    clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset(&prompt.speaker),
+                    clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice::Preset(&prompt.speaker),
                     "missing"
                 )
                 .await
@@ -1172,7 +1242,10 @@ async fn check(root: &Path, checkpoint: &Path, device: Device, strict: bool, see
                 checkpoint,
                 device.clone(),
                 LoadOptions {
-                    weight_budget: 1,
+                    resident: clumsy_transformer::ResidentOptions {
+                        weight_budget: 1,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 }
             )
@@ -1183,7 +1256,10 @@ async fn check(root: &Path, checkpoint: &Path, device: Device, strict: bool, see
             checkpoint,
             device,
             LoadOptions {
-                weight_block_bytes: None,
+                resident: clumsy_transformer::ResidentOptions {
+                    weight_block_bytes: None,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         )
@@ -1278,7 +1354,7 @@ async fn cuda_stock_custom_voice_reference_strict() -> Result<()> {
 async fn generation(root: &Path, checkpoint: &Path, device: Device) -> Result<()> {
     let reference: Reference = serde_json::from_slice(&std::fs::read(root.join("reference-bf16-cuda.json"))?)?;
     let mut answers = SourceArchive::open(root.join(reference.tensor_file)).await?;
-    let model = Model::load(checkpoint, device).await?;
+    let model = Model::load_with_options(checkpoint, device, Default::default()).await?;
     let processor = TextProcessor::load(checkpoint, model.config())?;
     for prompt in &reference.prompts {
         let ids = processor.encode(&prompt.text)?;
@@ -1291,14 +1367,11 @@ async fn generation(root: &Path, checkpoint: &Path, device: Device) -> Result<()
             .map(|&value| u32::try_from(value))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         ensure!(expected.len() == 32, "reference must contain two complete frames");
-        let options = GreedyOptions {
-            max_frames: 2,
-            ..Default::default()
-        };
+        let options = GenerationOptions::greedy(2);
         let actual = model
-            .generate_greedy(
+            .generate(
                 &ids,
-                clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset(&prompt.speaker),
+                clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice::Preset(&prompt.speaker),
                 &prompt.language,
                 options.clone(),
             )
@@ -1319,7 +1392,7 @@ async fn generation(root: &Path, checkpoint: &Path, device: Device) -> Result<()
             prompt.name
         );
         assert_eq!(actual.finish_reason, FinishReason::Length);
-        let codec = actual.codec_codes()?;
+        let codec = Codes::from_frames(&actual.frames)?;
         assert_eq!(codec.shape(), [1, 16, 2]);
         for book in 0..16 {
             assert_eq!(
@@ -1330,23 +1403,20 @@ async fn generation(root: &Path, checkpoint: &Path, device: Device) -> Result<()
         assert_eq!(model.placement().stats()?.active_leases, 0);
         if prompt.name == "prompt0" {
             let one = model
-                .generate_greedy(
+                .generate(
                     &ids,
-                    clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset(&prompt.speaker),
+                    clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice::Preset(&prompt.speaker),
                     &prompt.language,
-                    GreedyOptions {
-                        max_frames: 1,
-                        ..options.clone()
-                    },
+                    GenerationOptions::greedy(1),
                 )
                 .await?;
             assert_eq!(one.frames, actual.frames[..1]);
             assert_eq!(one.finish_reason, FinishReason::Length);
             let mut checkpoints = 0;
             let error = model
-                .generate_greedy_checked(
+                .generate_checked(
                     &ids,
-                    clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset(&prompt.speaker),
+                    clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice::Preset(&prompt.speaker),
                     &prompt.language,
                     options.clone(),
                     || {
@@ -1362,9 +1432,9 @@ async fn generation(root: &Path, checkpoint: &Path, device: Device) -> Result<()
             assert!(error.to_string().contains("injected cancellation"));
             assert_eq!(model.placement().stats()?.active_leases, 0);
             let retry = model
-                .generate_greedy(
+                .generate(
                     &ids,
-                    clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset(&prompt.speaker),
+                    clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice::Preset(&prompt.speaker),
                     &prompt.language,
                     options,
                 )
@@ -1376,14 +1446,11 @@ async fn generation(root: &Path, checkpoint: &Path, device: Device) -> Result<()
             assert_eq!(model.placement().stats()?.active_leases, 0);
             assert!(
                 model
-                    .generate_greedy(
+                    .generate(
                         &ids,
-                        clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset(&prompt.speaker),
+                        clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice::Preset(&prompt.speaker),
                         &prompt.language,
-                        GreedyOptions {
-                            max_frames: 0,
-                            ..Default::default()
-                        }
+                        GenerationOptions::greedy(0),
                     )
                     .await
                     .is_err()
@@ -1459,13 +1526,13 @@ async fn cuda_stock_utterance_first_divergence_diagnostic() -> Result<()> {
     let expected_hidden = answers.load_tensor("speech.talker_hidden", &device).await?;
     let expected_logits = answers.load_tensor("speech.talker_logits", &Device::Cpu).await?;
     let expected_predictor = answers.load_tensor("speech.predictor_logits", &Device::Cpu).await?;
-    let model = Model::load(checkpoint, device.clone()).await?;
+    let model = Model::load_with_options(checkpoint, device.clone(), Default::default()).await?;
     let processor = TextProcessor::load(checkpoint, model.config())?;
     let tokens = processor.encode(case["text"].as_str().context("missing text")?)?;
     let conditioning = model
         .condition(
             &tokens,
-            clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset("ryan"),
+            clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice::Preset("ryan"),
             "english",
         )
         .await?;
@@ -1559,7 +1626,7 @@ async fn cuda_stock_predictor_frame13_diagnostic() -> Result<()> {
         .load_tensor("speech.talker_hidden", &device)
         .await?
         .narrow(0, 13, 1)?;
-    let model = Model::load(checkpoint, device.clone()).await?;
+    let model = Model::load_with_options(checkpoint, device.clone(), Default::default()).await?;
     let mut observed = Vec::new();
     model
         .predictor_cached_logits_observed(&previous, &CodeFrame::new(frames[13])?, |name, value| {

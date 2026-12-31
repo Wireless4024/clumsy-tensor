@@ -18,6 +18,7 @@ use clumsy_nn::{
     VarBuilder,
     VarStore,
 };
+use clumsy_transformer::decoder::Submission;
 use clumsy_transformer::{
     AutoTransformerModel,
     DraftOptions,
@@ -44,7 +45,7 @@ type Stream = Vec<(u32, Option<FinishReason>)>;
 /// emitted token tests that the rejected rows didn't become context.
 async fn check(
     target: &Path,
-    heads: &Path,
+    [mtp, dspark]: [PathBuf; 2],
     prompts: &[Vec<u32>],
     limit: u32,
     device: Device,
@@ -57,8 +58,8 @@ async fn check(
     let max_seq_len = prompts.iter().map(Vec::len).max().context("no prompts")? as u32 + limit + 2;
     for (kind, checkpoint) in [
         (Drafter::None, None),
-        (Drafter::Mtp, Some("mtp/mtp.safetensors")),
-        (Drafter::Dspark, Some("dspark")),
+        (Drafter::Mtp, Some(mtp)),
+        (Drafter::Dspark, Some(dspark)),
     ] {
         let model = AutoTransformerModel::load_with_options(
             target,
@@ -75,7 +76,7 @@ async fn check(
                     drafter: kind,
                     max_tokens: check_partial.then_some(2),
                 },
-                draft_model: checkpoint.map(|name| heads.join(name)),
+                draft_model: checkpoint,
                 ..Default::default()
             },
         )
@@ -85,7 +86,7 @@ async fn check(
             .into_generator((max_seq_len as usize).try_into()?)?;
         let (mut proposed, mut accepted, mut rejected_rounds, mut partial) = (0, 0, 0, 0);
         for (i, prompt) in prompts.iter().enumerate() {
-            generator.submit(prompt.iter().copied().map(U24::new).collect(), limit)?;
+            generator.submit(Submission::new(prompt.iter().copied().map(U24::new).collect(), limit))?;
             let mut stream = Vec::new();
             while !generator.is_idle() {
                 let step = generator.step().await?;
@@ -152,7 +153,16 @@ async fn check_archived(placement: &str, texts: &[&str], limit: u32, device: Dev
                 .to_vec())
         })
         .collect::<Result<Vec<_>>>()?;
-    check(Path::new(&target), &heads, &prompts, limit, device, placement, format).await
+    check(
+        Path::new(&target),
+        [heads.join("mtp/mtp.safetensors"), heads.join("dspark")],
+        &prompts,
+        limit,
+        device,
+        placement,
+        format,
+    )
+    .await
 }
 
 /// Strict diagnostic: a block can flip a BF16 tie relative to a single row.
@@ -218,7 +228,7 @@ async fn turboquant_heads_match_ordinary_greedy_after_rejection() -> Result<()> 
 #[clumsy_tensor::test]
 async fn only_dspark_requires_valid_dspark_metadata() -> Result<()> {
     let (config, target) = tiny_target().await?;
-    for drafter in [Drafter::None, Drafter::Dspark] {
+    for drafter in [Drafter::None, Drafter::Auto, Drafter::Dspark] {
         let mut source = SourceArchive::from_bytes(&target)?;
         source.attach_metadata("clumsy.dspark.config", serde_json::Value::Null)?;
         let result = AutoTransformerModel::from_archive(
@@ -239,7 +249,7 @@ async fn only_dspark_requires_valid_dspark_metadata() -> Result<()> {
             },
         )
         .await;
-        if drafter == Drafter::None {
+        if drafter != Drafter::Dspark {
             result?;
         } else {
             let error = result.err().context("DSpark accepted invalid metadata")?;
@@ -276,7 +286,7 @@ async fn drafts(model: AutoTransformerModel) -> Result<bool> {
     let mut generator = model
         .without_eos_stops()
         .into_generator(NonZeroUsize::new(16).unwrap())?;
-    generator.submit([1, 7, 13, 4, 9].map(U24::new).to_vec(), 6)?;
+    generator.submit(Submission::new([1, 7, 13, 4, 9].map(U24::new).to_vec(), 6))?;
     let (mut emitted, mut drafted) = (false, false);
     while !generator.is_idle() {
         let step = generator.step().await?;
@@ -363,16 +373,19 @@ async fn an_exported_mtp_head_drafts_by_default() -> Result<()> {
 /// Hidden width of `tiny_target`.
 const TINY_WIDTH: usize = 32;
 
-/// A seeded one-layer SmolLM3 target built in process: its configuration and
-/// the state snapshot of its weights.
-async fn tiny_target() -> Result<(TransformerConfig, Vec<u8>)> {
-    let value = serde_json::json!({
+/// Matches the two taps, vocabulary and width of the generated DSpark fixture.
+fn tiny_config() -> serde_json::Value {
+    serde_json::json!({
         "model_type": "smollm3", "hidden_size": TINY_WIDTH, "intermediate_size": 32,
-        "num_hidden_layers": 1, "num_attention_heads": 4, "num_key_value_heads": 2,
+        "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2,
         "vocab_size": 32, "max_position_embeddings": 32, "rms_norm_eps": 1e-6,
         "rope_theta": 10000., "hidden_act": "silu", "tie_word_embeddings": true, "eos_token_id": 31,
-        "layer_types": ["full_attention"], "no_rope_layers": [1]
-    });
+        "layer_types": ["full_attention", "full_attention"], "no_rope_layers": [1, 1]
+    })
+}
+
+async fn tiny_target() -> Result<(TransformerConfig, Vec<u8>)> {
+    let value = tiny_config();
     let store = VarStore::new();
     let _target = smollm3::Model::from_variables(
         smollm3::Config::from_json(value.clone())?,
@@ -380,6 +393,30 @@ async fn tiny_target() -> Result<(TransformerConfig, Vec<u8>)> {
     )
     .await?;
     Ok((TransformerConfig::from_json(value)?, store.to_safetensors().await?))
+}
+
+#[clumsy_tensor::test]
+#[ignore = "generated qwen3_5_dspark fixture; select CPU or native with CLUMSY_DEVICE"]
+async fn tiny_heads_keep_only_accepted_rows() -> Result<()> {
+    let scratch = peft::Directory(
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("smollm3-drafts-{}", std::process::id())),
+    );
+    let target = scratch.0.join("target");
+    std::fs::create_dir_all(&target)?;
+    std::fs::write(target.join("config.json"), serde_json::to_vec(&tiny_config())?)?;
+    std::fs::write(target.join("model.safetensors"), tiny_target().await?.1)?;
+    let mtp = scratch.0.join("mtp.safetensors");
+    std::fs::write(&mtp, one_step_head(TINY_WIDTH, &[])?)?;
+    check(
+        &target,
+        [mtp, fixtures::fixture("qwen3_5_dspark")],
+        &[vec![1, 7, 13, 4, 9], vec![8, 5]],
+        10,
+        Device::from_env()?,
+        "",
+        KvFormat::Bf16,
+    )
+    .await
 }
 
 #[cfg(feature = "ggml")]
@@ -404,7 +441,7 @@ async fn packed_tied_table_serves_input_logits_and_draft_verification() -> Resul
         };
         entries.push((name, tensor.shape().to_vec(), kind, bytes));
     }
-    let bytes = fixture_gguf::gguf(&entries);
+    let bytes = fixture_gguf::gguf(None, &entries);
     let source = clumsy_nn::GgufArchive::from_bytes(&bytes)?.into_inference_weight_source()?;
     let model = with_stored_head(&config, source, &[], Drafter::Mtp).await?;
     let tokens = [29, 0, 7, 29].map(U24::new);

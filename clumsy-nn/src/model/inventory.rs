@@ -34,7 +34,7 @@ pub struct PlacementInventory {
     pub state: Vec<StateInfo>,
     pub aliases: crate::StateAliases,
     pub groups: Option<Vec<ResidencyGroup>>,
-    pub group_bytes: BTreeMap<String, u64>,
+    pub group_bytes: BTreeMap<Rc<str>, u64>,
     pub unique_group_bytes: u64,
     pub physical_bytes: u64,
     pub ungrouped: Box<[Rc<str>]>,

@@ -12,7 +12,7 @@
 // limitations under the License.
 // Changes: shared native Qwen vision tower, independently admitted BF16 visual
 // weights and independently owned per-image projections for text conditioning.
-use super::LoadOptions;
+use crate::ResidentOptions;
 use crate::qwen::vision::{
     Geometry,
     Tower,
@@ -25,7 +25,6 @@ use clumsy_nn::{
     DType,
     Device,
     Placement,
-    PlacementOwner,
     Result,
     SourceArchive,
     Tensor,
@@ -86,7 +85,7 @@ impl VisionConfig {
 #[derive(Clone, Debug)]
 pub struct VisualFeatures {
     hidden_states: Tensor,
-    deepstack: Vec<Tensor>,
+    deepstack: Box<[Tensor]>,
     grid_thw: [usize; 3],
     spatial_merge_size: usize,
     image_token_id: u32,
@@ -97,7 +96,7 @@ impl VisualFeatures {
     pub fn new(
         config: &VisionConfig,
         hidden_states: Tensor,
-        deepstack: Vec<Tensor>,
+        deepstack: Box<[Tensor]>,
         grid_thw: [usize; 3],
     ) -> Result<Self> {
         ensure!(
@@ -163,81 +162,75 @@ pub struct VisionEncoder {
     training: Option<clumsy_nn::VarStore>,
 }
 impl VisionEncoder {
-    pub async fn load(directory: impl AsRef<Path>, device: Device, options: LoadOptions) -> Result<Self> {
-        Self::load_mode(directory.as_ref(), device, options, Default::default()).await
+    pub fn load(
+        directory: impl AsRef<Path>,
+        device: Device,
+        options: ResidentOptions,
+    ) -> impl Future<Output = Result<Self>> {
+        Self::load_mode(directory, device, options, Default::default())
     }
     /// Train the dense BF16 tower (`None`) or only the selected visual Linear
     /// adapters (`Some`), retaining the main and DeepStack outputs.
-    pub async fn load_for_training(
+    pub fn load_for_training(
         directory: impl AsRef<Path>,
         device: Device,
         lora: Option<clumsy_nn::LoraConfig>,
-    ) -> Result<Self> {
+    ) -> impl Future<Output = Result<Self>> {
         Self::load_mode(
-            directory.as_ref(),
+            directory,
             device,
-            LoadOptions::default(),
+            ResidentOptions::default(),
             super::training_policy(lora),
         )
-        .await
     }
     async fn load_mode(
-        directory: &Path,
+        directory: impl AsRef<Path>,
         device: Device,
-        options: LoadOptions,
-        policy: crate::ModelLoadOptions,
+        options: ResidentOptions,
+        policy: crate::model::ComponentWeights,
     ) -> Result<Self> {
-        let (config, weights) = crate::pretrained::open_sidecar_directory(directory, VisionConfig::from_json).await?;
+        let (config, weights) =
+            crate::pretrained::open_sidecar_directory(directory.as_ref(), VisionConfig::from_json).await?;
         Self::from_archive_admitted(config, weights, device, options, policy, |_| Ok(())).await
     }
-    pub async fn from_archive(
+    pub fn from_archive(
         config: VisionConfig,
         source: SourceArchive<'_>,
         device: Device,
-        options: LoadOptions,
-    ) -> Result<Self> {
-        Self::from_archive_admitted(config, source, device, options, Default::default(), |_| Ok(())).await
+        options: ResidentOptions,
+    ) -> impl Future<Output = Result<Self>> {
+        Self::from_archive_admitted(config, source, device, options, Default::default(), |_| Ok(()))
     }
     pub(crate) async fn from_archive_admitted(
         config: VisionConfig,
         source: SourceArchive<'_>,
         device: Device,
-        options: LoadOptions,
-        policy: crate::ModelLoadOptions,
+        options: ResidentOptions,
+        policy: crate::model::ComponentWeights,
         admit: impl FnOnce(&Placement) -> Result<()>,
     ) -> Result<Self> {
-        if let Some(progress) = &options.progress {
-            progress.clear_memory();
-        }
+        let load = options.begin(policy.mode)?;
         config.supports()?;
-        options.phase_memory.validate()?;
         ensure!(
             !source.is_gguf(),
             "Qwen3-VL vision requires dense BF16 safetensors weights"
         );
-        let weight_budget = options.weight_budget;
-        let policy = options.resident_policy(policy);
-        let loading = crate::model::ResidentLoading::new(&source, &device, &policy);
-        let placement = Placement::from_archive(
-            source.into_owned(),
-            vec![PlacementOwner::new("vision", device.clone(), weight_budget)],
-        )?;
-        if let Some(config) = &policy.lora {
-            placement.configure_lora(config)?;
-        }
-        let inner = Tower::declare(&config.tower, placement.clone(), device).await?;
-        placement.require_dense_weights(DType::BF16)?;
-        let training = loading
-            .materialize_admitted(&placement, None, || Ok(crate::decoder::StateSpec::default()), admit)
-            .await?;
-        if let Some(progress) = &policy.progress {
-            progress.stage("ready");
-        }
-        Ok(Self {
-            config,
-            inner,
-            training,
-        })
+        load.component("vision", source, &device)?
+            .load(
+                &policy,
+                admit,
+                async |placement| {
+                    let inner = Tower::declare(&config.tower, placement.clone(), device).await?;
+                    placement.require_dense_weights(DType::BF16)?;
+                    Ok(Self {
+                        config,
+                        inner,
+                        training: None,
+                    })
+                },
+                |model| &mut model.training,
+            )
+            .await
     }
     pub fn parameters(&self) -> Result<clumsy_nn::Parameters> {
         Ok(self
@@ -255,8 +248,8 @@ impl VisionEncoder {
     pub fn placement(&self) -> &Placement {
         self.inner.placement()
     }
-    pub async fn encode(&self, images: &PreparedImages) -> Result<VisualFeatures> {
-        self.encode_observed(images, |_, _| {}).await
+    pub fn encode(&self, images: &PreparedImages) -> impl Future<Output = Result<VisualFeatures>> {
+        self.encode_observed(images, |_, _| {})
     }
     pub async fn encode_observed(
         &self,
@@ -274,8 +267,8 @@ impl VisionEncoder {
     }
     /// Encode a nonempty ordered image batch. The shared tower executes each
     /// image independently and preserves its main and DeepStack projections.
-    pub async fn encode_images(&self, images: &PreparedImages) -> Result<Vec<VisualFeatures>> {
-        self.encode_images_observed(images, |_, _| {}).await
+    pub fn encode_images(&self, images: &PreparedImages) -> impl Future<Output = Result<Vec<VisualFeatures>>> {
+        self.encode_images_observed(images, |_, _| {})
     }
     /// Observer names retain the shared tower's `image.{index}.` prefix.
     pub async fn encode_images_observed(

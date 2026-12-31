@@ -34,6 +34,7 @@ use clumsy_tensor::{
     },
     without_tuning,
 };
+use clumsy_transformer::decoder::Submission;
 use clumsy_transformer::{
     AutoTransformerModel,
     Logits,
@@ -229,7 +230,7 @@ async fn prompt_tail(device: &Device) -> Result<()> {
         let mut generator = model
             .without_eos_stops()
             .into_generator(NonZeroUsize::new(13).unwrap())?;
-        generator.submit(fixture::prompt(14, 11), 3)?;
+        generator.submit(Submission::new(fixture::prompt(14, 11), 3))?;
         let partial = generator.step().await?;
         assert!(partial.tokens.is_empty() && partial.failed.is_empty());
         assert_eq!(partial.processed_tokens, 13);
@@ -326,7 +327,7 @@ async fn exercise(device: Device) -> Result<()> {
         "fixture must cross an attention boundary"
     );
     let feedback = fixture::prompt(first_capacity + 3 - prompt.len(), 53);
-    let request = generator.submit(prompt.clone(), feedback.len() as u32)?;
+    let request = generator.submit(Submission::new(prompt.clone(), feedback.len() as u32))?;
     generator.force_tokens(request, &feedback)?;
     let start = generator.replay_stats();
     let before = tuning_counts();
@@ -398,12 +399,12 @@ async fn exercise(device: Device) -> Result<()> {
     assert_eq!(generator.cache_usage().live_blocks, 0);
 
     // A cancelled request and a different request reuse the same decoder safely.
-    let cancelled = generator.submit(fixture::prompt(14, 19), 8)?;
+    let cancelled = generator.submit(Submission::new(fixture::prompt(14, 19), 8))?;
     generator.step().await?;
     assert!(generator.cancel(cancelled));
     assert!(generator.is_idle());
     assert_eq!(generator.cache_usage().live_blocks, 0);
-    let request = generator.submit(fixture::prompt(14, 71), 5)?;
+    let request = generator.submit(Submission::new(fixture::prompt(14, 71), 5))?;
     let changed = fixture::prompt(5, 103);
     generator.force_tokens(request, &changed)?;
     let mut emitted = Vec::new();

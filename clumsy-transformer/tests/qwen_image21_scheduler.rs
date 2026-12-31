@@ -83,6 +83,8 @@ fn fixed_checkpoint_keeps_its_sample_grid() -> Result<()> {
     assert_eq!(schedule.sigmas()[8], 0.);
     assert_eq!(schedule.timesteps()[7], samples[7] * 1000.);
     assert!(config.schedule(32, 32, 40).is_err());
+    assert!(config.schedule(32, 31, 8).is_err());
+    assert!(config.schedule(2048, 2, 8).is_ok());
     Ok(())
 }
 
@@ -476,7 +478,7 @@ async fn check_denoising(device: Device, backend: &str, strict: bool) -> Result<
                     .await?
                     .report(&format!("{backend}.first_gap.previous_latent"));
                 let time = model_timestep(session.state().schedule().timesteps()[index])?;
-                let velocity = model.velocity(&item(&samples, index)?, &text, time).await?;
+                let velocity = model.velocity(&item(&samples, index)?, &text, &[], time).await?;
                 Difference::measure(&velocity, &item(&velocities, index)?)
                     .await?
                     .report(&format!("{backend}.first_gap.same_input_velocity"));

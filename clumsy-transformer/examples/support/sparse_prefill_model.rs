@@ -80,7 +80,7 @@ pub async fn model(device: Device, profile: Option<ModelProfile>) -> Result<Auto
     // physical-scale GGML products where supported. Native BF16 reconstruction
     // alone intentionally uses decoded products and cannot exercise this tuner.
     // These are canonical model-order weights, not the converter's permuted GGUF rows.
-    let bytes = gguf(&entries);
+    let bytes = gguf(None, &entries);
     let source = GgufArchive::from_bytes(&bytes)?.into_inference_weight_source()?;
     let config = TransformerConfig::from_json(serde_json::json!({
         "model_type": "smollm3", "hidden_size": HIDDEN, "intermediate_size": 256,

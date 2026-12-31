@@ -4,6 +4,8 @@ use super::*;
 use clumsy_transformer::qwen::qwen3_tts::{
     ModelIdentity,
     PreparedSpeaker,
+    SAMPLE_RATE,
+    SAMPLES_PER_FRAME,
     Voice,
     generator::ModelKind,
 };
@@ -122,19 +124,19 @@ pub(crate) fn list_voices(controller: &Controller) -> Result<Response<ResponseBo
         json!({"profile":config.profile.id,"voices":voices}),
     ))
 }
-pub(crate) async fn design(
+pub(crate) fn design(
     request: Request<Incoming>,
     controller: &Controller,
     peer: LocalSocket,
-) -> Result<Response<ResponseBody>, ApiError> {
-    run(request, controller, peer, Action::Design).await
+) -> impl Future<Output = Result<Response<ResponseBody>, ApiError>> {
+    run(request, controller, peer, Action::Design)
 }
-pub(crate) async fn save_voice(
+pub(crate) fn save_voice(
     request: Request<Incoming>,
     controller: &Controller,
     peer: LocalSocket,
-) -> Result<Response<ResponseBody>, ApiError> {
-    run(request, controller, peer, Action::Save).await
+) -> impl Future<Output = Result<Response<ResponseBody>, ApiError>> {
+    run(request, controller, peer, Action::Save)
 }
 
 fn prepare_job(action: Action, body: &[u8], config: &Configured, controller: &Controller) -> Result<Job, ApiError> {
@@ -165,7 +167,7 @@ fn prepare_job(action: Action, body: &[u8], config: &Configured, controller: &Co
             // A new validated design replaces the one retained preview. Releasing
             // it before reservation also permits regeneration at capacity one.
             controller.speech.extra.preview.borrow_mut().take();
-            let bytes = 56 + generation.max_frames as u64 * 1920 * 4;
+            let bytes = crate::synthesize::wav_bytes(generation.max_frames) as u64;
             let output = controller.output_budget.reserve(bytes)?;
             Ok(Job::Design {
                 request,
@@ -218,7 +220,7 @@ fn prepare_job(action: Action, body: &[u8], config: &Configured, controller: &Co
             // reference frontend have accepted this request.
             config
                 .synthesizer
-                .validate_reference(&samples, 24_000)
+                .validate_reference(&samples, SAMPLE_RATE)
                 .map_err(|error| ApiError::invalid("preview_id", format!("{error:#}")))?;
             Ok(Job::Save {
                 request,
@@ -265,7 +267,7 @@ impl Job {
         };
         let options = SynthesisOptions {
             generation,
-            load: LoadOptions {
+            load: ResidentOptions {
                 weight_budget: config.settings.weight_budget,
                 phase_memory: config.settings.phase_memory,
                 retained_host_bytes: retained,
@@ -304,7 +306,7 @@ impl Job {
                 // admission exactly once. The WAV is already in output_budget.
                 let speaker = config
                     .synthesizer
-                    .prepare_speaker_checked(&samples, 24_000, device, options, || cancelled(cancel))
+                    .prepare_speaker_checked(&samples, SAMPLE_RATE, device, options, || cancelled(cancel))
                     .await
                     .map_err(|error| ApiError::execution(error, &state.job, None, config.settings.phase_memory))?;
                 Ok(Prepared::Save {
@@ -335,15 +337,10 @@ impl Prepared {
                 output,
             } => {
                 state.phase("encoding");
-                if speech.sample_rate != 24_000
-                    || speech.frames == 0
-                    || speech.frames > config.settings.max_frames
-                    || speech.frames.checked_mul(1920) != Some(speech.samples.len())
-                {
+                if speech.waveform.frames() > config.settings.max_frames {
                     return Err(ApiError::internal("invalid native voice preview extent"));
                 }
-                let wav =
-                    crate::synthesize::encode_wav(&speech.samples, speech.sample_rate).map_err(ApiError::internal)?;
+                let wav = crate::synthesize::encode_wav(&speech.waveform);
                 let preview = Rc::new(Preview {
                     id: id.into(),
                     base: config.synthesizer.identity().clone(),
@@ -352,8 +349,8 @@ impl Prepared {
                     input: request.input,
                     language: request.language,
                     seed: speech.seed,
-                    frames: speech.frames,
-                    samples: speech.samples.len(),
+                    frames: speech.waveform.frames(),
+                    samples: speech.waveform.samples().len(),
                     finish: crate::synthesize::finish_reason(speech.finish_reason),
                     wav: output.into_bytes(wav)?,
                 });
@@ -374,11 +371,11 @@ impl Prepared {
                 let prompt = speaker.to_safetensors().map_err(ApiError::internal)?;
                 let metadata = speech_profiles::VoiceMetadata {
                     format: speech_profiles::VOICE_FORMAT.into(),
-                    id: request.id,
-                    name: request.name,
-                    description: preview.description.clone(),
-                    input: preview.input.clone(),
-                    language: preview.language.clone(),
+                    id: request.id.into(),
+                    name: request.name.into(),
+                    description: preview.description.as_str().into(),
+                    input: preview.input.as_str().into(),
+                    language: preview.language.as_str().into(),
                     seed: preview.seed,
                     base: preview.base.clone(),
                     designer: preview.designer.clone(),
@@ -386,7 +383,7 @@ impl Prepared {
                     preparation_version: speech_profiles::PREPARATION_VERSION,
                     embedding_size: speaker.values().len(),
                     embedding_dtype: "F32".into(),
-                    sample_rate: 24_000,
+                    sample_rate: SAMPLE_RATE,
                     channels: 1,
                     samples: preview.samples,
                 };
@@ -428,15 +425,9 @@ async fn run(
     worker.run(work.status(action), async move |run| {
         let state = run.state();
         let prepared = run
-            .audio(
-                &shared,
-                config.selector,
-                retained,
-                async |device, retained, progress| {
-                    work.execute(&config, device, retained, progress, &run.cancel, state)
-                        .await
-                },
-            )
+            .audio(&shared, config.selector, retained, |device, retained, progress| {
+                work.execute(&config, device, retained, progress, &run.cancel, state)
+            })
             .await?;
         let result = prepared.publish(&run.id, &config, &previews, state, &run.cancel);
         if let Some(job) = state.job.borrow_mut().as_mut() {
@@ -446,11 +437,11 @@ async fn run(
                     job["finish_reason"] = preview.finish.into();
                     job["frames"] = preview.frames.into();
                     job["samples"] = preview.samples.into();
-                    job["sample_rate"] = 24_000.into();
+                    job["sample_rate"] = SAMPLE_RATE.into();
                     job["seed"] = preview.seed.to_string().into();
                 }
                 Ok(Completed::Save(voice)) => {
-                    job["voice"] = voice.id.clone().into();
+                    job["voice"] = voice.id.as_ref().into();
                     job["mode"] = "x_vector_only".into();
                     job["embedding_size"] = voice.embedding_size.into();
                 }
@@ -468,7 +459,7 @@ async fn run(
             .header("x-request-id", response_id.as_ref())
             .header("x-clumsy-preview-id", preview.id.as_str())
             .header("x-clumsy-finish-reason", preview.finish)
-            .header("x-clumsy-sample-rate", "24000")
+            .header("x-clumsy-sample-rate", SAMPLE_RATE)
             .header("x-clumsy-seed", preview.seed.to_string())
             .body(ResponseBody::full(preview.wav.clone()))
             .map_err(ApiError::internal),
@@ -483,35 +474,19 @@ fn decode_preview(preview: &Preview) -> anyhow::Result<Vec<f32>> {
     ensure!(
         preview.frames > 0
             && preview.frames <= Synthesizer::MAX_FRAMES
-            && preview.frames.checked_mul(1920) == Some(preview.samples),
+            && preview.frames.checked_mul(SAMPLES_PER_FRAME) == Some(preview.samples),
         "preview has an invalid frame/sample extent"
     );
-    let data = preview
-        .samples
-        .checked_mul(4)
-        .context("preview sample extent overflow")?;
-    ensure!(bytes.len() == data + 56, "preview WAV length changed");
-    let u16_at = |offset: usize| u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap());
-    let u32_at = |offset: usize| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
     ensure!(
-        &bytes[..4] == b"RIFF"
-            && u32_at(4) as usize == data + 48
-            && &bytes[8..16] == b"WAVEfmt "
-            && u32_at(16) == 16
-            && u16_at(20) == 3
-            && u16_at(22) == 1
-            && u32_at(24) == 24_000
-            && u32_at(28) == 96_000
-            && u16_at(32) == 4
-            && u16_at(34) == 32
-            && &bytes[36..40] == b"fact"
-            && u32_at(40) == 4
-            && u32_at(44) as usize == preview.samples
-            && &bytes[48..52] == b"data"
-            && u32_at(52) as usize == data,
+        bytes.len() == crate::synthesize::wav_bytes(preview.frames),
+        "preview WAV length changed"
+    );
+    let header = crate::synthesize::wav_header(preview.samples);
+    ensure!(
+        bytes.starts_with(&header),
         "preview WAV is not the retained mono 24 kHz IEEE F32 encoding"
     );
-    Ok(bytes[56..]
+    Ok(bytes[header.len()..]
         .as_chunks::<4>()
         .0
         .iter()
@@ -528,7 +503,7 @@ mod tests {
     #[test]
     fn native_preview_decode_keeps_bits_and_rejects_changed_extent_or_format() -> anyhow::Result<()> {
         let samples = (0..1920).map(|i| (i as f32 * 0.031).sin() * 0.5).collect::<Vec<_>>();
-        let wav = crate::synthesize::encode_wav(&samples, 24_000)?;
+        let wav = crate::synthesize::encode_wav(&clumsy_transformer::qwen::qwen3_tts::Waveform::new(&samples, 1)?);
         let budget = output::Budget::new(1);
         let bytes = budget.reserve(wav.len() as u64)?.into_bytes(wav)?;
         let mut preview = Preview {

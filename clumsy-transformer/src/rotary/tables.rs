@@ -123,8 +123,8 @@ impl Rotary {
         Self::from_angles(shape::cat(&[&angles, &angles], 2).await?, 1., Layout::HeadMajor).await
     }
 
-    pub(crate) async fn adjacent(angles: Tensor) -> Result<Self> {
-        Self::from_angles(angles, 1., Layout::Adjacent).await
+    pub(crate) fn adjacent(angles: Tensor) -> impl Future<Output = Result<Self>> {
+        Self::from_angles(angles, 1., Layout::Adjacent)
     }
 
     pub(crate) fn from_adjacent(cos: Tensor, sin: Tensor) -> Self {

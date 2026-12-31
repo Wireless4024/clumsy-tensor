@@ -52,6 +52,8 @@ fn queued_file_write_progresses_under_renewed_reads() -> Result<()> {
                     staging_slots: 1,
                 },
             )?;
+            assert_eq!(&*queue.file_io_stats(), &[clumsy_runtime::fs::IoStats::default()]);
+            assert!(queue.0.copies[0].buffers.registered().is_none());
             let held = queue.0.copies[0].slots.acquire().await;
             let started = Rc::new(Cell::new(false));
             let reads = Rc::new(Cell::new(0usize));

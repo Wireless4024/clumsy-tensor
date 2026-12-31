@@ -59,8 +59,8 @@ fn reference(backend: &str) -> Result<Reference> {
         fixture("qwen_image21_cache").join(format!("reference-bf16-{backend}.json")),
     )?)?)
 }
-async fn model(device: Device) -> Result<Transformer> {
-    Transformer::load(fixture("qwen_image21_dit").join("transformer"), device).await
+fn model(device: Device) -> impl Future<Output = Result<Transformer>> {
+    Transformer::load(fixture("qwen_image21_dit").join("transformer"), device)
 }
 async fn inputs(device: &Device) -> Result<(Tensor, Tensor)> {
     let mut archive = SourceArchive::open(fixture("qwen_image21_dit").join("reference-bf16-cpu.safetensors")).await?;
@@ -164,11 +164,11 @@ async fn numerical(device: Device, backend: &str, wide: Option<bool>, strict: bo
             .await?;
         let mut observed = BTreeMap::new();
         let (velocity, cache) = model
-            .prefill_observed(&latents, &text, first.timestep, case.retained_bytes, |name, x| {
+            .prefill_observed(&latents, &text, &[], first.timestep, case.retained_bytes, |name, x| {
                 assert!(observed.insert(name.to_owned(), x.clone()).is_none());
             })
             .await?;
-        same(&velocity, &model.velocity(&latents, &text, first.timestep).await?).await?;
+        same(&velocity, &model.velocity(&latents, &text, &[], first.timestep).await?).await?;
         assert_eq!(cache.layers.len(), model.config().num_layers);
         assert_eq!(cache.text_rows(), case.text_rows);
         assert_eq!(cache.geometry(), [case.height, case.width]);
@@ -208,7 +208,7 @@ async fn numerical(device: Device, backend: &str, wide: Option<bool>, strict: bo
             assert_eq!(snapshot(&cache).await?, before);
             diagnose_internal(
                 &output,
-                &model.velocity(&input, &text, step.timestep).await?,
+                &model.velocity(&input, &text, &[], step.timestep).await?,
                 &format!("{}.{}.cached_vs_uncached", case.name, step.name),
             )
             .await?;
@@ -220,27 +220,27 @@ async fn numerical(device: Device, backend: &str, wide: Option<bool>, strict: bo
 async fn contract(device: Device) -> Result<()> {
     let model = model(device.clone()).await?;
     let (latents, text) = inputs(&device).await?;
-    let limit = model.prefix_cache_bytes(3)?;
+    let limit = model.config().prefix_cache_bytes(3, &[])?;
     assert_eq!(limit, 6144);
-    assert!(model.prefix_cache_bytes(0).is_err());
-    assert!(model.prefix_cache_bytes(8192).is_err());
-    assert!(model.prefix_cache_bytes(usize::MAX).is_err());
+    assert!(model.config().prefix_cache_bytes(0, &[]).is_err());
+    assert!(model.config().prefix_cache_bytes(8192, &[]).is_err());
+    assert!(model.config().prefix_cache_bytes(usize::MAX, &[]).is_err());
     let acquisitions = model.placement().stats()?.outer_acquisitions;
-    assert!(model.prefill(&latents, &text, 0.73, limit - 1).await.is_err());
+    assert!(model.prefill(&latents, &text, &[], 0.73, limit - 1).await.is_err());
     assert_eq!(model.placement().stats()?.outer_acquisitions, acquisitions);
     let mut mutable_text = TensorMut::copy(&text).await?;
     let alias = mutable_text.to_tensor();
-    let (first, cache) = model.prefill(&latents, &alias, 0.73, limit).await?;
+    let (first, cache) = model.prefill(&latents, &alias, &[], 0.73, limit).await?;
     let before = snapshot(&cache).await?;
     let expected = cache.velocity(&latents, 0.37).await?;
     let changed = latents.add_scalar(BF16::from_f32(0.25)).await?;
-    let (_, image_changed) = model.prefill(&changed, &alias, 0.73, limit).await?;
+    let (_, image_changed) = model.prefill(&changed, &alias, &[], 0.73, limit).await?;
     assert_eq!(snapshot(&image_changed).await?, before);
-    let (_, time_changed) = model.prefill(&latents, &alias, 0.37, limit).await?;
+    let (_, time_changed) = model.prefill(&latents, &alias, &[], 0.37, limit).await?;
     assert_eq!(snapshot(&time_changed).await?, before);
     drop((image_changed, time_changed));
     mutable_text.fill(BF16::from_f32(0.)).await?;
-    let (_, other) = model.prefill(&latents, &alias, 0.73, limit).await?;
+    let (_, other) = model.prefill(&latents, &alias, &[], 0.73, limit).await?;
     assert_ne!(snapshot(&other).await?, before);
     assert_ne!(
         values(&other.velocity(&latents, 0.37).await?).await?,
@@ -394,27 +394,20 @@ fn cancelled_prefill_contract(
 ) -> Result<()> {
     let first_block = Cell::new(false);
     {
-        let mut future =
-            std::pin::pin!(
-                model.prefill_with_references_observed(latent, text, references, 0.73, limit, |name, _| {
-                    if name == "transformer_blocks.0" {
-                        first_block.set(true);
-                    }
-                })
-            );
+        let mut future = std::pin::pin!(
+            model.prefill_observed(latent, text, references, 0.73, limit, |name, _| {
+                if name == "transformer_blocks.0" {
+                    first_block.set(true);
+                }
+            })
+        );
         cancel_at(future.as_mut(), || Ok(first_block.get()))?;
         assert!(model.placement().stats()?.active_leases > 0);
     }
     assert_eq!(model.placement().stats()?.active_leases, 0);
     clumsy_runtime::block_on(async {
-        let (actual, cache) = model
-            .prefill_with_references(latent, text, references, 0.73, limit)
-            .await?;
-        same(
-            &actual,
-            &model.velocity_with_references(latent, text, references, 0.73).await?,
-        )
-        .await?;
+        let (actual, cache) = model.prefill(latent, text, references, 0.73, limit).await?;
+        same(&actual, &model.velocity(latent, text, references, 0.73).await?).await?;
         assert_eq!(cache.layers.len(), 2);
         Ok::<_, anyhow::Error>(())
     })
@@ -523,7 +516,7 @@ fn cancelled_multiple_reference_prefill_and_session_preserve_ownership() -> Resu
             slots: 4..10,
         },
     ];
-    let limit = model.references_prefix_cache_bytes(
+    let limit = model.config().prefix_cache_bytes(
         text.layout().dim(0),
         &[
             ReferenceShape {

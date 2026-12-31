@@ -227,7 +227,7 @@ def inspect(path, selector):
             if meta and meta.start <= a < b <= meta.start + meta.duration:
                 print(f"  The whole gap is inside the caller wait for {meta.name} {meta.id}.")
             if "placement.acquire_group" in groups:
-                print("  For rolling weights, inspect GroupLoader::run in clumsy-nn/src/placement/streaming.rs; "
+                print("  For rolling weights, inspect StreamingPlan::run in clumsy-nn/src/placement/streaming.rs; "
                       "it polls loading with compute.")
         elif read:
             print("  No adjacent phase lookahead.poll markers wholly inside the first read; polling delay is unknown.")

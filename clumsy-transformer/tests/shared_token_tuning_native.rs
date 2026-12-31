@@ -246,10 +246,10 @@ async fn refinement(device: Device) -> Result<()> {
         route: WorkloadRoute::Append,
         all_logits: false,
         conditioned: false,
-        lanes: vec![WorkloadLane {
+        lanes: Box::new([WorkloadLane {
             new_tokens,
             ..Default::default()
-        }],
+        }]),
     });
     let plan = snapshot.plan_with_seeds(
         PreparationBudget {

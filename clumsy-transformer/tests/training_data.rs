@@ -17,6 +17,7 @@ use clumsy_tensor::autograd::{
     backward,
 };
 use clumsy_tensor::bytes::to_le_bytes;
+use clumsy_transformer::TransformerModel;
 use clumsy_transformer::{
     U24,
     chat::{
@@ -385,8 +386,8 @@ async fn prepared_labels_drive_real_smollm_gradients_and_parameter_updates() -> 
     let variables = VarBuilder::from_store(store.clone(), DType::BF16, device.clone()).with_rng(Rng::new(42));
     let mut model_config = Config::from_json(serde_json::from_str(include_str!("fixtures/smollm3/config.json"))?)?;
     model_config.decoder.num_hidden_layers = 1;
-    model_config.decoder.no_rope_layers = Some(vec![1]);
-    model_config.decoder.layer_types = Some(vec!["full_attention".into()]);
+    model_config.decoder.no_rope_layers = Some(Box::new([1]));
+    model_config.decoder.layer_types = Some(Box::new(["full_attention".into()]));
     let model = Model::from_variables(model_config, variables)
         .await?
         .with_kv_format(KvFormat::Bf16);

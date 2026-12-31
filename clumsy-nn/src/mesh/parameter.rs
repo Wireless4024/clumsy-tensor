@@ -1,7 +1,10 @@
 //! A logical parameter and the three views of it in a mesh program.
 use std::rc::Rc;
 
-use anyhow::ensure;
+use anyhow::{
+    Context,
+    ensure,
+};
 use clumsy_tensor::mesh::{
     Declared,
     InputBinding,
@@ -301,27 +304,34 @@ fn stored_inputs<P: RegionInputs<Option<Tensor>>>(
         let Some(binding) = plan.binding(index) else {
             continue;
         };
-        let name = &*binding.name;
-        let stored = &plan.values()[index];
-        if !stored.label.layout.holds(coord) {
-            ensure!(!model.contains(name)?, "{coord} stores {name} outside its placement");
-            continue;
-        }
-        if let StorageFormat::Encoded(_) = stored.label.format {
-            let expected = super::held(&stored.label, coord)?;
-            let tensor = model.frozen_encoded(name, &expected)?;
-            ensure!(
-                !stored.tracked && tensor.format() == stored.label.format,
-                "encoded binding mismatch for {name}"
-            );
-            *input = Some(tensor);
-            continue;
-        }
-        let variable = model.named_parameter(name)?;
-        check_variable(&variable, name, stored, coord)?;
-        *input = Some(variable.tensor().clone());
+        *input = stored_input(model, &binding.name, &plan.values()[index], coord)
+            .with_context(|| format!("input {index} at {coord}"))?;
     }
     Ok(inputs)
+}
+
+fn stored_input(
+    model: &VarStore,
+    name: &str,
+    stored: &clumsy_tensor::mesh::PlannedValue,
+    coord: MeshCoord,
+) -> Result<Option<Tensor>> {
+    if !stored.label.layout.holds(coord) {
+        ensure!(!model.contains(name)?, "{name} stored outside its placement");
+        return Ok(None);
+    }
+    if let StorageFormat::Encoded(_) = stored.label.format {
+        let expected = super::held(&stored.label, coord)?;
+        let tensor = model.frozen_encoded(name, &expected)?;
+        ensure!(
+            !stored.tracked && tensor.format() == stored.label.format,
+            "encoded binding mismatch for {name}"
+        );
+        return Ok(Some(tensor));
+    }
+    let variable = model.named_parameter(name)?;
+    check_variable(&variable, name, stored, coord)?;
+    Ok(Some(variable.tensor().clone()))
 }
 
 pub(super) fn check_variable(
@@ -336,7 +346,7 @@ pub(super) fn check_variable(
         Some(held) => held == &expected,
         None => !expected.is_cut() && variable.whole_dims() == expected.whole(),
     };
-    ensure!(matches, "{coord} holds the wrong ranges of {name}");
+    ensure!(matches, "wrong ranges of {name}");
     ensure!(
         variable.policy().enabled == stored.tracked,
         "selection mismatch for {name}"

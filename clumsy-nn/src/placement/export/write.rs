@@ -415,7 +415,7 @@ async fn merge_value(
     value: &ExportValue,
     state: &LoraState,
 ) -> Result<(Vec<u8>, MergedWeight)> {
-    use clumsy_compute::ops::UMul;
+    use crate::lora::check_merged_weight;
     let norm = |values: &mut dyn Iterator<Item = f64>| values.map(|value| value * value).sum::<f64>().sqrt();
     let ValueSource::Contiguous(range) = &value.source else {
         anyhow::bail!("merged export requires dense source bytes: {}", value.info.name);
@@ -437,25 +437,11 @@ async fn merge_value(
         .reshape(value.info.shape.as_slice())?,
     };
     drop(bytes);
-    let a = state.a().detach().to_device(&cpu).await?;
-    let b = state.b().detach().to_device(&cpu).await?;
-    // A pointwise convolution stores trailing unit axes; the product has the same elements.
-    let delta = b
-        .matmul(&a, None)
-        .await?
-        .apply(UMul(state.scaling() as f32))
-        .await?
-        .reshape(value.info.shape.as_slice())
-        .with_context(|| format!("LoRA factors do not match the shape of {}", value.info.name))?;
+    let (merged, delta) = state.merge_weight(base, &value.info).await?;
     let update_norm = norm(&mut delta.as_slice::<f32>()?.iter().map(|value| f64::from(*value)));
-    let merged = base.add_same_shape(&delta).await?;
-    drop((base, delta));
+    drop(delta);
     let (bytes, stored) = if let Some(repack) = value.info.encoding {
-        ensure!(
-            merged.as_slice::<f32>()?.iter().all(|value| value.is_finite()),
-            "non-finite merged weight {}",
-            value.info.name
-        );
+        check_merged_weight(&value.info.name, &merged)?;
         let packed = clumsy_tensor::quantized::quantize_direct(&merged, repack)
             .await
             .with_context(|| format!("pack merged weight {}", value.info.name))?;
@@ -467,11 +453,7 @@ async fn merge_value(
         // Rounding to BF16 can overflow a finite F32 sum, so check what is stored.
         let stored = merged.to_dtype(value.info.dtype).await?;
         let values = stored.to_dtype(DType::F32).await?;
-        ensure!(
-            values.as_slice::<f32>()?.iter().all(|value| value.is_finite()),
-            "non-finite merged weight {}",
-            value.info.name
-        );
+        check_merged_weight(&value.info.name, &values)?;
         (to_le_bytes(&stored).await?, values)
     };
     let rounding_norm = norm(

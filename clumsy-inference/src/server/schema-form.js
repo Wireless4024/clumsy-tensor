@@ -7,6 +7,10 @@ function copyJson(value) { return value === undefined ? undefined : JSON.parse(J
 // A draft stores only explicit intent. Resolved values are display hints, never
 // silently copied into overrides when a different setting changes.
 class SchemaDraft {
+  static deviceError(device, capabilities) {
+    const backend = device?.trim().split(/[:(]/, 1)[0];
+    return capabilities?.build?.[backend] === false ? "This executable does not include the selected backend." : "";
+  }
   constructor(schema, values = {}, resolved = {}) {
     this.schema = schema; this.values = copyJson(values); this.resolved = copyJson(resolved);
   }
@@ -102,8 +106,8 @@ class SchemaForm {
       throw new Error("Complete the highlighted configuration fields.");
     }
     const value = this.draft.value();
-    const device = value.overrides?.device;
-    if (device && this.capabilities?.build?.[device.split("(")[0]] === false) throw new Error("This executable does not include the selected backend.");
+    const error = SchemaDraft.deviceError(value.overrides?.device, this.capabilities);
+    if (error) throw new Error(error);
     const kv = value.overrides?.kv_format;
     if (this.imageInput() && kv && kv !== "bf16") throw new Error("Image input requires automatic or BF16 KV.");
     const fact = this.capabilities?.kv_formats?.find(item => item.format === (kv?.startsWith("turboquant:") ? "turboquant:K:V" : kv));

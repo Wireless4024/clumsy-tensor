@@ -1104,8 +1104,7 @@ fn hf_fp8_pairs_use_async_loader_with_one_tiny_slot() -> Result<()> {
                         slot_bytes: 32,
                         slots_per_owner: 1,
                     },
-                )
-                .await?;
+                )?;
                 placement.resolve(Some(&PlacementProfile {
                     default_residency: Residency::Streamed,
                     staging_bytes: Some(32),

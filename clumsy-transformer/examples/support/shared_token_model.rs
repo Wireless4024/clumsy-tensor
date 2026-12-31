@@ -70,7 +70,7 @@ pub fn archive() -> Result<(TransformerConfig, Vec<u8>)> {
         }
         entries.push((name.to_owned(), vec![n, k], 8, bytes));
     }
-    let bytes = fixture_gguf::gguf(&entries);
+    let bytes = fixture_gguf::gguf(Some("qwen35"), &entries);
     let config = TransformerConfig::from_json(serde_json::json!({
         "model_type": "qwen3_5_text", "hidden_size": HIDDEN, "intermediate_size": 256,
         "num_hidden_layers": 1, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 32,

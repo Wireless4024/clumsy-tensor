@@ -42,7 +42,6 @@ mod streaming;
 pub(crate) use cache::AdmissionBlocked;
 pub use streaming::{
     ExecutionCluster,
-    GroupLoader,
     ResolvedCluster,
     StreamingPlan,
     StreamingReport,
@@ -54,8 +53,11 @@ mod resource;
 pub use loading::{
     LoadOptions,
     LoadingStats,
-    PreparedGroup,
     WeightLoader,
+};
+pub use resource::{
+    AdmittedResident,
+    ResidentPlan,
 };
 mod export;
 mod regions;
@@ -113,6 +115,7 @@ struct Inner {
     owners: Vec<PlacementOwner>,
     groups: ResidencyGroups,
     runtime: RefCell<Runtime>,
+    releases: RefCell<Vec<Release>>,
     lora: RefCell<Option<lora::Declarations>>,
 }
 struct Runtime {
@@ -132,7 +135,7 @@ struct Runtime {
     names: BTreeMap<Rc<str>, usize>,
     entries: Vec<Entry>,
     blocks: Vec<blocks::Block>,
-    group_ids: BTreeMap<String, usize>,
+    group_ids: BTreeMap<Rc<str>, usize>,
     groups: Vec<Group>,
     resolved: Option<ResolvedPlacement>,
     failure: Option<String>,
@@ -141,15 +144,43 @@ struct Runtime {
     loaded_groups: u64,
     transfer_bytes: u64,
     cache: cache::Cache,
-    units: Vec<usize>,
-    rolling_slots: Option<(usize, usize)>,
+    eviction: Eviction,
     // Model ties affect selection, not the alias schema of the archive or its exports.
     selection_aliases: crate::StateAliases,
     full_rank: Option<BTreeSet<Rc<str>>>,
-    training: Option<crate::VarStore>,
-    loading: Option<Box<loading::Loading>>,
-    /// LoRA factor bytes per owner that the resolved layout still has to allocate.
-    pending_factor_bytes: Vec<u64>,
+    mode: Mode,
+}
+enum Eviction {
+    PerBlock,
+    Units {
+        groups: Box<[usize]>,
+        rolling_slots: Option<(usize, usize)>,
+    },
+}
+enum Mode {
+    Synchronous,
+    Concurrent(Box<loading::Loading>),
+    Training(crate::VarStore),
+}
+impl Runtime {
+    fn training(&self) -> Option<&crate::VarStore> {
+        match &self.mode {
+            Mode::Training(store) => Some(store),
+            _ => None,
+        }
+    }
+    fn loading(&self) -> Option<&loading::Loading> {
+        match &self.mode {
+            Mode::Concurrent(loader) => Some(loader),
+            _ => None,
+        }
+    }
+    fn loading_mut(&mut self) -> &mut loading::Loading {
+        let Mode::Concurrent(loader) = &mut self.mode else {
+            unreachable!("WeightLoader configures concurrent mode")
+        };
+        loader
+    }
 }
 struct Entry {
     qat_projection: bool,
@@ -166,6 +197,7 @@ impl Entry {
     }
 }
 struct Group {
+    name: Rc<str>,
     members: Vec<usize>,
     blocks: Vec<usize>,
     owner: usize,
@@ -176,7 +208,7 @@ struct Group {
 #[derive(Clone, Debug, Serialize)]
 pub struct PlacementStats {
     pub source: ArchiveReadStats,
-    pub resident_weight_bytes: BTreeMap<String, u64>,
+    pub resident_weight_bytes: BTreeMap<Box<str>, u64>,
     pub cache: CacheStats,
     pub outer_acquisitions: u64,
     pub nested_acquisitions: u64,
@@ -193,50 +225,6 @@ impl fmt::Debug for Placement {
     }
 }
 impl Placement {
-    /// Explicit startup routing over one archive and shared execution owners.
-    /// The returned profile is resolved after module declarations and before any
-    /// payload is read. Native state metadata preserves encoding and aliases.
-    /// The default owner is retained, not reopened.
-    pub fn from_env(source: SourceArchive<'static>, default: Device) -> Result<(Self, PlacementProfile)> {
-        let spec = match std::env::var("CLUMSY_PLACEMENT") {
-            Ok(value) => value,
-            Err(std::env::VarError::NotPresent) => String::new(),
-            Err(error) => return Err(error).context("read CLUMSY_PLACEMENT"),
-        };
-        Self::from_spec(source, default, &spec)
-    }
-    /// Programmatic form of from_env. Source bytes bound the per-owner weight
-    /// budget; this is not a prediction of activation/gradient/optimizer memory.
-    pub fn from_spec(source: SourceArchive<'static>, default: Device, spec: &str) -> Result<(Self, PlacementProfile)> {
-        Self::from_spec_with_packing(source, default, spec, None)
-    }
-    /// Resident routing with optional compact inference blocks. The per-owner
-    /// source budget includes conservative alignment headroom when packing is
-    /// selected. Block size limits packing, not oversized individual tensors or
-    /// host staging. Explicit owner limits remain available through new().
-    pub fn from_spec_with_packing(
-        source: SourceArchive<'static>,
-        default: Device,
-        spec: &str,
-        block_bytes: Option<u64>,
-    ) -> Result<(Self, PlacementProfile)> {
-        Self::from_spec_with_budget(source, default, spec, block_bytes, None)
-    }
-    /// Optional hard weight limit for the supplied default execution device.
-    /// Explicitly routed additional devices keep independent source-sized limits.
-    pub fn from_spec_with_budget(
-        source: SourceArchive<'static>,
-        default: Device,
-        spec: &str,
-        block_bytes: Option<u64>,
-        weight_budget: Option<u64>,
-    ) -> Result<(Self, PlacementProfile)> {
-        let mut profile = PlacementProfile::from_spec(spec)?;
-        profile.weight_blocks = block_bytes.map(WeightBlocks::compact).transpose()?;
-        let placement = Self::from_profile_with_budget(source, default, &profile, weight_budget)?;
-        profile.default_compute = Some(placement.inner.owners[0].id.clone());
-        Ok((placement, profile))
-    }
     /// Bind a typed policy's compute selectors to execution owners, retaining the
     /// supplied default owner. Aliases use DeviceSelector spelling. Policy/group
     /// validation still happens at resolve(), after model declarations.
@@ -245,7 +233,7 @@ impl Placement {
     /// of dense QAT masters. Caller limits are not expanded. Fixed blocks need
     /// explicit profile caps to bound their unused capacity.
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "placement.from_profile"))]
-    pub fn from_profile_with_budget(
+    pub fn from_profile(
         source: SourceArchive<'static>,
         default: Device,
         profile: &PlacementProfile,
@@ -271,10 +259,10 @@ impl Placement {
             .iter()
             .chain(profile.rules.iter().map(|rule| &rule.compute))
         {
-            if !owners.iter().any(|owner| &owner.id == compute) {
+            if !owners.iter().any(|owner| owner.id.as_ref() == compute.as_ref()) {
                 let selector = compute.parse::<clumsy_tensor::DeviceSelector>()?;
                 owners.push(PlacementOwner::new(
-                    compute.clone(),
+                    compute.as_ref(),
                     selector.open_with_env_images()?,
                     bytes,
                 ));
@@ -295,6 +283,7 @@ impl Placement {
                 owners,
                 groups: ResidencyGroups::new(),
                 lora: RefCell::new(None),
+                releases: RefCell::default(),
                 runtime: RefCell::new(Runtime {
                     qat: None,
                     dense_qat_format: None,
@@ -316,13 +305,10 @@ impl Placement {
                     loaded_groups: 0,
                     transfer_bytes: 0,
                     cache,
-                    units: Vec::new(),
-                    rolling_slots: None,
+                    eviction: Eviction::PerBlock,
                     selection_aliases: BTreeMap::new(),
                     full_rank: None,
-                    training: None,
-                    loading: None,
-                    pending_factor_bytes: Vec::new(),
+                    mode: Mode::Synchronous,
                 }),
             }),
         })
@@ -475,10 +461,10 @@ impl Placement {
         let mut unique = vec![BTreeSet::new(); self.inner.owners.len()];
         let mut resolved = Vec::new();
         let mut assignments = Vec::new();
-        for (group, (owner, residency)) in groups.iter().zip(policies) {
+        for (group, (owner, residency)) in groups.into_iter().zip(policies) {
             let slot = *runtime
                 .group_ids
-                .get(&group.id)
+                .get(group.id.as_ref())
                 .with_context(|| format!("group {} has no logical execution handle", group.id))?;
             let mut members = Vec::new();
             let mut bytes = factor_bytes.get(&slot).copied().unwrap_or(0);
@@ -505,11 +491,11 @@ impl Placement {
             );
             assignments.push((slot, members, owner, residency));
             resolved.push(ResolvedGroup {
-                id: group.id.clone(),
-                kind: group.kind.clone(),
+                id: group.id,
+                kind: group.kind,
                 compute: self.inner.owners[owner].id.clone(),
                 residency,
-                members: group.members.clone().into_boxed_slice(),
+                members: group.members,
                 weight_bytes: bytes,
             });
         }
@@ -532,20 +518,12 @@ impl Placement {
             );
             weight_budgets.insert(self.inner.owners[i].id.clone(), budgets[i]);
         }
-        runtime.pending_factor_bytes = budgets
-            .iter()
-            .zip(&base_budgets)
-            .map(|(all, base)| all - base)
-            .collect();
         for (slot, members, owner, residency) in assignments {
-            runtime.groups[slot] = Group {
-                members,
-                blocks: Vec::new(),
-                owner,
-                residency,
-                active: 0,
-                waiting: 0,
-            };
+            let group = &mut runtime.groups[slot];
+            group.members = members;
+            group.blocks.clear();
+            group.owner = owner;
+            group.residency = residency;
         }
         let Runtime { entries, groups, .. } = &mut *runtime;
         let (blocks, clusters) = if let Some(layout) = layout {
@@ -556,7 +534,12 @@ impl Placement {
             streaming::plan(entries, groups, self.inner.owners.len(), &budgets, layout)?
         } else {
             (
-                blocks::plan(entries, groups, self.inner.owners.len(), profile.weight_blocks)?,
+                blocks::plan(
+                    entries,
+                    groups,
+                    self.inner.owners.len(),
+                    blocks::Packing::Blocks(profile.weight_blocks),
+                )?,
                 Vec::new(),
             )
         };
@@ -591,7 +574,7 @@ impl Placement {
             .collect();
         let report = ResolvedPlacement {
             format: "clumsy.resolved-placement.v1",
-            groups: resolved,
+            groups: resolved.into(),
             weight_bytes,
             weight_budgets,
             blocks,
@@ -599,89 +582,21 @@ impl Placement {
         runtime.resolved = Some(report.clone());
         Ok((report, clusters))
     }
-    /// Additional physical backing for resolved resident groups, without payload
-    /// reads or allocation. Canonical blocks are counted once; ready and pending
-    /// backing is already reflected in availability. Exact idle TensorPool reuse
-    /// reduces demand, independently of the native driver's reusable pool backing.
-    /// LoRA factors count until they are created. Deferred weights, streaming working
-    /// sets and other training state are not included.
-    pub fn resident_memory_requirements(&self) -> Result<crate::memory::MemoryRequirements> {
+    /// Check resolved residency without copying the placement report.
+    pub fn fully_resident(&self) -> Result<bool> {
         let runtime = self.inner.runtime.try_borrow().context("placement store is borrowed")?;
         runtime.ready()?;
-        let blocks = runtime
-            .groups
-            .iter()
-            .filter(|group| group.residency == Residency::Resident)
-            .flat_map(|group| group.blocks.iter().copied())
-            .collect::<BTreeSet<_>>();
-        let mut requirements = crate::memory::MemoryRequirements::default();
-        for (index, owner) in self.inner.owners.iter().enumerate() {
-            let sizes = blocks
-                .iter()
-                .filter_map(|&block| {
-                    let block = &runtime.blocks[block];
-                    (block.owner == index && block.replica.state == ResidencyState::Absent).then_some(block.bytes)
-                })
-                .collect::<Vec<_>>();
-            let bytes = runtime.cache.pools[index].additional_allocation_bytes(&sizes, owner.device.as_ref())?;
-            let factors = runtime.pending_factor_bytes.get(index).copied().unwrap_or(0);
-            requirements.add(
-                &owner.device,
-                bytes.checked_add(factors).context("resident backing extent overflow")?,
-            )?;
-        }
-        Ok(requirements)
+        Ok(runtime.fully_resident())
     }
     /// Complete resident groups only after resolve and memory preflight succeed. Deferred groups stay
     /// absent until acquired. An error never publishes a partially ready group.
-    pub async fn materialize_resident(&self) -> Result<()> {
-        self.materialize_resident_observed(|_, _, _, _| {}).await
+    pub fn materialize_resident(&self) -> impl Future<Output = Result<()>> {
+        self.materialize_resident_observed(|_, _, _, _| {})
     }
     /// Observe group boundaries outside the placement borrow. The observer stays
     /// on the caller's thread and may inspect completed allocation statistics.
     pub async fn materialize_resident_observed(&self, observe: impl FnMut(&str, bool, usize, usize)) -> Result<()> {
-        self.materialize_resident_checked(observe, |requirements| requirements.preflight().map(|_| ()))
-            .await
-    }
-    async fn materialize_resident_checked(
-        &self,
-        mut observe: impl FnMut(&str, bool, usize, usize),
-        check: impl FnOnce(&crate::memory::MemoryRequirements) -> Result<()>,
-    ) -> Result<()> {
-        check(&self.resident_memory_requirements()?)?;
-        let ids = {
-            let runtime = self.inner.runtime.try_borrow().context("placement store is borrowed")?;
-            runtime.ready()?;
-            runtime
-                .groups
-                .iter()
-                .enumerate()
-                .filter_map(|(i, g)| (g.residency == Residency::Resident).then_some(i))
-                .collect::<Vec<_>>()
-        };
-        let total = ids.len();
-        for (completed, id) in ids.into_iter().enumerate() {
-            let name = self
-                .inner
-                .runtime
-                .borrow()
-                .group_ids
-                .iter()
-                .find_map(|(name, &index)| (index == id).then(|| name.clone()))
-                .expect("declared group name");
-            observe(&name, false, completed, total);
-            ExecutionGroup {
-                placement: self.clone(),
-                id,
-            }
-            .acquire()
-            .await?
-            .finish()
-            .await?;
-            observe(&name, true, completed + 1, total);
-            clumsy_runtime::yield_now().await;
-        }
-        Ok(())
+        self.resident_plan()?.admit_weights()?.materialize(observe).await
     }
     /// Whether all resolved groups are resident on this execution owner, without
     /// acquiring weights or changing readiness.
@@ -696,13 +611,16 @@ impl Placement {
     /// are resident on the same WGPU queue. Other placements keep per-group
     /// completion so a different owner or an eviction can safely follow.
     pub async fn execute_eager<T>(&self, owner: &Device, run: impl Future<Output = Result<T>>) -> Result<T> {
-        if !is_wgpu(owner) || !self.is_resident_on(owner)? {
+        // WGPU is the only provider that can be admitted for blocking cleanup.
+        if owner.provider_owner().is_none() || !self.is_resident_on(owner)? {
             return run.await;
         }
-        let execution = self.prepare_execution(owner).await?;
-        let result = run.await;
-        execution.finish().await?;
-        result
+        self.execute(owner, run).await
+    }
+    /// Run with every placement group leased on one owner, completing submitted
+    /// work on success or error. Use `prepare_execution` to interleave capture.
+    pub async fn execute<T>(&self, owner: &Device, run: impl Future<Output = Result<T>>) -> Result<T> {
+        self.prepare_execution(owner).await?.run(run).await
     }
     /// Prepare and hold this placement's groups on one execution owner. Loading
     /// happens here, before numerical execution or native stream capture. Nested
@@ -748,12 +666,12 @@ impl Placement {
         let mut bytes = BTreeMap::new();
         for (i, owner) in self.inner.owners.iter().enumerate() {
             let size = cache::live_bytes(&runtime.blocks, i);
-            bytes.insert(owner.id.clone(), size);
+            bytes.insert(owner.id.as_ref().into(), size);
         }
         let cache = runtime.cache.snapshot(&runtime.blocks);
         let cache = {
             let mut cache = cache;
-            if let Some(loading) = &runtime.loading {
+            if let Some(loading) = runtime.loading() {
                 cache.staging_bytes += loading.allocated_staging() as u64;
             }
             cache
@@ -770,9 +688,9 @@ impl Placement {
             failure: runtime.failure.clone(),
         })
     }
-    /// Evict completed, unprotected replicas and free idle pool allocations.
+    /// Synchronously evict completed, unprotected replicas and free idle pool allocations.
     /// Active groups and escaped Tensor views remain accounted and untouched.
-    pub async fn trim_evictable(&self) -> Result<()> {
+    pub fn trim_evictable(&self) -> Result<()> {
         let mut runtime = self
             .inner
             .runtime
@@ -817,8 +735,10 @@ impl Placement {
             id
         } else {
             let id = runtime.groups.len();
-            runtime.group_ids.insert(name.into(), id);
+            let name = Rc::<str>::from(name);
+            runtime.group_ids.insert(name.clone(), id);
             runtime.groups.push(Group {
+                name,
                 members: Vec::new(),
                 blocks: Vec::new(),
                 owner: 0,
@@ -844,6 +764,9 @@ impl Placement {
     }
 }
 impl Runtime {
+    fn fully_resident(&self) -> bool {
+        self.groups.iter().all(|group| group.residency == Residency::Resident)
+    }
     fn building(&self) -> Result<()> {
         ensure!(self.failure.is_none(), "placement failed: {:?}", self.failure);
         ensure!(self.resolved.is_none(), "placement declarations are already frozen");
@@ -870,7 +793,8 @@ impl Runtime {
             .map(|(key, _)| key.clone())
             .or_else(|| self.source.tensors().get_key_value(name).map(|(key, _)| key.clone()))
     }
-    fn activate(&mut self, id: usize) -> Result<()> {
+    fn activate(&mut self, group: &ExecutionGroup) -> Result<PreparedGroup> {
+        let id = group.id;
         let active = self.groups[id]
             .active
             .checked_add(1)
@@ -881,7 +805,40 @@ impl Runtime {
             self.nested_acquisitions += 1;
         }
         self.groups[id].active = active;
-        Ok(())
+        Ok(PreparedGroup {
+            group: group.clone(),
+            owner: self.groups[id].owner,
+            finished: false,
+        })
+    }
+    fn release(&mut self, release: Release) {
+        match release {
+            Release::Completed(id) => {
+                let active = &mut self.groups[id].active;
+                *active = active.checked_sub(1).expect("group has no active lease");
+            }
+            Release::Failed(error) => {
+                self.failure.get_or_insert(error);
+            }
+        }
+    }
+}
+enum Release {
+    Completed(usize),
+    Failed(String),
+}
+// Direct loading alone can suspend with exclusive access to a store that
+// already has active leases. A lease still fences its owner immediately;
+// only the accounting waits for the borrow, including on load cancellation.
+struct DirectLoad<'a> {
+    runtime: &'a mut Runtime,
+    releases: &'a RefCell<Vec<Release>>,
+}
+impl Drop for DirectLoad<'_> {
+    fn drop(&mut self) {
+        for release in self.releases.borrow_mut().drain(..) {
+            self.runtime.release(release);
+        }
     }
 }
 impl crate::BackendInfo for Placement {
@@ -1131,24 +1088,12 @@ impl ExecutionGroup {
             .clone())
     }
     #[allow(clippy::await_holding_refcell_ref)] // Keep admission, loading and activation exclusive; release before executing the user module.
-    async fn acquire(&self) -> Result<GroupLease> {
+    async fn acquire(&self) -> Result<PreparedGroup> {
         clumsy_tensor::capture::reject("placed weight acquisition inside capture")?;
-        let mut runtime = self
-            .placement
-            .inner
-            .runtime
-            .try_borrow_mut()
-            .context("placement store is borrowed")?;
-        runtime.ready()?;
-        let owner = runtime.groups[self.id].owner;
-        runtime
-            .prepare_group(self.id, &self.placement.inner.owners[owner].device)
-            .await?;
-        runtime.activate(self.id)?;
-        Ok(GroupLease {
-            group: self.clone(),
-            finished: false,
-        })
+        let inner = &self.placement.inner;
+        let mut runtime = inner.runtime.try_borrow_mut().context("placement store is borrowed")?;
+        runtime.prepare_group(self.id, inner).await?;
+        runtime.activate(self)
     }
     fn tensor(&self, entry: usize) -> Result<Tensor> {
         let runtime = self
@@ -1170,7 +1115,8 @@ impl ExecutionGroup {
     }
     /// Shared preparation boundary. Explicitly move inputs to this group's
     /// concrete owner; standalone Tensor mismatch rules stay unchanged. Nested
-    /// children share the active group and only the outermost call waits.
+    /// calls on the same group normally share the outermost wait. If a direct
+    /// load holds the lease counts, nested calls also wait before release.
     ///
     /// A group runs as one unit: a model layer, a routed expert or a
     /// loader-run module, each with many dispatches inside. The whole execution
@@ -1182,10 +1128,19 @@ impl ExecutionGroup {
         train: bool,
         run: impl AsyncFnOnce(&[Tensor]) -> Result<T> + 'a,
     ) -> LocalBoxFuture<'a, Result<T>> {
+        self.execute_with(inputs, train, self.acquire(), run)
+    }
+    fn execute_with<'a, T: 'a>(
+        &'a self,
+        inputs: &'a [Tensor],
+        train: bool,
+        acquire: impl Future<Output = Result<PreparedGroup>> + 'a,
+        run: impl AsyncFnOnce(&[Tensor]) -> Result<T> + 'a,
+    ) -> LocalBoxFuture<'a, Result<T>> {
         // The span starts on the first poll, as the execution does.
         async move {
             execution_span(async {
-                let scope = self.enter(inputs, train).await?;
+                let scope = self.enter_with(inputs, train, acquire).await?;
                 let result = run(scope.inputs()).await;
                 scope.finish(result).await
             })
@@ -1197,11 +1152,19 @@ impl ExecutionGroup {
     /// inputs on its owner. [`GroupScope::finish`] is the second half. The
     /// typed module wrapper awaits its forward between the two, so a module's
     /// future holds the forward beside this scope instead of inside it.
-    pub(crate) async fn enter<'a>(&self, inputs: &'a [Tensor], train: bool) -> Result<GroupScope<'a>> {
+    pub(crate) fn enter<'a>(&self, inputs: &'a [Tensor], train: bool) -> impl Future<Output = Result<GroupScope<'a>>> {
+        self.enter_with(inputs, train, self.acquire())
+    }
+    async fn enter_with<'a>(
+        &self,
+        inputs: &'a [Tensor],
+        train: bool,
+        acquire: impl Future<Output = Result<PreparedGroup>>,
+    ) -> Result<GroupScope<'a>> {
         log::trace!("group_execute_begin group={}", self.id);
         self.check_execution(inputs, train)?;
         let owner = self.owner()?;
-        let lease = self.acquire().await?;
+        let lease = acquire.await?;
         log::trace!("group_inputs_begin group={} device={owner:?}", self.id);
         let inputs = clumsy_tensor::transfer::prepare_inputs(inputs, &owner).await?;
         if inputs.transferred_bytes() != 0 {
@@ -1218,7 +1181,7 @@ impl ExecutionGroup {
 /// An entered group execution: its lease and the inputs on the group's owner.
 /// Dropping it unfinished leaves the lease to its own cleanup.
 pub(crate) struct GroupScope<'a> {
-    lease: GroupLease,
+    lease: PreparedGroup,
     inputs: clumsy_tensor::transfer::PreparedInputs<'a>,
 }
 impl GroupScope<'_> {
@@ -1254,104 +1217,110 @@ pub(crate) fn execution_span<F: Future>(scope: F) -> F {
 /// A captured graph's allocation lifetime does not replace this readiness scope
 /// or authorize overwriting its inputs before their last reader completes.
 pub struct PreparedExecution {
-    leases: Vec<GroupLease>,
+    leases: Vec<PreparedGroup>,
 }
 impl PreparedExecution {
+    async fn run<T>(self, run: impl Future<Output = Result<T>>) -> Result<T> {
+        let result = run.await;
+        self.finish().await?;
+        result
+    }
     pub async fn finish(mut self) -> Result<()> {
-        if let Some(first) = self.leases.first() {
-            first.group.owner()?.synchronize().await?;
-        }
-        for lease in &mut self.leases {
-            let mut runtime = lease.group.placement.inner.runtime.borrow_mut();
-            ensure!(
-                runtime.groups[lease.group.id].active != 0,
-                "execution has no active lease"
-            );
-            runtime.groups[lease.group.id].active -= 1;
-            lease.finished = true;
-        }
-        Ok(())
+        PreparedGroup::finish_all(&mut self.leases).await
     }
 }
-struct GroupLease {
+impl Drop for PreparedExecution {
+    fn drop(&mut self) {
+        PreparedGroup::cleanup(&mut self.leases);
+    }
+}
+/// One active group. Finish awaits its last use; unfinished drop drains it.
+/// Forgetting the guard deliberately retains the group's claim.
+pub struct PreparedGroup {
     group: ExecutionGroup,
+    owner: usize,
     finished: bool,
 }
-impl GroupLease {
-    fn complete(&mut self) -> Result<()> {
-        self.finished = true;
-        let mut runtime = self
-            .group
-            .placement
-            .inner
-            .runtime
-            .try_borrow_mut()
-            .context("placement store is borrowed during completion")?;
-        let group = &runtime.groups[self.group.id];
-        ensure!(group.active > 0, "group has no active lease");
-        if group.active == 1 {
-            let owner = &self.group.placement.inner.owners[group.owner].device;
-            if let Err(error) = drain_owner(owner) {
-                runtime.failure = Some(format!("group completion: {error:#}"));
-                return Err(error);
-            }
+impl PreparedGroup {
+    pub(crate) async fn execute<T>(
+        self,
+        inputs: &[Tensor],
+        run: impl AsyncFnOnce(&[Tensor]) -> Result<T>,
+    ) -> Result<T> {
+        self.group
+            .clone()
+            .execute_with(inputs, false, std::future::ready(Ok(self)), run)
+            .await
+    }
+    pub async fn finish(mut self) -> Result<()> {
+        if Self::last_owner(std::slice::from_ref(&self)).is_none() {
+            return Self::release(std::slice::from_mut(&mut self), Ok(()));
         }
-        runtime.groups[self.group.id].active -= 1;
+        Self::finish_all(std::slice::from_mut(&mut self)).await
+    }
+    // A scope's leases all belong to the same placement and execution owner.
+    fn last_owner(leases: &[Self]) -> Option<&Device> {
+        let first = leases.first()?;
+        let inner = &first.group.placement.inner;
+        // While a direct load holds the counts, we cannot prove another
+        // lease will remain. Drain rather than defer the device wait.
+        if let Ok(runtime) = inner.runtime.try_borrow()
+            && leases.iter().all(|lease| runtime.groups[lease.group.id].active > 1)
+        {
+            return None;
+        }
+        Some(&inner.owners[first.owner].device)
+    }
+    fn release(leases: &mut [Self], completed: Result<()>) -> Result<()> {
+        // Disarm even on a failed fence: a second drain in Drop must not turn
+        // a failed completion into permission to reuse the backing.
+        for lease in leases.iter_mut() {
+            lease.finished = true;
+        }
+        let Some(first) = leases.first() else { return Ok(()) };
+        let inner = &first.group.placement.inner;
+        let mut runtime = inner.runtime.try_borrow_mut();
+        let mut release = |outcome| match &mut runtime {
+            Ok(store) => store.release(outcome),
+            Err(_) => inner.releases.borrow_mut().push(outcome),
+        };
+        if let Err(error) = completed {
+            release(Release::Failed(format!("group completion: {error:#}")));
+            return Err(error);
+        }
+        for lease in leases.iter() {
+            release(Release::Completed(lease.group.id));
+        }
         Ok(())
     }
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "placement.finish_group"))]
-    async fn finish(mut self) -> Result<()> {
-        if self.group.placement.inner.runtime.borrow().groups[self.group.id].active > 1 {
-            return self.complete();
+    async fn finish_all(leases: &mut [Self]) -> Result<()> {
+        // An explicit execution boundary also fences nested scopes (capture
+        // and replay may need the result before their outer lease ends).
+        let Some(first) = leases.first() else { return Ok(()) };
+        let id = first.group.id;
+        let inner = &first.group.placement.inner;
+        if let Ok(runtime) = inner.runtime.try_borrow() {
+            runtime.ready()?;
         }
-        let device = self.group.owner()?;
-        log::trace!("group_synchronize_begin group={} device={device:?}", self.group.id);
+        let device = &inner.owners[first.owner].device;
+        log::trace!("group_synchronize_begin group={id} device={device:?}");
         let completed = device.synchronize().await;
-        log::trace!(
-            "group_synchronize_done group={} ok={}",
-            self.group.id,
-            completed.is_ok()
-        );
-        self.finished = true;
-        let mut runtime = self.group.placement.inner.runtime.borrow_mut();
-        if let Err(error) = completed {
-            runtime.failure = Some(format!("group completion: {error:#}"));
-            return Err(error);
-        }
-        ensure!(runtime.groups[self.group.id].active != 0, "group has no active lease");
-        runtime.groups[self.group.id].active -= 1;
-        Ok(())
+        log::trace!("group_synchronize_done group={id} ok={}", completed.is_ok());
+        Self::release(leases, completed)
     }
-}
-impl Drop for GroupLease {
-    fn drop(&mut self) {
-        if !self.finished
-            && let Err(error) = self.complete()
-        {
+    fn cleanup(leases: &mut [Self]) {
+        if leases.first().is_none_or(|lease| lease.finished) {
+            return;
+        }
+        let completed = Self::last_owner(leases).map_or(Ok(()), Device::drain);
+        if let Err(error) = Self::release(leases, completed) {
             eprintln!("clumsy group cleanup: {error:#}");
         }
     }
 }
-
-fn is_wgpu(device: &Device) -> bool {
-    match device {
-        #[cfg(feature = "wgpu")]
-        Device::Dynamic(owner) => owner.erased().backend().name() == "wgpu",
-        _ => false,
-    }
-}
-
-// Cancellation and atomic cache admission cannot suspend with a partially
-// released reservation. WGPU polls its own queue and wakes the calling waker;
-// unlike an arbitrary provider it needs no progress from the outer executor.
-fn drain_owner(device: &Device) -> Result<()> {
-    match device {
-        Device::Cpu => Ok(()),
-        #[cfg(feature = "cuda")]
-        Device::Cuda(device) => Ok(device.stream().synchronize()?),
-        #[cfg(feature = "hip")]
-        Device::Hip(device) => Ok(device.stream().synchronize()?),
-        _ if is_wgpu(device) => clumsy_runtime::block_on_bare(device.synchronize()),
-        other => bail!("cannot drain placement on unsupported device {other}"),
+impl Drop for PreparedGroup {
+    fn drop(&mut self) {
+        Self::cleanup(std::slice::from_mut(self));
     }
 }

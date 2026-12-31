@@ -8,9 +8,9 @@ loads, executes and releases one heavy component at a time on the same `Device`.
 ## Open sources and generate
 
 ```rust,ignore
-use clumsy_transformer::qwen::{
-    image2_1::pipeline::{GenerateOptions, Pipeline, Sources},
-    qwen3_vl::LoadOptions,
+use clumsy_transformer::{
+    qwen::image2_1::pipeline::{GenerateOptions, Pipeline, Sources},
+    ResidentOptions,
 };
 
 let sources = Sources::open(
@@ -20,9 +20,9 @@ let sources = Sources::open(
     prepared_vae_path, // explicit Decoder::prepare output, or a dense BF16 directory
     directory.join("scheduler"),
 ).await?;
-let mut pipeline = Pipeline::new(sources, device, LoadOptions::default())?;
+let mut pipeline = Pipeline::new(sources, device, ResidentOptions::default())?;
 let options = GenerateOptions::new(prefix_cache_byte_limit); // 40 steps
-let rgba = pipeline.generate("A red cube.", initial_latents, options).await?;
+let rgba = pipeline.generate("A red cube.", initial_latents, options, |_| Ok(())).await?;
 ```
 
 `Sources::open` reads configuration, tokenizer and archive metadata, without
@@ -39,7 +39,15 @@ original F32 VAE checkpoints explicitly with
 The pipeline requires file-backed archives and rejects in-memory sources in its
 constructor: forking owned bytes would copy a complete payload before phase
 admission. Standalone component APIs retain their existing in-memory support.
-Other caller-owned host backing belongs in `LoadOptions::retained_host_bytes`.
+Other caller-owned host backing belongs in `ResidentOptions::retained_host_bytes`.
+
+For a single request, call `sources.prepare_request(prompt, references, options)`
+before opening a device. Pass an empty vector for generation. The returned
+`PreparedRequest` keeps the checkpoints, tokenized prompt and ordered reference
+pixels together. Use `request.latent_shape([height, width])?` to size your BF16
+noise, then `request.run_observed(device, loading, adapter, noise, observe).await?`.
+Pass `None` without a denoiser adapter. Preparation distinguishes configuration,
+image and prompt errors; execution reuses the token IDs and visual plan.
 
 `Pipeline::new` rejects unsupported component modes and checks that the text
 feature widths and latent channels match. For reference images, it also checks
@@ -93,11 +101,11 @@ let sources = sources.with_vision(
 let mut pipeline = Pipeline::new(sources, device, loading)?;
 let reference = ReferencePixels::new([height, width], interleaved_rgba8)?;
 let rgba = pipeline.edit_images(
-    "Make the cube blue.", &[reference], initial_latents, options,
+    "Make the cube blue.", &[reference], initial_latents, options, |_| Ok(()),
 ).await?;
 ```
 
-`edit_images` and `edit_images_observed` take a nonempty ordered slice; an empty
+`edit_images` takes a nonempty ordered slice; an empty
 slice is rejected, and `generate` is the path without references. For multiple
 images, reference numbering in the prompt follows the slice order:
 
@@ -105,7 +113,7 @@ images, reference numbering in the prompt follows the slice order:
 let references = [background, person];
 let rgba = pipeline.edit_images(
     "Place the person from image 2 into the room in image 1.",
-    &references, initial_latents, options,
+    &references, initial_latents, options, |_| Ok(()),
 ).await?;
 ```
 
@@ -138,7 +146,7 @@ adjacent image spans. Later segments can attend to preceding segments. Choose an
 `max_prefix_cache_bytes` that fits the request. The text-generation default is
 not automatically increased. Scheduler resolution shift uses target geometry.
 
-`edit_images_observed` has the same event, observer cancellation and cleanup contract
+`edit_images` has the same event, observer cancellation and cleanup contract
 as generation, with two additional phases: `Vision` and `ReferenceEncoding`.
 Use `workspace.vision` and `workspace.reference_encoding` for their additional
 activation reserves, and `GenerateOptions::encode` to cap each encoder
@@ -203,7 +211,7 @@ live tensors, planned outputs, prefix K/V and explicit workspace reserve through
 Live storage is charged once and is excluded from additional device allocation
 demand. Native pool credit is evaluated once for each combined phase. The next
 phase is checked after the previous model has been dropped and stream-ordered
-frees have completed. The supplied `LoadOptions` policy applies to every phase;
+frees have completed. The supplied `ResidentOptions` policy applies to every phase;
 `weight_budget` remains the component's resident weight budget.
 
 `GenerateOptions::workspace` declares extra simultaneous execution backing for
@@ -222,7 +230,7 @@ requests; callers must coordinate independent users of the physical device.
 The device and reusable native pool may stay allocated after a phase. Pool
 reserved bytes do not mean that retired weights are still live.
 
-`generate_observed` emits owned metadata for admitted, loaded and released
+`generate` passes its observer owned metadata for admitted, loaded and released
 components and completed denoising steps. It never gives the observer component
 or tensor handles. A released event follows completion of teardown; the next
 component has not loaded yet. Returning an error stops the request, releases

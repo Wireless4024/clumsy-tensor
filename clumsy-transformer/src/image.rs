@@ -4,7 +4,9 @@
 //! CPU-style fixed-point contract of [`clumsy_tensor::operation::spatial::resize_bicubic2d_aa`] on every
 //! execution device. This is not torchvision's CUDA U8 conversion path.
 // Normalization adapted from Hugging Face Transformers 5.20.1; see THIRD_PARTY_NOTICES.md.
+// Copyright 2024 The Qwen team, Alibaba Group and the HuggingFace Inc. team. All rights reserved.
 // Copyright 2025 The HuggingFace Inc. team. All rights reserved.
+// Copyright 2026 the HuggingFace Team. All rights reserved.
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -26,6 +28,10 @@ use clumsy_nn::{
     Tensor,
 };
 use clumsy_tensor::operation::spatial;
+use serde::{
+    Deserialize,
+    Serialize,
+};
 use std::sync::Arc;
 
 mod model;
@@ -44,12 +50,16 @@ pub(crate) use model::{
     ImageBackend,
     ImageModel,
     ImageTokens,
+    expand_placeholders,
 };
 
 #[cfg(feature = "image-io")]
 mod io;
 #[cfg(feature = "image-io")]
-pub use io::DecodeOptions;
+pub use io::{
+    DecodeError,
+    DecodeOptions,
+};
 
 /// Immutable, interleaved RGB8 pixels. [`Self::new`] accepts already oriented
 /// pixels; the optional `image-io` feature adds encoded-byte and file decoding.
@@ -201,30 +211,53 @@ pub(crate) fn validate_asset(json: &serde_json::Value, processor_types: &[&str])
     Ok(())
 }
 
-pub(crate) fn validate_interpolation(do_resize: bool, resample: u32) -> Result<()> {
-    ensure!(!do_resize || resample == 3, "image resize supports bicubic resample=3");
-    Ok(())
+/// RGB8 resize and channel arithmetic shared by the still-image processors.
+/// `CLIP_DEFAULTS` selects only the defaults for missing checkpoint fields;
+/// the effective transform always comes from the public fields below.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default = "Transform::<CLIP_DEFAULTS>::default")]
+pub struct Transform<const CLIP_DEFAULTS: bool> {
+    pub do_resize: bool,
+    pub resample: u32,
+    pub do_rescale: bool,
+    pub rescale_factor: f64,
+    pub do_normalize: bool,
+    pub image_mean: [f32; 3],
+    pub image_std: [f32; 3],
 }
-
-/// Shared TorchvisionBackend arithmetic, after canonical RGB8 resize.
-pub(crate) struct Normalize {
-    pub rescale: bool,
-    pub scale: f64,
-    pub normalize: bool,
-    pub mean: [f32; 3],
-    pub std: [f32; 3],
+impl<const CLIP_DEFAULTS: bool> Default for Transform<CLIP_DEFAULTS> {
+    fn default() -> Self {
+        let (image_mean, image_std) = if CLIP_DEFAULTS {
+            (
+                [0.48145466, 0.4578275, 0.40821073],
+                [0.26862954f64, 0.26130258, 0.27577711].map(|value| value as f32),
+            )
+        } else {
+            ([0.; 3], [1.; 3])
+        };
+        Self {
+            do_resize: true,
+            resample: 3,
+            do_rescale: true,
+            rescale_factor: 1.0 / 255.0,
+            do_normalize: CLIP_DEFAULTS,
+            image_mean,
+            image_std,
+        }
+    }
 }
-impl Normalize {
-    pub fn validate(&self) -> Result<()> {
+impl<const CLIP_DEFAULTS: bool> Transform<CLIP_DEFAULTS> {
+    pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
-            !self.rescale
-                || (self.scale.is_finite()
-                    && self.scale > 0.0
-                    && (self.scale as f32).is_finite()
-                    && self.scale as f32 > 0.0),
+            !self.do_resize || self.resample == 3,
+            "image resize supports bicubic resample=3"
+        );
+        let scale = self.rescale_factor as f32;
+        ensure!(
+            !self.do_rescale || (scale.is_finite() && scale > 0.0),
             "invalid image rescale factor"
         );
-        if self.normalize {
+        if self.do_normalize {
             let (mean, std) = self.coefficients();
             ensure!(
                 mean.iter().all(|v| v.is_finite()) && std.iter().all(|v| v.is_finite() && *v > 0.0),
@@ -234,10 +267,14 @@ impl Normalize {
         Ok(())
     }
     fn coefficients(&self) -> ([f32; 3], [f32; 3]) {
-        let factor = if self.rescale { (1.0 / self.scale) as f32 } else { 1.0 };
-        (self.mean.map(|v| v * factor), self.std.map(|v| v * factor))
+        let factor = if self.do_rescale {
+            (1.0 / self.rescale_factor) as f32
+        } else {
+            1.0
+        };
+        (self.image_mean.map(|v| v * factor), self.image_std.map(|v| v * factor))
     }
-    pub async fn prepare(&self, image: &RgbImage, size: [usize; 2], device: &Device) -> Result<Tensor> {
+    pub(crate) async fn prepare(&self, image: &RgbImage, size: [usize; 2], device: &Device) -> Result<Tensor> {
         let [h, w] = image.size;
         let pixels = Tensor::from_slice_on(image.pixels(), &[h, w, 3], device)
             .await?
@@ -249,7 +286,7 @@ impl Normalize {
             spatial::resize_bicubic2d_aa(&pixels, size).await?
         };
         let pixels = pixels.to_dtype(DType::F32).await?;
-        if self.normalize {
+        let pixels = if self.do_normalize {
             // The backend scales F32 mean/std by a Python-F64 reciprocal cast to
             // F32, then subtracts/divides. Rescale-then-normalize rounds differently.
             let (mean, std) = self.coefficients();
@@ -259,11 +296,12 @@ impl Normalize {
             let std = Tensor::from_slice_on(&std, &[1, 3, 1, 1], device)
                 .await?
                 .broadcast_as(&pixels.shape())?;
-            pixels.sub(&mean).await?.div(&std).await
-        } else if self.rescale {
-            pixels.mul_scalar(self.scale as f32).await
+            pixels.sub(&mean).await?.div(&std).await?
+        } else if self.do_rescale {
+            pixels.mul_scalar(self.rescale_factor as f32).await?
         } else {
-            Ok(pixels)
-        }
+            pixels
+        };
+        pixels.contiguous().await
     }
 }

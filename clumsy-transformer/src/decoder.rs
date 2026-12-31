@@ -4,7 +4,7 @@
 //! whole model, then publishes both. Failure/cancellation leaves committed state
 //! intact. Exact full-block prefix reuse is enabled only for history-only models
 //! without retention windows; a recurrent prefix requires its exact checkpoint.
-//! Host snapshots contain active state, not unused capacity. Offload releases page
+//! Host checkpoints contain active state, not unused capacity. Offload releases page
 //! leases and retains the valid lower copy across restore while its budget permits.
 use crate::{
     PreparedLaneInput,
@@ -30,6 +30,7 @@ use std::{
 };
 
 mod backing;
+pub(crate) mod drafting;
 mod proposals;
 pub use proposals::{
     DeviceProposals,
@@ -48,16 +49,23 @@ pub use capacity::{
     CapacityError,
     HostBackupPolicy,
 };
+mod checkpoints;
 #[cfg(test)]
 mod pool_tests;
 mod preparation;
 pub(crate) mod replay;
+mod rows;
 mod sampling;
 mod session;
 mod state;
-mod transfers;
 pub(crate) mod tuning;
 pub mod workload;
+pub use checkpoints::{
+    DownloadedSnapshot,
+    RestoredSnapshot,
+    SnapshotDownload,
+    SnapshotRestore,
+};
 pub(crate) use generation::CheckpointCore;
 pub use generation::{
     Admission,
@@ -71,14 +79,19 @@ pub use generation::{
     GenerationUsage,
     RequestId,
     ResumeContext,
+    Submission,
 };
 pub use preparation::{
     PreparationCase,
     PreparationCaseReport,
-    PreparationLane,
     PreparationPhase,
     PreparationReport,
     PreparationStep,
+};
+pub(crate) use rows::{
+    HostInput,
+    PackedRows,
+    select_rows,
 };
 pub use sampling::{
     InvalidSampling,
@@ -102,20 +115,13 @@ pub use state::{
     TransferRetirement,
     attention_replay_capacity,
 };
-pub use transfers::{
-    DownloadedSnapshot,
-    RestoredSnapshot,
-    SnapshotDownload,
-    SnapshotRestore,
-};
 pub use tuning::{
     ModelTuning,
-    TokenLane,
     TokenWorkload,
 };
+pub use workload::TokenLane;
 use workload::{
     Traffic,
-    WorkloadLane,
     WorkloadObserver,
     WorkloadRoute,
 };
@@ -152,6 +158,19 @@ pub enum CacheBudget {
     Bytes(u64),
 }
 
+impl CacheMode {
+    fn backed(self, budget: CacheBudget) -> bool {
+        self != Self::Resident && budget != CacheBudget::Bytes(0)
+    }
+
+    /// Can a greedy stream verify drafts with this cache? `backing` is the
+    /// active store's budget (file bytes for Disk, not the host staging limit).
+    /// Verification must be able to discard later rows in every KV pool.
+    pub fn allows_drafting(self, backing: CacheBudget, independent_rows: bool) -> bool {
+        !self.backed(backing) && independent_rows
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecoderConfig {
     pub lane_count: u32,
@@ -182,13 +201,13 @@ impl Default for DecoderConfig {
         }
     }
 }
+/// Logical request passed to the model. [`StateSpec::plan`] resolves physical
+/// page counts from the actual codecs; [`TokenDecoder::usage`] reports them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CacheLayout {
     pub lane_count: u32,
     pub block_size: u32,
     pub blocks_per_lane: u32,
-    pub block_count: u32,
-    pub token_capacity: u32,
     pub max_bytes: u64,
 }
 impl DecoderConfig {
@@ -213,23 +232,10 @@ impl DecoderConfig {
             "decoder dimensions must be positive"
         );
         let blocks_per_lane = self.max_seq_len.div_ceil(self.block_size);
-        // Finite budgets are resolved from the model's encoded state geometry.
-        let block_count = if self.max_cache_bytes == u64::MAX {
-            self.lane_count
-                .checked_mul(blocks_per_lane)
-                .context("decoder block capacity overflow")?
-        } else {
-            0
-        };
-        let token_capacity = block_count
-            .checked_mul(self.block_size)
-            .context("decoder token capacity overflow")?;
         Ok(CacheLayout {
             lane_count: self.lane_count,
             block_size: self.block_size,
             blocks_per_lane,
-            block_count,
-            token_capacity,
             max_bytes: self.max_cache_bytes,
         })
     }
@@ -280,13 +286,16 @@ pub struct LaneStep<'a> {
     /// `None` keeps the original prepared prompt's complete token contract.
     pub prepared_prefix: Option<usize>,
 }
-impl LaneStep<'_> {
-    pub(crate) fn validate_prepared_tokens(&self, vocab: usize) -> Result<()> {
-        let Some(prompt) = self.prepared else {
-            return Ok(());
-        };
-        prompt.validate_append(self.position as usize, self.tokens, vocab, self.prepared_prefix)?;
-        Ok(())
+impl<'a> LaneStep<'a> {
+    pub(crate) fn fresh(tokens: &'a [U24], prepared: Option<&'a PreparedPrompt>, blocks: &'a [u32]) -> Self {
+        Self {
+            lane: 0,
+            position: 0,
+            tokens,
+            blocks,
+            prepared,
+            prepared_prefix: None,
+        }
     }
 }
 pub struct DecoderStep<'a> {
@@ -345,9 +354,12 @@ pub trait TokenModel {
     ) -> Result<Tensor>;
     /// Append one previously emitted token on one lane and return last logits.
     /// Prompt tokens, including a one-token remainder, go through `forward_batch`.
-    async fn forward_generated_token(&self, cache: &mut Self::Cache, step: &DecoderStep<'_>) -> Result<Tensor> {
+    fn forward_generated_token(
+        &self,
+        cache: &mut Self::Cache,
+        step: &DecoderStep<'_>,
+    ) -> impl Future<Output = Result<Tensor>> {
         self.forward_batch(cache, step, crate::Logits::Last, None::<fn(Self::Observation, &Tensor)>)
-            .await
     }
     fn enable_native_replay(&mut self, _placement: clumsy_nn::Placement) -> Result<clumsy_nn::Device> {
         anyhow::bail!("native replay is not supported by this model")
@@ -415,11 +427,11 @@ struct Lane {
     publish_prefixes: bool,
     enabled: bool,
     resident: bool,
-    snapshot: Option<state::StateCheckpoint>,
-    // Until reset or checkout, appends preserve the committed tokens and the
-    // prepared input's identity. The snapshot end selects that exact prefix;
-    // neither the token history nor the input needs a second owner.
     checkpoint: Option<state::StateCheckpoint>,
+    // Until reset or checkout, appends preserve the committed tokens and the
+    // prepared input's identity. The checkpoint end selects that exact prefix;
+    // neither the token history nor the input needs a second owner.
+    anchor: Option<state::StateCheckpoint>,
     // A CPU model may restore prepared inputs by aliasing their host backing.
     // Keep the store charge for as long as the lane can retain those inputs.
     host_objects: Vec<backing::CopyLease>,
@@ -433,11 +445,16 @@ impl Lane {
     fn available(&self) -> bool {
         self.enabled && self.restoring.strong_count() == 0
     }
+    fn backing(&self) -> Option<&state::StateCheckpoint> {
+        self.checkpoint
+            .as_ref()
+            .filter(|copy| copy.manifest().end() == self.tokens.len())
+    }
     fn host_bytes(&self) -> u64 {
         clumsy_tensor::memory::retained_bytes(
-            self.snapshot
+            self.checkpoint
                 .iter()
-                .chain(&self.checkpoint)
+                .chain(&self.anchor)
                 .flat_map(|copy| copy.tensors()),
         )
         .expect("validated checkpoint allocation extent")
@@ -455,15 +472,17 @@ impl Default for Lane {
             publish_prefixes: true,
             enabled: true,
             resident: true,
-            snapshot: None,
             checkpoint: None,
+            anchor: None,
             host_objects: Vec::new(),
         }
     }
 }
-enum Append<F> {
-    Supplied(crate::Logits, Option<F>),
-    Generated,
+
+struct AppendPages {
+    reservation: Reservation,
+    tables: Vec<Vec<u32>>,
+    copies: Vec<(u32, u32)>,
 }
 
 enum ModelRef<'a, M> {
@@ -488,8 +507,8 @@ pub struct TokenDecoder<'a, M: TokenModel> {
     host_capacity: u64,
     layout: CacheLayout,
     cache: M::Cache,
-    lanes: Vec<Lane>,
-    tables: Vec<u32>,
+    lanes: Box<[Lane]>,
+    tables: Box<[u32]>,
     pool: BlockPool,
     reused_tokens: u64,
     workload: Option<WorkloadObserver>,
@@ -498,11 +517,11 @@ pub struct TokenDecoder<'a, M: TokenModel> {
     host: BackingStore,
 }
 impl<'a, M: TokenModel> TokenDecoder<'a, M> {
-    pub async fn new(model: &'a M, config: DecoderConfig) -> Result<Self> {
-        Self::build(ModelRef::Borrowed(model), config).await
+    pub fn new(model: &'a M, config: DecoderConfig) -> impl Future<Output = Result<Self>> {
+        Self::build(ModelRef::Borrowed(model), config)
     }
-    pub async fn owned(model: M, config: DecoderConfig) -> Result<Self> {
-        Self::build(ModelRef::Owned(model), config).await
+    pub fn owned(model: M, config: DecoderConfig) -> impl Future<Output = Result<Self>> {
+        Self::build(ModelRef::Owned(model), config)
     }
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "decoder.allocate"))]
     async fn build(model: ModelRef<'a, M>, config: DecoderConfig) -> Result<Self> {
@@ -511,23 +530,20 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             config.max_seq_len as usize <= model.max_seq_len(),
             "decoder context exceeds model limit"
         );
-        ensure!(
-            model.vocab_size() > 0 && model.vocab_size() <= U24::MAX as usize,
-            "decoder vocabulary does not fit U24 token IDs (maximum reserved for masking)"
-        );
+        crate::text_config::checked_vocab_size(model.vocab_size())
+            .context("decoder vocabulary does not fit U24 token IDs (maximum reserved for masking)")?;
         let mut cache = model.allocate_cache(layout).await?;
-        let layout = Self::allocated_layout(layout, &cache)?;
-        let blocks = cache.storage().block_count() as usize;
+        let (host_capacity, tables, pool) = Self::prepare_cache(config, layout, &mut cache)?;
         log::debug!(
-            "decoder_ready lanes={} context={} block_size={} blocks={blocks} cache_bytes={}",
+            "decoder_ready lanes={} context={} block_size={} blocks={} cache_bytes={}",
             config.lane_count,
             config.max_seq_len,
             config.block_size,
+            pool.capacity(),
             cache.storage().allocated_bytes()
         );
         let namespace = model.cache_namespace();
         let namespace_bound = namespace.is_some();
-        let host_capacity = Self::configure_host(config, &mut cache)?;
         Ok(Self {
             host: BackingStore::new(if config.cache_mode == CacheMode::Host {
                 host_capacity
@@ -542,8 +558,8 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             layout,
             cache,
             lanes: (0..config.lane_count).map(|_| Lane::default()).collect(),
-            tables: Self::logical_tables(layout)?,
-            pool: BlockPool::new(blocks),
+            tables,
+            pool,
             reused_tokens: 0,
             workload: None,
         })
@@ -553,8 +569,8 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             !self.namespace_bound
                 && self.lanes.iter().all(|lane| lane.tokens.is_empty()
                     && lane.prepared.is_none()
-                    && lane.snapshot.is_none()
                     && lane.checkpoint.is_none()
+                    && lane.anchor.is_none()
                     && lane.resident)
                 && self.pool.is_pristine(),
             "cache namespace can only be bound once before runtime publication"
@@ -563,48 +579,38 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         self.namespace_bound = true;
         Ok(())
     }
-    fn configure_host(config: DecoderConfig, cache: &mut M::Cache) -> Result<u64> {
+    fn prepare_cache(
+        config: DecoderConfig,
+        layout: CacheLayout,
+        cache: &mut M::Cache,
+    ) -> Result<(u64, Box<[u32]>, BlockPool)> {
         let capacity = config.host_capacity(cache.storage().allocated_bytes())?;
         cache.storage_mut().configure_transfers(capacity)?;
-        Ok(capacity)
-    }
-    fn allocated_layout(mut layout: CacheLayout, cache: &M::Cache) -> Result<CacheLayout> {
         let blocks = cache.storage().block_count();
-        layout.block_count = blocks;
-        layout.token_capacity = blocks
-            .checked_mul(layout.block_size)
-            .context("KV slot capacity overflow")?;
-        Ok(layout)
-    }
-    fn logical_tables(layout: CacheLayout) -> Result<Vec<u32>> {
-        let count = if layout.block_count == 0 {
+        let count = if blocks == 0 {
             0
         } else {
             (layout.lane_count as usize)
                 .checked_mul(layout.blocks_per_lane as usize)
                 .context("logical page table capacity overflow")?
         };
-        Ok(vec![u32::MAX; count])
+        Ok((capacity, vec![u32::MAX; count].into(), BlockPool::new(blocks as usize)))
     }
     fn protected_backing_bytes(&self) -> u64 {
         self.host.protected_bytes_except(self.lanes.iter().flat_map(|lane| {
-            lane.snapshot
+            lane.checkpoint
                 .iter()
-                .chain(&lane.checkpoint)
+                .chain(&lane.anchor)
                 .flat_map(|copy| copy.leases())
                 .chain(&lane.host_objects)
         }))
     }
     pub(crate) async fn reset_kv_cache(&mut self, format: KvFormat) -> Result<()> {
-        let layout = self.config.cache_layout()?;
         // Stage all fallible work before discarding requests or captured execution.
-        let mut cache = self.model.allocate_cache_with_format(layout, format).await?;
-        let layout = Self::allocated_layout(layout, &cache)?;
-        let blocks = cache.storage().block_count() as usize;
-        let tables = Self::logical_tables(layout)?;
-        let host_capacity = Self::configure_host(self.config, &mut cache)?;
+        let mut cache = self.model.allocate_cache_with_format(self.layout, format).await?;
+        let (host_capacity, tables, pool) = Self::prepare_cache(self.config, self.layout, &mut cache)?;
         let resize = self.config.cache_mode == CacheMode::Host && host_capacity != self.host_capacity;
-        // Discarded snapshots need not fit a smaller store. External leases and
+        // Discarded checkpoints need not fit a smaller store. External leases and
         // pending producers must still fit before any lane can be discarded.
         if resize && host_capacity < self.host_capacity {
             let required_bytes = self.protected_backing_bytes();
@@ -624,9 +630,8 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         }
         self.host_capacity = host_capacity;
         self.cache = cache;
-        self.layout = layout;
         self.tables = tables;
-        self.pool = BlockPool::new(blocks);
+        self.pool = pool;
         self.reused_tokens = 0;
         Ok(())
     }
@@ -646,6 +651,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         self.workload = observer;
         Ok(())
     }
+    /// The logical cache request. For physical block capacity see [`Self::usage`].
     pub fn layout(&self) -> CacheLayout {
         self.layout
     }
@@ -680,12 +686,12 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             initialized_recurrent_groups: if state.resident {
                 storage.initialized_groups(lane as usize)
             } else {
-                state.snapshot.as_ref().unwrap().initialized_groups()
+                state.checkpoint.as_ref().unwrap().initialized_groups()
             },
             active_bytes: if state.resident {
                 storage.active_bytes(lane as usize, state.tokens.len())?
             } else {
-                state.snapshot.as_ref().unwrap().bytes
+                state.checkpoint.as_ref().unwrap().bytes
             },
             host_bytes: state.host_bytes(),
         })
@@ -696,12 +702,17 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             info.residency == LaneResidency::Device,
             "lane is offloaded; restore it before execution"
         );
-        if self.cache.storage().history_groups() == 0 {
-            return Ok(&[]);
+
+        Ok(self.resident_table(lane))
+    }
+    fn resident_table(&self, lane: u32) -> &[u32] {
+        let length = self.history_blocks(self.lanes[lane as usize].tokens.len());
+        // Recurrent-only caches allocate no table, even for nonzero lanes.
+        if length == 0 {
+            return &[];
         }
-        let length = info.seq_len.div_ceil(self.config.block_size) as usize;
         let start = lane as usize * self.layout.blocks_per_lane as usize;
-        Ok(&self.tables[start..start + length])
+        &self.tables[start..start + length]
     }
     pub fn usage(&self) -> CacheUsage {
         let pool = self.pool.0.borrow();
@@ -732,7 +743,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         ensure!(
             self.lanes
                 .iter()
-                .all(|lane| lane.tokens.is_empty() && lane.snapshot.is_none())
+                .all(|lane| lane.tokens.is_empty() && lane.checkpoint.is_none())
                 && self.cache.storage().transfer_jobs() == 0,
             "backing owner must be attached before lane use"
         );
@@ -780,21 +791,23 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
     /// stays allocated; removed blocks become immediately reusable.
     /// Retain complete leading blocks shared with another idle session.
     pub fn evict_prefix(&mut self, tokens: &[U24], retain_tokens: usize) -> usize {
-        let mut parent = None;
-        let mut path = Vec::new();
-        for tokens in tokens.chunks_exact(self.config.block_size as usize) {
-            let key = PrefixKey {
-                parent,
-                tokens: tokens.to_vec(),
-            };
-            let Some((id, prefix)) = self.pool.lookup(&key) else {
-                break;
-            };
-            parent = Some(prefix);
-            path.push(id);
-        }
+        let path = self.prefix_path(tokens).collect::<Vec<_>>();
         let keep = (retain_tokens / self.config.block_size as usize).min(path.len());
         self.pool.evict_path(&path[keep..])
+    }
+    fn prefix_path<'t>(&'t self, tokens: &'t [U24]) -> impl Iterator<Item = usize> + 't {
+        let mut parent = None;
+        tokens
+            .chunks_exact(self.config.block_size as usize)
+            .map_while(move |tokens| {
+                let key = PrefixKey {
+                    parent,
+                    tokens: tokens.into(),
+                };
+                let (id, prefix) = self.pool.lookup(&key)?;
+                parent = Some(prefix);
+                Some(id)
+            })
     }
     /// Forget every request and reusable prefix after a parameter update.
     pub fn clear(&mut self) {
@@ -823,11 +836,24 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         self.require_host()?;
         self.namespace_bound = true;
         self.info(lane)?;
-        if self.lanes[lane as usize].snapshot.is_none() {
-            let snapshot = self.snapshot(lane, true).await?;
-            self.lanes[lane as usize].snapshot = Some(snapshot);
+        if self.lanes[lane as usize].checkpoint.is_none() {
+            let checkpoint = self.make_checkpoint(lane, true).await?;
+            self.lanes[lane as usize].checkpoint = Some(checkpoint);
         }
         Ok(())
+    }
+    fn missing_backup_bytes(&self, lane: usize) -> Result<u64> {
+        let state = &self.lanes[lane];
+        if state.backing().is_some() {
+            return Ok(0);
+        }
+        self.cache.storage().missing_host_bytes(
+            lane,
+            state.tokens.len(),
+            &self.host,
+            &self.pool.versions(self.block_table(lane as u32)?),
+            &state.identity,
+        )
     }
     fn export_checkpoint_host_bytes(&self, lane: u32, request_prepared: Option<&PreparedPrompt>) -> Result<u64> {
         self.require_host()?;
@@ -839,22 +865,16 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
                 "request and lane preparation identity differ"
             );
         }
-        let additional = if state.snapshot.is_none() && state.resident && !self.host.is_disk() {
-            self.cache.storage().missing_host_bytes(
-                lane as usize,
-                state.tokens.len(),
-                &self.host,
-                &self.pool.versions(self.block_table(lane)?),
-                &state.identity,
-            )?
+        let additional = if state.resident && !self.host.is_disk() {
+            self.missing_backup_bytes(lane as usize)?
         } else {
             0
         };
         let mut total = self
-            .usage()
-            .host_bytes
-            .checked_add(self.usage().host_reserved_bytes)
-            .and_then(|bytes| bytes.checked_add(additional))
+            .host
+            .host_usage()
+            .occupied()
+            .checked_add(additional)
             .context("checkpoint extent overflow")?;
         if let Some(prepared) = prepared {
             total = total
@@ -884,20 +904,20 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             }
             None => None,
         };
-        let anchor = state.checkpoint.clone();
-        let snapshot = state.snapshot.as_ref().unwrap().clone();
+        let anchor = state.anchor.clone();
+        let checkpoint = state.checkpoint.as_ref().unwrap().clone();
         let bytes = clumsy_tensor::memory::retained_bytes(
-            snapshot
+            checkpoint
                 .tensors()
                 .chain(prepared.iter().flat_map(PreparedPrompt::tensors))
                 .chain(anchor.iter().flat_map(|copy| copy.tensors())),
         )?;
         Ok(CheckpointCore {
-            _host_objects: host_objects,
+            _host_objects: host_objects.into(),
             namespace: self.namespace.clone(),
             model_type: std::any::type_name::<M>(),
-            tokens: state.tokens.clone(),
-            snapshot,
+            tokens: state.tokens.as_slice().into(),
+            state: checkpoint,
             prepared,
             prepared_prefix: state.prepared_prefix,
             anchor,
@@ -961,15 +981,13 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
                 && checkpoint.model_type == std::any::type_name::<M>()
                 && checkpoint.tokens.len() <= self.config.max_seq_len as usize
                 && (checkpoint.prepared.is_some()
-                    || checkpoint
-                        .tokens
-                        .iter()
-                        .all(|token| (token.get() as usize) < self.model.vocab_size())),
+                    || crate::input::tokens_in_vocab(&checkpoint.tokens, self.model.vocab_size())),
             "checkpoint model namespace, context capacity or vocabulary mismatch"
         );
-        self.cache
+        let validated = self
+            .cache
             .storage()
-            .validate_snapshot(&checkpoint.snapshot, checkpoint.tokens.len())?;
+            .validate_checkpoint(checkpoint.state.clone(), checkpoint.tokens.len())?;
         let prepared = match &checkpoint.prepared {
             Some(prompt) => {
                 let restored = self.restore_prompt(prompt, &checkpoint._host_objects).await?;
@@ -989,7 +1007,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
                 None
             }
         };
-        if let Some(anchor) = &checkpoint.anchor {
+        let anchor = if let Some(anchor) = &checkpoint.anchor {
             let end = anchor.manifest().end();
             ensure!(
                 end > 0 && end <= checkpoint.tokens.len(),
@@ -998,19 +1016,20 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             if let Some(prompt) = &prepared {
                 prompt.validate_checkpoint_prefix(end)?;
             }
-            self.cache.storage().validate_snapshot(anchor, end)?;
-            self.cache.storage().validate_parameters(anchor).await?;
-        }
-        let metadata = transfers::RestoreMetadata {
-            host_objects: checkpoint._host_objects.clone(),
-            tokens: checkpoint.tokens.clone(),
+            let validated = self.cache.storage().validate_checkpoint(anchor.clone(), end)?;
+            self.cache.storage().validate_parameters(&validated).await?;
+            Some(validated.into_checkpoint())
+        } else {
+            None
+        };
+        let metadata = checkpoints::RestoreMetadata {
+            host_objects: checkpoint._host_objects.to_vec(),
+            tokens: checkpoint.tokens.to_vec(),
             prepared: prepared.clone(),
             prepared_prefix: checkpoint.prepared_prefix,
-            anchor: checkpoint.anchor.clone(),
+            anchor,
         };
-        let job = self
-            .begin_state_restore(lane, checkpoint.snapshot.clone(), metadata)
-            .await?;
+        let job = self.begin_validated_restore(lane, validated, metadata).await?;
         let ready = job.await?.into_result()?;
         self.publish_restore(ready).await?;
         Ok(prepared)
@@ -1024,13 +1043,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
     fn park_backed(&mut self, lane: u32) -> Result<()> {
         self.require_host()?;
         let state = self.lanes.get(lane as usize).context("invalid decoder lane")?;
-        ensure!(
-            state
-                .snapshot
-                .as_ref()
-                .is_some_and(|snapshot| snapshot.manifest().end() == state.tokens.len()),
-            "parking requires a complete current backing"
-        );
+        ensure!(state.backing().is_some(), "parking requires a complete current backing");
         self.release(lane);
         self.lanes[lane as usize].resident = false;
         log::debug!("decoder_offloaded lane={lane}");
@@ -1043,8 +1056,8 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             state.resident,
             "restore or reset a host-only lane before evicting its state"
         );
-        state.snapshot = None;
         state.checkpoint = None;
+        state.anchor = None;
         self.host.clear_unused();
         Ok(())
     }
@@ -1054,19 +1067,19 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             Some(CapacityError::BackingBudget { .. } | CapacityError::BackingFiles { .. })
         )
     }
-    fn reclaim_checkpoints(&mut self) {
-        // Even a parked lane only needs its current snapshot. Clear unused
+    fn reclaim_anchors(&mut self) {
+        // Even a parked lane only needs its current checkpoint. Clear unused
         // copies too: reusing a cached page can split one disk run into two
         // files even after the checkpoint lease has been dropped.
         for state in &mut self.lanes {
-            state.checkpoint = None;
+            state.anchor = None;
         }
         self.host.clear_unused();
     }
     /// An optional independent copy at a stable rendered boundary. Replacement
     /// drops the older checkpoint before allocating, so both durable copies and
     /// an in-flight download remain within the configured host payload budget.
-    async fn capture_checkpoint(&mut self, lane: u32) -> Result<bool> {
+    async fn capture_anchor(&mut self, lane: u32) -> Result<bool> {
         if self.config.cache_mode == CacheMode::Resident {
             return Ok(false);
         }
@@ -1080,19 +1093,19 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             prepared.validate_checkpoint_prefix(state.tokens.len())?;
         }
         if state
-            .checkpoint
+            .anchor
             .as_ref()
             .is_some_and(|checkpoint| checkpoint.manifest().end() == state.tokens.len())
         {
             return Ok(true);
         }
-        self.lanes[lane as usize].checkpoint = None;
-        let snapshot = match self.snapshot(lane, false).await {
-            Ok(snapshot) => snapshot,
+        self.lanes[lane as usize].anchor = None;
+        let checkpoint = match self.make_checkpoint(lane, false).await {
+            Ok(checkpoint) => checkpoint,
             Err(error) if Self::backing_full(&error) || error.is::<clumsy_nn::TransferCapacity>() => return Ok(false),
             Err(error) => return Err(error),
         };
-        self.lanes[lane as usize].checkpoint = Some(snapshot);
+        self.lanes[lane as usize].anchor = Some(checkpoint);
         log::debug!(
             "decoder_checkpoint_ready lane={lane} tokens={} bytes={}",
             info.seq_len,
@@ -1100,11 +1113,11 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         );
         Ok(true)
     }
-    /// Destructively select an already validated checkpoint. Its host snapshot
+    /// Destructively select an already validated checkpoint. Its host copy
     /// remains the last valid copy until retryable `restore` commits device state.
-    fn checkout_checkpoint(&mut self, lane: u32) {
+    fn checkout_anchor(&mut self, lane: u32) {
         let checkpoint = self.lanes[lane as usize]
-            .checkpoint
+            .anchor
             .take()
             .expect("checked lane checkpoint");
         self.release(lane);
@@ -1114,7 +1127,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         state.tokens.truncate(end);
         state.prepared_prefix = state.prepared_prefix_at(end);
         state.prefix = None;
-        state.snapshot = Some(checkpoint);
+        state.checkpoint = Some(checkpoint);
         state.resident = false;
     }
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "decoder.restore"))]
@@ -1123,7 +1136,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         if info.residency == LaneResidency::Device {
             return Ok(());
         }
-        self.load_snapshot(lane, lane).await
+        self.load_checkpoint(lane, lane).await
     }
     /// Continue an exact whole-lane checkpoint in an empty destination. History
     /// and every recurrent component resume at the same committed position.
@@ -1134,24 +1147,24 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             "fork needs a different empty destination lane"
         );
         self.download(source).await?;
-        self.load_snapshot(source, lane).await
+        self.load_checkpoint(source, lane).await
     }
-    async fn load_snapshot(&mut self, source: u32, lane: u32) -> Result<()> {
+    async fn load_checkpoint(&mut self, source: u32, lane: u32) -> Result<()> {
         self.require_host()?;
         let source_state = &self.lanes[source as usize];
-        let snapshot = source_state
-            .snapshot
+        let checkpoint = source_state
+            .checkpoint
             .clone()
-            .context("source lane has no host snapshot")?;
-        let metadata = transfers::RestoreMetadata {
+            .context("source lane has no host checkpoint")?;
+        let metadata = checkpoints::RestoreMetadata {
             host_objects: source_state.host_objects.clone(),
             tokens: source_state.tokens.clone(),
             prepared: source_state.prepared.clone(),
             prepared_prefix: source_state.prepared_prefix,
-            anchor: self.lanes[lane as usize].checkpoint.clone(),
+            anchor: self.lanes[lane as usize].anchor.clone(),
         };
         let ready = self
-            .begin_state_restore(lane, snapshot, metadata)
+            .begin_state_restore(lane, checkpoint, metadata)
             .await?
             .await?
             .into_result()?;
@@ -1171,63 +1184,76 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             "prefix exceeds decoder context"
         );
         ensure!(
-            tokens
-                .iter()
-                .all(|&token| (token.get() as usize) < self.model.vocab_size()),
+            crate::input::tokens_in_vocab(tokens, self.model.vocab_size()),
             "token outside model vocabulary"
         );
-        if !self.cache.storage().supports_prefix() {
-            return Ok(0);
+        let prefix = self.reserve_prefix(tokens);
+        Ok(self.attach_prefix(lane, tokens, prefix) as u32)
+    }
+    // Pin before reclaiming any other lane, but publish neither tokens nor
+    // reuse statistics until admission. A declined reservation unpins on drop.
+    fn reserve_prefix(&self, tokens: &[U24]) -> Reservation {
+        let mut pages = Reservation::new(&self.pool);
+        if self.cache.storage().supports_prefix() {
+            pages
+                .allocated
+                .extend(self.prefix_path(tokens).map(|slot| self.pool.pin(slot)));
         }
+        pages
+    }
+    fn attach_prefix(&mut self, lane: u32, tokens: &[U24], mut pages: Reservation) -> usize {
+        let Some(last) = pages.allocated.last() else { return 0 };
+        self.namespace_bound = true;
         let start = lane as usize * self.layout.blocks_per_lane as usize;
         let state = &mut self.lanes[lane as usize];
-        for (index, tokens) in tokens.chunks_exact(self.config.block_size as usize).enumerate() {
-            let key = PrefixKey {
-                parent: state.prefix,
-                tokens: tokens.to_vec(),
-            };
-            let Some((block, prefix)) = self.pool.lookup(&key) else {
-                break;
-            };
-            self.pool.pin(block);
-            self.tables[start + index] = block as u32;
-            state.prefix = Some(prefix);
-            state.tokens.extend_from_slice(tokens);
+        for (index, page) in pages.allocated.iter().enumerate() {
+            self.tables[start + index] = page.slot as u32;
         }
-        state.snapshot = None;
+        state.prefix = Some(self.pool.prefix_id(last.slot));
+        let consumed = pages.allocated.len() * self.config.block_size as usize;
+        state.tokens.extend_from_slice(&tokens[..consumed]);
+        pages.committed = true;
+        state.checkpoint = None;
         self.reused_tokens += state.tokens.len() as u64;
         log::debug!(
             "decoder_prefix_reused lane={lane} requested_tokens={} cached_tokens={}",
             tokens.len(),
             state.tokens.len()
         );
-        Ok(state.tokens.len() as u32)
+        consumed
     }
-    pub async fn append(&mut self, inputs: &[LaneInput<'_>]) -> Result<Tensor> {
-        self.append_with(inputs, crate::Logits::Last).await
+    pub fn append(&mut self, inputs: &[LaneInput<'_>]) -> impl Future<Output = Result<Tensor>> {
+        self.append_with(inputs, crate::Logits::Last)
     }
-    pub async fn append_with(&mut self, inputs: &[LaneInput<'_>], logits: crate::Logits) -> Result<Tensor> {
+    pub fn append_with(
+        &mut self,
+        inputs: &[LaneInput<'_>],
+        logits: crate::Logits,
+    ) -> impl Future<Output = Result<Tensor>> {
         self.append_inner(
             inputs,
             &[],
-            Append::Supplied(logits, None::<fn(M::Observation, &Tensor)>),
+            logits,
+            None::<fn(M::Observation, &Tensor)>,
             Traffic::Supplied,
         )
-        .await
     }
     /// Bind a prepared prompt to an empty lane and append one or more checked
     /// chunks. After prefill, ordinary `append` retains the prompt's positions.
-    pub async fn append_prepared(&mut self, inputs: &[PreparedLaneInput<'_>], logits: crate::Logits) -> Result<Tensor> {
+    pub fn append_prepared(
+        &mut self,
+        inputs: &[PreparedLaneInput<'_>],
+        logits: crate::Logits,
+    ) -> impl Future<Output = Result<Tensor>> {
         self.append_prepared_inner(inputs, logits, None::<fn(M::Observation, &Tensor)>)
-            .await
     }
-    pub async fn append_prepared_observed(
+    pub fn append_prepared_observed(
         &mut self,
         inputs: &[PreparedLaneInput<'_>],
         logits: crate::Logits,
         observe: impl FnMut(M::Observation, &Tensor),
-    ) -> Result<Tensor> {
-        self.append_prepared_inner(inputs, logits, Some(observe)).await
+    ) -> impl Future<Output = Result<Tensor>> {
+        self.append_prepared_inner(inputs, logits, Some(observe))
     }
     async fn append_prepared_inner(
         &mut self,
@@ -1249,37 +1275,45 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             })
             .collect::<Vec<_>>();
         let prepared = inputs.iter().map(|input| Some(input.input.prompt)).collect::<Vec<_>>();
-        self.append_inner(&tokens, &prepared, Append::Supplied(logits, observe), Traffic::Supplied)
+        self.append_inner(&tokens, &prepared, logits, observe, Traffic::Supplied)
             .await
     }
-    pub async fn append_observed(
+    pub fn append_observed(
         &mut self,
         inputs: &[LaneInput<'_>],
         observe: impl FnMut(M::Observation, &Tensor),
-    ) -> Result<Tensor> {
-        self.append_inner(
-            inputs,
-            &[],
-            Append::Supplied(crate::Logits::Last, Some(observe)),
-            Traffic::Supplied,
-        )
-        .await
+    ) -> impl Future<Output = Result<Tensor>> {
+        self.append_with_observed(inputs, crate::Logits::Last, observe)
     }
-    pub async fn append_with_observed(
+    pub fn append_with_observed(
         &mut self,
         inputs: &[LaneInput<'_>],
         logits: crate::Logits,
         observe: impl FnMut(M::Observation, &Tensor),
-    ) -> Result<Tensor> {
-        self.append_inner(inputs, &[], Append::Supplied(logits, Some(observe)), Traffic::Supplied)
-            .await
+    ) -> impl Future<Output = Result<Tensor>> {
+        self.append_inner(inputs, &[], logits, Some(observe), Traffic::Supplied)
+    }
+    fn append_scheduled(
+        &mut self,
+        inputs: &[LaneInput<'_>],
+        prepared: &[Option<&PreparedPrompt>],
+        traffic: Traffic<'_>,
+    ) -> impl Future<Output = Result<Tensor>> {
+        self.append_inner(
+            inputs,
+            prepared,
+            crate::Logits::Last,
+            None::<fn(M::Observation, &Tensor)>,
+            traffic,
+        )
     }
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "decoder.append"))]
     async fn append_inner(
         &mut self,
         inputs: &[LaneInput<'_>],
         prepared: &[Option<&PreparedPrompt>],
-        append: Append<impl FnMut(M::Observation, &Tensor)>,
+        output: crate::Logits,
+        observe: Option<impl FnMut(M::Observation, &Tensor)>,
         traffic: Traffic<'_>,
     ) -> Result<Tensor> {
         log::trace!(
@@ -1287,102 +1321,49 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             inputs.len(),
             inputs.iter().map(|input| input.tokens.len()).sum::<usize>()
         );
-        ensure!(!inputs.is_empty(), "decoder step needs at least one lane");
         ensure!(
             prepared.is_empty() || prepared.len() == inputs.len(),
             "prepared batch size mismatch"
         );
         let mut contexts = Vec::with_capacity(inputs.len());
-        for (index, input) in inputs.iter().enumerate() {
-            let info = self.info(input.lane)?;
-            ensure!(
-                info.enabled && info.residency == LaneResidency::Device,
-                "lane must be enabled and restored before execution"
-            );
-            ensure!(
-                !input.tokens.is_empty() && input.tokens.len() <= (self.config.max_seq_len - info.seq_len) as usize,
-                "empty or over-context decoder append"
-            );
-            ensure!(
-                !inputs[..index].iter().any(|other| other.lane == input.lane),
-                "duplicate decoder lane"
-            );
-            let retained = self.lanes[input.lane as usize].prepared.as_ref();
-            let supplied = prepared.get(index).copied().flatten();
-            if let Some(prompt) = supplied {
-                self.model.validate_prompt(prompt)?;
-                ensure!(
-                    prompt.tokens().len() <= self.config.max_seq_len as usize,
-                    "prepared prompt exceeds decoder context"
-                );
-                ensure!(
-                    retained.map_or(info.seq_len == 0, |old| old.same_prompt(prompt)),
-                    "reset the lane before binding a different prepared prompt"
-                );
-            }
-            let context = supplied.or(retained);
-            let prepared_prefix = self.lanes[input.lane as usize].prepared_prefix;
-            if let Some(prompt) = context {
-                let tail = prompt.validate_append(
-                    info.seq_len as usize,
-                    input.tokens,
-                    self.model.vocab_size(),
-                    prepared_prefix,
-                )?;
-                if matches!(traffic, Traffic::Supplied) {
-                    prompt.validate_supplied_tail(tail)?;
+        let pages = self
+            .reserve_append(inputs, None, |decoder, index, lane| {
+                let model = decoder.model();
+                let input = &inputs[index];
+                let retained = lane.prepared.as_ref();
+                let supplied = prepared.get(index).copied().flatten();
+                if let Some(prompt) = supplied {
+                    model.validate_prompt(prompt)?;
+                    ensure!(
+                        prompt.tokens().len() <= decoder.config.max_seq_len as usize,
+                        "prepared prompt exceeds decoder context"
+                    );
+                    ensure!(
+                        retained.map_or(lane.tokens.is_empty(), |old| old.same_prompt(prompt)),
+                        "reset the lane before binding a different prepared prompt"
+                    );
                 }
-            } else {
-                ensure!(
-                    input
-                        .tokens
-                        .iter()
-                        .all(|t| (t.get() as usize) < self.model.vocab_size()),
-                    "token outside model vocabulary"
-                );
-            }
-            contexts.push(context.cloned());
-        }
-        // Check the complete batch before the first copy or numerical write.
-        self.append_capacity(inputs)?;
-        let mut tables = inputs
-            .iter()
-            .map(|input| self.block_table(input.lane).map(<[u32]>::to_vec))
-            .collect::<Result<Vec<_>>>()?;
-        let mut reservation = Reservation {
-            pool: self.pool.clone(),
-            allocated: Vec::new(),
-            committed: false,
-        };
-        let mut replaced = Vec::new();
-        let mut copies = Vec::new();
-        for (input, blocks) in inputs.iter().zip(&mut tables) {
-            let position = self.lanes[input.lane as usize].tokens.len();
-            let end = position + input.tokens.len();
-            let needed = if self.cache.storage().history_groups() == 0 {
-                0
-            } else {
-                end.div_ceil(self.config.block_size as usize)
-            };
-            if self.cache.storage().versioned_pages() && !position.is_multiple_of(self.config.block_size as usize) {
-                let index = position / self.config.block_size as usize;
-                let old = blocks[index];
-                let new = reservation.allocate()? as u32;
-                copies.push((old, new));
-                blocks[index] = new;
-                replaced.push(old);
-            }
-            while blocks.len() < needed {
-                blocks.push(reservation.allocate()? as u32);
-            }
-        }
-        // Every allocation is owned by the reservation before any async work.
-        for (old, new) in copies {
-            self.cache.storage_mut().copy_page(old, new).await?;
-        }
+                let context = supplied.or(retained);
+                let prepared_prefix = lane.prepared_prefix;
+                if let Some(prompt) = context {
+                    let tail =
+                        prompt.validate_append(lane.tokens.len(), input.tokens, model.vocab_size(), prepared_prefix)?;
+                    if matches!(traffic, Traffic::Supplied) {
+                        prompt.validate_supplied_tail(tail)?;
+                    }
+                } else {
+                    ensure!(
+                        crate::input::tokens_in_vocab(input.tokens, model.vocab_size()),
+                        "token outside model vocabulary"
+                    );
+                }
+                contexts.push(context.cloned());
+                Ok(())
+            })
+            .await?;
         let lanes = inputs
             .iter()
-            .zip(&tables)
+            .zip(&pages.tables)
             .zip(&contexts)
             .map(|((input, blocks), prepared)| LaneStep {
                 lane: input.lane,
@@ -1398,30 +1379,18 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             max_seq_len: self.config.max_seq_len,
             lanes: &lanes,
         };
-        self.namespace_bound = true;
-        self.cache.storage_mut().rollback();
         let observation = self.workload.as_ref().filter(|_| traffic.collect());
         let before = observation.map(|_| self.cache.replay_stats());
-        let route = if matches!(append, Append::Generated) {
-            WorkloadRoute::Generated
-        } else {
-            WorkloadRoute::Append
-        };
-        let output = match &append {
-            Append::Supplied(output, _) => *output,
-            Append::Generated => crate::Logits::Last,
-        };
+        let route = traffic.role(0).route(inputs.len());
         let facts = TokenWorkload::new(&step, &traffic, route, output);
-        let policy = self.model.tuning(&facts);
-        let logits = policy
+        let logits = self
+            .model
+            .tuning(&facts)
             .scope(|| async {
-                match append {
-                    Append::Supplied(output, observe) => {
-                        clumsy_nn::no_grad(self.model.forward_batch(&mut self.cache, &step, output, observe)).await
-                    }
-                    Append::Generated => {
-                        clumsy_nn::no_grad(self.model.forward_generated_token(&mut self.cache, &step)).await
-                    }
+                if route == WorkloadRoute::Generated {
+                    clumsy_nn::no_grad(self.model.forward_generated_token(&mut self.cache, &step)).await
+                } else {
+                    clumsy_nn::no_grad(self.model.forward_batch(&mut self.cache, &step, output, observe)).await
                 }
             })
             .await?;
@@ -1430,23 +1399,103 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         } else {
             inputs.iter().map(|input| input.tokens.len()).sum()
         };
+
+        self.validate_logits(&logits, rows)?;
+        // No fallible work or suspension between observing the successful
+        // forward and publishing its pages. Readback retries never count twice.
+        if let Some(observer) = observation {
+            observer.record(
+                route,
+                output == crate::Logits::All,
+                lanes.iter().any(|lane| lane.prepared.is_some()),
+                facts.lanes().map(|lane| lane.shape),
+                (before.unwrap(), self.cache.replay_stats()),
+            );
+        }
+        self.commit_append(pages, inputs, contexts);
+        Ok(logits)
+    }
+    fn validate_logits(&self, logits: &Tensor, rows: usize) -> Result<()> {
         ensure!(
             logits.layout().dims().eq([rows, self.model.vocab_size()]),
             "decoder model returned invalid logits shape"
         );
+
+        Ok(())
+    }
+    // Both forward paths reserve the entire proposed span before the first
+    // device write. Dropping the reservation rolls back all provisional pages.
+    async fn reserve_append(
+        &mut self,
+        inputs: &[LaneInput<'_>],
+        draft: Option<usize>,
+        check: impl FnMut(&Self, usize, &Lane) -> Result<()>,
+    ) -> Result<AppendPages> {
+        self.check_append(inputs, draft, check)?;
+        let mut reservation = Reservation::new(&self.pool);
+
+        let mut tables = Vec::with_capacity(inputs.len());
+        let mut copies = Vec::new();
+        for input in inputs {
+            let mut blocks = self.resident_table(input.lane).to_vec();
+            let position = self.lanes[input.lane as usize].tokens.len();
+            let needed = self.history_blocks(position + input.tokens.len() + draft.unwrap_or(0));
+            if self.cache.storage().versioned_pages() && !position.is_multiple_of(self.config.block_size as usize) {
+                let index = position / self.config.block_size as usize;
+                let old = blocks[index];
+                let new = reservation.allocate()? as u32;
+                copies.push((old, new));
+                blocks[index] = new;
+            }
+            while blocks.len() < needed {
+                blocks.push(reservation.allocate()? as u32);
+            }
+
+            tables.push(blocks);
+        }
+        for &(old, new) in &copies {
+            self.cache.storage_mut().copy_page(old, new).await?;
+        }
+        self.namespace_bound = true;
+        self.cache.storage_mut().rollback();
+
+        Ok(AppendPages {
+            reservation,
+            tables,
+            copies,
+        })
+    }
+    fn commit_append(
+        &mut self,
+        pages: AppendPages,
+        inputs: &[LaneInput<'_>],
+        contexts: impl IntoIterator<Item = Option<PreparedPrompt>>,
+    ) {
+        let AppendPages {
+            mut reservation,
+            tables,
+            copies,
+        } = pages;
         // Only infallible publication remains. Provisional recurrence and history
         // become visible together, including equal prefixes produced in this batch.
         self.cache.storage_mut().commit();
         reservation.committed = true;
-        for old in replaced {
+
+        for (old, _) in copies {
             reservation.pool.release(old as usize);
         }
         for ((input, mut blocks), prepared) in inputs.iter().zip(tables).zip(contexts) {
+            // Only drafted blocks can reserve more rows than they commit.
+            let end = self.lanes[input.lane as usize].tokens.len() + input.tokens.len();
+            let needed = self.history_blocks(end);
+            for page in blocks.drain(needed..) {
+                reservation.pool.release(page as usize);
+            }
             let lane = &mut self.lanes[input.lane as usize];
             let first = lane.tokens.len() / self.config.block_size as usize;
             lane.tokens.extend_from_slice(input.tokens);
             lane.prepared = prepared;
-            lane.snapshot = None;
+            lane.checkpoint = None;
             if lane.prepared.is_none() && self.cache.storage().supports_prefix() {
                 publish(
                     &reservation.pool,
@@ -1461,24 +1510,6 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
                 self.tables[start..start + blocks.len()].copy_from_slice(&blocks);
             }
         }
-        if let Some(observer) = observation {
-            // No await after publication: a committed append is counted once,
-            // even if later sampling/readback is retried or the request is cancelled.
-            observer.record(
-                route,
-                output == crate::Logits::All,
-                inputs
-                    .iter()
-                    .any(|input| self.lanes[input.lane as usize].prepared.is_some()),
-                inputs.iter().enumerate().map(|(index, input)| WorkloadLane {
-                    role: traffic.role(index),
-                    context_tokens: (self.lanes[input.lane as usize].tokens.len() - input.tokens.len()) as u32,
-                    new_tokens: input.tokens.len() as u32,
-                }),
-                (before.unwrap(), self.cache.replay_stats()),
-            );
-        }
-        Ok(logits)
     }
     /// One greedy round with the model's drafter on `lane`: append `next`, let
     /// the drafter propose up to `count` tokens after it, evaluate them all in
@@ -1493,68 +1524,21 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         count: usize,
         keep: impl FnOnce(&[U24], &[u32]) -> usize,
     ) -> Result<bool> {
-        let info = self.info(lane)?;
-        ensure!(
-            info.enabled && info.residency == LaneResidency::Device,
-            "lane must be enabled and restored before execution"
-        );
-        let block_size = self.config.block_size as usize;
-        let position = self.lanes[lane as usize].tokens.len();
-        ensure!(
-            count < (self.config.max_seq_len - info.seq_len) as usize
-                && self.lanes[lane as usize].prepared.is_none()
-                && (next.get() as usize) < self.model.vocab_size(),
-            "drafted block needs a text lane with room for every row"
-        );
-        self.append_capacity(&[LaneInput {
+        let anchor = [LaneInput {
             lane,
-            tokens: &vec![next; 1 + count],
-        }])?;
-        let mut blocks = self.block_table(lane)?.to_vec();
-        let mut reservation = Reservation {
-            pool: self.pool.clone(),
-            allocated: Vec::new(),
-            committed: false,
-        };
-        let mut replaced = None;
-        if self.cache.storage().versioned_pages() && !position.is_multiple_of(block_size) {
-            let index = position / block_size;
-            let new = reservation.allocate()? as u32;
-            replaced = Some((blocks[index], new));
-            blocks[index] = new;
-        }
-        if self.cache.storage().history_groups() != 0 {
-            while blocks.len() < (position + 1 + count).div_ceil(block_size) {
-                blocks.push(reservation.allocate()? as u32);
-            }
-        }
-        // Every allocation is owned by the reservation before any async work.
-        if let Some((old, new)) = replaced {
-            self.cache.storage_mut().copy_page(old, new).await?;
-        }
-        self.namespace_bound = true;
-        self.cache.storage_mut().rollback();
-        let prepared_prefix = self.lanes[lane as usize].prepared_prefix;
-        let mut tokens = vec![next];
-        fn step<'a>(
-            lane: u32,
-            position: usize,
-            tokens: &'a [U24],
-            blocks: &'a [u32],
-            prepared_prefix: Option<usize>,
-        ) -> [LaneStep<'a>; 1] {
-            [LaneStep {
-                lane,
-                position: position as u32,
-                tokens,
-                blocks,
-                prepared: None,
-                prepared_prefix,
-            }]
-        }
-        // Drafted rounds are not collected as workload traffic.
-        let traffic = Traffic::Preparation(workload::WorkloadRole::Generated);
-        let lanes = step(lane, position, &tokens, &blocks, prepared_prefix);
+            tokens: std::slice::from_ref(&next),
+        }];
+        let pages = self.reserve_append(&anchor, Some(count), |_, _, _| Ok(())).await?;
+        let state = &self.lanes[lane as usize];
+        let lanes = [LaneStep {
+            lane,
+            position: state.tokens.len() as u32,
+            tokens: anchor[0].tokens,
+            blocks: &pages.tables[0],
+            prepared: None,
+            prepared_prefix: state.prepared_prefix,
+        }];
+        let traffic = Traffic::Drafted(1);
         let single = DecoderStep {
             block_size: self.config.block_size,
             max_seq_len: self.config.max_seq_len,
@@ -1571,15 +1555,19 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         };
         let rows = 1 + drafts.count();
         ensure!(drafts.count() <= count, "drafter proposed more tokens than requested");
+
+        let mut tokens = vec![next];
         tokens.extend_from_slice(drafts.host_tail());
-        let lanes = step(lane, position, &tokens, &blocks, prepared_prefix);
+        let lanes = [LaneStep {
+            tokens: &tokens,
+            ..lanes[0]
+        }];
         let block = DecoderStep {
-            block_size: self.config.block_size,
-            max_seq_len: self.config.max_seq_len,
             lanes: &lanes,
+            ..single
         };
-        let facts =
-            TokenWorkload::new(&block, &traffic, WorkloadRoute::Append, crate::Logits::All).verification_rows(rows);
+        let traffic = Traffic::Drafted(rows);
+        let facts = TokenWorkload::new(&block, &traffic, WorkloadRoute::Append, crate::Logits::All);
         let policy = self.model.tuning(&facts);
         let device_ids = match &drafts {
             Proposals::Host(_) => None,
@@ -1590,10 +1578,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
                 clumsy_nn::no_grad(self.model.forward_drafted(&mut self.cache, &block, device_ids)).await
             })
             .await?;
-        ensure!(
-            logits.layout().dims().eq([rows, self.model.vocab_size()]),
-            "decoder model returned invalid logits shape"
-        );
+        self.validate_logits(&logits, rows)?;
         let (ids, choices) = drafts.choices(&logits).await?;
         let kept = keep(&ids, &choices);
         ensure!((1..=rows).contains(&kept), "invalid kept row count");
@@ -1605,32 +1590,15 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         policy
             .scope(|| async { clumsy_nn::no_grad(self.model.keep_drafted(&mut self.cache, &tokens[..kept])).await })
             .await?;
-        // Only infallible publication remains.
-        self.cache.storage_mut().commit();
-        reservation.committed = true;
-        if let Some((old, _)) = replaced {
-            reservation.pool.release(old as usize);
-        }
-        // Pages past the kept rows served only rejected proposals.
-        let needed = if blocks.is_empty() {
-            0
-        } else {
-            (position + kept).div_ceil(block_size)
-        };
-        for page in blocks.drain(needed..) {
-            reservation.pool.release(page as usize);
-        }
-        let entry = &mut self.lanes[lane as usize];
-        let first = entry.tokens.len() / block_size;
-        entry.tokens.extend_from_slice(&tokens[..kept]);
-        entry.snapshot = None;
-        if self.cache.storage().supports_prefix() {
-            publish(&reservation.pool, entry, &mut blocks, first, block_size);
-        }
-        if !blocks.is_empty() {
-            let start = lane as usize * self.layout.blocks_per_lane as usize;
-            self.tables[start..start + blocks.len()].copy_from_slice(&blocks);
-        }
+
+        self.commit_append(
+            pages,
+            &[LaneInput {
+                lane,
+                tokens: &tokens[..kept],
+            }],
+            [None],
+        );
         Ok(true)
     }
     fn require_host(&self) -> Result<()> {
@@ -1679,25 +1647,48 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
     /// of model tokens/prepared input still belongs to `append`; a ready result
     /// is valid until another operation changes this decoder.
     pub fn append_capacity(&self, inputs: &[LaneInput<'_>]) -> Result<usize> {
+        self.check_append(inputs, None, |_, _, _| Ok(()))
+    }
+    // Preserve the first invalid lane's error, including prompt and vocabulary
+    // checks, before comparing the complete batch demand against the pool.
+    fn check_append(
+        &self,
+        inputs: &[LaneInput<'_>],
+        draft: Option<usize>,
+        mut check: impl FnMut(&Self, usize, &Lane) -> Result<()>,
+    ) -> Result<usize> {
         ensure!(!inputs.is_empty(), "decoder step needs at least one lane");
         let mut required = 0usize;
         let mut minimum = 0;
         for (index, input) in inputs.iter().enumerate() {
-            let info = self.info(input.lane)?;
+            let lane = self.lanes.get(input.lane as usize).context("invalid decoder lane")?;
             ensure!(
-                info.enabled && info.residency == LaneResidency::Device,
+                lane.available() && lane.resident,
                 "lane must be enabled and restored before execution"
             );
-            ensure!(
-                !input.tokens.is_empty() && input.tokens.len() <= (self.config.max_seq_len - info.seq_len) as usize,
-                "empty or over-context decoder append"
-            );
-            ensure!(
-                !inputs[..index].iter().any(|other| other.lane == input.lane),
-                "duplicate decoder lane"
-            );
-            let position = info.seq_len as usize;
-            let demand = self.append_pages(position, input.tokens.len());
+            let position = lane.tokens.len();
+            let room = self.config.max_seq_len as usize - position;
+            let count = if let Some(extra) = draft {
+                ensure!(
+                    extra < room
+                        && lane.prepared.is_none()
+                        && crate::input::token_in_vocab(input.tokens[0], self.model.vocab_size()),
+                    "drafted block needs a text lane with room for every row"
+                );
+                1 + extra
+            } else {
+                ensure!(
+                    !input.tokens.is_empty() && input.tokens.len() <= room,
+                    "empty or over-context decoder append"
+                );
+                ensure!(
+                    !inputs[..index].iter().any(|other| other.lane == input.lane),
+                    "duplicate decoder lane"
+                );
+                input.tokens.len()
+            };
+            check(self, index, lane)?;
+            let demand = self.append_pages(position, count);
             required = required.checked_add(demand).context("append reservation overflow")?;
             minimum = minimum.max(self.history_blocks(position) + demand);
         }
@@ -1716,7 +1707,7 @@ fn publish(pool: &BlockPool, lane: &mut Lane, blocks: &mut [u32], first: usize, 
             *block as usize,
             PrefixKey {
                 parent: lane.prefix,
-                tokens: tokens.to_vec(),
+                tokens: tokens.into(),
             },
             parent,
         ) as u32;
@@ -1726,7 +1717,7 @@ fn publish(pool: &BlockPool, lane: &mut Lane, blocks: &mut [u32], first: usize, 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct PrefixKey {
     parent: Option<u64>,
-    tokens: Vec<U24>,
+    tokens: Box<[U24]>,
 }
 struct Prefix {
     // Immutable object identity within this pool owner, independent of a reused
@@ -1754,7 +1745,7 @@ impl Block {
     }
 }
 struct PoolState {
-    blocks: Vec<Block>,
+    blocks: Box<[Block]>,
     index: HashMap<PrefixKey, usize>,
     // Every unreferenced page remains allocatable. Free pages and cached leaves
     // precede parents, retaining age order within each class. A parent is only a
@@ -1889,7 +1880,7 @@ struct PageKey {
 }
 struct PageLease {
     pool: BlockPool,
-    keys: Vec<PageKey>,
+    keys: Box<[PageKey]>,
 }
 impl BlockPool {
     fn new(count: usize) -> Self {
@@ -1908,11 +1899,11 @@ impl BlockPool {
         self.0.borrow().blocks[slot].references
     }
     fn versions(&self, slots: &[u32]) -> Vec<Rc<()>> {
+        self.slot_versions(slots.iter().map(|&slot| slot as usize))
+    }
+    fn slot_versions(&self, slots: impl Iterator<Item = usize>) -> Vec<Rc<()>> {
         let pool = self.0.borrow();
-        slots
-            .iter()
-            .map(|&slot| pool.blocks[slot as usize].version.clone())
-            .collect()
+        slots.map(|slot| pool.blocks[slot].version.clone()).collect()
     }
     fn is_pristine(&self) -> bool {
         self.0
@@ -1930,8 +1921,13 @@ impl BlockPool {
     fn prefix_id(&self, slot: usize) -> u64 {
         self.0.borrow().blocks[slot].prefix.as_ref().unwrap().id
     }
-    fn pin(&self, slot: usize) {
-        self.0.borrow_mut().pin(slot);
+    fn pin(&self, slot: usize) -> PageKey {
+        let mut pool = self.0.borrow_mut();
+        pool.pin(slot);
+        PageKey {
+            slot,
+            generation: pool.blocks[slot].generation,
+        }
     }
     fn release(&self, slot: usize) {
         self.0.borrow_mut().release(slot);
@@ -2015,6 +2011,13 @@ struct Reservation {
     committed: bool,
 }
 impl Reservation {
+    fn new(pool: &BlockPool) -> Self {
+        Self {
+            pool: pool.clone(),
+            allocated: Vec::new(),
+            committed: false,
+        }
+    }
     fn allocate(&mut self) -> Result<usize> {
         let key = self.pool.allocate()?;
         self.allocated.push(key);

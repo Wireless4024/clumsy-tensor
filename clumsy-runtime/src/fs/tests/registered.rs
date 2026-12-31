@@ -9,11 +9,13 @@ use crate::{
     buf::ReadBuffers,
     fs::{
         File,
+        FixedFallback,
         FixedIo,
         IoStats,
         OpenOptions,
         ReadRequest,
         RegisteredBuffers,
+        RouteStats,
         StdFile,
         WriteRequest,
         read_batch,
@@ -25,6 +27,33 @@ use std::{
     io,
     rc::Rc,
 };
+
+#[test]
+fn physical_deltas_merge_only_new_work_and_fallbacks() {
+    let before = IoStats {
+        dma_buf: RouteStats {
+            reads: 2,
+            ..RouteStats::default()
+        },
+        fallback_selections: 1,
+        last_fallback: Some(FixedFallback::DifferentRuntime),
+        ..IoStats::default()
+    };
+    let mut after = before;
+    after.dma_buf.completed_bytes = 128;
+    after.worker.writes = 1;
+    let mut total = IoStats {
+        last_fallback: Some(FixedFallback::OrdinaryBackend),
+        ..before
+    };
+    total.merge(after.since(before));
+    assert_eq!(total.last_fallback, Some(FixedFallback::OrdinaryBackend));
+    assert_eq!(total.dma_buf, after.dma_buf);
+    assert_eq!(total.worker.writes, 1);
+    assert_eq!(before.since(after), IoStats::default());
+    after.fallback_selections += 1;
+    assert_eq!(after.since(before).last_fallback, before.last_fallback);
+}
 
 #[test]
 fn fallback_exact_writes_and_registered_policy_preserve_local_owners() {

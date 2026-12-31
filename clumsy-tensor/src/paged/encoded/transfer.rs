@@ -172,23 +172,11 @@ impl ParameterExport {
         file: clumsy_runtime::fs::File,
         owner: std::rc::Rc<dyn std::any::Any>,
     ) -> Result<(EncodedParameters, Vec<crate::FileChecksum>)> {
-        let mut descriptors = Vec::new();
-        let mut sources = Vec::new();
-        let mut offset = 0u64;
-        for (part, source) in self.parts.into_iter().enumerate() {
-            descriptors.push((part, offset, source.len()));
-            let bytes = source.len();
-            sources.push((source, offset));
-            offset = offset
-                .checked_add(bytes as u64)
-                .context("parameter file extent overflow")?;
-        }
-        let checksums = queue.download_file_ranges(sources, &file).await?;
-        let backing = crate::FileBacking::new(file.clone(), file.metadata().await?, owner)?;
-        ensure!(backing.bytes() == offset, "parameter file extent mismatch");
-        let ranges = descriptors
+        let (regions, checksums) = queue.download_packed(self.parts, file, owner).await?;
+        let ranges = regions
             .into_iter()
-            .map(|(part, offset, bytes)| EncodedRange::new(part, 0, backing.region(offset, bytes)?))
+            .enumerate()
+            .map(|(part, bytes)| EncodedRange::new(part, 0, bytes))
             .collect::<Result<Vec<_>>>()?;
         Ok((EncodedParameters::from_ranges(self.layout, ranges)?, checksums))
     }

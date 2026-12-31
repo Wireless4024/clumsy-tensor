@@ -54,12 +54,12 @@ impl TokenModel for FixedState {
         let mut spec = StateSpec::default();
         let id = spec.recurrent(vec![
             StateTensor {
-                dims: vec![2, 3],
+                dims: Box::new([2, 3]),
                 dtype: DType::F32,
                 device: Device::Cpu,
             },
             StateTensor {
-                dims: vec![1, 2, 2],
+                dims: Box::new([1, 2, 2]),
                 dtype: DType::BF16,
                 device: Device::Cpu,
             },
@@ -125,7 +125,6 @@ async fn fixed_state_is_capacity_bounded_and_commits_whole_steps() -> Result<()>
     let mut decoder = TokenDecoder::new(&FixedState, config).await?;
     assert_eq!(decoder.usage().allocated_bytes, 128);
     assert_eq!(decoder.usage().capacity_blocks, 0);
-    assert_eq!(decoder.layout().token_capacity, 0);
     let one = [U24::new(1)];
     let pair = [U24::new(1), U24::new(2)];
     let failure = [U24::new(7)];

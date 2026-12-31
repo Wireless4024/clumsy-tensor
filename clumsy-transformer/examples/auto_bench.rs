@@ -18,6 +18,7 @@ use clumsy_nn::{
     Device,
     U24,
 };
+use clumsy_transformer::decoder::Submission;
 use clumsy_transformer::{
     AutoGenerator,
     ModelLoadOptions,
@@ -165,7 +166,7 @@ async fn prefill(generator: &mut AutoGenerator, device: &Device) -> Result<()> {
         let prompt: Vec<_> = (0..len).map(|i| U24::new(1 + (i % 251) as u32)).collect();
         for measured in [false, true] {
             generator.evict_prefix(&prompt, 0);
-            generator.submit(prompt.clone(), 1)?;
+            generator.submit(Submission::new(prompt.clone(), 1))?;
             device.synchronize().await?;
             let start = Instant::now();
             let (mut processed, mut emitted) = (0, 0);
@@ -210,7 +211,7 @@ async fn decode(plan: &ModelLoadPlan, device: &Device, graph: Graph) -> Result<D
     let mut generator = model
         .without_eos_stops()
         .into_generator(NonZeroUsize::new(4).unwrap())?;
-    generator.submit([1, 2, 3, 4].map(U24::new).to_vec(), 12)?;
+    generator.submit(Submission::new([1, 2, 3, 4].map(U24::new).to_vec(), 12))?;
     let mut ids = Vec::new();
     let mut seconds = 0.;
     while !generator.is_idle() {

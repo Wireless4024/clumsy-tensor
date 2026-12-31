@@ -24,8 +24,8 @@ async fn values(tensor: &Tensor) -> Result<Vec<f32>> {
         .to_vec())
 }
 
-async fn smoke(directory: &Path, expected_type: &str) -> Result<()> {
-    training_step(directory, expected_type, None).await
+fn smoke(directory: &Path, expected_type: &str) -> impl Future<Output = Result<()>> {
+    training_step(directory, expected_type, None)
 }
 
 async fn training_step(directory: &Path, expected_type: &str, mut reference: Option<SourceArchive<'_>>) -> Result<()> {

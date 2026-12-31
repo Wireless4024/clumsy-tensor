@@ -14,6 +14,7 @@ use anyhow::{
     Result,
     ensure,
 };
+use clumsy_transformer::decoder::Submission;
 use clumsy_transformer::{
     DraftOptions,
     Drafter,
@@ -125,7 +126,7 @@ impl Measurements {
         let mut output = Vec::with_capacity(limit as usize);
         device.synchronize().await?;
         let start = Instant::now();
-        generator.submit(input, limit)?;
+        generator.submit(Submission::new(input, limit))?;
         let mut processed = 0;
         while output.is_empty() {
             let step = generator.step().await?;

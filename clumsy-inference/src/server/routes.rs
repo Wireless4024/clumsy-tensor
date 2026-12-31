@@ -388,9 +388,9 @@ pub(super) async fn handle(
         LoadModel => local_api::load_model(request, &service).await,
         UnloadModel => local_api::unload_model(request, &service).await,
         ConfigureImages => handler!(images, image_generation::configure(request, &service).await),
-        ResolveImages => image_profiles::handle(request, &service, "resolve").await,
-        SaveImageDefaults => image_profiles::handle(request, &service, "save").await,
-        LoadImages => image_profiles::handle(request, &service, "load").await,
+        ResolveImages => image_profiles::handle(request, &service, profiles::store::Action::Resolve).await,
+        SaveImageDefaults => image_profiles::handle(request, &service, profiles::store::Action::Save).await,
+        LoadImages => image_profiles::handle(request, &service, profiles::store::Action::Load).await,
         DownloadPreset => presets::handle(request, &service, false).await,
         InspectPreset => presets::handle(request, &service, true).await,
         ClearImages => handler!(images, service.images.clear(&service)),
@@ -406,9 +406,18 @@ pub(super) async fn handle(
         ClearAudio => handler!(audio, service.audio.clear(&service)),
         CancelAudio => handler!(audio, service.audio.cancel(request, id.as_deref().unwrap()).await),
         TranscribeAudio => handler!(audio, audio_transcription::transcribe(request, &service, peer).await),
-        ConfigureSpeech => handler!(speech, audio_speech::configure(request, &service).await),
-        ResolveSpeech => handler!(speech, audio_speech::profile(request, &service, false).await),
-        SaveSpeechDefaults => handler!(speech, audio_speech::profile(request, &service, true).await),
+        ConfigureSpeech => handler!(
+            speech,
+            audio_speech::profile(request, &service, profiles::store::Action::Load).await
+        ),
+        ResolveSpeech => handler!(
+            speech,
+            audio_speech::profile(request, &service, profiles::store::Action::Resolve).await
+        ),
+        SaveSpeechDefaults => handler!(
+            speech,
+            audio_speech::profile(request, &service, profiles::store::Action::Save).await
+        ),
         SpeechProfiles => handler!(speech, audio_speech::list_profiles(&service)),
         SpeechVoices => handler!(speech, audio_speech::list_voices(&service)),
         DesignVoice => handler!(speech, audio_speech::design(request, &service, peer).await),
@@ -416,20 +425,20 @@ pub(super) async fn handle(
         ClearSpeech => handler!(speech, service.speech.clear(&service)),
         CancelSpeech => handler!(speech, service.speech.cancel(request, id.as_deref().unwrap()).await),
         SynthesizeSpeech => handler!(speech, audio_speech::synthesize(request, &service, peer).await),
-        Catalog => catalog::catalog(&service),
+        Catalog => downloads::catalog(&service),
         HubSearch => {
             let _permit = service.admit_transport()?;
             hub_search::handle(request.uri().query(), &service.hub_search, peer).await
         }
-        InspectModel => catalog::inspect(request, &service).await,
+        InspectModel => downloads::inspect(request, &service).await,
         ListDownloads => Ok(json_response(StatusCode::OK, service.downloads.list())),
-        StartDownload => catalog::start(request, &service).await,
+        StartDownload => downloads::start(request, &service).await,
         GetDownload => Ok(json_response(
             StatusCode::OK,
             service.downloads.get(id.as_deref().unwrap())?,
         )),
-        CancelDownload => catalog::action(request, &service, id.as_deref().unwrap(), false).await,
-        RetryDownload => catalog::action(request, &service, id.as_deref().unwrap(), true).await,
+        CancelDownload => downloads::action(request, &service, id.as_deref().unwrap(), false).await,
+        RetryDownload => downloads::action(request, &service, id.as_deref().unwrap(), true).await,
         Health => Ok(local_api::health(&service)),
         ListSessions => Ok(local_api::list_sessions(&service)),
         CreateSession => local_api::create_session(request, &service).await,

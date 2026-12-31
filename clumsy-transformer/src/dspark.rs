@@ -60,11 +60,11 @@ pub(crate) const CONFIG_KEY: &str = "clumsy.dspark.config";
 /// writes it.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Config {
-    pub speculators_model_type: String,
+    pub speculators_model_type: Box<str>,
     /// Hidden states of the target the drafter reads, as indices into the
     /// target's hidden-state list: entry `k` is the output of decoder layer
     /// `k - 1`.
-    pub aux_hidden_state_layer_ids: Vec<usize>,
+    pub aux_hidden_state_layer_ids: Box<[usize]>,
     /// Rows of the query block the drafter was trained with. A round proposes
     /// at most this many tokens, and the trainer scores whole blocks.
     pub block_size: usize,
@@ -74,7 +74,7 @@ pub struct Config {
     /// the first.
     pub mask_token_id: u32,
     pub markov_rank: usize,
-    pub markov_head_type: String,
+    pub markov_head_type: Box<str>,
     /// The first query row is the newest chosen token.
     pub sample_from_anchor: bool,
     /// Width of one target hidden state; the drafter's own width when absent.
@@ -124,16 +124,15 @@ impl Config {
     /// rotation over the two halves of a head, it reads the target's layers in
     /// ascending order, its first query row is the newest token and its Markov
     /// head is the low-rank one.
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<MarkovShape> {
         let layers = &self.transformer_layer_config.backbone;
         let policy = &self.transformer_layer_config.policy;
         let rope = &self.transformer_layer_config.rope_parameters;
         ensure!(
-            self.speculators_model_type == "dspark"
-                && self.markov_head_type == "vanilla"
+            self.speculators_model_type.as_ref() == "dspark"
+                && self.markov_head_type.as_ref() == "vanilla"
                 && self.sample_from_anchor
-                && self.block_size > 0
-                && self.markov_rank > 0,
+                && self.block_size > 0,
             "unsupported DSpark draft model"
         );
         // The target hands over its hidden states in layer order, whatever
@@ -168,7 +167,12 @@ impl Config {
                 && policy.is_causal != Some(false),
             "DSpark drafting supports causal sliding-window layers"
         );
-        dense::ROPE.runs(rope.rule.rope_type)
+        dense::ROPE.runs(rope.rule.rope_type)?;
+        MarkovShape::new(
+            policy.vocab_size,
+            self.draft_vocab_size.unwrap_or(policy.vocab_size),
+            self.markov_rank,
+        )
     }
     /// Decoder layers of the target whose outputs the drafter reads, by
     /// zero-based layer index.
@@ -212,12 +216,16 @@ impl Drafter {
     /// Load the drafter from its checkpoint root. It shares the target's token
     /// embeddings, so a checkpoint with its own is not one this loads.
     pub async fn load(variables: VarBuilder, config: &Config) -> Result<Self> {
-        Self::build(variables, config, None).await
+        Self::build(variables, config, config.validate()?, None).await
     }
     /// [`Self::load`]; `host_ids`, the target ID of every draft ID, stands in
     /// for the checkpoint's `d2t`, which is then not requested.
-    async fn build(variables: VarBuilder, config: &Config, host_ids: Option<Box<[u32]>>) -> Result<Self> {
-        config.validate()?;
+    async fn build(
+        variables: VarBuilder,
+        config: &Config,
+        shape: MarkovShape,
+        host_ids: Option<Box<[u32]>>,
+    ) -> Result<Self> {
         ensure!(
             !variables.contains("embed_tokens.weight")?,
             "DSpark drafting shares the target's token embeddings"
@@ -229,30 +237,20 @@ impl Drafter {
             .len()
             .checked_mul(config.target_hidden_size.unwrap_or(width))
             .context("DSpark feature width overflow")?;
-        let target_vocab = config.transformer_layer_config.policy.vocab_size;
-        let draft_vocab = config.draft_vocab_size.unwrap_or(target_vocab);
         let offset_width = if host_ids.is_some() {
             None
         } else {
-            d2t_width(target_vocab, draft_vocab, variables.contains("d2t")?)?
+            shape.d2t_width(variables.contains("d2t")?)?
         };
         let (markov_embedding, markov_projection, offsets) = variables
+            .clone()
             .with_group("dspark_markov", async |variables| {
-                let markov = variables.pp("markov_head");
                 Ok((
-                    markov
-                        .get_weight(
-                            &[target_vocab, config.markov_rank],
-                            "markov_w1.weight",
-                            Default::default(),
-                        )
+                    variables
+                        .get_weight(&[shape.target, shape.rank], MARKOV_EMBEDDING, Default::default())
                         .await?,
-                    markov
-                        .get_weight(
-                            &[draft_vocab, config.markov_rank],
-                            "markov_w2.weight",
-                            Default::default(),
-                        )
+                    variables
+                        .get_weight(&[shape.draft, shape.rank], MARKOV_PROJECTION, Default::default())
                         .await?,
                     if let Some(width) = offset_width {
                         Some(
@@ -281,13 +279,13 @@ impl Drafter {
                 &config.transformer_layer_config.rope_parameters.rule,
             )
             .await?,
-            head: linear_b(width, draft_vocab, false, variables.pp("lm_head")).await?,
+            head: linear_b(width, shape.draft, false, variables.pp("lm_head")).await?,
             markov_embedding,
             markov_projection,
             offsets,
             host_ids,
             target_ids: Default::default(),
-            target_vocab,
+            target_vocab: shape.target,
             config: config.clone(),
         })
     }
@@ -332,8 +330,8 @@ impl Drafter {
             .await
     }
     /// Rotation tables of `count` rows at positions from `start` on.
-    async fn rotary(&self, start: usize, count: usize, device: &Device) -> Result<Rotary> {
-        self.transformer.paired_rotary(start, count, device).await
+    fn rotary(&self, start: usize, count: usize, device: &Device) -> impl Future<Output = Result<Rotary>> {
+        self.transformer.paired_rotary(start, count, device)
     }
     /// Append `context` rows, from [`Self::context`], to `history` at positions
     /// from `start` on. A query attends to them and to nothing else of those
@@ -423,15 +421,30 @@ impl Markov {
         Ok(())
     }
 }
-/// A reduced vocabulary requires an offset per draft ID. A full vocabulary
-/// uses the identity only if the checkpoint omits the table.
-fn d2t_width(target_vocab: usize, draft_vocab: usize, present: bool) -> Result<Option<usize>> {
-    ensure!(
-        (1..=u32::MAX as usize).contains(&target_vocab) && (1..=target_vocab).contains(&draft_vocab),
-        "invalid DSpark vocabulary sizes"
-    );
-    ensure!(present || draft_vocab == target_vocab, "missing DSpark d2t offsets");
-    Ok(present.then_some(draft_vocab))
+const MARKOV_EMBEDDING: &str = "markov_head.markov_w1.weight";
+const MARKOV_PROJECTION: &str = "markov_head.markov_w2.weight";
+
+/// The placed drafter declares these dimensions from its config. Standalone
+/// scoring infers them from the two resident matrices instead.
+pub(crate) struct MarkovShape {
+    target: usize,
+    draft: usize,
+    rank: usize,
+}
+impl MarkovShape {
+    fn new(target: usize, draft: usize, rank: usize) -> Result<Self> {
+        ensure!(rank != 0, "invalid Markov projection dimensions");
+        ensure!(
+            (1..=u32::MAX as usize).contains(&target) && (1..=target).contains(&draft),
+            "invalid DSpark vocabulary sizes"
+        );
+        Ok(Self { target, draft, rank })
+    }
+    /// Even a full vocabulary may supply a non-identity map.
+    fn d2t_width(&self, present: bool) -> Result<Option<usize>> {
+        ensure!(present || self.draft == self.target, "missing DSpark d2t offsets");
+        Ok(present.then_some(self.draft))
+    }
 }
 
 /// Draft ID `i` maps to `i + offsets[i]`, which must be a target token.
@@ -468,22 +481,24 @@ impl MarkovHead {
     /// Decode and bounds-check the ID map once,
     /// retaining a private U32 lookup table on the weights' device.
     pub async fn load(variables: &VarBuilder) -> Result<Self> {
-        let head = variables.pp("markov_head");
-        let embedding = head.get_existing("markov_w1.weight").await?;
-        let projection = head.get_existing("markov_w2.weight").await?;
+        let embedding = variables.get_existing(MARKOV_EMBEDDING).await?;
+        let projection = variables.get_existing(MARKOV_PROJECTION).await?;
         for weight in [&embedding, &projection] {
             ensure!(
                 weight.quantization().is_none() && weight.dtype() == DType::BF16 && weight.layout().rank() == 2,
                 "Markov weights must be dense BF16 matrices"
             );
         }
-        let target_vocab = embedding.layout().dim(0);
-        let draft_vocab = projection.layout().dim(0);
+        let shape = MarkovShape::new(
+            embedding.layout().dim(0),
+            projection.layout().dim(0),
+            embedding.layout().dim(1),
+        )?;
         ensure!(
-            embedding.layout().dim(1) != 0 && projection.layout().dim(1) == embedding.layout().dim(1),
+            projection.layout().dim(1) == shape.rank,
             "invalid Markov projection dimensions"
         );
-        let offsets = match d2t_width(target_vocab, draft_vocab, variables.contains("d2t")?)? {
+        let offsets = match shape.d2t_width(variables.contains("d2t")?)? {
             Some(width) => Some(
                 variables
                     .with_dtype(DType::I64)
@@ -496,8 +511,8 @@ impl MarkovHead {
             ),
             None => None,
         };
-        let ids = target_ids(offsets.as_ref(), target_vocab)?;
-        let target_ids = Tensor::from_slice_on(&ids, &[draft_vocab], variables.device()).await?;
+        let ids = target_ids(offsets.as_ref(), shape.target)?;
+        let target_ids = Tensor::from_slice_on(&ids, &[shape.draft], variables.device()).await?;
         Ok(Self {
             embedding,
             projection,
@@ -587,7 +602,10 @@ impl MarkovHead {
 
 #[cfg(test)]
 mod tests {
-    use super::Config;
+    use super::{
+        Config,
+        MarkovShape,
+    };
     use clumsy_nn::Result;
     use serde_json::{
         Value,
@@ -660,7 +678,7 @@ mod tests {
 
     #[test]
     fn validation_rejects_what_the_drafter_does_not_implement() -> Result<()> {
-        let validate = |edit: &dyn Fn(&mut Value)| -> Result<Result<()>> {
+        let validate = |edit: &dyn Fn(&mut Value)| -> Result<Result<MarkovShape>> {
             let mut config = config();
             edit(&mut config);
             Ok(serde_json::from_value::<Config>(config)?.validate())

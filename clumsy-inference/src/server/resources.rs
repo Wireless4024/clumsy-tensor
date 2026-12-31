@@ -136,7 +136,7 @@ impl Prepared {
         if parent_live {
             live.extend(&self.parent);
         }
-        service.check_resources(&self.bundle, &self.phases, &live, accounting)
+        service.check_resources(&self.bundle, &self.phases, &live, Some(accounting))
     }
 }
 fn host(bundle: &mut Bundle, name: &str, bytes: u64) -> Result<(usize, usize)> {
@@ -168,25 +168,20 @@ impl Service {
         let (backing, _) = host(&mut bundle, "retained_text_transport", retained).map_err(ApiError::internal)?;
         live.push(backing);
         let phases = [Phase::new("resident_text", bundle.all_components())];
-        match self.check_resources(&bundle, &phases, &live, &operation.accounting) {
+        match self.check_resources(&bundle, &phases, &live, Some(&operation.accounting)) {
             Ok(()) => Ok(()),
             Err(error) if error.retry_after_eviction => {
                 self.embeddings
                     .evict(Some(operation.permit.clone()), "text_memory_pressure")
                     .await?;
-                self.check_resources(&bundle, &phases, &live, &operation.accounting)
+                self.check_resources(&bundle, &phases, &live, Some(&operation.accounting))
             }
             Err(error) => Err(error),
         }
     }
     pub(super) fn attach_host_cache(&self, generator: &AutoGenerator) -> Result<()> {
         let budget = generator.host_resources()?;
-        *self.host_cache.borrow_mut() = Some(
-            self.suspended
-                .borrow()
-                .as_ref()
-                .map_or_else(|| generator.backing_store(), |checkpoint| checkpoint.backing_store()),
-        );
+        *self.host_cache.borrow_mut() = Some(self.checkpoint_store().unwrap_or_else(|| generator.backing_store()));
         if self.copy_retirement.borrow().is_none() {
             *self.copy_retirement.borrow_mut() = Some(generator.transfer_retirement());
         }
@@ -194,7 +189,7 @@ impl Service {
             && !bundle
                 .components
                 .iter()
-                .any(|component| component.name == clumsy_transformer::decoder::HOST_COPY_COMPONENT)
+                .any(|component| component.name.as_ref() == clumsy_transformer::decoder::HOST_COPY_COMPONENT)
         {
             bundle.append("", &budget)?;
         }
@@ -208,7 +203,7 @@ impl Service {
         if !bundle
             .components
             .iter()
-            .any(|component| component.name == clumsy_transformer::decoder::HOST_COPY_COMPONENT)
+            .any(|component| component.name.as_ref() == clumsy_transformer::decoder::HOST_COPY_COMPONENT)
             && let Some(budget) = self.resources.host_budget.borrow().as_ref()
         {
             bundle.append("", budget).map_err(ApiError::internal)?;
@@ -218,7 +213,7 @@ impl Service {
         let retained = self.retained_host(HostPhase::Checkpoint)?.total;
         host(&mut bundle, "retained_host", retained).map_err(ApiError::internal)?;
         let phase = Phase::new("save_text_state", bundle.all_components());
-        self.check_resources(&bundle, &[phase], &live, &RefCell::new(tools::Accounting::default()))
+        self.check_resources(&bundle, &[phase], &live, None)
     }
     fn resource_capacity(&self, domain: MemoryDomain) -> Result<Option<AllocationMemory>> {
         #[cfg(test)]
@@ -239,12 +234,24 @@ impl Service {
         // temporary owner queries the current pool and retains no numerical state.
         domain.native()?.open()?.allocation_memory()
     }
+    pub(super) fn observe_admission(
+        &self,
+        report: clumsy_nn::resource::Report,
+        accounting: Option<&RefCell<tools::Accounting>>,
+    ) {
+        let report = Rc::new(report);
+        if let Some(accounting) = accounting {
+            accounting.borrow_mut().memory_admissions.push(report.clone());
+        }
+        self.status.borrow_mut().memory_admission = Some(report);
+        self.changed.notify_waiters();
+    }
     fn check_resources(
         &self,
         bundle: &Bundle,
         phases: &[Phase],
         live: &[usize],
-        accounting: &RefCell<tools::Accounting>,
+        accounting: Option<&RefCell<tools::Accounting>>,
     ) -> Result<(), ApiError> {
         let mut bundle = bundle.clone();
         let mut live = live.to_vec();
@@ -268,10 +275,9 @@ impl Service {
         let report = bundle
             .evaluate(phases, &live, policy, |domain| self.resource_capacity(domain))
             .map_err(ApiError::internal)?;
-        self.status.borrow_mut().memory_admission = Some(report.clone());
-        accounting.borrow_mut().memory_admissions.push(report.clone());
-        self.changed.notify_waiters();
-        report.require().map_err(|error| {
+        let decision = report.require();
+        self.observe_admission(report, accounting);
+        decision.map_err(|error| {
             ApiError::memory_admission(error, peer.as_ref().map(|p| &p.resources), self.resources.policy)
         })
     }
@@ -364,7 +370,7 @@ impl Service {
         .map_err(ApiError::internal)?;
         host(&mut bundle, "artifact_serialization", permit.phase_workspace.get()).map_err(ApiError::internal)?;
         let phases = [Phase::new("return_to_text", bundle.all_components())];
-        self.check_resources(&bundle, &phases, &[retained], accounting)
+        self.check_resources(&bundle, &phases, &[retained], Some(accounting))
     }
 }
 
@@ -377,20 +383,16 @@ mod tests {
         Rc::get_mut(&mut service).unwrap().resources.policy.host_bytes = Some(63);
         let bundle = Bundle::default();
         let phases = [Phase::new("next_request", [])];
-        let accounting = RefCell::new(tools::Accounting::default());
-        service.check_resources(&bundle, &phases, &[], &accounting)?;
+        service.check_resources(&bundle, &phases, &[], None)?;
         let bytes = service.output_budget.reserve(64)?.into_bytes(vec![0; 64])?;
         let clone = bytes.clone();
         drop(bytes);
         assert_eq!(
-            service
-                .check_resources(&bundle, &phases, &[], &accounting)
-                .unwrap_err()
-                .code,
+            service.check_resources(&bundle, &phases, &[], None).unwrap_err().code,
             "memory_admission_failed"
         );
         drop(clone);
-        service.check_resources(&bundle, &phases, &[], &accounting)?;
+        service.check_resources(&bundle, &phases, &[], None)?;
         Ok(())
     }
     #[cfg(feature = "cuda")]

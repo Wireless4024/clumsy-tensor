@@ -215,7 +215,7 @@ async fn exercise(a_owner: &Device, b_owner: &Device, input_owner: &Device, labe
                 .is_err()
         );
         assert!(!output.exists());
-        placement.trim_evictable().await?;
+        placement.trim_evictable()?;
         assert_eq!(placement.stats()?.resident_weight_bytes.values().sum::<u64>(), bytes);
         assert_eq!(placement.stats()?.source.payload_bytes, bytes);
         assert_eq!(placement.stats()?.active_leases, 0);
@@ -255,7 +255,7 @@ async fn cuda_resident_training() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires HIP numerical images"]
 async fn hip_resident_training() -> Result<()> {
-    let d = Device::hip(0)?;
+    let d = clumsy_tensor::DeviceSelector::Hip(0).open_with_env_images()?;
     exercise(&d, &d, &Device::Cpu, "hip").await
 }
 #[cfg(all(feature = "cuda", feature = "hip"))]
@@ -434,5 +434,5 @@ async fn cuda_frozen_resident_fp8() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires HIP FP8 images"]
 async fn hip_frozen_resident_fp8() -> Result<()> {
-    frozen_fp8(Device::hip(0)?, "fp8-hip").await
+    frozen_fp8(clumsy_tensor::DeviceSelector::Hip(0).open_with_env_images()?, "fp8-hip").await
 }

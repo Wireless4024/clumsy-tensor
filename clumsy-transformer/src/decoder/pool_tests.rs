@@ -6,7 +6,7 @@ fn publish(pool: &BlockPool, parent: Option<usize>, token: u32) -> Result<usize>
         slot,
         PrefixKey {
             parent: parent.map(|slot| pool.prefix_id(slot)),
-            tokens: vec![U24::new(token)],
+            tokens: Box::new([U24::new(token)]),
         },
         parent,
     ))
@@ -70,7 +70,7 @@ fn eviction_fallback_preserves_leases_and_recycled_parent_identity() -> Result<(
         spare.slot,
         PrefixKey {
             parent: Some(pool.prefix_id(new_root)),
-            tokens: vec![U24::new(4)],
+            tokens: Box::new([U24::new(4)]),
         },
         Some(new_root),
     );

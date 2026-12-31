@@ -137,7 +137,7 @@ impl Config {
         let a = &self.audio_config;
         let t = &self.text_config;
         ensure!(
-            self.model_type == "qwen3_asr" && a.model_type == "qwen3_asr_encoder" && t.model_type == "qwen3",
+            self.model_type == super::MODEL_TYPE && a.model_type == "qwen3_asr_encoder" && t.model_type == "qwen3",
             "unsupported Qwen3-ASR model types"
         );
         ensure!(
@@ -188,21 +188,6 @@ pub fn audio_rows(valid_frames: usize) -> Result<usize> {
         .checked_mul(13)
         .and_then(|n| n.checked_add((valid_frames % 100).div_ceil(8)))
         .context("ASR audio row extent overflow")
-}
-
-pub(super) fn bytes(shape: &[usize], width: u64) -> Result<u64> {
-    shape
-        .iter()
-        .try_fold(width, |bytes, &n| bytes.checked_mul(n as u64))
-        .filter(|&bytes| bytes <= isize::MAX as u64)
-        .context("ASR tensor extent overflow")
-}
-pub(super) fn add(parts: &[u64]) -> Result<u64> {
-    parts
-        .iter()
-        .try_fold(0u64, |sum, &v| sum.checked_add(v))
-        .filter(|&bytes| bytes <= isize::MAX as u64)
-        .context("ASR backing extent overflow")
 }
 
 #[cfg(test)]

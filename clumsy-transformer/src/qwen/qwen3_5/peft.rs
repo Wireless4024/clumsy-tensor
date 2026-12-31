@@ -48,10 +48,8 @@ pub(super) fn scope(decoder: &str, module: &str) -> String {
 }
 
 fn projection(scope: &str) -> Result<&str> {
-    let path = scope
-        .strip_prefix(HfTextTower::CausalLm.prefix())
-        .or_else(|| scope.strip_prefix(HfTextTower::ConditionalGeneration.prefix()))
-        .with_context(|| format!("unknown Qwen text namespace: {scope}"))?;
+    let path =
+        crate::pretrained::text_layer_path(scope).with_context(|| format!("unknown Qwen text namespace: {scope}"))?;
     let (index, module) = path
         .split_once('.')
         .with_context(|| format!("missing layer or projection: {scope}"))?;
@@ -85,18 +83,16 @@ pub async fn save(model: &AutoTransformerModel, directory: &Path, hf_base: &str,
     let mut factors = LoraFactors::new();
     for scope in &config.targets {
         let hf = format!("{}{}", tower.prefix(), projection(scope)?);
-        factors
-            .insert(
-                &hf,
-                &store.get(&format!("{scope}.lora.a.weight"))?,
-                &store.get(&format!("{scope}.lora.b.weight"))?,
-            )
-            .await?;
-        targets.push(hf);
+        let [a, b] = LoraConfig::factor_names(scope);
+        factors.insert(&hf, &store.get(&a)?, &store.get(&b)?).await?;
+        targets.push(hf.into_boxed_str());
     }
     clumsy_nn::peft::save(
         directory,
-        &LoraConfig { targets, ..config },
+        &LoraConfig {
+            targets: targets.into(),
+            ..config
+        },
         &factors,
         Some(hf_base),
         Some("CAUSAL_LM"),

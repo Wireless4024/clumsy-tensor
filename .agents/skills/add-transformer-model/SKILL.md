@@ -30,6 +30,8 @@ full-forward and cached-decoding behavior separately.
 | Resident/streamed materialization | [model/loading.rs](../../../clumsy-transformer/src/model/loading.rs) |
 | Residency declarations and placement | [groups.rs](../../../clumsy-nn/src/groups.rs) and [placement](../../../clumsy-nn/src/placement/) |
 | Local/Hub resolution and chat assets | [pretrained.rs](../../../clumsy-transformer/src/pretrained.rs) and [chat.rs](../../../clumsy-transformer/src/chat.rs) |
+| Recognition dispatch and preflight | [transcription.rs](../../../clumsy-transformer/src/transcription.rs) |
+| Recognition and synthesis request admission | [speech.rs](../../../clumsy-transformer/src/speech.rs) |
 | Bounded speech model, frontend and generation | [whisper/model.rs](../../../clumsy-transformer/src/whisper/model.rs), [whisper/frontend.rs](../../../clumsy-transformer/src/whisper/frontend.rs) and [whisper/transcription.rs](../../../clumsy-transformer/src/whisper/transcription.rs) |
 | Native BF16 ASR and request-owned paged decoding | [qwen3_asr.rs](../../../clumsy-transformer/src/qwen/qwen3_asr.rs) and [qwen3_asr/transcription.rs](../../../clumsy-transformer/src/qwen/qwen3_asr/transcription.rs) |
 | Shared audio preprocessing and dense Qwen execution | [audio.rs](../../../clumsy-transformer/src/audio.rs) and [qwen/dense.rs](../../../clumsy-transformer/src/qwen/dense.rs) |
@@ -38,9 +40,11 @@ full-forward and cached-decoding behavior separately.
 
 ## Select the task boundary
 
-The registered Auto/TokenModel runtime below serves text generation. Whisper
-uses an explicit `Transcriber` because its decoder requires encoder audio state.
-Its typed F32 `Model` and task adapter still use the shared captured archives,
+The registered Auto/TokenModel runtime below serves text generation. Use
+`transcription::Recognizer` for Whisper and Qwen3-ASR. To preflight before
+opening a device, call `validate_request` and consume the returned request
+with `transcribe`; the prefix belongs to that checkpoint and sample count.
+Whisper's F32 `Model` and task adapter use the shared captured archives,
 placement, `ResidentLoading` and request admission. Keep frontend coefficients,
 English control/suppression metadata and tokenizer rendering in their speech
 owners. Declare known frontend/attention/decoder workspaces and retain numerical
@@ -55,7 +59,7 @@ English/no-timestamps controls, beginning/permanent suppression and explicit
 EOS versus length results. Full-prefix decoding does not establish decoder KV
 reuse, timestamps, multilingual support or long-audio seeking.
 
-Qwen3-ASR also uses a concrete `Transcriber`. Preserve the checkpoint's native
+For Qwen3-ASR, preserve the checkpoint's native
 BF16 weights, explicit text head dimension, processor template, forced-language
 prefix and direct Conv2d encoder. Reuse the shared F32 frontend core and dense
 Qwen stack. Verify audio chunk and attention-window boundaries, full versus
@@ -150,7 +154,10 @@ tensor slices or handwritten weight inventories to satisfy a budget.
 Keep weight packing, quantization and KV policy separate. Weight budgets do not
 include KV, activations, workspaces or all staging allocations.
 
-Route resident construction through the shared `ResidentLoading` owner. Eligible
+Route text declaration through `TextLoad` and resident materialization through
+`ResidentLoading`. For budgeted text inference, pass the execution groups and
+planner to `StreamingLoad`. SmolLM3 can split layers at attention/MLP boundaries;
+Qwen3.5 needs whole layers and period-aligned windows on one owner. Eligible
 native file loads use bounded concurrency by default, independently of default
 Cargo features. Preserve that loader and its transfer/prefetch APIs for both
 `CompletionMode::Cooperative` and `CompletionMode::Blocking`; only waiting behavior

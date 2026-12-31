@@ -79,8 +79,8 @@ impl PrefixCache<'_> {
     pub fn retained_bytes(&self) -> usize {
         self.retained_bytes
     }
-    pub async fn velocity(&self, latents: &Tensor, timestep: f32) -> Result<Tensor> {
-        self.velocity_observed(latents, timestep, |_, _| {}).await
+    pub fn velocity(&self, latents: &Tensor, timestep: f32) -> impl Future<Output = Result<Tensor>> {
+        self.velocity_observed(latents, timestep, |_, _| {})
     }
     /// Observe target-only block intermediates. Retaining observations extends
     /// their allocations independently of the prefix payload limit.
@@ -114,22 +114,12 @@ impl PrefixCache<'_> {
     }
 }
 impl super::Config {
-    /// Required retained BF16 K/V payload for a text prefix, independent of the
-    /// target area and weight encoding. This excludes forward working memory.
-    pub fn prefix_cache_bytes(&self, text_rows: usize) -> Result<usize> {
-        let layout = PrefixLayout::text(text_rows)?;
-        self.prefix_payload_bytes(&layout)
-    }
     /// Required BF16 K/V payload for ordered references after each VLM reference
     /// slot expands to four raster-order latent rows. Empty references admit the
     /// text-only prefix. This shape-only check acquires no image tensors or model
     /// weights and excludes conditioning, reference latents and forward working
     /// memory.
-    pub fn references_prefix_cache_bytes(
-        &self,
-        conditioning_rows: usize,
-        references: &[ReferenceShape],
-    ) -> Result<usize> {
+    pub fn prefix_cache_bytes(&self, conditioning_rows: usize, references: &[ReferenceShape]) -> Result<usize> {
         let layout = PrefixLayout::references(conditioning_rows, references)?;
         self.prefix_payload_bytes(&layout)
     }
@@ -138,61 +128,23 @@ impl super::Config {
     }
 }
 impl Transformer {
-    /// Required retained BF16 K/V payload, excluding forward working memory.
-    pub fn prefix_cache_bytes(&self, text_rows: usize) -> Result<usize> {
-        self.config.prefix_cache_bytes(text_rows)
-    }
-    /// Shape-only retained-prefix admission for an ordered reference list.
-    pub fn references_prefix_cache_bytes(
-        &self,
-        conditioning_rows: usize,
-        references: &[ReferenceShape],
-    ) -> Result<usize> {
-        self.config.references_prefix_cache_bytes(conditioning_rows, references)
-    }
     /// Predict the first velocity through the ordinary full joint path and
     /// retain a complete prefix for later target-only calls. The explicit limit
     /// covers K/V payload; admission occurs before weight acquisition.
-    pub async fn prefill<'model>(
-        &'model self,
-        latents: &Tensor,
-        conditioning: &Tensor,
-        timestep: f32,
-        max_cache_bytes: usize,
-    ) -> Result<(Tensor, PrefixCache<'model>)> {
-        self.prefill_observed(latents, conditioning, timestep, max_cache_bytes, |_, _| {})
-            .await
-    }
-    /// Observe the full joint pass used to populate the prefix. Both returned
-    /// values are published only after execution and all prefix copies finish.
-    pub async fn prefill_observed<'model>(
-        &'model self,
-        latents: &Tensor,
-        conditioning: &Tensor,
-        timestep: f32,
-        max_cache_bytes: usize,
-        observe: impl FnMut(&str, &Tensor),
-    ) -> Result<(Tensor, PrefixCache<'model>)> {
-        self.prefill_with_references_observed(latents, conditioning, &[], timestep, max_cache_bytes, observe)
-            .await
-    }
-    /// Prefill one immutable prefix containing every ordered reference block,
-    /// retaining every text and reference row at t=0 for later target-only
-    /// calls. An empty list is equivalent to the text-only prefill entry point.
-    pub async fn prefill_with_references<'model>(
+    /// Use an empty reference list for a text-only prefix.
+    pub fn prefill<'model>(
         &'model self,
         latents: &Tensor,
         conditioning: &Tensor,
         references: &[ReferenceImage<'_>],
         timestep: f32,
         max_cache_bytes: usize,
-    ) -> Result<(Tensor, PrefixCache<'model>)> {
-        self.prefill_with_references_observed(latents, conditioning, references, timestep, max_cache_bytes, |_, _| {})
-            .await
+    ) -> impl Future<Output = Result<(Tensor, PrefixCache<'model>)>> {
+        self.prefill_observed(latents, conditioning, references, timestep, max_cache_bytes, |_, _| {})
     }
     /// Observe a full ordered-reference prefill. Publication occurs only after
     /// execution and all independent prefix copies complete successfully.
-    pub async fn prefill_with_references_observed<'model>(
+    pub async fn prefill_observed<'model>(
         &'model self,
         latents: &Tensor,
         conditioning: &Tensor,

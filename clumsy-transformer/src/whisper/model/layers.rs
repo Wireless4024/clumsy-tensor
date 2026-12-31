@@ -152,15 +152,14 @@ pub(super) struct EncoderLayer {
     feed_forward: FeedForward,
 }
 impl EncoderLayer {
-    pub(super) async fn load(v: VarBuilder, c: BlockConfig) -> Result<Self> {
-        v.with_group("encoder_layer", async |v| {
+    pub(super) fn load(v: VarBuilder, c: BlockConfig) -> impl Future<Output = Result<Self>> {
+        v.with_group("encoder_layer", async move |v| {
             Ok(Self {
                 norm: layer_norm(c.width, LAYER_NORM_EPSILON, v.pp("self_attn_layer_norm")).await?,
                 attention: Attention::load(v.pp("self_attn"), c.width, c.heads).await?,
                 feed_forward: FeedForward::load(v, c.width, c.ffn_dim, c.activation).await?,
             })
         })
-        .await
     }
     pub(super) async fn forward(
         &self,
@@ -190,11 +189,11 @@ pub(super) struct DecoderLayer {
     feed_forward: FeedForward,
 }
 impl DecoderLayer {
-    pub(super) async fn project_encoder(&self, encoder: &Tensor) -> Result<ProjectedKv> {
-        self.cross_attention.project_kv(encoder).await
+    pub(super) fn project_encoder(&self, encoder: &Tensor) -> impl Future<Output = Result<ProjectedKv>> {
+        self.cross_attention.project_kv(encoder)
     }
-    pub(super) async fn load(v: VarBuilder, c: BlockConfig) -> Result<Self> {
-        v.with_group("decoder_layer", async |v| {
+    pub(super) fn load(v: VarBuilder, c: BlockConfig) -> impl Future<Output = Result<Self>> {
+        v.with_group("decoder_layer", async move |v| {
             Ok(Self {
                 self_norm: layer_norm(c.width, LAYER_NORM_EPSILON, v.pp("self_attn_layer_norm")).await?,
                 self_attention: Attention::load(v.pp("self_attn"), c.width, c.heads).await?,
@@ -203,7 +202,6 @@ impl DecoderLayer {
                 feed_forward: FeedForward::load(v, c.width, c.ffn_dim, c.activation).await?,
             })
         })
-        .await
     }
     pub(super) async fn forward(
         &self,

@@ -1,5 +1,5 @@
+use crate::decoder::Submission;
 use crate::decoder::{
-    Append,
     CacheState,
     ContinuousBatcher,
     DecoderConfig,
@@ -58,18 +58,17 @@ async fn trajectory<M: TokenModel>(model: &M, replay: bool) -> Result<Vec<Vec<u8
             decoder
                 .append(&[LaneInput {
                     lane,
-                    tokens: &[U24::new(71), U24::new(29)],
+                    tokens: &[U24::new(23), U24::new(29)],
                 }])
                 .await?;
         }
         let logits = decoder
-            .append_inner(
+            .append_scheduled(
                 &[LaneInput {
                     lane,
                     tokens: &[U24::new(token)],
                 }],
                 &[],
-                Append::<fn(M::Observation, &Tensor)>::Generated,
                 crate::decoder::workload::Traffic::Preparation(crate::decoder::workload::WorkloadRole::Generated),
             )
             .await?;
@@ -96,17 +95,18 @@ async fn trajectory<M: TokenModel>(model: &M, replay: bool) -> Result<Vec<Vec<u8
 }
 
 async fn generate(model: &impl TokenModel, replay: bool) -> Result<Vec<U24>> {
-    let mut batcher = ContinuousBatcher::new(
+    let decoder = TokenDecoder::new(
         model,
         DecoderConfig {
             max_seq_len: 32,
             block_size: 32,
             ..Default::default()
         },
-        NonZeroUsize::new(4).unwrap(),
     )
     .await?;
-    batcher.submit([1, 2, 3, 4].map(U24::new).to_vec(), 12)?;
+    // Count a fixed number of feedback steps, even if a small fixture predicts EOS.
+    let mut batcher = ContinuousBatcher::from_decoder(decoder, NonZeroUsize::new(4).unwrap(), Some(vec![]))?;
+    batcher.submit(Submission::new([1, 2, 3, 4].map(U24::new).to_vec(), 12))?;
     let mut ids = Vec::new();
     let mut times = Vec::new();
     while !batcher.is_idle() {
@@ -351,13 +351,12 @@ async fn transfer_trajectory<M: TokenModel>(model: &M, replay: bool) -> Result<V
     }
     let mut results = Vec::new();
     let logits = decoder
-        .append_inner(
+        .append_scheduled(
             &[LaneInput {
                 lane: 0,
                 tokens: &[U24::new(3)],
             }],
             &[],
-            Append::<fn(M::Observation, &Tensor)>::Generated,
             crate::decoder::workload::Traffic::Preparation(crate::decoder::workload::WorkloadRole::Generated),
         )
         .await?;
@@ -368,7 +367,7 @@ async fn transfer_trajectory<M: TokenModel>(model: &M, replay: bool) -> Result<V
     let frozen = decoder
         .cache()
         .storage()
-        .prepare_download(
+        .prepare_checkpoint(
             1,
             decoder.block_table(1)?,
             2,
@@ -379,13 +378,12 @@ async fn transfer_trajectory<M: TokenModel>(model: &M, replay: bool) -> Result<V
         .await?;
     assert!(decoder.cache().storage().has_transfers());
     let logits = decoder
-        .append_inner(
+        .append_scheduled(
             &[LaneInput {
                 lane: 0,
                 tokens: &[U24::new(4)],
             }],
             &[],
-            Append::<fn(M::Observation, &Tensor)>::Generated,
             crate::decoder::workload::Traffic::Preparation(crate::decoder::workload::WorkloadRole::Generated),
         )
         .await?;
@@ -398,13 +396,12 @@ async fn transfer_trajectory<M: TokenModel>(model: &M, replay: bool) -> Result<V
     drop(frozen);
     assert!(!decoder.cache().storage().has_transfers());
     let logits = decoder
-        .append_inner(
+        .append_scheduled(
             &[LaneInput {
                 lane: 0,
                 tokens: &[U24::new(5)],
             }],
             &[],
-            Append::<fn(M::Observation, &Tensor)>::Generated,
             crate::decoder::workload::Traffic::Preparation(crate::decoder::workload::WorkloadRole::Generated),
         )
         .await?;

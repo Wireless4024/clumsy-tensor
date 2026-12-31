@@ -45,8 +45,15 @@ fn rgba8_interleaves_finite_channels_only() -> Result<()> {
 }
 #[clumsy_compute_macros::test]
 async fn configuration_and_score_bounds() -> Result<()> {
+    use super::super::pipeline::latent_grid;
+
     let c = Config::from_json(config_json())?;
     assert_eq!(c.decoder_width(), 8);
+    assert_eq!(c.latent_shape([32, 48])?, [64, 2, 3]);
+    assert!(latent_grid(&c, [32, 48]).is_err());
+    assert_eq!(latent_grid(&c, [32, 64])?, ([64, 2, 4], 8));
+    assert!(c.latent_shape([32, 47]).is_err());
+    assert_eq!(c.decoded_pixels(6)?, 32 * 48);
     assert_eq!(Config::from_json(serde_json::to_value(&c)?)?, c);
     let mut fallback = config_json();
     fallback["decoder_base_dim"] = serde_json::Value::Null;
@@ -80,36 +87,36 @@ async fn configuration_and_score_bounds() -> Result<()> {
             config,
             SourceArchive::from_bytes(&bytes)?,
             Device::Cpu,
-            LoadOptions::default(),
+            ResidentOptions::default(),
         )
         .await
         .err()
         .expect("unusable VAE");
         assert!(format!("{err:#}").contains(reason), "{key}: {err:#}");
     }
-    assert!(DecodeOptions::default().query_rows(0).is_err());
+    assert!(AttentionOptions::default().query_rows(0).is_err());
     assert!(
-        DecodeOptions {
+        AttentionOptions {
             max_attention_score_bytes: 31
         }
         .query_rows(8)
         .is_err()
     );
     assert_eq!(
-        DecodeOptions {
+        AttentionOptions {
             max_attention_score_bytes: 32
         }
         .query_rows(8)?,
         1
     );
     assert_eq!(
-        DecodeOptions {
+        AttentionOptions {
             max_attention_score_bytes: 96
         }
         .query_rows(8)?,
         3
     );
-    assert_eq!(DecodeOptions::default().query_rows(4096)?, 4096);
+    assert_eq!(AttentionOptions::default().query_rows(4096)?, 4096);
     Ok(())
 }
 pub(super) async fn values(x: &Tensor) -> Result<Vec<f32>> {
@@ -122,10 +129,20 @@ pub(super) async fn values(x: &Tensor) -> Result<Vec<f32>> {
         .as_slice::<f32>()?
         .to_vec())
 }
-pub(super) async fn compare(actual: &Tensor, expected: &Tensor, name: &str, strict: bool) -> Result<()> {
-    compare_budget(actual, expected, name, strict, crate::test_numerics::Budget::Reference).await
+pub(super) fn compare(
+    actual: &Tensor,
+    expected: &Tensor,
+    name: &str,
+    strict: bool,
+) -> impl Future<Output = Result<()>> {
+    compare_budget(actual, expected, name, strict, crate::test_numerics::Budget::Reference)
 }
-pub(super) async fn compare_consistency(actual: &Tensor, expected: &Tensor, name: &str, strict: bool) -> Result<()> {
+pub(super) fn compare_consistency(
+    actual: &Tensor,
+    expected: &Tensor,
+    name: &str,
+    strict: bool,
+) -> impl Future<Output = Result<()>> {
     compare_budget(
         actual,
         expected,
@@ -133,7 +150,6 @@ pub(super) async fn compare_consistency(actual: &Tensor, expected: &Tensor, name
         strict,
         crate::test_numerics::Budget::SameImplementation,
     )
-    .await
 }
 async fn compare_budget(
     actual: &Tensor,
@@ -161,7 +177,7 @@ async fn decoder_reference(device: Device, backend: &str, strict: bool) -> Resul
         let latents = answers.load_tensor(&format!("{}.latents", case.name), &device).await?;
         let mut observed = Vec::new();
         let output = model
-            .decode_observed(&latents, DecodeOptions::default(), |name, x| {
+            .decode_observed(&latents, AttentionOptions::default(), |name, x| {
                 observed.push((name.to_owned(), x.clone()));
             })
             .await?;
@@ -251,7 +267,7 @@ async fn wide_attention(device: Device, backend: &str, strict: bool, strict_chun
         let input = input.reshape(&[1, 1152, shape[1], shape[2]])?;
         let mut observed = Vec::new();
         let output = model
-            .forward(&input, DecodeOptions::default(), &mut |name, x| {
+            .forward(&input, AttentionOptions::default(), &mut |name, x| {
                 observed.push((
                     if name.is_empty() {
                         "output".to_owned()
@@ -275,7 +291,7 @@ async fn wide_attention(device: Device, backend: &str, strict: bool, strict_chun
         let capped = model
             .forward(
                 &input,
-                DecodeOptions {
+                AttentionOptions {
                     max_attention_score_bytes: shape[1] * shape[2] * 4 * 4,
                 },
                 &mut |_, _| {},
@@ -290,7 +306,7 @@ async fn structure(device: Device) -> Result<()> {
     let mut answers = SourceArchive::open(fixture().join(reference("cpu")?.tensor_file)).await?;
     let input = answers.load_tensor("odd3x2.latents", &device).await?;
     let input_before = values(&input).await?;
-    let output = model.decode(&input).await?;
+    let output = model.decode(&input, Default::default()).await?;
     assert!(!output.shares_storage(&input));
     assert_eq!(output.storage().num_bytes(), 4 * 48 * 32 * 2);
     assert!(values(&output).await?.iter().all(|x| (0. ..=1.).contains(x)));
@@ -300,9 +316,9 @@ async fn structure(device: Device) -> Result<()> {
         "alpha remains a distinct channel"
     );
     let repeated = model
-        .decode_with_options(
+        .decode(
             &input,
-            DecodeOptions {
+            AttentionOptions {
                 max_attention_score_bytes: 6 * 4,
             },
         )
@@ -310,10 +326,10 @@ async fn structure(device: Device) -> Result<()> {
     compare_consistency(&repeated, &output, "full decode with one query per chunk", true).await?;
     let strided = input.transpose(1, 2)?;
     assert_eq!(
-        values(&model.decode(&strided).await?).await?,
-        values(&model.decode(&strided.contiguous().await?).await?).await?
+        values(&model.decode(&strided, Default::default()).await?).await?,
+        values(&model.decode(&strided.contiguous().await?, Default::default()).await?).await?
     );
-    let tracked = model.decode(&input.with_grad()?).await?;
+    let tracked = model.decode(&input.with_grad()?, Default::default()).await?;
     assert!(tracked.requires_grad());
     assert_eq!(values(&tracked).await?, values(&output).await?);
     let acquisitions = model.placement().stats()?.outer_acquisitions;
@@ -323,13 +339,13 @@ async fn structure(device: Device) -> Result<()> {
         creation::full(BF16::from_f32(0.), &[32, 3, 2], &device).await?,
         creation::full(BF16::from_f32(0.), &[1, 64, 3, 2], &device).await?,
     ] {
-        assert!(model.decode(&invalid).await.is_err());
+        assert!(model.decode(&invalid, Default::default()).await.is_err());
     }
     assert!(
         model
-            .decode_with_options(
+            .decode(
                 &input,
-                DecodeOptions {
+                AttentionOptions {
                     max_attention_score_bytes: 23
                 }
             )
@@ -337,7 +353,12 @@ async fn structure(device: Device) -> Result<()> {
             .is_err()
     );
     if !matches!(device, Device::Cpu) {
-        assert!(model.decode(&input.to_device(&Device::Cpu).await?).await.is_err());
+        assert!(
+            model
+                .decode(&input.to_device(&Device::Cpu).await?, Default::default())
+                .await
+                .is_err()
+        );
     }
     assert_eq!(model.placement().stats()?.outer_acquisitions, acquisitions);
     assert_eq!(model.placement().stats()?.active_leases, 0);
@@ -378,7 +399,7 @@ async fn loading_admission_and_original_config() -> Result<()> {
         Decoder::load_with_options(
             fixture().join("vae"),
             Device::Cpu,
-            LoadOptions {
+            ResidentOptions {
                 weight_budget: 1,
                 progress: Some(progress.clone()),
                 ..Default::default()
@@ -399,7 +420,7 @@ async fn loading_admission_and_original_config() -> Result<()> {
             Config::from_json(config_json())?,
             SourceArchive::open(fixture().join("wide-attention.safetensors")).await?,
             Device::Cpu,
-            LoadOptions::default()
+            ResidentOptions::default()
         )
         .await
         .is_err()
@@ -444,8 +465,8 @@ async fn prepared_f32(device: Device, backend: &str) -> Result<()> {
     let mut inputs = SourceArchive::open(fixture().join(reference(backend)?.tensor_file)).await?;
     let latent = inputs.load_tensor("odd3x2.latents", &device).await?;
     assert_eq!(
-        values(&model.decode(&latent).await?).await?,
-        values(&dense.decode(&latent).await?).await?
+        values(&model.decode(&latent, Default::default()).await?).await?,
+        values(&dense.decode(&latent, Default::default()).await?).await?
     );
     assert!(Decoder::prepare(fixture().join("vae-f32"), &path, 4093).await.is_err());
     drop((model, dense, prepared, expected));
@@ -467,7 +488,7 @@ fn cancellation_releases_execution_and_preserves_input() -> Result<()> {
     })?;
     let before = clumsy_runtime::block_on(values(&input))?;
     {
-        let mut pending = std::pin::pin!(model.decode(&input));
+        let mut pending = std::pin::pin!(model.decode(&input, Default::default()));
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(std::future::Future::poll(pending.as_mut(), &mut context).is_pending());
         assert!(model.placement().stats()?.active_leases > 0);
@@ -475,8 +496,11 @@ fn cancellation_releases_execution_and_preserves_input() -> Result<()> {
     assert_eq!(model.placement().stats()?.active_leases, 0);
     clumsy_runtime::block_on(async {
         assert_eq!(values(&input).await?, before);
-        let retry = model.decode(&input).await?;
-        assert_eq!(values(&retry).await?, values(&model.decode(&input).await?).await?);
+        let retry = model.decode(&input, Default::default()).await?;
+        assert_eq!(
+            values(&retry).await?,
+            values(&model.decode(&input, Default::default()).await?).await?
+        );
         Ok::<_, anyhow::Error>(())
     })?;
     Ok(())

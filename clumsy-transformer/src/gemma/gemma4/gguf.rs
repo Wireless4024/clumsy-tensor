@@ -159,7 +159,7 @@ pub(super) fn config(a: &GgufArchive<'_>) -> Result<Config> {
     let layers = common.layers(a)?;
     let shared = fields.shared as usize;
     ensure!(layers > shared, "invalid Gemma shared-KV geometry");
-    let scope = super::decoder_scope(a.tensors());
+    let scope = crate::model::text::decoder_prefix(a.tensors(), None);
     let vocab = common.embedding_rows(a, &format!("{scope}.embed_tokens.weight"))?;
     let sliding = fields.sliding;
     ensure!(sliding.len() == layers, "Gemma layer pattern length mismatch");

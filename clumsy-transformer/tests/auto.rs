@@ -11,6 +11,7 @@ use clumsy_tensor::operation::reduction::{
     Extremum,
     extreme_index,
 };
+use clumsy_transformer::decoder::Submission;
 use clumsy_transformer::decoder::{
     Admission,
     CacheBudget,
@@ -117,6 +118,62 @@ fn lanes() -> DecoderConfig {
 }
 
 #[clumsy_compute_macros::test]
+#[ignore = "generated Qwen3.5 MTP fixture: see clumsy-transformer/MANUAL_TESTS.md"]
+async fn qwen_auto_streaming_keeps_the_resident_base_without_drafting() -> Result<()> {
+    use clumsy_transformer::{
+        Drafter,
+        WeightSource,
+        WeightStreaming,
+    };
+    let path = fixture("qwen3_5_mtp");
+    let device = Device::from_env()?;
+    let mut resident = AutoTransformerModel::load(&path, device.clone(), lanes()).await?;
+    let has_mtp = |model: &AutoTransformerModel| -> Result<bool> {
+        Ok(model
+            .placement()
+            .report()?
+            .groups
+            .iter()
+            .flat_map(|g| &g.members)
+            .any(|name| name.starts_with("mtp.")))
+    };
+    assert!(has_mtp(&resident)?);
+    let mut options = ModelLoadOptions {
+        lanes: Some(lanes()),
+        weight_streaming: Some(WeightStreaming {
+            budget_bytes: 1 << 20,
+            slots: 2,
+            source: WeightSource::Disk,
+        }),
+        ..Default::default()
+    };
+    let mut streamed = AutoTransformerModel::load_with_options(&path, device.clone(), options.clone()).await?;
+    assert!(!has_mtp(&streamed)?);
+    let placement = streamed.placement().report()?;
+    assert_eq!(placement.weight_budgets["model"], 1 << 20);
+    for group in &placement.groups {
+        assert_eq!(
+            group.residency == clumsy_nn::Residency::Streamed,
+            group.kind.as_ref() == "decoder_layer"
+        );
+    }
+    let tokens = [1, 3, 7, 2].map(U24::new);
+    let mut actual = streamed.session(0)?;
+    let mut expected = resident.session(0)?;
+    for chunk in [&tokens[..3], &tokens[3..]] {
+        close(&actual.forward(chunk).await?, &expected.forward(chunk).await?).await?;
+    }
+    assert_eq!(streamed.placement().stats()?.cache.staging_bytes, 2 * (16 << 20));
+    options.drafting.drafter = Drafter::Mtp;
+    let error = AutoTransformerModel::load_with_options(&path, device, options)
+        .await
+        .err()
+        .expect("rolling accepted explicit MTP");
+    assert!(error.to_string().contains("explicit drafting"), "{error:#}");
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn smollm3_mtp_rejects_overflow_before_projection_lookup() -> Result<()> {
     let mut config = smollm3::Config::from_json(serde_json::from_str(include_str!("fixtures/smollm3/config.json"))?)?;
     config.edit_hf(|doc| doc["hidden_size"] = usize::MAX.into())?;
@@ -162,7 +219,7 @@ async fn shared_byte_budget_matches_independent_generation() -> Result<()> {
     let forced = [[7, 8, 9], [10, 11, 12]].map(|values| values.map(U24::new));
     let mut expected = vec![Vec::new(), Vec::new()];
     for index in 0..2 {
-        let id = reference.submit(prompts[index].clone(), 4)?;
+        let id = reference.submit(Submission::new(prompts[index].clone(), 4))?;
         reference.force_tokens(id, &forced[index])?;
         while !reference.is_idle() {
             let step = reference.step().await?;
@@ -191,15 +248,15 @@ async fn shared_byte_budget_matches_independent_generation() -> Result<()> {
         ..Default::default()
     })?;
     let ids = [
-        batcher.submit(prompts[0].clone(), 4)?,
-        batcher.submit(prompts[1].clone(), 4)?,
+        batcher.submit(Submission::new(prompts[0].clone(), 4))?,
+        batcher.submit(Submission::new(prompts[1].clone(), 4))?,
     ];
     for index in 0..2 {
         batcher.force_tokens(ids[index], &forced[index])?;
     }
     assert!(matches!(
         batcher
-            .submit(vec![U24::new(1); 7], 1)
+            .submit(Submission::new(vec![U24::new(1); 7], 1))
             .unwrap_err()
             .downcast_ref::<CapacityError>(),
         Some(CapacityError::Impossible { .. })
@@ -526,7 +583,7 @@ async fn directory_and_index_loading_share_forward_without_tokenizers() -> Resul
             * vector_bytes
     );
     let tokens = [1, 2, 3, 4, 5, 6].map(U24::new);
-    let expected = direct.forward_sequence(&tokens).await?;
+    let expected = direct.forward(&tokens, Logits::All).await?;
     let all = clumsy_nn::no_grad(auto.forward(&tokens, Logits::All)).await?;
     assert!(!all.requires_grad());
     close(&all, &expected).await?;
@@ -535,8 +592,11 @@ async fn directory_and_index_loading_share_forward_without_tokenizers() -> Resul
         &expected.narrow(0, tokens.len() - 1, 1)?,
     )
     .await?;
-    assert_eq!(auto.vocab_size(), direct.config().embedding.vocab_size);
-    assert_eq!(auto.max_seq_len(), direct.config().decoder.max_position_embeddings);
+    assert_eq!(auto.config().vocab_size(), direct.config().embedding.vocab_size);
+    assert_eq!(
+        auto.config().max_seq_len(),
+        direct.config().decoder.max_position_embeddings
+    );
     assert!(auto.training_state().is_none());
     assert!(auto.parameters().is_err());
     assert!(auto.forward(&[], Logits::All).await.is_err());
@@ -637,7 +697,7 @@ async fn directory_and_index_loading_share_forward_without_tokenizers() -> Resul
         close(&session.forward(chunk).await?, &native.forward(chunk).await?).await?;
     }
     let status = progress.snapshot();
-    assert_eq!(status.stage, "ready");
+    assert_eq!(status.stage, clumsy_transformer::progress::LoadStage::Ready);
     assert_eq!(status.completed_groups, status.total_groups);
     assert_eq!(
         status.allocated_weight_bytes,
@@ -660,15 +720,21 @@ async fn directory_and_index_loading_share_forward_without_tokenizers() -> Resul
 
 #[clumsy_compute_macros::test]
 #[ignore = "generated HF fixtures: see clumsy-transformer/MANUAL_TESTS.md"]
-async fn qwen_native_aliases_preserve_prefix_and_delta_dtypes() -> Result<()> {
-    let path = fixture("qwen3_5");
+async fn native_aliases_preserve_decoder_scope_and_delta_dtypes() -> Result<()> {
+    for family in ["qwen3_5", "gemma4"] {
+        check_native_decoder_aliases(family).await?;
+    }
+    Ok(())
+}
+async fn check_native_decoder_aliases(family: &str) -> Result<()> {
+    let path = fixture(family);
     let mut source = SourceArchive::open(&path).await?;
     let store = clumsy_nn::VarStore::new();
     let names = source.tensors().keys().cloned().collect::<Vec<_>>();
     for (index, name) in names.iter().enumerate() {
         let canonical = format!("state.{index}");
         let value = source.load_tensor(name, &Device::Cpu).await?;
-        store.insert_parameter(&canonical, clumsy_nn::TensorMut::copy(&value).await?)?;
+        insert_dense(&store, name, &canonical, value).await?;
         let logical = name.strip_prefix("model.").map_or_else(
             || name.clone(),
             |suffix| format!("model.language_model.{suffix}").into(),
@@ -680,12 +746,14 @@ async fn qwen_native_aliases_preserve_prefix_and_delta_dtypes() -> Result<()> {
     let inventory = archive.inspect_state()?;
     assert_eq!(inventory.reads.payload_bytes, 0);
     assert_eq!(inventory.aliases.len(), names.len());
-    let delta = "model.language_model.layers.0.linear_attn.A_log";
-    assert!(archive.tensor(delta).is_err());
-    assert_eq!(
-        inventory.state_info(delta)?.dtype,
-        source.tensor("model.layers.0.linear_attn.A_log")?.tensor_dtype()?
-    );
+    if family == "qwen3_5" {
+        let delta = "model.language_model.layers.0.linear_attn.A_log";
+        assert!(archive.tensor(delta).is_err());
+        assert_eq!(
+            inventory.state_info(delta)?.dtype,
+            source.tensor("model.layers.0.linear_attn.A_log")?.tensor_dtype()?
+        );
+    }
     let config = TransformerConfig::from_json(serde_json::from_slice(&fs::read(path.join("config.json"))?)?)?;
     let device = Device::from_env()?;
     let bf16 = ModelLoadOptions {
@@ -756,6 +824,15 @@ async fn qwen_native_aliases_preserve_prefix_and_delta_dtypes() -> Result<()> {
     Ok(())
 }
 
+async fn insert_dense(store: &clumsy_nn::VarStore, logical: &str, canonical: &str, value: Tensor) -> Result<()> {
+    if logical.ends_with(".layer_scalar") {
+        store.insert_constant(canonical, value)?;
+    } else {
+        store.insert_parameter(canonical, clumsy_nn::TensorMut::copy(&value).await?)?;
+    }
+    Ok(())
+}
+
 #[clumsy_compute_macros::test]
 #[ignore = "generated HF fixtures: see clumsy-transformer/MANUAL_TESTS.md"]
 async fn pretrained_mixed_weights_select_compute_and_reset() -> Result<()> {
@@ -788,7 +865,7 @@ async fn pretrained_mixed_weights_select_compute_and_reset() -> Result<()> {
                     .await?,
                 )?;
             } else {
-                store.insert_parameter(&name, clumsy_nn::TensorMut::copy(&value).await?)?;
+                insert_dense(&store, &name, &name, value).await?;
             }
         }
         assert!(
@@ -943,8 +1020,55 @@ async fn native_gemma_assistant_reloads_without_the_donor() -> Result<()> {
             clumsy_transformer::TransformerExport::Shards(Default::default()),
         )
         .await?;
+    drop(model);
+    drop(donor);
+    let archive = SourceArchive::open(&exported.index).await?;
+    assert!(archive.metadata().document("clumsy.gemma4_assistant.config").is_some());
+    drop(archive);
+    let mut fp8 = options.clone();
+    fp8.kv_format = Some(KvFormat::Fp8);
+    let error = AutoTransformerModel::load_with_options(&exported.index, Device::Cpu, fp8)
+        .await
+        .err()
+        .expect("FP8 must not admit the attached assistant");
+    assert!(error.to_string().contains("independent KV row scales"), "{error:#}");
     let auto = AutoTransformerModel::load_with_options(exported.index, Device::Cpu, options).await?;
-    assert!(auto.placement().groups()?.iter().any(|g| g.kind == "gemma_assistant"));
+    assert!(
+        auto.placement()
+            .groups()?
+            .iter()
+            .any(|g| g.kind.as_ref() == "gemma_assistant")
+    );
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "generated Qwen3.5 MTP fixture: see clumsy-transformer/MANUAL_TESTS.md"]
+async fn qwen_auto_exports_no_part_of_an_unsupported_mtp_head() -> Result<()> {
+    let path = fixture("qwen3_5_mtp");
+    let config = TransformerConfig::from_json(serde_json::from_slice(&fs::read(path.join("config.json"))?)?)?;
+    let mut source = SourceArchive::open(&path).await?;
+    // The target supports MTP, but this head carries a second decoder layer.
+    let added = source.adopt(source.fork(), |name| {
+        name.strip_prefix("mtp.layers.0.")
+            .map(|key| format!("mtp.layers.1.{key}").into())
+    })?;
+    assert!(added > 0);
+    let options = ModelLoadOptions {
+        lanes: Some(lanes()),
+        ..Default::default()
+    };
+    let model = AutoTransformerModel::from_archive(config, source, Device::Cpu, options.clone()).await?;
+    let directory = Directory::new()?;
+    let exported = model
+        .export(
+            &directory.0,
+            clumsy_transformer::TransformerExport::Shards(Default::default()),
+        )
+        .await?;
+    let source = SourceArchive::open(exported.index).await?;
+    AutoTransformerModel::from_checkpoint(source.fork(), Device::Cpu, options).await?;
+    assert!(!source.tensors().keys().any(|name| name.starts_with("mtp.")));
     Ok(())
 }
 
@@ -983,7 +1107,12 @@ async fn native_dspark_follows_the_loaded_head() -> Result<()> {
         serde_json::from_slice::<serde_json::Value>(&fs::read(donor.join("config.json"))?)?
     );
     let auto = AutoTransformerModel::from_checkpoint(source.fork(), Device::Cpu, options.clone()).await?;
-    assert!(auto.placement().groups()?.iter().any(|g| g.kind == "dspark_markov"));
+    assert!(
+        auto.placement()
+            .groups()?
+            .iter()
+            .any(|g| g.kind.as_ref() == "dspark_markov")
+    );
 
     let mut disabled = options;
     disabled.drafting.drafter = Drafter::None;
@@ -1160,7 +1289,7 @@ async fn resident_layer_groups_pack_through_the_shared_policy() -> Result<()> {
         let layers = report
             .groups
             .iter()
-            .filter(|group| group.kind == "decoder_layer")
+            .filter(|group| group.kind.as_ref() == "decoder_layer")
             .collect::<Vec<_>>();
         assert!(!layers.is_empty());
         for layer in layers {
@@ -1195,7 +1324,7 @@ async fn resident_layer_groups_pack_through_the_shared_policy() -> Result<()> {
             .await?;
         }
         let status = progress.snapshot();
-        assert_eq!(status.stage, "ready");
+        assert_eq!(status.stage, clumsy_transformer::progress::LoadStage::Ready);
         assert_eq!(status.completed_groups, status.total_groups);
         assert_eq!(
             status.allocated_weight_bytes,
@@ -1232,8 +1361,8 @@ async fn auto_generation_reuses_the_loaded_decoder_and_reports_actual_prefix_hit
     let mut generator = model.into_generator(NonZeroUsize::new(2).unwrap())?;
     assert_eq!(generator.cache_usage().allocated_bytes, before.allocated_bytes);
     assert_eq!(generator.cache_usage().cached_blocks, before.cached_blocks);
-    let active = generator.submit(prompt.clone(), 4)?;
-    let queued = generator.submit(prompt.clone(), 4)?;
+    let active = generator.submit(Submission::new(prompt.clone(), 4))?;
+    let queued = generator.submit(Submission::new(prompt.clone(), 4))?;
     assert!(generator.cancel(queued));
     let first = generator.step().await?;
     assert_eq!(
@@ -1250,7 +1379,7 @@ async fn auto_generation_reuses_the_loaded_decoder_and_reports_actual_prefix_hit
     assert!(!generator.cancel(active));
     assert!(generator.is_idle());
     assert_eq!(generator.cache_usage().live_blocks, 0);
-    let request = generator.submit(prompt[..5].to_vec(), 2)?;
+    let request = generator.submit(Submission::new(prompt[..5].to_vec(), 2))?;
     let first = generator.step().await?;
     assert_eq!(
         first.admitted,
@@ -1270,12 +1399,12 @@ async fn auto_generation_reuses_the_loaded_decoder_and_reports_actual_prefix_hit
     // Compare the same seeded request alone and beside a cancelled greedy lane.
     let sampling = clumsy_transformer::decoder::Sampling::new(1., 0.9, Some(17))?;
     let mut solo = Vec::new();
-    generator.submit_with_sampling(prompt[..5].to_vec(), 4, sampling)?;
+    generator.submit(Submission::new(prompt[..5].to_vec(), 4).with_sampling(sampling))?;
     while !generator.is_idle() {
         solo.extend(generator.step().await?.tokens.into_iter().map(|event| event.token));
     }
-    let greedy = generator.submit(prompt[..5].to_vec(), 4)?;
-    let seeded = generator.submit_with_sampling(prompt[..5].to_vec(), 4, sampling)?;
+    let greedy = generator.submit(Submission::new(prompt[..5].to_vec(), 4))?;
+    let seeded = generator.submit(Submission::new(prompt[..5].to_vec(), 4).with_sampling(sampling))?;
     let mut mixed = Vec::new();
     while !generator.is_idle() {
         for event in generator.step().await?.tokens {
@@ -1358,7 +1487,7 @@ async fn check_generation_lifecycle(name: &str, architecture: &str) -> Result<()
         .into_generator(NonZeroUsize::new(2).unwrap())?;
     let allocated = generator.cache_usage().allocated_bytes;
     for _ in 0..2 {
-        let request = generator.submit(prompts[0].clone(), 4)?;
+        let request = generator.submit(Submission::new(prompts[0].clone(), 4))?;
         for chunk in 0..2 {
             let step = generator.step().await?;
             assert_eq!(step.processed_tokens, 2);
@@ -1386,14 +1515,14 @@ async fn check_generation_lifecycle(name: &str, architecture: &str) -> Result<()
     }
 
     // Keep both requests decoding while cancelling a partially prefilled lane.
-    let eos = (0..reference.vocab_size() as u32)
+    let eos = (0..reference.config().vocab_size() as u32)
         .map(U24::new)
         .find(|token| expected.iter().all(|tokens| !tokens.contains(token)))
         .unwrap();
     let mut generator = load(eos.get()).await?.into_generator(NonZeroUsize::new(2).unwrap())?;
-    let cancelled = generator.submit(prompts[0].clone(), 2)?;
-    let survivor = generator.submit(prompts[1].clone(), 2)?;
-    let queued = generator.submit(prompts[0].clone(), 2)?;
+    let cancelled = generator.submit(Submission::new(prompts[0].clone(), 2))?;
+    let survivor = generator.submit(Submission::new(prompts[1].clone(), 2))?;
+    let queued = generator.submit(Submission::new(prompts[0].clone(), 2))?;
     assert!(generator.cancel(queued));
     let step = generator.step().await?;
     assert_eq!(
@@ -1415,7 +1544,7 @@ async fn check_generation_lifecycle(name: &str, architecture: &str) -> Result<()
     assert!(step.tokens.is_empty());
     assert!(generator.cancel(cancelled));
     assert!(!generator.cancel(cancelled));
-    let restarted = generator.submit(prompts[0].clone(), 2)?;
+    let restarted = generator.submit(Submission::new(prompts[0].clone(), 2))?;
     let mut actual = Vec::new();
     for tick in 0..4 {
         let step = generator.step().await?;
@@ -1532,6 +1661,11 @@ async fn graph_capture_environment() -> Result<()> {
         if value == "invalid" {
             assert!(direct.err().unwrap().to_string().contains("CLUMSY_GRAPH_CAPTURE"));
             assert!(auto.err().unwrap().to_string().contains("CLUMSY_GRAPH_CAPTURE"));
+            if matches!(device, Device::Cpu) {
+                for name in ["qwen3_5", "gemma4"] {
+                    AutoTransformerModel::load(fixture(name), Device::Cpu, lanes()).await?;
+                }
+            }
             return Ok(());
         }
         let disabled = matches!(value.as_str(), "0" | "false");
@@ -1638,10 +1772,7 @@ async fn lane_allocation_and_host_limits_fail_without_discarding_state() -> Resu
 #[clumsy_compute_macros::test]
 #[ignore = "generated HF fixtures: see clumsy-transformer/MANUAL_TESTS.md"]
 async fn detached_qwen_text_checkpoint_reloads_bf16_and_q8_recurrent_state() -> Result<()> {
-    use clumsy_transformer::decoder::{
-        ResumeContext,
-        Sampling,
-    };
+    use clumsy_transformer::decoder::ResumeContext;
     async fn finish(generator: &mut clumsy_transformer::AutoGenerator) -> Result<(Vec<U24>, Vec<u32>)> {
         let mut tokens = Vec::new();
         let mut cached = Vec::new();
@@ -1678,14 +1809,14 @@ async fn detached_qwen_text_checkpoint_reloads_bf16_and_q8_recurrent_state() -> 
             AutoTransformerModel::load_with_options(fixture("qwen3_5"), device.clone(), options.clone())
                 .await?
                 .into_generator(NonZeroUsize::new(2).unwrap())?;
-        let (_, reference_context) = reference.submit_retained(prompt.clone(), 4, Sampling::default())?;
+        let (_, reference_context) = reference.submit_retained(Submission::new(prompt.clone(), 4))?;
         let reference_first = finish(&mut reference).await?.0;
         let checkpoint = {
             let mut source = plan
                 .load(device.clone())
                 .await?
                 .into_generator(NonZeroUsize::new(2).unwrap())?;
-            let (_, context) = source.submit_retained_with_checkpoint(prompt, 3, 4, Sampling::default())?;
+            let (_, context) = source.submit_retained(Submission::new(prompt, 4).with_checkpoint(Some(3)))?;
             assert_eq!(finish(&mut source).await?.0, reference_first);
             source.export_context(context).await?.unwrap()
         };
@@ -1714,10 +1845,10 @@ async fn detached_qwen_text_checkpoint_reloads_bf16_and_q8_recurrent_state() -> 
         let mut continuation = checkpoint.tokens().to_vec();
         continuation.extend([U24::new(6), U24::new(11)]);
         assert!(matches!(
-            restored.resume_context(context, continuation.clone(), 6, Sampling::default())?,
+            restored.resume_context(context, Submission::new(continuation.clone(), 6))?,
             ResumeContext::Submitted(_)
         ));
-        reference.resume_context(reference_context, continuation, 6, Sampling::default())?;
+        reference.resume_context(reference_context, Submission::new(continuation, 6))?;
         let actual = finish(&mut restored).await?;
         let expected = finish(&mut reference).await?;
         assert_eq!(actual, expected, "{format}");
@@ -1729,10 +1860,10 @@ async fn detached_qwen_text_checkpoint_reloads_bf16_and_q8_recurrent_state() -> 
         let context = restored.import_context(&checkpoint).await?;
         let rewritten = [1, 4, 7, 6, 11].map(U24::new).to_vec();
         assert!(matches!(
-            restored.resume_context_with_checkpoint(context, rewritten.clone(), 4, 4, Sampling::default())?,
+            restored.resume_context(context, Submission::new(rewritten.clone(), 4).with_checkpoint(Some(4)))?,
             ResumeContext::Submitted(_)
         ));
-        reference.submit(rewritten, 4)?;
+        reference.submit(Submission::new(rewritten, 4))?;
         let (actual, cached) = finish(&mut restored).await?;
         assert_eq!(actual, finish(&mut reference).await?.0, "{format}");
         assert_eq!(cached, [3]);
@@ -1830,7 +1961,7 @@ async fn shared_lanes_transfer_reset_and_checkpoint() -> Result<()> {
             },
         ];
         let batched = model.append(&inputs, Logits::All).await?;
-        assert!(batched.layout().dims().eq([3, model.vocab_size()]));
+        assert!(batched.layout().dims().eq([3, model.config().vocab_size()]));
         assert_eq!(model.info(1)?.host_bytes, 0);
         assert_eq!(model.info(0)?.seq_len, 5);
         close(
@@ -2355,9 +2486,9 @@ async fn external_checkpoint_default_loading() -> Result<()> {
     let placement = model.placement();
     let report = placement.report()?;
     let before = placement.stats()?;
-    let mut allocations = BTreeMap::<String, u64>::new();
+    let mut allocations = BTreeMap::<Box<str>, u64>::new();
     for block in &report.blocks {
-        *allocations.entry(block.compute.clone()).or_default() += block.bytes;
+        *allocations.entry(block.compute.as_ref().into()).or_default() += block.bytes;
     }
     assert_eq!(before.resident_weight_bytes, allocations);
     assert!(

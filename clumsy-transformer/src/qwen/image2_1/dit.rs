@@ -19,6 +19,7 @@
 // reference images, adjacent-pair real RoPE, owned target-only velocity, and
 // request-local bounded prefix caching using existing SDPA operators.
 use super::source::ComponentSource;
+use crate::image::product as extent;
 use crate::rotary::Rotary;
 use crate::weights::Bf16Linear;
 use crate::weights::Bf16RmsNorm;
@@ -38,7 +39,6 @@ use clumsy_nn::{
     LoadMode,
     Module,
     Placement,
-    PlacementOwner,
     Result,
     SourceArchive,
     Tensor,
@@ -78,14 +78,14 @@ pub use reference::{
 
 /// The same single-owner weight/loading policy as the text-conditioning component.
 /// Execution activations and input/output tensors are outside these loading limits.
-pub use crate::qwen::qwen3_vl::LoadOptions;
+use crate::ResidentOptions;
 
 /// The original Image 2.1 topology. This component supports patch size one and
 /// causal conditioning, with BF16 activations and optional encoded projections.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     #[serde(rename = "_class_name")]
-    pub class_name: String,
+    pub class_name: Box<str>,
     pub patch_size: usize,
     pub in_channels: usize,
     pub out_channels: usize,
@@ -131,7 +131,7 @@ impl Config {
     }
     pub(super) fn supports(&self) -> Result<()> {
         ensure!(
-            self.class_name == "QwenImage21Transformer2DModel",
+            self.class_name.as_ref() == "QwenImage21Transformer2DModel",
             "expected QwenImage21Transformer2DModel"
         );
         ensure!(
@@ -140,13 +140,6 @@ impl Config {
         );
         Ok(())
     }
-}
-fn extent(shape: &[usize]) -> Result<usize> {
-    shape
-        .iter()
-        .try_fold(1usize, |n, &v| n.checked_mul(v))
-        .filter(|&n| n <= isize::MAX as usize)
-        .context("Image 2.1 tensor extent overflow")
 }
 
 struct Inputs {
@@ -161,8 +154,8 @@ struct Inputs {
     output: Linear,
 }
 impl Inputs {
-    async fn load(v: VarBuilder, c: &Config, final_dtype: DType) -> Result<Self> {
-        v.with_group("input_output", async |v| {
+    fn load(v: VarBuilder, c: &Config, final_dtype: DType) -> impl Future<Output = Result<Self>> {
+        v.with_group("input_output", async move |v| {
             let d = c.hidden_size()?;
             let text_norm = v
                 .pp("txt_in.text_norm")
@@ -185,7 +178,6 @@ impl Inputs {
                 output: linear_b(d, c.out_channels, false, v.pp("proj_out")).await?,
             })
         })
-        .await
     }
 }
 
@@ -228,8 +220,8 @@ pub(super) async fn component_source(source: ComponentSource<'_>) -> Result<(Con
 }
 
 impl Transformer {
-    pub async fn load(directory: impl AsRef<Path>, device: Device) -> Result<Self> {
-        Self::load_with_options(directory, device, LoadOptions::default()).await
+    pub fn load(directory: impl AsRef<Path>, device: Device) -> impl Future<Output = Result<Self>> {
+        Self::load_with_options(directory, device, ResidentOptions::default())
     }
     /// Train the selected weights through uncached velocity prediction.
     pub async fn load_for_training(
@@ -237,7 +229,7 @@ impl Transformer {
         device: Device,
         weights: TrainingWeights,
     ) -> Result<Self> {
-        let mut policy = crate::ModelLoadOptions {
+        let mut policy = crate::model::ComponentWeights {
             mode: LoadMode::Training,
             ..Default::default()
         };
@@ -251,12 +243,14 @@ impl Transformer {
             }
         }
         let (config, source) = component_source(ComponentSource::new(directory.as_ref())).await?;
-        Self::from_archive_admitted(config, source, device, LoadOptions::default(), policy, |_| Ok(())).await
+        Self::from_archive_admitted(config, source, device, ResidentOptions::default(), policy, |_| Ok(())).await
     }
-    pub async fn load_with_options(directory: impl AsRef<Path>, device: Device, options: LoadOptions) -> Result<Self> {
-        if let Some(progress) = &options.progress {
-            progress.clear_memory();
-        }
+    pub async fn load_with_options(
+        directory: impl AsRef<Path>,
+        device: Device,
+        options: ResidentOptions,
+    ) -> Result<Self> {
+        options.reset();
         let (config, source) = component_source(ComponentSource::new(directory.as_ref())).await?;
         Self::from_archive(config, source, device, options).await
     }
@@ -264,34 +258,31 @@ impl Transformer {
     pub async fn load_with_adapter(
         directory: impl AsRef<Path>,
         device: Device,
-        options: LoadOptions,
+        options: ResidentOptions,
         adapter: &LoraAdapter,
     ) -> Result<Self> {
         let (config, source) = component_source(ComponentSource::new(directory.as_ref())).await?;
         Self::from_archive_admitted(config, source, device, options, adapter.inference().await?, |_| Ok(())).await
     }
-    pub async fn from_archive(
+    pub fn from_archive(
         config: Config,
         source: SourceArchive<'_>,
         device: Device,
-        options: LoadOptions,
-    ) -> Result<Self> {
-        Self::from_archive_admitted(config, source, device, options, Default::default(), |_| Ok(())).await
+        options: ResidentOptions,
+    ) -> impl Future<Output = Result<Self>> {
+        Self::from_archive_admitted(config, source, device, options, Default::default(), |_| Ok(()))
     }
     pub(super) async fn from_archive_admitted(
         config: Config,
         source: SourceArchive<'_>,
         device: Device,
-        options: LoadOptions,
-        policy: crate::ModelLoadOptions,
+        options: ResidentOptions,
+        policy: crate::model::ComponentWeights,
         admit: impl FnOnce(&Placement) -> Result<()>,
     ) -> Result<Self> {
-        if let Some(progress) = &options.progress {
-            progress.clear_memory();
-        }
+        let load = options.begin(policy.mode)?;
         config.supports()?;
         let block = config.block()?;
-        options.phase_memory.validate()?;
         let gguf_layout = source.uses_gguf_layout()?;
         if policy.mode == LoadMode::Training && policy.lora.is_none() && policy.weight_qat.is_empty() {
             ensure!(
@@ -355,63 +346,59 @@ impl Transformer {
                 }
             }
         }
-        let policy = crate::ModelLoadOptions {
-            weight_block_bytes: options.weight_block_bytes,
-            phase_memory: options.phase_memory,
-            retained_host_bytes: options.retained_host_bytes,
-            progress: options.progress,
-            ..policy
-        };
-        let loading = crate::model::ResidentLoading::new(&source, &device, &policy);
-        let placement = Placement::from_archive(
-            source.into_owned(),
-            vec![PlacementOwner::new(
-                "transformer",
-                device.clone(),
-                options.weight_budget,
-            )],
-        )?;
-        if let Some(config) = &policy.lora {
-            placement.configure_lora(config)?;
-        }
-        placement.configure_qat_projections(&policy.weight_qat, None)?;
-        for (module, parent) in fused {
-            let hidden = block.intermediate;
-            let shape = [hidden, block.width];
-            placement.declare_leading_region(&format!("{module}.gate_layer.weight"), &parent, 0..hidden, &shape)?;
-            placement.declare_leading_region(&format!("{module}.proj.weight"), &parent, hidden..2 * hidden, &shape)?;
-        }
-        let v = placement.builder(DType::BF16)?.with_bindings(&bindings)?;
-        let inputs = Inputs::load(v.clone(), &config, final_dtype).await?;
-        let mut blocks = Vec::new();
-        for i in 0..config.num_layers {
-            let dtypes = norm_dtypes.get(i).copied().unwrap_or([DType::BF16; 2]);
-            blocks.push(PlacedBlock::load(v.pp(format!("transformer_blocks.{i}")), block, dtypes).await?);
-        }
-        ensure!(
-            config.axes_dims_rope.iter().all(|&v| v > 0 && v.is_multiple_of(2))
-                && config
-                    .axes_dims_rope
-                    .iter()
-                    .try_fold(0usize, |sum, &v| sum.checked_add(v))
-                    == Some(block.head_dim),
-            "Image 2.1 rotary axes must be positive even widths covering a head"
-        );
-        let training = loading
-            .materialize_admitted(&placement, None, || Ok(crate::decoder::StateSpec::default()), admit)
-            .await?;
-        if let Some(progress) = &policy.progress {
-            progress.stage("ready");
-        }
-        Ok(Self {
-            config,
-            device,
-            placement,
-            inputs,
-            blocks: blocks.into_boxed_slice(),
-            training,
-            activation_checkpointing: false,
-        })
+        load.component("transformer", source, &device)?
+            .load(
+                &policy,
+                admit,
+                async |placement| {
+                    if policy.weight_qat.is_empty() {
+                        placement.configure_qat_projections(&[], None)?;
+                    }
+                    for (module, parent) in fused {
+                        let hidden = block.intermediate;
+                        let shape = [hidden, block.width];
+                        placement.declare_leading_region(
+                            &format!("{module}.gate_layer.weight"),
+                            &parent,
+                            0..hidden,
+                            &shape,
+                        )?;
+                        placement.declare_leading_region(
+                            &format!("{module}.proj.weight"),
+                            &parent,
+                            hidden..2 * hidden,
+                            &shape,
+                        )?;
+                    }
+                    let v = placement.builder(DType::BF16)?.with_bindings(&bindings)?;
+                    let inputs = Inputs::load(v.clone(), &config, final_dtype).await?;
+                    let mut blocks = Vec::new();
+                    for i in 0..config.num_layers {
+                        let dtypes = norm_dtypes.get(i).copied().unwrap_or([DType::BF16; 2]);
+                        blocks.push(PlacedBlock::load(v.pp(format!("transformer_blocks.{i}")), block, dtypes).await?);
+                    }
+                    ensure!(
+                        config.axes_dims_rope.iter().all(|&v| v > 0 && v.is_multiple_of(2))
+                            && config
+                                .axes_dims_rope
+                                .iter()
+                                .try_fold(0usize, |sum, &v| sum.checked_add(v))
+                                == Some(block.head_dim),
+                        "Image 2.1 rotary axes must be positive even widths covering a head"
+                    );
+                    Ok(Self {
+                        config,
+                        device,
+                        placement,
+                        inputs,
+                        blocks: blocks.into_boxed_slice(),
+                        training: None,
+                        activation_checkpointing: false,
+                    })
+                },
+                |model| &mut model.training,
+            )
+            .await
     }
     /// Recompute each transformer block during backward instead of retaining its
     /// activations. Applies to the unobserved velocity calls of a LoRA training
@@ -462,34 +449,18 @@ impl Transformer {
     ///
     /// This returns an independent target-only allocation. Loading admission
     /// excludes forward temporaries and input/output allocations.
-    pub async fn velocity(&self, latents: &Tensor, conditioning: &Tensor, timestep: f32) -> Result<Tensor> {
-        self.velocity_with_references(latents, conditioning, &[], timestep)
-            .await
-    }
-    /// Observe ordinary intermediates. Retaining them extends their allocations'
-    /// lifetimes and increases execution memory independently of the loader budget.
-    pub async fn velocity_observed(
-        &self,
-        latents: &Tensor,
-        conditioning: &Tensor,
-        timestep: f32,
-        observe: impl FnMut(&str, &Tensor),
-    ) -> Result<Tensor> {
-        self.velocity_with_references_observed(latents, conditioning, &[], timestep, observe)
-            .await
-    }
-    /// Predict target-only velocity from ordered normalized reference grids.
+    ///
     /// Empty references are the ordinary text-only generation path. Slots are
     /// disjoint ranges in the complete system-trimmed VLM conditioning matrix;
     /// each grid is inserted at its original image-pad slots. Text and reference
     /// rows use t=0; only the target uses `timestep`.
-    pub async fn velocity_with_references(
+    pub fn velocity(
         &self,
         latents: &Tensor,
         conditioning: &Tensor,
         references: &[ReferenceImage<'_>],
         timestep: f32,
-    ) -> Result<Tensor> {
+    ) -> impl Future<Output = Result<Tensor>> {
         self.predict(
             latents,
             conditioning,
@@ -498,21 +469,19 @@ impl Transformer {
             |_, _| {},
             self.activation_checkpointing,
         )
-        .await
     }
     /// Observe the ordered text/reference blocks followed by target rows.
     /// Retained observations have independent lifetimes and are outside
     /// prefix-cache payload limits.
-    pub async fn velocity_with_references_observed(
+    pub fn velocity_observed(
         &self,
         latents: &Tensor,
         conditioning: &Tensor,
         references: &[ReferenceImage<'_>],
         timestep: f32,
         observe: impl FnMut(&str, &Tensor),
-    ) -> Result<Tensor> {
+    ) -> impl Future<Output = Result<Tensor>> {
         self.predict(latents, conditioning, references, timestep, observe, false)
-            .await
     }
     /// `replay` runs each block as a checkpoint region, which reports no interior values to `observe`.
     async fn predict(
@@ -607,8 +576,7 @@ impl Transformer {
         ensure!(latents.layout().rank() == 3, "Image 2.1 expects a CHW grid");
         let shape = latents.shape();
         ensure!(
-            shape[0] == self.config.in_channels
-                && shape[1..].iter().all(|&n| n > 0 && n <= 2048 && n.is_multiple_of(2)),
+            shape[0] == self.config.in_channels && Config::latent_rows([shape[1], shape[2]]).is_some(),
             "Image 2.1 requires matching channels and positive even latent sides at most 2048"
         );
         extent(&[shape[1], shape[2], self.config.hidden_size()?, 4])?;
@@ -798,8 +766,8 @@ struct NonAffineNorm {
     epsilon: f64,
 }
 impl NonAffineNorm {
-    async fn forward(&self, input: &Tensor) -> Result<Tensor> {
-        normalization::layer_norm(input, &self.one, &self.zero, self.epsilon).await
+    fn forward(&self, input: &Tensor) -> impl Future<Output = Result<Tensor>> {
+        normalization::layer_norm(input, &self.one, &self.zero, self.epsilon)
     }
 }
 struct Modulation {
@@ -841,11 +809,10 @@ struct Block {
 }
 type PlacedBlock = crate::placed::PlacedLayer<Block, [DType; 2]>;
 impl PlacedBlock {
-    async fn load(variables: VarBuilder, c: BlockConfig, norms: [DType; 2]) -> Result<Self> {
-        Self::new(variables, "transformer_block", norms, async |v, norms| {
+    fn load(variables: VarBuilder, c: BlockConfig, norms: [DType; 2]) -> impl Future<Output = Result<Self>> {
+        Self::new(variables, "transformer_block", norms, async move |v, norms| {
             Block::build(&v, c, *norms).await
         })
-        .await
     }
     /// Run the block as an activation-checkpoint region. Everything it reads is a
     /// port: the hidden rows, the modulation rows, the norm constants, the rotary

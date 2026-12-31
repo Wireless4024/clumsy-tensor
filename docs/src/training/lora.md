@@ -22,7 +22,7 @@ one value projection, not every projection with the same suffix:
 let options = ModelLoadOptions {
     mode: LoadMode::Training,
     lora: Some(LoraConfig {
-        targets: vec!["model.layers.0.self_attn.v_proj".into()],
+        targets: Box::new(["model.layers.0.self_attn.v_proj".into()]),
         rank: 4,
         alpha: 8.0,
     }),
@@ -37,8 +37,10 @@ Ordinary placed `Linear` layers need no adapter-specific constructor. Call
 then `resolve` and `materialize_training().await?`. A missing target fails resolution.
 Placement reserves both F32 factors on the projection's device against its weight
 budget. B starts at zero, so the initial forward is the unchanged base. The
-returned store holds `<scope>.lora.a.weight` and `<scope>.lora.b.weight`, the
-same tensors used by forward. It is **not** a standalone model checkpoint.
+returned store holds the same tensors used by forward, under the names from
+`LoraConfig::factor_names(scope)`: `<scope>.lora.a.weight` and `<scope>.lora.b.weight`.
+For a root `Linear`, select `""` and use `lora.a.weight` and `lora.b.weight` without
+a leading dot. The store is **not** a standalone model checkpoint.
 
 A dense, unit-stride, ungrouped 1×1 convolution is a channel projection at
 each position and takes the same factors. The Qwen-Image VAE, the Qwen3-TTS
@@ -122,7 +124,7 @@ The component models make the same trade after loading, with
 
 | Component | Replayed | Stays eager |
 | --- | --- | --- |
-| Qwen-Image 2.1 `dit::Transformer` | each transformer block of `velocity` and `velocity_with_references` | the `_observed` calls |
+| Qwen-Image 2.1 `dit::Transformer` | each transformer block of `velocity`, with or without reference images | `velocity_observed` |
 | `qwen3_embedding::Model` | each decoder layer of `encode` | |
 | `qwen3_asr::Model` | each text decoder layer | the audio encoder |
 | `qwen3_tts::generator::Model` | each talker layer | the code predictor |
@@ -151,12 +153,7 @@ selection that trained them:
 
 ```rust,ignore
 let store = trained.training_state().expect("LoRA training load");
-let mut factors = LoraFactors::new();
-for target in &config.targets {
-    let a = store.get(&format!("{target}.lora.a.weight"))?;
-    let b = store.get(&format!("{target}.lora.b.weight"))?;
-    factors.insert(target, &a, &b).await?;
-}
+let factors = LoraFactors::from_parameters(&config, &store.parameters()).await?;
 let options = ModelLoadOptions {
     lora: Some(config),
     lora_factors: Some(factors),
@@ -166,7 +163,7 @@ let options = ModelLoadOptions {
 let model = AutoTransformerModel::load_with_options(path, device, options).await?;
 ```
 
-`insert` takes an F32 host copy of each factor, so the set is unaffected by
+`from_parameters` takes an F32 host copy of each factor, so the set is unaffected by
 further training. The factors must cover exactly the selected targets: a target without
 factors, factors for a scope that is not a target, a rank other than the
 configured one, or a shape that does not fit the projection fails the load
@@ -525,7 +522,7 @@ async fn start_adapters(registry: &ModuleRegistry) -> Result<(Model, AdamW)> {
     let rng = Rng::new(42);
     let model = Model::load_with_lora(
         "dense.safetensors", device.clone(), registry,
-        LoraConfig { targets: vec!["model.first".into()], rank: 1, alpha: 2. },
+        LoraConfig { targets: Box::new(["model.first".into()]), rank: 1, alpha: 2. },
         async |request| Init::KaimingUniform { fan: Fan::In, gain: 1. / 3f64.sqrt() }
             .tensor(request.shape, request.dtype, request.device, &rng).await,
     ).await?;

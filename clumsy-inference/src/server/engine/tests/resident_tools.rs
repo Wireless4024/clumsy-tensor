@@ -619,8 +619,8 @@ async fn interrupted_worker_keeps_observed_cache_and_timing() -> Result<()> {
                 .borrow()
                 .recent
                 .iter()
-                .find(|item| item.request_id == operation.meta.id)
-                .cloned();
+                .find(|item| item.borrow().request_id == operation.meta.id)
+                .map(|row| row.borrow().metrics());
             if let Some(metrics) = metrics
                 && metrics.cached_tokens > 0
                 && metrics.output_tokens >= 2
@@ -643,9 +643,10 @@ async fn interrupted_worker_keeps_observed_cache_and_timing() -> Result<()> {
         .borrow()
         .recent
         .iter()
-        .find(|item| item.request_id == operation.meta.id)
+        .find(|item| item.borrow().request_id == operation.meta.id)
         .unwrap()
-        .clone();
+        .borrow()
+        .metrics();
     let usage = output.accounting.borrow().usage().value();
     let _ = worker.cancel().await;
     assert!(observed.ttft_ms.is_some());
@@ -708,7 +709,7 @@ async fn phase_host_denial_precedes_worker_release_and_artifact_acceptance() -> 
         report
             .phases
             .iter()
-            .map(|phase| phase.name.as_str())
+            .map(|phase| phase.name.as_ref())
             .collect::<Vec<_>>(),
         ["text_artifact", "return_to_text"]
     );
@@ -770,7 +771,7 @@ async fn post_release_return_denial_rolls_back_before_publication() -> Result<()
         panic!("expected release");
     };
     let ready = service.ready.borrow_mut().take().unwrap();
-    service.mark_released();
+    service.set_phase(ModelState::Released);
     reply.send(Ok(())).unwrap();
     drop(permit);
     let change = clumsy_runtime::time::timeout(Duration::from_secs(5), changes.recv())
@@ -779,7 +780,7 @@ async fn post_release_return_denial_rolls_back_before_publication() -> Result<()
     let lifecycle::Change::Restore(residency::Transition {
         reply,
         permit,
-        tool: Some(residency::ToolObservation { accounting, .. }),
+        tool: Some(accounting),
         ..
     }) = change
     else {
@@ -791,7 +792,7 @@ async fn post_release_return_denial_rolls_back_before_publication() -> Result<()
     service.check_return_resources(&permit, &accounting)?;
     *service.ready.borrow_mut() = Some(ready);
     *service.device.borrow_mut() = Some(Device::Cpu);
-    service.mark_ready();
+    service.set_phase(ModelState::Ready);
     reply.send(Ok(())).unwrap();
     drop(permit);
     let error = finish(&mut output).await.err().expect("fresh capacity must reject");
@@ -912,8 +913,7 @@ async fn committed_ids_are_idempotent_and_tool_failure_can_continue() -> Result<
         retained,
         "failed publication retains no payload charge"
     );
-    service.phase.set(ModelState::Retired);
-    service.ready.borrow_mut().take();
+    service.set_phase(ModelState::Retired);
     assert_eq!(
         service.artifacts.borrow().get("artifact_fixture_0")?["text"],
         "original"
@@ -1149,7 +1149,7 @@ async fn two_tools_share_one_admission_identity_budget_and_transaction() -> Resu
                     Event::Item(item) => emitted.push(json!(item)),
                     Event::Finished(result) => break WireResult::from(result),
                     Event::Answer(_) | Event::Thought { .. } => panic!("tool segments must not stream raw text"),
-                    Event::Phase(phase) => phases.push(phase),
+                    Event::Phase(phase) => phases.push(json!(phase)),
                 }
             };
             assert_eq!(completed.response["output"], json!(emitted));
@@ -1307,7 +1307,7 @@ async fn simulate_transition(
         .unwrap();
     let lifecycle::Change::Release(residency::Transition {
         reply,
-        tool: Some(residency::ToolObservation { accounting, .. }),
+        tool: Some(accounting),
         permit,
         ..
     }) = release
@@ -1323,7 +1323,7 @@ async fn simulate_transition(
     let mut ready = service.ready.borrow_mut().take().unwrap();
     service.sessions.borrow_mut().retire_instance(service.instance_id);
     service.pending_histories.borrow_mut().clear();
-    service.mark_released();
+    service.set_phase(ModelState::Released);
     accounting.borrow_mut().releases.push(residency::Release {
         worker_generation: service.worker_generation.get(),
         resident_weight_bytes: 0,
@@ -1338,7 +1338,7 @@ async fn simulate_transition(
         .unwrap();
     let lifecycle::Change::Restore(residency::Transition {
         reply,
-        tool: Some(residency::ToolObservation { accounting, .. }),
+        tool: Some(accounting),
         permit,
         ..
     }) = restore
@@ -1354,7 +1354,7 @@ async fn simulate_transition(
     *service.device.borrow_mut() = Some(Device::Cpu);
     service.worker_generation.set(service.worker_generation.get() + 1);
     accounting.borrow_mut().model_reloads += 1;
-    service.mark_ready();
+    service.set_phase(ModelState::Ready);
     reply.send(Ok(())).unwrap();
     drop(permit);
     Ok(())
@@ -1435,7 +1435,7 @@ async fn interrupted_transitions_keep_cleanup_admission_and_published_results() 
         else {
             panic!("release missing");
         };
-        service.mark_released();
+        service.set_phase(ModelState::Released);
         let pending = if stage == "release" {
             (reply, permit)
         } else {
@@ -1490,12 +1490,11 @@ async fn interrupted_transitions_keep_cleanup_admission_and_published_results() 
         assert_eq!(service.accepted.get(), 0);
         assert!(!service.exclusive.get());
         assert!(!service.phase_busy.get());
-        assert!(service.status.borrow().recent[0].output_tokens > 0);
+        assert!(service.status.borrow().recent[0].borrow().output_tokens > 0);
         if stage == "release" {
             // Cleanup can finish after the outer response already recorded
             // cancellation. Its observed release must reach that same metric.
             service.observe_release(
-                &output.meta.id,
                 &output.accounting,
                 residency::Release {
                     worker_generation: 0,
@@ -1506,9 +1505,9 @@ async fn interrupted_transitions_keep_cleanup_admission_and_published_results() 
                 },
             );
             let status = service.status.borrow();
-            assert_eq!(status.recent[0].releases.len(), 1);
-            assert_eq!(status.recent[0].phase, "cancelled");
-            assert!(status.recent[0].error.is_some());
+            assert_eq!(status.recent[0].borrow().releases.len(), 1);
+            assert_eq!(status.recent[0].borrow().phase, RequestPhase::Cancelled);
+            assert!(status.recent[0].borrow().error.is_some());
         }
         assert!(
             changes.try_recv().is_err(),
@@ -1643,10 +1642,10 @@ async fn cancellation_and_context_failure_keep_published_artifacts_but_roll_back
             assert_eq!(artifacts.len(), 1);
             let artifact = service.artifacts.borrow().get(artifacts[0]["id"].as_str().unwrap())?;
             assert_eq!(artifact["text"], "x".repeat(300));
-            assert_eq!(service.status.borrow().recent[0].tool_calls, 1);
-            assert!(service.status.borrow().recent[0].output_tokens > 0);
+            assert_eq!(service.status.borrow().recent[0].borrow().tool_calls, 1);
+            assert!(service.status.borrow().recent[0].borrow().output_tokens > 0);
             assert_eq!(
-                service.status.borrow().recent[0].model_reloads,
+                service.status.borrow().recent[0].borrow().model_reloads,
                 usize::from(residency == residency::Policy::ReleaseReplay)
             );
             assert_eq!(service.accepted.get(), 0);

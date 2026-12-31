@@ -31,6 +31,10 @@ use clumsy_transformer::smollm::smollm3::{
     Config,
     Model,
 };
+use clumsy_transformer::{
+    Logits,
+    TransformerModel,
+};
 
 #[derive(Clone, Copy, Debug)]
 enum Format {
@@ -126,7 +130,7 @@ async fn eager(device: &Device) -> Result<()> {
         let (config, store, encoded) = fixture(device, format).await?;
         for kv in [KvFormat::Bf16, KvFormat::Fp8] {
             let model = construct(&config, &store, device, kv).await?;
-            let output = model.forward_sequence(&tokens).await?;
+            let output = model.forward(&tokens, Logits::All).await?;
             assert_eq!(output.dtype(), DType::BF16);
             assert!(output.layout().dims().eq([tokens.len(), config.embedding.vocab_size]));
             let actual = values(&output).await?;
@@ -147,10 +151,7 @@ async fn eager(device: &Device) -> Result<()> {
             )
             .await?
             .without_native_replay();
-            assert_eq!(
-                values(&auto.forward(&tokens, clumsy_transformer::Logits::All).await?).await?,
-                actual
-            );
+            assert_eq!(values(&auto.forward(&tokens, Logits::All).await?).await?, actual);
             let cached = values(&auto.session(0)?.forward(&tokens).await?).await?;
             auto.reset_kv_cache(kv).await?;
             assert_eq!(values(&auto.session(0)?.forward(&tokens).await?).await?, cached);

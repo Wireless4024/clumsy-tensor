@@ -20,18 +20,20 @@ use std::{
     io::Read,
     num::NonZeroU64,
     path::Path,
+    sync::Arc,
 };
 
 /// One existing execution owner and a hard limit for its immutable weight replicas.
 /// Activations, workspace, driver allocations and host staging are not this budget.
 #[derive(Clone, Debug)]
 pub struct PlacementOwner {
-    pub id: String,
+    /// Shared with reports and cache entries without tying the owner to a thread.
+    pub id: Arc<str>,
     pub device: Device,
     pub weight_budget: u64,
 }
 impl PlacementOwner {
-    pub fn new(id: impl Into<String>, device: Device, weight_budget: u64) -> Self {
+    pub fn new(id: impl Into<Arc<str>>, device: Device, weight_budget: u64) -> Self {
         Self {
             id: id.into(),
             device,
@@ -54,16 +56,16 @@ pub enum Residency {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PlacementSelector {
-    Group(String),
-    Kind(String),
-    Prefix(String),
+    Group(Box<str>),
+    Kind(Box<str>),
+    Prefix(Box<str>),
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PlacementRule {
     pub select: PlacementSelector,
-    pub compute: String,
+    pub compute: Box<str>,
     #[serde(default)]
     pub residency: Residency,
 }
@@ -134,14 +136,14 @@ pub struct PlacementProfile {
     #[serde(default)]
     pub weight_blocks: Option<WeightBlocks>,
     #[serde(default)]
-    pub default_compute: Option<String>,
+    pub default_compute: Option<Box<str>>,
     #[serde(default)]
     pub default_residency: Residency,
     #[serde(default)]
     pub rules: Vec<PlacementRule>,
     /// Optional stricter caps; profiles cannot exceed the caller's owner limits.
     #[serde(default)]
-    pub weight_budgets: BTreeMap<String, u64>,
+    pub weight_budgets: BTreeMap<Box<str>, u64>,
 }
 impl<'de> Deserialize<'de> for PlacementProfile {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
@@ -163,13 +165,13 @@ impl<'de> Deserialize<'de> for PlacementProfile {
                     pin_host_cache: bool,
                     staging_bytes: Option<u64>,
                     weight_blocks: Option<WeightBlocks>,
-                    default_compute: Option<String>,
+                    default_compute: Option<Box<str>>,
                     #[serde(default)]
                     default_residency: Residency,
                     #[serde(default)]
                     rules: Vec<PlacementRule>,
                     #[serde(default, deserialize_with = "crate::model::archive::unique_map")]
-                    weight_budgets: BTreeMap<String, u64>,
+                    weight_budgets: BTreeMap<Box<str>, u64>,
                 }
                 Fields::deserialize(serde::de::value::MapAccessDeserializer::new(map))
             }
@@ -203,7 +205,7 @@ impl PlacementProfile {
             let device = device.trim().parse::<clumsy_tensor::DeviceSelector>()?;
             profile.rules.push(PlacementRule {
                 select: PlacementSelector::Prefix(prefix.into()),
-                compute: device.to_string(),
+                compute: device.to_string().into(),
                 residency: Residency::Resident,
             });
         }
@@ -215,9 +217,9 @@ impl PlacementProfile {
     pub fn to_json(&self) -> Result<String> {
         Ok(serde_json::to_string_pretty(self)?)
     }
-    /// The caller explicitly selects this file. It cannot select/create devices or
-    /// redirect the weight source. Bounded even if the file changes while reading.
-    pub async fn load(path: impl AsRef<Path>) -> Result<Self> {
+    /// Read an explicitly selected profile synchronously, bounded to 1 MiB even if
+    /// the file changes. It cannot select/create devices or redirect the weight source.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let mut json = String::new();
         std::fs::File::open(path)?.take(1_048_577).read_to_string(&mut json)?;
         ensure!(json.len() <= 1_048_576, "placement profile exceeds 1 MiB");
@@ -226,16 +228,16 @@ impl PlacementProfile {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct ResolvedGroup {
-    pub id: String,
-    pub kind: String,
-    pub compute: String,
+    pub id: std::rc::Rc<str>,
+    pub kind: std::rc::Rc<str>,
+    pub compute: Arc<str>,
     pub residency: Residency,
     pub members: Box<[std::rc::Rc<str>]>,
     pub weight_bytes: u64,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct ResolvedBlock {
-    pub compute: String,
+    pub compute: Arc<str>,
     pub bytes: u64,
     /// Populated extent, including only necessary inter-member alignment.
     pub payload_bytes: u64,
@@ -245,10 +247,10 @@ pub struct ResolvedBlock {
 #[derive(Clone, Debug, Serialize)]
 pub struct ResolvedPlacement {
     pub format: &'static str,
-    pub groups: Vec<ResolvedGroup>,
-    pub weight_bytes: BTreeMap<String, u64>,
-    pub weight_budgets: BTreeMap<String, u64>,
-    pub blocks: Vec<ResolvedBlock>,
+    pub groups: Box<[ResolvedGroup]>,
+    pub weight_bytes: BTreeMap<Arc<str>, u64>,
+    pub weight_budgets: BTreeMap<Arc<str>, u64>,
+    pub blocks: Box<[ResolvedBlock]>,
 }
 impl ResolvedPlacement {
     pub fn to_json(&self) -> Result<String> {
@@ -263,6 +265,11 @@ pub(super) fn validate_owners(owners: &[PlacementOwner]) -> Result<()> {
     );
     let mut ids = BTreeSet::new();
     for (i, owner) in owners.iter().enumerate() {
+        ensure!(
+            owner.device.supports_blocking_drain(),
+            "placement requires cancellation-safe cleanup on {}",
+            owner.device
+        );
         ensure!(
             !owner.id.is_empty() && ids.insert(&owner.id),
             "empty or duplicate placement owner {}",
@@ -288,7 +295,7 @@ pub(super) fn policies(
     let owner = |id: &str| {
         owners
             .iter()
-            .position(|o| o.id == id)
+            .position(|o| o.id.as_ref() == id)
             .with_context(|| format!("missing caller-supplied placement owner {id}"))
     };
     let default = profile.default_compute.as_deref().map(owner).transpose()?.unwrap_or(0);
@@ -310,8 +317,8 @@ pub(super) fn policies(
         );
         ensure!(
             groups.iter().any(|g| match &rule.select {
-                PlacementSelector::Group(id) => &g.id == id,
-                PlacementSelector::Kind(kind) => &g.kind == kind,
+                PlacementSelector::Group(id) => g.id.as_ref() == id.as_ref(),
+                PlacementSelector::Kind(kind) => g.kind.as_ref() == kind.as_ref(),
                 PlacementSelector::Prefix(_) => prefixes
                     .iter()
                     .any(|(candidate, prefix)| std::ptr::eq(*candidate, rule) && prefix.matches(&g.id)),
@@ -335,7 +342,7 @@ pub(super) fn policies(
             let exact = profile
                 .rules
                 .iter()
-                .find(|r| r.select == PlacementSelector::Group(group.id.clone()));
+                .find(|r| matches!(&r.select, PlacementSelector::Group(id) if id.as_ref() == group.id.as_ref()));
             let mut matched = prefixes.iter().filter(|(_, prefix)| prefix.matches(&group.id));
             let prefix = matched.next().map(|(rule, _)| *rule);
             ensure!(
@@ -346,7 +353,7 @@ pub(super) fn policies(
             let kind = profile
                 .rules
                 .iter()
-                .find(|r| r.select == PlacementSelector::Kind(group.kind.clone()));
+                .find(|r| matches!(&r.select, PlacementSelector::Kind(kind) if kind.as_ref() == group.kind.as_ref()));
             exact
                 .or(prefix)
                 .or(kind)

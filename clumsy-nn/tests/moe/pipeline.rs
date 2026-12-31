@@ -14,7 +14,7 @@ use std::{
 #[path = "pipeline_native.rs"]
 mod native;
 
-async fn load(p: &Placement, slot: usize) -> Result<WeightLoader> {
+fn load(p: &Placement, slot: usize) -> Result<WeightLoader> {
     WeightLoader::new(
         p.clone(),
         LoadOptions {
@@ -22,7 +22,6 @@ async fn load(p: &Placement, slot: usize) -> Result<WeightLoader> {
             slots_per_owner: 4,
         },
     )
-    .await
 }
 fn streamed() -> PlacementProfile {
     PlacementProfile {
@@ -42,7 +41,7 @@ async fn parity(device: Device, label: &str) -> Result<()> {
             vec![PlacementOwner::new("compute", device.clone(), budget)],
         )?;
         let modules = experts(p.builder(DType::F32)?).await?;
-        let loader = load(&p, 16).await?;
+        let loader = load(&p, 16)?;
         p.resolve(Some(&streamed()))?;
         let (out, stats) = (routes.execute_pipelined(&input, 2, 16, &loader, &modules)).await?;
         assert_eq!(
@@ -91,7 +90,7 @@ async fn parity(device: Device, label: &str) -> Result<()> {
         assert_eq!(to_le_bytes(&small.output).await?, to_le_bytes(&out.output).await?);
         assert!(small.stats.peak_buffered_rows <= 3);
         assert!(p.stats()?.cache.peak_allocated_bytes[0] <= budget);
-        p.trim_evictable().await?;
+        p.trim_evictable()?;
         assert_eq!(p.stats()?.cache.allocated_bytes, [0]);
     }
     assert_eq!(input.to_device(&Device::Cpu).await?.as_slice::<f32>()?, x);
@@ -104,13 +103,24 @@ async fn parity(device: Device, label: &str) -> Result<()> {
 fn cpu_pipeline_and_one_expert_fallback() -> Result<()> {
     run(async { parity(Device::Cpu, "pipeline-cpu").await })
 }
-#[cfg(all(feature = "cuda", feature = "hip"))]
+#[cfg(any(feature = "cuda", feature = "hip"))]
 #[test]
 #[ignore = "requires CUDA/HIP arity, NN and data images"]
 fn native_pipeline_and_one_expert_fallback() -> Result<()> {
     run(async {
-        parity(Device::cuda(0)?, "pipeline-cuda").await?;
-        parity(Device::hip(0)?, "pipeline-hip").await
+        #[cfg(feature = "cuda")]
+        parity(
+            clumsy_tensor::DeviceSelector::Cuda(0).open_with_env_images()?,
+            "pipeline-cuda",
+        )
+        .await?;
+        #[cfg(feature = "hip")]
+        parity(
+            clumsy_tensor::DeviceSelector::Hip(0).open_with_env_images()?,
+            "pipeline-hip",
+        )
+        .await?;
+        Ok(())
     })
 }
 
@@ -137,7 +147,7 @@ fn shared_weights_use_union_bytes_and_protected_state_is_not_headroom() -> Resul
             } else {
                 None
             };
-            let loader = load(&p, 16).await?;
+            let loader = load(&p, 16)?;
             let mut profile = streamed();
             if protected {
                 profile.rules.push(PlacementRule {
@@ -147,7 +157,7 @@ fn shared_weights_use_union_bytes_and_protected_state_is_not_headroom() -> Resul
                 });
             }
             p.resolve(Some(&profile))?;
-            (loader.materialize_resident()).await?;
+            p.materialize_resident().await?;
             let routes = ExpertRouting::new(2, vec![0, 2], vec![choice(0, 1.), choice(1, 1.)])?;
             let (out, stats) =
                 (routes.execute_pipelined(&Tensor::from_slice(&[1f32, 2.], &[1, 2])?, 2, 2, &loader, &[a, b])).await?;
@@ -211,7 +221,7 @@ fn combine_order_returned_weight_views_empty_and_invalid_inputs() -> Result<()> 
         for i in 0..3 {
             modules.push(Bias::new(p.builder(DType::F32)?.pp(format!("b{i}"))).await?);
         }
-        let loader = load(&p, 4).await?;
+        let loader = load(&p, 4)?;
         p.resolve(Some(&streamed()))?;
         let input = Tensor::from_slice(&[0f32], &[1, 1])?;
         let routes = ExpertRouting::new(3, vec![0, 3], vec![choice(0, 1.), choice(2, 1.), choice(1, 1.)])?;
@@ -281,7 +291,7 @@ fn cancel_or_forget_read_ahead_preserves_operation_ownership() -> Result<()> {
                 vec![PlacementOwner::new("compute", Device::Cpu, 96)],
             )?;
             let modules = experts(p.builder(DType::F32)?).await?;
-            let loader = load(&p, 16).await?;
+            let loader = load(&p, 16)?;
             p.resolve(Some(&streamed()))?;
             (async { loader.prepare(modules[0].group.as_ref().unwrap()).await?.finish().await }).await?;
             // The initial group is ready. Next-group reads wait for a driver turn.
@@ -334,7 +344,7 @@ fn read_ahead_source_failure_is_not_a_capacity_fallback() -> Result<()> {
         let source = SourceArchive::open(&f.0).await?;
         let p = Placement::new(source, vec![PlacementOwner::new("compute", Device::Cpu, 96)])?;
         let modules = experts(p.builder(DType::F32)?).await?;
-        let loader = load(&p, 16).await?;
+        let loader = load(&p, 16)?;
         p.resolve(Some(&streamed()))?;
         let input = Tensor::from_slice(&[1f32, 2.], &[1, 2])?;
         loader
@@ -363,7 +373,7 @@ fn read_ahead_source_failure_is_not_a_capacity_fallback() -> Result<()> {
 async fn encoded_pipeline(device: Device, label: &str) -> Result<()> {
     let f = Fixture::new(label)?;
     let (p, modules, input) = encoded_experts(&f, &device, 2).await?;
-    let loader = load(&p, EXPERT_BYTES as usize / 2).await?;
+    let loader = load(&p, EXPERT_BYTES as usize / 2)?;
     p.resolve(Some(&streamed()))?;
     let routes = routing()?;
     let (out, stats) = (routes.execute_pipelined(&input, 2, 16, &loader, &modules)).await?;
@@ -424,11 +434,11 @@ fn read_ahead_across_independent_owners() -> Result<()> {
             ],
         )?;
         let modules = experts(p.builder(DType::F32)?).await?;
-        let loader = load(&p, 16).await?;
+        let loader = load(&p, 16)?;
         let mut profile = streamed();
         for (id, owner) in [(2, "hip"), (3, "cuda")] {
             profile.rules.push(PlacementRule {
-                select: PlacementSelector::Group(format!("experts.{id}")),
+                select: PlacementSelector::Group(format!("experts.{id}").into()),
                 compute: owner.into(),
                 residency: Residency::Streamed,
             });
@@ -464,7 +474,7 @@ fn pipelined_empty_batch_needs_no_kernel_images() -> Result<()> {
                 vec![PlacementOwner::new("compute", device.clone(), 48)],
             )?;
             let modules = experts(p.builder(DType::F32)?).await?;
-            let loader = load(&p, 16).await?;
+            let loader = load(&p, 16)?;
             p.resolve(Some(&streamed()))?;
             let routes = ExpertRouting::new(5, vec![0], vec![])?;
             let input = Tensor::from_slice_on::<f32>(&[], &[0, 2], &device).await?;
@@ -530,7 +540,7 @@ async fn manual_boundary(device: Device, label: &str) -> Result<()> {
         ManualModule::new(vb.pp("experts.0.a")).await?,
         ManualModule::new(vb.pp("experts.2.a")).await?,
     ];
-    let loader = load(&p, 8).await?;
+    let loader = load(&p, 8)?;
     p.resolve(Some(&streamed()))?;
     let input = Tensor::from_slice(&[1f32, 2.], &[1, 2])?;
     let routes = ExpertRouting::new(2, vec![0, 2], vec![choice(0, 1.), choice(1, 1.)])?;
@@ -561,11 +571,23 @@ async fn manual_boundary(device: Device, label: &str) -> Result<()> {
 #[test]
 #[ignore = "requires CUDA and arity/data images"]
 fn manual_cuda_module_retains_group_input_boundary() -> Result<()> {
-    run(async { manual_boundary(Device::cuda(0)?, "manual-cuda").await })
+    run(async {
+        manual_boundary(
+            clumsy_tensor::DeviceSelector::Cuda(0).open_with_env_images()?,
+            "manual-cuda",
+        )
+        .await
+    })
 }
 #[cfg(feature = "hip")]
 #[test]
 #[ignore = "requires HIP and arity/data images"]
 fn manual_hip_module_retains_group_input_boundary() -> Result<()> {
-    run(async { manual_boundary(Device::hip(0)?, "manual-hip").await })
+    run(async {
+        manual_boundary(
+            clumsy_tensor::DeviceSelector::Hip(0).open_with_env_images()?,
+            "manual-hip",
+        )
+        .await
+    })
 }

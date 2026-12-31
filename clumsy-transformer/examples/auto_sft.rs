@@ -28,9 +28,8 @@ use clumsy_tensor::autograd::{
 use clumsy_transformer::decoder::KvFormat;
 use clumsy_transformer::{
     AutoTransformerModel,
-    Logits,
     ModelLoadOptions,
-    causal_lm_loss,
+    TransformerModel,
 };
 use std::{
     path::Path,
@@ -82,7 +81,7 @@ async fn evaluate(model: &AutoTransformerModel, tokens: &[U24], phase: &str) -> 
     let mut sum = 0f64;
     for batch in tokens.as_chunks::<SEQUENCE>().0.iter().take(EVAL_BATCHES) {
         // No backward or update in evaluation; each forward graph is dropped here.
-        let loss = causal_lm_loss(&model.forward(batch, Logits::All).await?, batch).await?;
+        let loss = model.sft_loss(batch, batch).await?;
         let value = loss.detach().to_device(&Device::Cpu).await?.as_slice::<f32>()?[0];
         ensure!(value.is_finite(), "{phase}: nonfinite loss {value}");
         sum += f64::from(value);
@@ -245,7 +244,7 @@ async fn main() -> Result<()> {
     for (index, batch) in train.as_chunks::<SEQUENCE>().0.iter().enumerate() {
         let step = index + 1;
         let step_started = Instant::now();
-        let loss = causal_lm_loss(&model.forward(batch, Logits::All).await?, batch).await?;
+        let loss = model.sft_loss(batch, batch).await?;
         let value = loss.detach().to_device(&Device::Cpu).await?.as_slice::<f32>()?[0];
         ensure!(value.is_finite(), "step {step}: nonfinite loss {value}");
         online_sum += f64::from(value);

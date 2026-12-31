@@ -1,13 +1,18 @@
 //! Image source intent shares the text profile root; Hub blobs remain in the Hub cache.
 use super::*;
 use clumsy_nn::resource::MemoryPolicy;
-use std::{
-    fs,
-    path::Path,
+use profiles::{
+    media as common,
+    store::{
+        self,
+        Action,
+        Payload,
+    },
 };
+#[cfg(test)]
+use std::fs;
+use std::path::Path;
 
-const FORMAT: &str = "clumsy.inference.image.v1";
-const FILE: &str = "image.json";
 const PIXEL_MIN: usize = 1024;
 const PIXEL_MAX: usize = clumsy_transformer::qwen::image2_1::pipeline::MAX_REFERENCE_SIDE.pow(2);
 const STEP_MIN: usize = 2;
@@ -160,7 +165,7 @@ impl Settings {
     }
     pub(super) fn validate(&self) -> Result<DeviceSelector, ApiError> {
         let selector = self.validate_limits()?;
-        if self.paths().iter().take(5).any(|path| path.as_os_str().is_empty()) {
+        if self.components().iter().any(|path| path.as_os_str().is_empty()) {
             return Err(ApiError::invalid(
                 "configuration",
                 "all five component paths are required",
@@ -168,61 +173,33 @@ impl Settings {
         }
         Ok(selector)
     }
-    pub(super) fn paths(&self) -> Vec<&Path> {
-        let mut paths = vec![
-            self.processor.as_path(),
-            self.text_encoder.as_path(),
-            self.transformer.as_path(),
-            self.decoder.as_path(),
-            self.scheduler.as_path(),
-        ];
-        paths.extend(self.text_encoder_weights.as_deref());
-        paths.extend(self.text_encoder_adapter.as_deref());
-        paths.extend(self.vision_encoder_weights.as_deref());
-        paths.extend(self.transformer_weights.as_deref());
-        paths.extend(self.denoiser_adapter.as_ref().map(|adapter| adapter.path.as_path()));
-        paths.extend(self.decoder_weights.as_deref());
-        paths.extend(self.cache_dir.as_deref());
-        paths
+    fn components(&self) -> [&Path; 5] {
+        [
+            &self.processor,
+            &self.text_encoder,
+            &self.transformer,
+            &self.decoder,
+            &self.scheduler,
+        ]
     }
     #[cfg(feature = "image-io")]
     pub(super) fn references_storage(&self, storage: &Path) -> Result<bool> {
-        use clumsy_transformer::qwen::image2_1::dit::LoraAdapter;
-
-        // The directory and its weight file can resolve into different allocations.
-        let weights = self
-            .denoiser_adapter
-            .as_ref()
-            .filter(|adapter| adapter.path.is_dir())
-            .map(|adapter| adapter.path.join(LoraAdapter::DIRECTORY_WEIGHTS));
-        let mut paths = self.paths();
-        paths.extend(weights.as_deref());
-        let files = self
-            .text_encoder_adapter
-            .as_ref()
-            .map(|directory| [clumsy_nn::peft::CONFIG, clumsy_nn::peft::WEIGHTS].map(|name| directory.join(name)));
-        paths.extend(files.iter().flatten().map(PathBuf::as_path));
-        profiles::models::paths_reference_storage(storage, paths)
+        self.paths().references(storage)
     }
     fn validate_limits(&self) -> Result<DeviceSelector, ApiError> {
-        if self.model.trim().is_empty() || self.model.len() > 128 {
-            return Err(ApiError::invalid("model", "model alias must contain 1–128 bytes"));
-        }
-        if !(PIXEL_MIN..=PIXEL_MAX).contains(&self.max_pixels)
-            || !(STEP_MIN..=STEP_MAX).contains(&self.max_steps)
-            || !(1..=TOKEN_MAX).contains(&self.max_tokens)
-            || self.max_prefix_cache_bytes == 0
-            || self.max_attention_score_bytes < 4
-            || self.workspace_bytes > isize::MAX as u64
-        {
-            return Err(ApiError::invalid(
-                "configuration",
-                "invalid image resource limits: pixels 1024–16777216, steps 2–1000, tokens 1–8192, positive prefix/score budgets",
-            ));
-        }
-        self.phase_memory
-            .validate()
-            .map_err(|e| ApiError::invalid("phase_memory", e.to_string()))?;
+        common::alias(&self.model, "model")?;
+        common::limits(
+            self.workspace_bytes,
+            &self.phase_memory,
+            (PIXEL_MIN..=PIXEL_MAX).contains(&self.max_pixels)
+                && (STEP_MIN..=STEP_MAX).contains(&self.max_steps)
+                && (1..=TOKEN_MAX).contains(&self.max_tokens)
+                && self.max_prefix_cache_bytes > 0
+                && self.max_attention_score_bytes >= 4,
+            || {
+                "invalid image resource limits: pixels 1024–16777216, steps 2–1000, tokens 1–8192, positive prefix/score budgets".into()
+            },
+        )?;
         super::parse_device(&self.device)
     }
 }
@@ -231,63 +208,72 @@ impl Settings {
 #[serde(deny_unknown_fields)]
 pub(super) struct RequestSettings {
     #[schemars(extend("pattern" = "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$", "x-hidden" = true))]
-    pub profile: String,
+    pub profile: Box<str>,
     /// Select a built-in recipe; omit to preserve the saved source, null for local paths.
     #[serde(default, deserialize_with = "configuration::provided")]
     #[schemars(with = "Option<String>", extend("x-hidden" = true))]
-    pub preset: Option<Option<String>>,
+    pub preset: Option<Option<Box<str>>>,
     /// Omitted members inherit saved settings. Supplied objects replace that member.
     #[serde(default)]
     #[schemars(with = "Settings", title = "Image settings", extend("x-group" = true))]
     pub overrides: serde_json::Map<String, Value>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Saved {
-    format: String,
-    pub recipe: Option<presets::Recipe>,
-    pub settings: Settings,
-}
-pub(super) struct Profile {
-    pub id: String,
-    pub directory: Option<PathBuf>,
-    pub saved: Option<Saved>,
-    pub requested: Saved,
-}
-fn directory(root: Option<&Path>, id: &str) -> Result<Option<PathBuf>> {
-    ensure!(
-        id.len() <= 80
-            && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
-        "invalid image profile ID"
-    );
-    Ok(root.map(|root| root.join("images").join(id)))
-}
-fn read(directory: &Path) -> Result<Option<Saved>> {
-    let Some(json) = profiles::read_optional(&directory.join(FILE))? else {
-        return Ok(None);
-    };
-    let saved: Saved = serde_json::from_str(&json).context("parse image profile")?;
-    ensure!(saved.format == FORMAT, "unsupported image profile format");
-    if let Some(recipe) = &saved.recipe {
-        recipe.validate()?;
+pub(super) type Profile = store::Profile<Settings>;
+impl Payload for Settings {
+    const KIND: store::Kind = store::Kind::Image;
+    const FORMAT: &str = "clumsy.inference.image.v1";
+    const FILE: &str = "image.json";
+    type Recipe = Option<presets::Recipe>;
+
+    fn paths(&self) -> common::Paths<'_> {
+        let mut paths = common::Paths::default();
+        for path in self.components() {
+            paths.add(path);
+        }
+        for path in [
+            &self.text_encoder_weights,
+            &self.vision_encoder_weights,
+            &self.transformer_weights,
+            &self.decoder_weights,
+            &self.cache_dir,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            paths.add(path.as_path());
+        }
+        paths.adapter(self.text_encoder_adapter.as_deref());
+        if let Some(adapter) = &self.denoiser_adapter {
+            paths.add(adapter.path.as_path());
+            if adapter.path.is_dir() {
+                use clumsy_transformer::qwen::image2_1::dit::LoraAdapter;
+                paths.add(adapter.path.join(LoraAdapter::DIRECTORY_WEIGHTS));
+            }
+        }
+        paths
     }
-    saved
-        .settings
-        .validate_limits()
-        .map_err(|e| anyhow::anyhow!(e.message))?;
-    Ok(Some(saved))
+    fn check_saved(&self, recipe: &Self::Recipe) -> Result<()> {
+        if let Some(recipe) = recipe {
+            recipe.validate()?;
+        }
+        self.validate_limits().map_err(|e| anyhow::anyhow!(e.message))?;
+        Ok(())
+    }
+    fn check_save(&self, recipe: &Self::Recipe) -> Result<()> {
+        if recipe.is_none() {
+            self.validate().map_err(|e| anyhow::anyhow!(e.message))?;
+        }
+        Ok(())
+    }
+    fn extend_snapshot(snapshot: &mut Value, recipe: &Self::Recipe) {
+        snapshot["readiness"] = json!(recipe.as_ref().map(presets::Recipe::readiness));
+    }
 }
 impl Profile {
     pub fn resolve(root: Option<&Path>, request: RequestSettings, default_device: DeviceSelector) -> Result<Self> {
-        let directory = directory(root, &request.profile)?;
-        let saved = directory.as_deref().map(read).transpose()?.flatten();
-        let mut requested = saved.clone().unwrap_or_else(|| Saved {
-            format: FORMAT.into(),
-            recipe: None,
-            settings: Settings::for_device(default_device),
-        });
+        let mut profile = Self::open(root, request.profile, || Settings::for_device(default_device))?;
+        let requested = &mut profile.requested;
         if let Some(preset) = request.preset {
             let recipe = preset.map(|id| presets::find(&id)).transpose()?;
             let changed = match (&requested.recipe, &recipe) {
@@ -299,99 +285,30 @@ impl Profile {
             // A new source starts from its own limits; the caller can then apply
             // explicit edits. Merely reopening a saved profile preserves its recipe.
             if changed {
-                let device = requested.settings.device.clone();
-                requested.settings = requested
-                    .recipe
-                    .as_ref()
-                    .map_or_else(Settings::default, |r| r.defaults.clone());
-                requested.settings.device = device;
+                let device = std::mem::take(&mut requested.settings.device);
+                requested.settings = match &requested.recipe {
+                    Some(recipe) => recipe.initial_settings(device, recipe.defaults.cache_dir.clone()),
+                    None => Settings {
+                        device,
+                        ..Default::default()
+                    },
+                };
             }
         }
-        let mut merged = serde_json::to_value(&requested.settings)?;
-        merged
-            .as_object_mut()
-            .expect("settings object")
-            .extend(request.overrides);
-        requested.settings = serde_json::from_value(merged).context("invalid image settings")?;
-        requested
+        profile.merge(request.overrides)?;
+        profile
+            .requested
             .settings
             .validate_limits()
             .map_err(|e| anyhow::anyhow!(e.message))?;
-        Ok(Self {
-            id: request.profile,
-            directory,
-            saved,
-            requested,
-        })
-    }
-    pub fn snapshot(&self) -> Value {
-        json!({"profile":self.id,"profile_directory":self.directory,"saved":self.saved,
-            "requested":self.requested, "form_values":{"profile":self.id,"overrides":self.requested.settings},
-            "readiness":self.requested.recipe.as_ref().map(presets::Recipe::readiness)})
-    }
-    pub fn save(&mut self, replace: bool) -> Result<()> {
-        let directory = self
-            .directory
-            .as_ref()
-            .context("profile saving is disabled by --no-profile")?;
-        if self.requested.recipe.is_none() {
-            self.requested
-                .settings
-                .validate()
-                .map_err(|e| anyhow::anyhow!(e.message))?;
-        }
-        for path in self
-            .requested
-            .settings
-            .paths()
-            .into_iter()
-            .filter(|p| !p.as_os_str().is_empty())
-        {
-            profiles::ensure_separate_profile(directory, path)?;
-        }
-        if !replace && directory.join(FILE).try_exists()? {
-            self.saved = read(directory)?;
-            return Ok(());
-        }
-        fs::create_dir_all(directory)?;
-        profiles::write_atomic(
-            &directory.join(FILE),
-            &(serde_json::to_string_pretty(&self.requested)? + "\n"),
-        )?;
-        self.saved = read(directory)?;
-        Ok(())
+        Ok(profile)
     }
 }
 
-pub(super) fn discover(root: Option<&Path>) -> Result<Vec<Value>> {
-    let Some(root) = root else {
-        return Ok(Vec::new());
-    };
-    let entries = match fs::read_dir(root.join("images")) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
-    };
-    let mut found = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        let id = entry.file_name().to_string_lossy().into_owned();
-        match read(&entry.path()) {
-            Ok(Some(saved)) => found.push(json!({"profile":id,"profile_directory":entry.path(),"saved":saved})),
-            Ok(None) => (),
-            Err(e) => found.push(json!({"profile":id,"error":format!("{e:#}")})),
-        }
-    }
-    found.sort_by(|a, b| a["profile"].as_str().cmp(&b["profile"].as_str()));
-    Ok(found)
-}
 pub(super) async fn handle(
     request: Request<Incoming>,
     controller: &Controller,
-    action: &str,
+    action: Action,
 ) -> Result<Response<ResponseBody>, ApiError> {
     let _permit = controller.admit_transport()?;
     let request =
@@ -404,10 +321,10 @@ pub(super) async fn handle(
     .map_err(|e| ApiError::invalid("profile", format!("{e:#}")))?;
     profile.requested.settings.resolve_sources(controller).await?;
     match action {
-        "save" => profile
+        Action::Save => profile
             .save(true)
             .map_err(|e| ApiError::invalid("profile", format!("{e:#}")))?,
-        "load" => {
+        Action::Load => {
             let settings = if let Some(recipe) = &profile.requested.recipe {
                 recipe
                     .resolve_settings(profile.requested.settings.clone())
@@ -418,7 +335,7 @@ pub(super) async fn handle(
             };
             image_generation::configure_settings(settings, controller, Some(&mut profile)).await?;
         }
-        _ => (),
+        Action::Resolve => (),
     }
     Ok(json_response(StatusCode::OK, profile.snapshot()))
 }
@@ -574,7 +491,7 @@ mod tests {
             );
         }
         assert_eq!(fs::read(path)?, original);
-        assert_eq!(discover(Some(&directory.0))?.len(), 1);
+        assert_eq!(Profile::discover(Some(&directory.0))?.len(), 1);
         Ok(())
     }
     #[test]
@@ -626,7 +543,10 @@ mod tests {
                 .unwrap()
                 .extend(fields.as_object().unwrap().clone());
             let reopened = Profile::resolve(Some(&directory.0), request(body), DeviceSelector::Cpu)?;
-            assert_eq!(reopened.requested.recipe.as_ref().unwrap().id, "qwen-image-2.1-q8-gguf");
+            assert_eq!(
+                reopened.requested.recipe.as_ref().unwrap().id.as_ref(),
+                "qwen-image-2.1-q8-gguf"
+            );
             assert_eq!(reopened.requested.settings.max_tokens, 77);
             assert_eq!(reopened.requested.settings.max_pixels, 512 * 512);
             assert_eq!(
@@ -652,7 +572,7 @@ mod tests {
             DeviceSelector::Cpu,
         )?;
         assert_eq!(
-            editing.requested.recipe.as_ref().unwrap().id,
+            editing.requested.recipe.as_ref().unwrap().id.as_ref(),
             "qwen-image-2.1-q8-gguf-edit"
         );
         assert_eq!(editing.requested.settings.max_tokens, 1024);
@@ -677,7 +597,7 @@ mod tests {
             DeviceSelector::Cpu,
         )?;
         assert_eq!(
-            reopened.requested.recipe.as_ref().unwrap().id,
+            reopened.requested.recipe.as_ref().unwrap().id.as_ref(),
             "qwen-image-2.1-q8-gguf-edit"
         );
         assert_eq!(reopened.requested.settings.max_tokens, 1024);
@@ -690,7 +610,7 @@ mod tests {
             DeviceSelector::Cpu,
         )?;
         assert_eq!(
-            reset.requested.recipe.as_ref().unwrap().id,
+            reset.requested.recipe.as_ref().unwrap().id.as_ref(),
             "qwen-image-2.1-q8-gguf-edit"
         );
         assert!(reset.requested.settings.vision_encoder_weights.is_none());
@@ -705,7 +625,10 @@ mod tests {
         )?;
         assert!(local.requested.recipe.is_none());
         assert!(local.requested.settings.vision_encoder_weights.is_none());
-        assert_eq!(local.saved.unwrap().recipe.unwrap().id, "qwen-image-2.1-q8-gguf-edit");
+        assert_eq!(
+            local.saved.unwrap().recipe.unwrap().id.as_ref(),
+            "qwen-image-2.1-q8-gguf-edit"
+        );
         Ok(())
     }
 }

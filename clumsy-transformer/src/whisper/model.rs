@@ -32,7 +32,6 @@ use clumsy_nn::{
     Module,
     Parameters,
     Placement,
-    PlacementOwner,
     Result,
     SourceArchive,
     Tensor,
@@ -154,7 +153,7 @@ impl Config {
         Ok(config)
     }
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.model_type == "whisper", "expected model_type=whisper");
+        ensure!(self.model_type == super::MODEL_TYPE, "expected model_type=whisper");
         ensure!(
             self.architectures.is_empty()
                 || self
@@ -234,10 +233,7 @@ impl Config {
                 self.max_source_positions,
             ],
         ] {
-            extent(&shape)?
-                .checked_mul(size_of::<f32>())
-                .filter(|&bytes| bytes <= isize::MAX as usize)
-                .context("Whisper byte extent overflow")?;
+            clumsy_nn::resource::bytes(4, &shape)?;
         }
         Ok(())
     }
@@ -252,8 +248,9 @@ impl Config {
 /// Resident file-backed loading with F32 computation. The phase
 /// policy is supported only for inference and covers declared model/loading
 /// backing, not all execution workspace.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct LoadOptions {
+    pub resident: crate::ResidentOptions,
     /// Inference loads immutable weights; training exposes optimizer parameters.
     pub mode: LoadMode,
     /// Train only factors of the selected Linear projections. Requires training mode.
@@ -265,27 +262,6 @@ pub struct LoadOptions {
     /// Captured PEFT adapter for frozen inference. Every target must be a decoder
     /// cross-attention value projection (`model.decoder.layers.N.encoder_attn.v_proj`).
     pub adapter: Option<clumsy_nn::peft::AdapterFile>,
-    pub weight_budget: u64,
-    pub weight_block_bytes: Option<u64>,
-    pub phase_memory: clumsy_nn::resource::MemoryPolicy,
-    pub retained_host_bytes: u64,
-    pub progress: Option<crate::progress::LoadProgress>,
-}
-impl Default for LoadOptions {
-    fn default() -> Self {
-        Self {
-            mode: LoadMode::Inference,
-            lora: None,
-            #[cfg(feature = "ggml")]
-            cross_attention_value_qat: None,
-            adapter: None,
-            weight_budget: u64::MAX,
-            weight_block_bytes: crate::ModelLoadOptions::default().weight_block_bytes,
-            phase_memory: Default::default(),
-            retained_host_bytes: 0,
-            progress: None,
-        }
-    }
 }
 
 /// A batch-one encoder-decoder. The returned encoder tensor
@@ -317,22 +293,20 @@ pub struct PreparedDecoder<'a> {
 
 impl PreparedDecoder<'_> {
     /// Evaluate a complete prefix using the prepared cross-attention projections.
-    pub async fn decode(&self, tokens: &[U24], logits: Logits) -> Result<Tensor> {
-        self.model
-            .decode_with(
-                |i| AttentionInput::Projected(&self.cross[i]),
-                tokens,
-                logits,
-                &mut |_, _| {},
-            )
-            .await
+    pub fn decode(&self, tokens: &[U24], logits: Logits) -> impl Future<Output = Result<Tensor>> {
+        self.model.decode_with(
+            move |i| AttentionInput::Projected(&self.cross[i]),
+            tokens,
+            logits,
+            |_, _| {},
+        )
     }
 }
 
 impl Model {
     /// Load an HF directory, or a safetensors file/index with adjacent config.json.
-    pub async fn load(path: impl AsRef<Path>, device: Device) -> Result<Self> {
-        Self::load_with_options(path, device, LoadOptions::default()).await
+    pub fn load(path: impl AsRef<Path>, device: Device) -> impl Future<Output = Result<Self>> {
+        Self::load_with_options(path, device, LoadOptions::default())
     }
     pub async fn load_with_options(path: impl AsRef<Path>, device: Device, options: LoadOptions) -> Result<Self> {
         let path = path.as_ref();
@@ -340,68 +314,32 @@ impl Model {
         let source = SourceArchive::open(path).await?;
         Self::from_archive(config, source, device, options).await
     }
-    pub async fn from_archive(
+    pub fn from_archive(
         config: Config,
         source: SourceArchive<'_>,
         device: Device,
         options: LoadOptions,
-    ) -> Result<Self> {
-        Self::from_archive_admitted(config, source, device, options, |_| Ok(())).await
+    ) -> impl Future<Output = Result<Self>> {
+        Self::from_archive_admitted(
+            config,
+            crate::model::TranscriptionSource::new(source),
+            device,
+            options,
+            |_| Ok(()),
+        )
     }
-    pub(crate) async fn from_archive_admitted(
+    pub(super) async fn from_archive_admitted(
         config: Config,
-        source: SourceArchive<'_>,
+        source: crate::model::TranscriptionSource<'_>,
         device: Device,
         options: LoadOptions,
         admit: impl FnOnce(&Placement) -> Result<()>,
     ) -> Result<Self> {
         config.validate()?;
-        options.phase_memory.validate()?;
-        ensure!(
-            options.lora.is_none() || options.mode == LoadMode::Training,
-            "Whisper LoRA requires training mode"
-        );
-        ensure!(
-            options.adapter.is_none() || options.mode == LoadMode::Inference,
-            "a saved Whisper adapter requires inference mode"
-        );
-        ensure!(
-            options.mode == LoadMode::Inference || options.phase_memory == Default::default(),
-            "phase memory policy requires resident inference loading"
-        );
-        ensure!(
-            options.retained_host_bytes <= isize::MAX as u64,
-            "retained host usage exceeds addressable byte extent"
-        );
-        ensure!(!source.is_gguf(), "Whisper requires HF/native safetensors names");
-        ensure!(!source.tensors().is_empty(), "Whisper checkpoint has no tensors");
-        let mut packed_value = false;
-        for (name, tensor) in source.tensors() {
-            if tensor.tensor_dtype()? == DType::F32 {
-                continue;
-            }
-            if !packed_value
-                && options.mode == LoadMode::Inference
-                && options.adapter.is_none()
-                && name
-                    .strip_suffix(".weight")
-                    .is_some_and(|scope| config.is_decoder_cross_value(scope))
-            {
-                let inventory = source.saved_state()?;
-                let info = inventory.state_info(name)?;
-                ensure!(
-                    info.dtype == DType::F32
-                        && info
-                            .encoding
-                            .is_some_and(|format| clumsy_nn::QuantizedType::has_decoder(format, info.dtype))
-                        && !inventory.aliases.values().any(|target| target == name),
-                    "Whisper deployment requires an unshared decodable F32 cross-attention value weight"
-                );
-                packed_value = true;
-                continue;
-            }
-            anyhow::bail!("Whisper tensor {name} must have dense F32 storage");
-        }
+        let load = options.resident.begin(options.mode)?;
+        let source = source.checked("Whisper", DType::F32, |scope| {
+            options.mode == LoadMode::Inference && options.adapter.is_none() && config.is_decoder_cross_value(scope)
+        })?;
         #[cfg(feature = "ggml")]
         if let Some((layer, _)) = options.cross_attention_value_qat {
             ensure!(
@@ -409,53 +347,23 @@ impl Model {
                 "Whisper QAT requires training without LoRA and an existing decoder layer"
             );
         }
-        let (lora, lora_factors) = if let Some(adapter) = &options.adapter {
+        if let Some(adapter) = &options.adapter {
             config.validate_decoder_adapter(adapter)?;
-            // HF Whisper projection names already match the placement's exact scopes.
-            let (config, factors) = adapter.read().await?;
-            (Some(config), Some(factors))
-        } else {
-            (options.lora, None)
-        };
-        let policy = crate::ModelLoadOptions {
-            mode: options.mode,
-            lora,
-            lora_factors,
-            weight_block_bytes: options.weight_block_bytes,
-            phase_memory: options.phase_memory,
-            retained_host_bytes: options.retained_host_bytes,
-            progress: options.progress,
-            ..Default::default()
-        };
-        if let Some(progress) = &policy.progress {
-            progress.clear_memory();
         }
-        let loading = crate::model::ResidentLoading::new(&source, &device, &policy);
-        let placement = Placement::from_archive(
-            source.into_owned(),
-            vec![PlacementOwner::new("whisper", device.clone(), options.weight_budget)],
-        )?;
-        if let Some(config) = &policy.lora {
-            placement.configure_lora(config)?;
-        }
+        let policy = crate::model::ComponentWeights::speech(options.mode, options.lora, options.adapter)?;
         #[cfg(feature = "ggml")]
-        if let Some((layer, format)) = options.cross_attention_value_qat {
-            let scope = format!("model.decoder.layers.{layer}.encoder_attn.v_proj");
-            placement.configure_qat_projections(&[scope.into()], Some(format))?;
-        }
-        let mut model = Self::declare(config, placement, device).await?;
-        model.training = loading
-            .materialize_admitted(
-                &model.placement,
-                None,
-                || Ok(crate::decoder::StateSpec::default()),
+        let policy = match options.cross_attention_value_qat {
+            Some((layer, format)) => policy.qat(format!("model.decoder.layers.{layer}.encoder_attn.v_proj"), format)?,
+            None => policy,
+        };
+        load.component(super::MODEL_TYPE, source, &device)?
+            .load(
+                &policy,
                 admit,
+                |placement| Self::declare(config, placement, device),
+                |model| &mut model.training,
             )
-            .await?;
-        if let Some(progress) = &policy.progress {
-            progress.stage("ready");
-        }
-        Ok(model)
+            .await
     }
     async fn declare(config: Config, placement: Placement, device: Device) -> Result<Self> {
         let v = placement.builder(DType::F32)?;
@@ -556,33 +464,32 @@ impl Model {
     /// Encode one F32 `[num_mel_bins, input_frames]` mel tensor. Silence padding
     /// belongs to the feature processor; every audio position is attended.
     /// Returns F32 `[max_source_positions, d_model]` on the model's owner.
-    pub async fn encode(&self, features: &Tensor) -> Result<Tensor> {
-        self.encode_observed(features, |_, _| {}).await
+    pub fn encode(&self, features: &Tensor) -> impl Future<Output = Result<Tensor>> {
+        self.encode_observed(features, |_, _| {})
     }
     /// Observe batch-squeezed intermediates. Retaining observations extends
     /// allocation lifetimes and is additional to ordinary execution memory.
     pub async fn encode_observed(&self, features: &Tensor, mut observe: impl FnMut(&str, &Tensor)) -> Result<Tensor> {
         self.validate_features(features)?;
-        let execution = self.placement.prepare_execution(&self.device).await?;
-        let result = self.encode_inner(features, &mut observe).await;
-        execution.finish().await?;
-        result
+        self.placement
+            .execute(&self.device, self.encode_inner(features, &mut observe))
+            .await
     }
     /// Teacher-forced F32 decoding with explicit encoder conditioning. Input
     /// tokens are the decoder prefix itself; this does not shift labels or add
     /// control tokens. All returns `[tokens.len(), vocab_size]`, Last `[1,V]`.
-    pub async fn decode(&self, encoder: &Tensor, tokens: &[U24], logits: Logits) -> Result<Tensor> {
-        self.decode_observed(encoder, tokens, logits, |_, _| {}).await
+    pub fn decode(&self, encoder: &Tensor, tokens: &[U24], logits: Logits) -> impl Future<Output = Result<Tensor>> {
+        self.decode_observed(encoder, tokens, logits, |_, _| {})
     }
     pub async fn decode_observed(
         &self,
         encoder: &Tensor,
         tokens: &[U24],
         logits: Logits,
-        mut observe: impl FnMut(&str, &Tensor),
+        observe: impl FnMut(&str, &Tensor),
     ) -> Result<Tensor> {
         self.validate_encoder(encoder)?;
-        self.decode_with(|_| AttentionInput::Hidden(encoder), tokens, logits, &mut observe)
+        self.decode_with(|_| AttentionInput::Hidden(encoder), tokens, logits, observe)
             .await
     }
     /// Project one encoder output for repeated full-prefix inference. The
@@ -593,33 +500,30 @@ impl Model {
             "Whisper prepared decoding requires inference weights"
         );
         self.validate_encoder(encoder)?;
-        let execution = self.placement.prepare_execution(&self.device).await?;
-        let result = async {
-            let mut cross = Vec::with_capacity(self.decoder_layers.len());
-            for layer in &self.decoder_layers {
-                cross.push(layer.project_encoder(encoder).await?);
-            }
-            Ok(PreparedDecoder { model: self, cross })
-        }
-        .await;
-        execution.finish().await?;
-        result
+        self.placement
+            .execute(&self.device, async {
+                let mut cross = Vec::with_capacity(self.decoder_layers.len());
+                for layer in &self.decoder_layers {
+                    cross.push(layer.project_encoder(encoder).await?);
+                }
+                Ok(PreparedDecoder { model: self, cross })
+            })
+            .await
     }
     async fn decode_with<'a>(
         &self,
         encoder: impl Fn(usize) -> AttentionInput<'a>,
         tokens: &[U24],
         logits: Logits,
-        observe: &mut impl FnMut(&str, &Tensor),
+        mut observe: impl FnMut(&str, &Tensor),
     ) -> Result<Tensor> {
         self.validate_tokens(tokens)?;
-        let execution = self.placement.prepare_execution(&self.device).await?;
-        let result = self.decode_inner(encoder, tokens, logits, observe).await;
-        execution.finish().await?;
-        result
+        self.placement
+            .execute(&self.device, self.decode_inner(encoder, tokens, logits, &mut observe))
+            .await
     }
-    pub async fn forward(&self, features: &Tensor, tokens: &[U24], logits: Logits) -> Result<Tensor> {
-        self.forward_observed(features, tokens, logits, |_, _| {}).await
+    pub fn forward(&self, features: &Tensor, tokens: &[U24], logits: Logits) -> impl Future<Output = Result<Tensor>> {
+        self.forward_observed(features, tokens, logits, |_, _| {})
     }
     pub async fn forward_observed(
         &self,
@@ -630,15 +534,13 @@ impl Model {
     ) -> Result<Tensor> {
         self.validate_features(features)?;
         self.validate_tokens(tokens)?;
-        let execution = self.placement.prepare_execution(&self.device).await?;
-        let result = async {
-            let encoder = self.encode_inner(features, &mut observe).await?;
-            self.decode_inner(|_| AttentionInput::Hidden(&encoder), tokens, logits, &mut observe)
-                .await
-        }
-        .await;
-        execution.finish().await?;
-        result
+        self.placement
+            .execute(&self.device, async {
+                let encoder = self.encode_inner(features, &mut observe).await?;
+                self.decode_inner(|_| AttentionInput::Hidden(&encoder), tokens, logits, &mut observe)
+                    .await
+            })
+            .await
     }
     fn validate_tensor(&self, tensor: &Tensor) -> Result<()> {
         ensure!(
@@ -677,9 +579,7 @@ impl Model {
             "Whisper decoder prefix must contain 1..=max_target_positions tokens"
         );
         ensure!(
-            tokens
-                .iter()
-                .all(|token| (token.get() as usize) < self.config.vocab_size),
+            crate::input::tokens_in_vocab(tokens, self.config.vocab_size),
             "Whisper decoder token is outside the vocabulary"
         );
         Ok(())
@@ -727,7 +627,7 @@ impl Model {
         positions.finish().await?;
         observe("decoder.embedding", &x);
         let length = tokens.len();
-        let mut mask = vec![0f32; extent(&[length, length])?];
+        let mut mask = vec![0f32; (clumsy_nn::resource::bytes(4, &[length, length])? / 4) as usize];
         for row in 0..length {
             mask[row * length + row + 1..(row + 1) * length].fill(f32::MIN);
         }
@@ -749,13 +649,6 @@ impl Model {
     }
 }
 
-fn extent(shape: &[usize]) -> Result<usize> {
-    shape
-        .iter()
-        .try_fold(1usize, |size, &dim| size.checked_mul(dim))
-        .filter(|&size| size <= isize::MAX as usize)
-        .context("Whisper tensor extent overflow")
-}
 async fn dense_weight(v: &VarBuilder, shape: &[usize], name: &str) -> Result<Weight> {
     let weight = v.get_weight(shape, name, Default::default()).await?;
     ensure!(

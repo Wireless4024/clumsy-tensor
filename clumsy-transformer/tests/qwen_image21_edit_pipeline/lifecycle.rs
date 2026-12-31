@@ -14,7 +14,7 @@ async fn cpu_edit_admission_and_retry() -> Result<()> {
     let mut pipeline = Pipeline::new(
         sources().await?,
         Device::Cpu,
-        LoadOptions {
+        ResidentOptions {
             phase_memory: clumsy_nn::resource::MemoryPolicy {
                 host_bytes: Some(LIMIT),
                 ..Default::default()
@@ -29,6 +29,7 @@ async fn cpu_edit_admission_and_retry() -> Result<()> {
             &[],
             answers.load_tensor("initial", &Device::Cpu).await?,
             options(),
+            |_| Ok(()),
         )
         .await
         .unwrap_err();
@@ -43,7 +44,7 @@ async fn cpu_edit_admission_and_retry() -> Result<()> {
         }
         let mut events = Vec::new();
         let error = pipeline
-            .edit_images_observed(
+            .edit_images(
                 PROMPT,
                 &pixels,
                 answers.load_tensor("initial", &Device::Cpu).await?,
@@ -69,7 +70,7 @@ async fn cpu_edit_admission_and_retry() -> Result<()> {
         let report = snapshot.memory_admission.context("denied phase report")?;
         assert!(!report.accepted);
         assert_eq!(
-            report.phases[0].name,
+            report.phases[0].name.as_ref(),
             if phase == Phase::Vision {
                 "vision"
             } else {
@@ -97,7 +98,7 @@ async fn cpu_edit_admission_and_retry() -> Result<()> {
     let mut events = Vec::new();
     assert!(
         pipeline
-            .edit_images_observed(
+            .edit_images(
                 PROMPT,
                 &pixels,
                 answers.load_tensor("initial", &Device::Cpu).await?,
@@ -120,6 +121,7 @@ async fn cpu_edit_admission_and_retry() -> Result<()> {
             &pixels,
             answers.load_tensor("initial", &Device::Cpu).await?,
             options(),
+            |_| Ok(()),
         )
         .await?;
     assert_eq!(output.shape(), reference.output_shape);
@@ -139,7 +141,7 @@ fn cancellations_case(device: Device, multiple: bool) -> Result<()> {
         let (reference, mut answers) = reference_case("cpu", multiple).await?;
         let pixels = inputs(&mut answers, &reference).await?;
         Ok::<_, anyhow::Error>((
-            Pipeline::new(sources().await?, device.clone(), LoadOptions::default())?,
+            Pipeline::new(sources().await?, device.clone(), ResidentOptions::default())?,
             pixels,
             answers,
         ))
@@ -246,7 +248,7 @@ async fn admission_probe(
     phase: Phase,
     limits: GenerateOptions,
 ) -> Result<(u64, u64)> {
-    let mut pipeline = Pipeline::new(sources().await?, Device::Cpu, LoadOptions::default())?;
+    let mut pipeline = Pipeline::new(sources().await?, Device::Cpu, ResidentOptions::default())?;
     let (mut requested, mut earlier, mut loaded) = (None, 0, false);
     let error = edit_case_observed(&mut pipeline, pixels, initial.copy().await?, limits, |event| {
         match event {
@@ -282,14 +284,14 @@ async fn cpu_multiple_edit_aggregate_admission_and_retry() -> Result<()> {
     let total_prefix = source
         .transformer
         .config
-        .references_prefix_cache_bytes(reference.conditioning_rows, &reference.shapes())?;
+        .prefix_cache_bytes(reference.conditioning_rows, &reference.shapes())?;
     let mut single_prefix = 0;
     for &[_, height, width] in reference.latent_shapes() {
         let prompt = source.processor.prepare_images(PROMPT, 256, &[height * width / 4])?;
         let [slots] = prompt.image_ranges() else {
             anyhow::bail!("single-image prompt slots");
         };
-        single_prefix = single_prefix.max(source.transformer.config.references_prefix_cache_bytes(
+        single_prefix = single_prefix.max(source.transformer.config.prefix_cache_bytes(
             prompt.conditioning_tokens().len(),
             &[ReferenceShape {
                 slots: slots.start - prompt.system_tokens()..slots.end - prompt.system_tokens(),
@@ -305,7 +307,7 @@ async fn cpu_multiple_edit_aggregate_admission_and_retry() -> Result<()> {
     let mut pipeline = Pipeline::new(
         source,
         Device::Cpu,
-        LoadOptions {
+        ResidentOptions {
             progress: Some(progress.clone()),
             ..Default::default()
         },
@@ -346,7 +348,7 @@ async fn cpu_multiple_edit_aggregate_admission_and_retry() -> Result<()> {
         let mut bounded = Pipeline::new(
             sources().await?,
             Device::Cpu,
-            LoadOptions {
+            ResidentOptions {
                 phase_memory: clumsy_nn::resource::MemoryPolicy {
                     host_bytes: Some(limit),
                     ..Default::default()
@@ -376,7 +378,7 @@ async fn cpu_multiple_edit_aggregate_admission_and_retry() -> Result<()> {
             "denied phase read a payload group"
         );
         assert_eq!(
-            denied.report.phases[0].name,
+            denied.report.phases[0].name.as_ref(),
             if phase == Phase::Vision {
                 "vision"
             } else {
@@ -419,7 +421,7 @@ async fn cuda_empty_edit_drains_input_and_retries() -> Result<()> {
     let mut pipeline = Pipeline::new(
         sources().await?,
         device.clone(),
-        LoadOptions {
+        ResidentOptions {
             progress: Some(progress.clone()),
             ..Default::default()
         },
@@ -436,7 +438,7 @@ async fn cuda_empty_edit_drains_input_and_retries() -> Result<()> {
     ensure!(!initialized.query()?, "drain fixture requires pending input work");
     let mut events = Vec::new();
     let error = pipeline
-        .edit_images_observed(PROMPT, &[], initial, options(), |event| {
+        .edit_images(PROMPT, &[], initial, options(), |event| {
             events.push(event);
             Ok(())
         })
@@ -459,6 +461,7 @@ async fn cuda_empty_edit_drains_input_and_retries() -> Result<()> {
             &pixels,
             answers.load_tensor("initial", &device).await?,
             options(),
+            |_| Ok(()),
         )
         .await?;
     assert_eq!(output.shape(), reference.output_shape);
@@ -498,7 +501,7 @@ async fn hip_empty_edit_drains_input_and_retries() -> Result<()> {
     let mut pipeline = Pipeline::new(
         sources().await?,
         device.clone(),
-        LoadOptions {
+        ResidentOptions {
             progress: Some(progress.clone()),
             ..Default::default()
         },
@@ -515,7 +518,7 @@ async fn hip_empty_edit_drains_input_and_retries() -> Result<()> {
     ensure!(!initialized.query()?, "drain fixture requires pending input work");
     let mut events = Vec::new();
     let error = pipeline
-        .edit_images_observed(PROMPT, &[], initial, options(), |event| {
+        .edit_images(PROMPT, &[], initial, options(), |event| {
             events.push(event);
             Ok(())
         })
@@ -538,6 +541,7 @@ async fn hip_empty_edit_drains_input_and_retries() -> Result<()> {
             &pixels,
             answers.load_tensor("initial", &device).await?,
             options(),
+            |_| Ok(()),
         )
         .await?;
     assert_eq!(output.shape(), reference.output_shape);

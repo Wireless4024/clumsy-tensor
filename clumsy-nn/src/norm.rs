@@ -42,21 +42,19 @@ impl RmsNorm {
     }
 }
 
-pub async fn rms_norm(hidden_size: usize, eps: f64, variables: VarBuilder) -> Result<RmsNorm> {
-    variables
-        .with_group("rms_norm", async |variables| {
-            ensure!(
-                matches!(variables.dtype(), DType::BF16 | DType::F32 | DType::F64),
-                "RMSNorm requires BF16, F32 or F64 weights"
-            );
-            let weight = norm_weight(hidden_size, &variables).await?;
-            Ok(RmsNorm {
-                weight,
-                config: NormConfig { hidden_size, eps },
-                group: variables.execution_group()?,
-            })
+pub fn rms_norm(hidden_size: usize, eps: f64, variables: VarBuilder) -> impl Future<Output = Result<RmsNorm>> {
+    variables.with_group("rms_norm", async move |variables| {
+        ensure!(
+            matches!(variables.dtype(), DType::BF16 | DType::F32 | DType::F64),
+            "RMSNorm requires BF16, F32 or F64 weights"
+        );
+        let weight = norm_weight(hidden_size, &variables).await?;
+        Ok(RmsNorm {
+            weight,
+            config: NormConfig { hidden_size, eps },
+            group: variables.execution_group()?,
         })
-        .await
+    })
 }
 impl ModuleImpl for RmsNorm {
     type Parameters = [Tensor; 1];
@@ -81,8 +79,8 @@ impl SerializableModule for RmsNorm {
     fn config(&self) -> &Self::Config {
         &self.config
     }
-    async fn load(config: Self::Config, _: &ModuleRegistry, variables: VarBuilder) -> Result<Self> {
-        rms_norm(config.hidden_size, config.eps, variables).await
+    fn load(config: Self::Config, _: &ModuleRegistry, variables: VarBuilder) -> impl Future<Output = Result<Self>> {
+        rms_norm(config.hidden_size, config.eps, variables)
     }
 }
 
@@ -103,36 +101,31 @@ impl LayerNorm {
         &self.bias
     }
 }
-pub async fn layer_norm(hidden_size: usize, eps: f64, variables: VarBuilder) -> Result<LayerNorm> {
-    variables
-        .with_group("layer_norm", async |variables| {
-            ensure!(
-                matches!(variables.dtype(), DType::BF16 | DType::F32 | DType::F64),
-                "LayerNorm requires BF16, F32 or F64 weights"
-            );
-            let weight = norm_weight(hidden_size, &variables).await?;
-            let bias = variables
-                .get_weight(
-                    &[hidden_size],
-                    "bias",
-                    crate::WeightOptions::Parameter {
-                        init: Init::Zeros,
-                        policy: Some(crate::ParameterPolicy {
-                            decay: crate::ParameterDecay::Disabled,
-                            ..Default::default()
-                        }),
-                    },
-                )
-                .await?;
-            ensure!(bias.quantization().is_none(), "LayerNorm bias must remain dense");
-            Ok(LayerNorm {
-                weight,
-                bias,
-                config: NormConfig { hidden_size, eps },
-                group: variables.execution_group()?,
-            })
+pub fn layer_norm(hidden_size: usize, eps: f64, variables: VarBuilder) -> impl Future<Output = Result<LayerNorm>> {
+    variables.with_group("layer_norm", async move |variables| {
+        ensure!(
+            matches!(variables.dtype(), DType::BF16 | DType::F32 | DType::F64),
+            "LayerNorm requires BF16, F32 or F64 weights"
+        );
+        let weight = norm_weight(hidden_size, &variables).await?;
+        let bias = variables
+            .get_weight(
+                &[hidden_size],
+                "bias",
+                crate::WeightOptions::Parameter {
+                    init: Init::Zeros,
+                    policy: Some(crate::ParameterPolicy::bias()),
+                },
+            )
+            .await?;
+        ensure!(bias.quantization().is_none(), "LayerNorm bias must remain dense");
+        Ok(LayerNorm {
+            weight,
+            bias,
+            config: NormConfig { hidden_size, eps },
+            group: variables.execution_group()?,
         })
-        .await
+    })
 }
 impl ModuleImpl for LayerNorm {
     type Parameters = [Tensor; 1];
@@ -158,8 +151,8 @@ impl SerializableModule for LayerNorm {
     fn config(&self) -> &Self::Config {
         &self.config
     }
-    async fn load(config: Self::Config, _: &ModuleRegistry, variables: VarBuilder) -> Result<Self> {
-        layer_norm(config.hidden_size, config.eps, variables).await
+    fn load(config: Self::Config, _: &ModuleRegistry, variables: VarBuilder) -> impl Future<Output = Result<Self>> {
+        layer_norm(config.hidden_size, config.eps, variables)
     }
 }
 async fn norm_weight(hidden_size: usize, variables: &VarBuilder) -> Result<Weight> {

@@ -15,6 +15,7 @@ use anyhow::{
 };
 use clumsy_nn::DType;
 use clumsy_transformer::AutoSession;
+use clumsy_transformer::decoder::Submission;
 use std::{
     path::PathBuf,
     time::Instant,
@@ -76,7 +77,7 @@ async fn graph_feedback(
         let (prefix, input) = sequence.split_at(if i == 0 { sequence.len() } else { depth });
         // Prefill emits the first forced ID. The last step consumes the last
         // forced ID and emits one unused token, so N input rows need N+1 outputs.
-        let id = generator.submit(prefix.to_vec(), (input.len() + 1).try_into()?)?;
+        let id = generator.submit(Submission::new(prefix.to_vec(), (input.len() + 1).try_into()?))?;
         generator.force_tokens(id, input)?;
         let mut next = next_token(generator, prefix.len()).await?;
         if i == 0 {

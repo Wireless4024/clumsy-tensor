@@ -14,7 +14,6 @@ use anyhow::{
 use clumsy_tensor::DynLayout;
 use clumsy_tensor::operation::shape;
 use std::collections::BTreeMap;
-mod asynchronous;
 mod pipelined;
 pub use pipelined::PipelineStats;
 
@@ -99,8 +98,7 @@ impl ExpertRouting {
         max_routed_rows: usize,
         mut expert: impl AsyncFnMut(usize, &Tensor) -> Result<Tensor>,
     ) -> Result<RoutedOutput> {
-        let mut output = self.start(input, output_features, max_routed_rows).await?;
-        let owner = input.device().to_owned();
+        let (mut output, owner) = self.start(input, output_features, max_routed_rows).await?;
         let mut stats = MoeStats {
             routed_rows: self.choices.len(),
             ..Default::default()
@@ -119,6 +117,9 @@ impl ExpertRouting {
                 .combine(self, &mut output, output_features, &owner, &mut stats)
                 .await?;
         }
+        self.finish(output, stats, &owner).await
+    }
+    async fn finish(&self, output: TensorMut, stats: MoeStats, owner: &Device) -> Result<RoutedOutput> {
         let result = RoutedOutput {
             output: output.into_tensor(),
             stats,
@@ -126,9 +127,14 @@ impl ExpertRouting {
         if self.tokens() == 0 {
             return Ok(result);
         }
-        asynchronous::finish(result, &owner).await
+        owner.retain_until_complete(result).await
     }
-    async fn start(&self, input: &Tensor, output_features: usize, max_routed_rows: usize) -> Result<TensorMut> {
+    async fn start(
+        &self,
+        input: &Tensor,
+        output_features: usize,
+        max_routed_rows: usize,
+    ) -> Result<(TensorMut, Device)> {
         ensure!(
             input.layout().rank() == 2 && input.layout().dim(0) == self.tokens(),
             "routing/input token shape mismatch"
@@ -153,10 +159,17 @@ impl ExpertRouting {
                 .filter(|&n| n <= isize::MAX as usize)
                 .context("routed activation extent overflow")?;
         }
-        if self.tokens() == 0 {
-            return TensorMut::from_slice_on::<f32>(&[], &[0, output_features], &input.device().to_owned()).await;
-        }
-        TensorMut::full(0f32, &[self.tokens(), output_features], &input.device().to_owned()).await
+        let owner = input.device().to_owned();
+        let output = if self.tokens() == 0 {
+            TensorMut::from_slice_on::<f32>(&[], &[0, output_features], &owner).await?
+        } else {
+            ensure!(
+                owner.supports_retained_completion(),
+                "cannot await routed output on unsupported device {owner}"
+            );
+            TensorMut::full(0f32, &[self.tokens(), output_features], &owner).await?
+        };
+        Ok((output, owner))
     }
     fn batch(&self, first: usize, max_routed_rows: usize) -> Batch {
         let base = self.offsets[first];

@@ -15,6 +15,19 @@ use std::{
     path::PathBuf,
 };
 
+#[test]
+fn detached_placement_metadata_is_thread_safe() {
+    fn transferable<T: Send + Sync>(_: T) {}
+
+    // Only the device itself may bind a placement owner to a thread.
+    transferable(PlacementOwner::new("cpu", Device::Cpu, 24).id);
+    transferable(ResolvedCluster {
+        groups: Box::new(["layer".into()]),
+        capacity_bytes: 24,
+        payload_bytes: 24,
+    });
+}
+
 struct Files(PathBuf);
 impl Files {
     fn new(label: &str, layers: &[&str]) -> Result<Self> {
@@ -175,6 +188,14 @@ async fn prepared_execution_holds_nested_groups_until_completion_or_drop() -> Re
     let before = placement.stats()?;
     assert_eq!(before.active_leases, 0);
     assert_eq!(before.source.payload_bytes, 48);
+    let failed = placement
+        .execute::<()>(&Device::Cpu, async {
+            assert_eq!(placement.stats()?.active_leases, 2);
+            anyhow::bail!("forward failed")
+        })
+        .await;
+    assert_eq!(failed.unwrap_err().to_string(), "forward failed");
+    assert_eq!(placement.stats()?.active_leases, 0);
     let prepared = placement.prepare_execution(&Device::Cpu).await?;
     drop(prepared);
     let after = placement.stats()?;
@@ -199,9 +220,9 @@ async fn discovery_resolves_before_payload_and_preserves_logical_views() -> Resu
     assert!(layer.forward_single(&input()?).await.is_err());
     assert_eq!(placement.stats()?.source.payload_bytes, 0);
     let report = placement.resolve(Some(&profile(Residency::Deferred)))?;
-    assert_eq!(report.groups[0].compute, "first");
+    assert_eq!(report.groups[0].compute.as_ref(), "first");
     assert_eq!(report.weight_bytes["first"], 24);
-    assert_eq!(placement.resident_memory_requirements()?.total_bytes(), 0);
+    assert_eq!(placement.resident_plan()?.additional_bytes()?, 0);
     placement.materialize_resident().await?;
     assert_eq!(placement.stats()?.resident_weight_bytes["first"], 0);
     assert_eq!(placement.stats()?.source.payload_bytes, 0);
@@ -327,7 +348,7 @@ async fn invalid_maps_budgets_and_owners_fail_before_reading() -> Result<()> {
     };
     let path = files.0.join("selected.json");
     fs::write(&path, policy.to_json()?)?;
-    let report = placement.resolve(Some(&PlacementProfile::load(&path).await?))?;
+    let report = placement.resolve(Some(&PlacementProfile::load(&path)?))?;
     assert_eq!(report.groups[0].residency, Residency::Deferred);
     assert_eq!(report.groups[1].residency, Residency::Resident);
     let mut observed = Vec::new();
@@ -360,11 +381,8 @@ async fn prefix_ranges_resolve_before_payload_and_reuse_the_default_owner() -> R
     ] {
         assert!(PlacementProfile::from_spec(spec).is_err(), "{spec}");
     }
-    let (placement, mut profile) = Placement::from_spec(
-        SourceArchive::open(&files.0).await?,
-        Device::Cpu,
-        "model.layers.[..3]=cpu",
-    )?;
+    let mut profile = PlacementProfile::from_spec("model.layers.[..3]=cpu")?;
+    let placement = Placement::from_profile(SourceArchive::open(&files.0).await?, Device::Cpu, &profile, None)?;
     let variables = placement.builder(DType::F32)?;
     for name in names {
         let _ = linear(2, 2, variables.pp(name)).await?;
@@ -384,7 +402,7 @@ async fn prefix_ranges_resolve_before_payload_and_reuse_the_default_owner() -> R
     let report = placement.resolve(Some(&profile))?;
     assert_eq!(report.weight_budgets.len(), 1);
     for group in &report.groups {
-        assert_eq!(group.compute, "cpu");
+        assert_eq!(group.compute.as_ref(), "cpu");
         assert_eq!(
             group.residency,
             if group.id.ends_with(".0") || group.id.ends_with(".2") {
@@ -494,7 +512,7 @@ async fn canonical_ties_are_budgeted_and_loaded_once_per_owner() -> Result<()> {
     let report = placement.resolve(None)?;
     assert_eq!(report.groups.iter().map(|g| g.weight_bytes).sum::<u64>(), 48);
     assert_eq!(report.weight_bytes["first"], 24);
-    assert_eq!(placement.resident_memory_requirements()?.total_bytes(), 24);
+    assert_eq!(placement.resident_plan()?.additional_bytes()?, 24);
     placement.materialize_resident().await?;
     let a = first.weight().acquire().await?;
     let b = second.weight().acquire().await?;
@@ -603,7 +621,7 @@ async fn mixed_owner_registered_model_matches_cpu_and_first_owner_defaults() -> 
     };
     let report = placement.resolve(Some(&map))?;
     assert_eq!(
-        report.groups.iter().map(|g| g.compute.as_str()).collect::<Vec<_>>(),
+        report.groups.iter().map(|g| g.compute.as_ref()).collect::<Vec<_>>(),
         ["nvidia", "amd", "host"]
     );
     assert_eq!(placement.stats()?.source.payload_bytes, 0);
@@ -665,10 +683,11 @@ async fn encoded_schema(device: Device, label: &str) -> Result<()> {
     let bytes = store.to_safetensors().await?;
     let path = files.0.join("fp8.safetensors");
     fs::write(&path, &bytes)?;
-    let (placement, mut profile) =
-        Placement::from_spec_with_budget(SourceArchive::open(&path).await?, device.clone(), "", None, Some(104))?;
-    profile.default_residency = Residency::Deferred;
-    let owner = profile.default_compute.as_ref().unwrap();
+    let profile = PlacementProfile {
+        default_residency: Residency::Deferred,
+        ..Default::default()
+    };
+    let placement = Placement::from_profile(SourceArchive::open(&path).await?, device.clone(), &profile, Some(104))?;
     let vb = placement
         .builder(DType::BF16)?
         .pp("projection")
@@ -678,7 +697,8 @@ async fn encoded_schema(device: Device, label: &str) -> Result<()> {
     assert!(placement.require_dense_weights(DType::BF16).is_err());
     let report = placement.resolve(Some(&profile))?;
     assert_eq!(&*report.groups[0].members, &["base".into()]);
-    assert_eq!(report.weight_bytes[owner], 104);
+    let owner = device.to_string();
+    assert_eq!(report.weight_bytes[owner.as_str()], 104);
     assert_eq!(layer.weight().dtype(), DType::BF16);
     assert_eq!(placement.stats()?.source.payload_bytes, 0);
     // F32 input, BF16 reconstruction, F32 accumulation/output. No policy cast.
@@ -692,7 +712,7 @@ async fn encoded_schema(device: Device, label: &str) -> Result<()> {
     assert!(weight.quantization().is_some());
     assert_eq!(weight.dtype(), DType::BF16);
     assert_eq!(weight.storage().num_bytes(), 104);
-    assert_eq!(placement.stats()?.resident_weight_bytes[owner], 104);
+    assert_eq!(placement.stats()?.resident_weight_bytes[owner.as_str()], 104);
     weight.finish().await?;
     assert_eq!(placement.stats()?.source.payload_bytes, 104);
     assert_eq!(fs::read(path)?, bytes);

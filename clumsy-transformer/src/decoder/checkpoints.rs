@@ -9,13 +9,13 @@ struct Boundary {
     pool: BlockPool,
     end: usize,
 }
-/// An exact numerical snapshot of the captured boundary. It remains valid if
+/// An exact numerical checkpoint of the captured boundary. It remains valid if
 /// its source advances; installing it on that source requires a matching boundary.
 #[derive(Clone)]
 pub struct DownloadedSnapshot {
     boundary: Boundary,
     tokens: Vec<U24>,
-    pub(super) snapshot: state::StateCheckpoint,
+    pub(super) checkpoint: state::StateCheckpoint,
 }
 pub type SnapshotDownload = TransferJob<DownloadedSnapshot>;
 pub type SnapshotRestore = TransferJob<RestoredSnapshot>;
@@ -26,7 +26,7 @@ pub struct RestoredSnapshot {
     blocks: Vec<u32>,
     state: state::RestoredState,
     metadata: RestoreMetadata,
-    snapshot: state::StateCheckpoint,
+    checkpoint: state::StateCheckpoint,
 }
 pub(super) struct RestoreMetadata {
     pub(super) host_objects: Vec<backing::CopyLease>,
@@ -40,10 +40,10 @@ impl DownloadedSnapshot {
         &self.tokens
     }
     pub fn manifest(&self) -> &StateManifest {
-        self.snapshot.manifest()
+        self.checkpoint.manifest()
     }
     pub fn payload_bytes(&self) -> u64 {
-        self.snapshot.bytes
+        self.checkpoint.bytes
     }
 }
 impl<M: TokenModel> TokenDecoder<'_, M> {
@@ -54,10 +54,10 @@ impl<M: TokenModel> TokenDecoder<'_, M> {
         service_pages: usize,
         backing_headroom: Option<u64>,
     ) -> Result<usize> {
-        let Some(snapshot) = self.host.lookup_disk(tokens) else {
+        let Some(checkpoint) = self.host.lookup_disk(tokens) else {
             return Ok(0);
         };
-        let end = snapshot.manifest().end();
+        let end = checkpoint.manifest().end();
         if end == 0
             || end > tokens.len()
             || end > self.config.max_seq_len as usize
@@ -65,7 +65,7 @@ impl<M: TokenModel> TokenDecoder<'_, M> {
             // A restored prefix can pin part of a larger coalesced file. Skip
             // optional reuse rather than exceeding an admission based on backing.
             || backing_headroom.is_some_and(|free| {
-                BackingStore::file_overhang(snapshot.history_objects.iter().flatten().cloned()) > free
+                BackingStore::file_overhang(checkpoint.history_objects.iter().flatten().cloned()) > free
             })
         {
             return Ok(0);
@@ -79,7 +79,7 @@ impl<M: TokenModel> TokenDecoder<'_, M> {
         };
         let result = async {
             let ready = self
-                .begin_state_restore(lane, snapshot.clone(), metadata)
+                .begin_state_restore(lane, checkpoint.clone(), metadata)
                 .await?
                 .await?
                 .into_result()?;
@@ -96,7 +96,7 @@ impl<M: TokenModel> TokenDecoder<'_, M> {
             }
             Err(error) => {
                 if let Some(disk) = self.host.disk_backend() {
-                    disk.reject(&snapshot);
+                    disk.reject(&checkpoint);
                 }
                 log::debug!("optional disk checkpoint miss: {error:#}");
                 Ok(0)
@@ -135,12 +135,9 @@ impl<M: TokenModel> TokenDecoder<'_, M> {
             self.lanes[lane as usize].restoring.strong_count() == 0,
             "lane has an unfinished restore"
         );
-        let existing = self.lanes[lane as usize]
-            .snapshot
-            .clone()
-            .filter(|snapshot| snapshot.manifest().end() == info.seq_len as usize);
-        let bytes = if let Some(snapshot) = &existing {
-            snapshot.transfer_bytes()?
+        let existing = self.lanes[lane as usize].backing().cloned();
+        let bytes = if let Some(checkpoint) = &existing {
+            checkpoint.transfer_bytes()?
         } else {
             self.cache
                 .storage()
@@ -150,12 +147,12 @@ impl<M: TokenModel> TokenDecoder<'_, M> {
         let permit = queue.reserve(bytes)?;
         let boundary = self.boundary(lane)?;
         let tokens = self.lanes[lane as usize].tokens.clone();
-        if let Some(snapshot) = existing {
+        if let Some(checkpoint) = existing {
             return Ok(permit.spawn(async move {
                 Ok(DownloadedSnapshot {
                     boundary,
                     tokens,
-                    snapshot,
+                    checkpoint,
                 })
             }));
         }
@@ -165,7 +162,7 @@ impl<M: TokenModel> TokenDecoder<'_, M> {
         let mut plan = self
             .cache
             .storage()
-            .prepare_download(
+            .prepare_checkpoint(
                 lane as usize,
                 &blocks,
                 info.seq_len as usize,
@@ -181,10 +178,10 @@ impl<M: TokenModel> TokenDecoder<'_, M> {
         Ok(permit.spawn(async move {
             let result = plan.execute(&queue).await;
             backing.observe_io(&queue);
-            let snapshot = result?;
+            let checkpoint = result?;
             if reusable
-                && let Some(disk) = snapshot.host.disk_backend()
-                && let Err(error) = disk.remember(&tokens, &snapshot).await
+                && let Some(disk) = checkpoint.host.disk_backend()
+                && let Err(error) = disk.remember(&tokens, &checkpoint).await
             {
                 disk.publication_failures.set(disk.publication_failures.get() + 1);
                 log::debug!("optional KV restart index was not published: {error:#}");
@@ -192,42 +189,43 @@ impl<M: TokenModel> TokenDecoder<'_, M> {
             Ok(DownloadedSnapshot {
                 boundary,
                 tokens,
-                snapshot,
+                checkpoint,
             })
         }))
     }
     /// Install only on the unchanged boundary. Source advancement does not alter
-    /// the snapshot's bytes, but it cannot become a backup for a later boundary.
+    /// the checkpoint's bytes, but it cannot become a backup for a later boundary.
     pub fn publish_download(&mut self, ready: DownloadedSnapshot) -> Result<()> {
         self.validate_boundary(&ready.boundary)?;
         let lane = ready.boundary.lane as usize;
         ensure!(
-            self.host.same_owner(&ready.snapshot.host),
+            self.host.same_owner(&ready.checkpoint.host),
             "checkpoint host owner mismatch"
         );
-        self.cache
+        let validated = self
+            .cache
             .storage()
-            .validate_snapshot(&ready.snapshot, ready.boundary.end)?;
-        self.lanes[lane].snapshot = Some(ready.snapshot);
+            .validate_checkpoint(ready.checkpoint, ready.boundary.end)?;
+        self.lanes[lane].checkpoint = Some(validated.into_checkpoint());
         Ok(())
     }
-    pub(super) async fn begin_backup(&mut self, lane: u32, required: bool) -> Result<SnapshotDownload> {
+    pub(super) async fn begin_checkpoint(&mut self, lane: u32, required: bool) -> Result<SnapshotDownload> {
         match self.begin_download(lane).await {
             Err(error)
                 if required
                     && Self::backing_full(&error)
-                    && (self.host.is_disk() || self.lanes.iter().any(|lane| lane.checkpoint.is_some())) =>
+                    && (self.host.is_disk() || self.lanes.iter().any(|lane| lane.anchor.is_some())) =>
             {
-                self.reclaim_checkpoints();
+                self.reclaim_anchors();
                 self.begin_download(lane).await
             }
             result => result,
         }
     }
-    pub(super) async fn snapshot(&mut self, lane: u32, required: bool) -> Result<state::StateCheckpoint> {
-        let ready = self.begin_backup(lane, required).await?.await?.into_result()?;
+    pub(super) async fn make_checkpoint(&mut self, lane: u32, required: bool) -> Result<state::StateCheckpoint> {
+        let ready = self.begin_checkpoint(lane, required).await?.await?.into_result()?;
         self.validate_boundary(&ready.boundary)?;
-        Ok(ready.snapshot)
+        Ok(ready.checkpoint)
     }
     /// Begin restoring an offloaded lane without borrowing the decoder while
     /// its private pages are filled. The lane stays unavailable until publication.
@@ -235,20 +233,32 @@ impl<M: TokenModel> TokenDecoder<'_, M> {
         self.require_host()?;
         let state = self.lanes.get(lane as usize).context("invalid restore lane")?;
         ensure!(!state.resident, "restore requires an offloaded lane");
-        let snapshot = state.snapshot.clone().context("offloaded lane has no checkpoint")?;
+        let checkpoint = state.checkpoint.clone().context("offloaded lane has no checkpoint")?;
         let metadata = RestoreMetadata {
             host_objects: state.host_objects.clone(),
             tokens: state.tokens.clone(),
             prepared: state.prepared.clone(),
             prepared_prefix: state.prepared_prefix,
-            anchor: state.checkpoint.clone(),
+            anchor: state.anchor.clone(),
         };
-        self.begin_state_restore(lane, snapshot, metadata).await
+        self.begin_state_restore(lane, checkpoint, metadata).await
     }
     pub(super) async fn begin_state_restore(
         &mut self,
         lane: u32,
-        snapshot: state::StateCheckpoint,
+        checkpoint: state::StateCheckpoint,
+        metadata: RestoreMetadata,
+    ) -> Result<SnapshotRestore> {
+        let validated = self
+            .cache
+            .storage()
+            .validate_checkpoint(checkpoint, metadata.tokens.len())?;
+        self.begin_validated_restore(lane, validated, metadata).await
+    }
+    pub(super) async fn begin_validated_restore(
+        &mut self,
+        lane: u32,
+        validated: state::ValidatedCheckpoint,
         metadata: RestoreMetadata,
     ) -> Result<SnapshotRestore> {
         let state = self.lanes.get(lane as usize).context("invalid restore lane")?;
@@ -257,20 +267,13 @@ impl<M: TokenModel> TokenDecoder<'_, M> {
             self.history_blocks(metadata.tokens.len()),
             self.history_blocks(metadata.tokens.len()),
         )?;
-        self.cache
-            .storage()
-            .validate_snapshot(&snapshot, metadata.tokens.len())?;
-        let validation = self.cache.storage().validate_parameters(&snapshot).await;
+        let validation = self.cache.storage().validate_parameters(&validated).await;
         let queue = self.cache.storage().transfer_queue()?;
         self.host.observe_io(&queue);
         validation?;
-        let permit = queue.reserve(snapshot.transfer_bytes()?)?;
+        let permit = queue.reserve(validated.transfer_bytes()?)?;
         let boundary = self.boundary(lane)?;
-        let mut reservation = Reservation {
-            pool: self.pool.clone(),
-            allocated: Vec::new(),
-            committed: false,
-        };
+        let mut reservation = Reservation::new(&self.pool);
         let mut blocks = Vec::new();
         for _ in 0..self.history_blocks(metadata.tokens.len()) {
             blocks.push(reservation.allocate()? as u32);
@@ -279,14 +282,15 @@ impl<M: TokenModel> TokenDecoder<'_, M> {
         let mut plan = self
             .cache
             .storage_mut()
-            .prepare_restore(lane as usize, &blocks, &snapshot)
+            .prepare_restore(lane as usize, &blocks, &validated)
             .await?;
         plan.retain_pages(pages);
+        let checkpoint = validated.into_checkpoint();
         let claim = Rc::new(());
         self.lanes[lane as usize].restoring = Rc::downgrade(&claim);
         Ok(permit.spawn(async move {
             let result = plan.execute(&queue).await;
-            snapshot.host.observe_io(&queue);
+            checkpoint.host.observe_io(&queue);
             let state = result?;
             Ok(RestoredSnapshot {
                 boundary,
@@ -295,7 +299,7 @@ impl<M: TokenModel> TokenDecoder<'_, M> {
                 blocks,
                 state,
                 metadata,
-                snapshot,
+                checkpoint,
             })
         }))
     }
@@ -303,13 +307,14 @@ impl<M: TokenModel> TokenDecoder<'_, M> {
         self.validate_boundary(&ready.boundary)?;
         let lane = ready.boundary.lane as usize;
         let identity = Rc::new(());
-        let aliases =
-            self.cache
-                .storage()
-                .snapshot_aliases(&ready.snapshot, &self.pool.versions(&ready.blocks), &identity)?;
+        let aliases = self.cache.storage().checkpoint_aliases(
+            &ready.checkpoint,
+            &self.pool.versions(&ready.blocks),
+            &identity,
+        )?;
         let staged = self.cache.storage_mut().stage_restore(lane, ready.state).await?;
         // Joining stores is permanent. Nothing after it may fail or suspend.
-        self.host.merge(&ready.snapshot.host)?;
+        self.host.merge(&ready.checkpoint.host)?;
         for (key, lease) in aliases {
             self.host.alias(key, lease);
         }
@@ -323,10 +328,10 @@ impl<M: TokenModel> TokenDecoder<'_, M> {
         state.tokens = ready.metadata.tokens;
         state.prepared = ready.metadata.prepared;
         state.prepared_prefix = ready.metadata.prepared_prefix;
-        state.checkpoint = ready.metadata.anchor;
+        state.anchor = ready.metadata.anchor;
         state.host_objects = ready.metadata.host_objects;
         state.resident = true;
-        state.snapshot = Some(ready.snapshot.clone());
+        state.checkpoint = Some(ready.checkpoint);
         if state.prepared.is_none() && self.cache.storage().supports_prefix() {
             publish(
                 &ready.reservation.pool,

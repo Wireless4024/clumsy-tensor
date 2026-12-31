@@ -1,31 +1,49 @@
 //! Capacity failures are admission outcomes, separate from numerical failures.
 use std::fmt;
 
-/// Optional work beyond preservation demanded by a request or owner release.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HostBackupPolicy {
-    Pressure,
-    #[default]
-    Early,
-}
-impl fmt::Display for HostBackupPolicy {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Pressure => "pressure",
-            Self::Early => "early",
-        })
-    }
-}
-impl std::str::FromStr for HostBackupPolicy {
-    type Err = anyhow::Error;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "pressure" => Ok(Self::Pressure),
-            "early" => Ok(Self::Early),
-            _ => anyhow::bail!("host backup policy must be pressure or early"),
+// CLI spelling and saved profile names are the same contract for these policies.
+macro_rules! policy {
+    ($(#[$doc:meta])* $name:ident { $($(#[$attr:meta])* $variant:ident => $text:literal),+ } $error:literal) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+        pub enum $name {
+            $($(#[$attr])* #[serde(rename = $text)] $variant),+
         }
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(match self { $(Self::$variant => $text),+ })
+            }
+        }
+        impl std::str::FromStr for $name {
+            type Err = anyhow::Error;
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
+                match value {
+                    $($text => Ok(Self::$variant),)+
+                    _ => anyhow::bail!($error),
+                }
+            }
+        }
+    };
+}
+
+policy! {
+    /// Optional work beyond preservation demanded by a request or owner release.
+    HostBackupPolicy {
+        Pressure => "pressure",
+        #[default] Early => "early"
     }
+    "host backup policy must be pressure or early"
+}
+
+policy! {
+    /// Where the decoder may preserve KV outside its execution allocation. CPU
+    /// execution remains resident execution; Host permits additional CPU checkpoints.
+    CacheMode {
+        #[default] Resident => "resident",
+        Host => "host",
+        Disk => "disk"
+    }
+    "cache mode must be resident, host or disk"
 }
 
 /// A caller can retry `Waiting` after live work advances, or select a smaller
@@ -86,34 +104,3 @@ impl fmt::Display for CapacityError {
     }
 }
 impl std::error::Error for CapacityError {}
-
-/// Where the decoder may preserve KV outside its execution allocation. CPU
-/// execution remains resident execution; Host permits additional CPU snapshots.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CacheMode {
-    #[default]
-    Resident,
-    Host,
-    Disk,
-}
-impl fmt::Display for CacheMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Resident => "resident",
-            Self::Host => "host",
-            Self::Disk => "disk",
-        })
-    }
-}
-impl std::str::FromStr for CacheMode {
-    type Err = anyhow::Error;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "resident" => Ok(Self::Resident),
-            "host" => Ok(Self::Host),
-            "disk" => Ok(Self::Disk),
-            _ => anyhow::bail!("cache mode must be resident, host or disk"),
-        }
-    }
-}

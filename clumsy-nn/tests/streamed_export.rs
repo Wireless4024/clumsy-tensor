@@ -298,7 +298,7 @@ async fn regions_and_export(device: Device, label: &str, described: bool) -> Res
         [BF16::from_f32(16.); 2]
     );
     // A second generation can export entirely absent state without reacquiring it.
-    p.trim_evictable().await?;
+    p.trim_evictable()?;
     assert_eq!(p.stats()?.cache.allocated_bytes, [0]);
     let previous = fs::read(&report.index)?;
     p.export(

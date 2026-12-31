@@ -97,6 +97,6 @@ async fn main() -> Result<()> {
         "Source bytes read: {}; peak weight bytes: {}; route rows retained: {}",
         stats.source.payload_bytes, stats.cache.peak_allocated_bytes[0], result.stats.peak_buffered_rows
     );
-    p.trim_evictable().await?;
+    p.trim_evictable()?;
     Ok(())
 }

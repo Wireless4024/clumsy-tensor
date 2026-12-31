@@ -66,15 +66,10 @@ impl PreparedSequence {
             "training sequence exceeds max_length"
         );
         ensure!(
-            self.input_ids.iter().all(|id| (id.get() as usize) < config.vocab_size),
+            crate::input::tokens_in_vocab(&self.input_ids, config.vocab_size),
             "input token outside model vocabulary"
         );
-        ensure!(
-            self.labels
-                .iter()
-                .all(|id| id.get() == U24::MAX || (id.get() as usize) < config.vocab_size),
-            "label outside model vocabulary"
-        );
+        crate::input::validate_labels(&self.labels, config.vocab_size)?;
         ensure!(
             self.supervised_tokens() > 0,
             "sequence has no supervised next-token targets"
@@ -111,10 +106,7 @@ pub struct PreparationConfig {
 impl PreparationConfig {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.max_length >= 2, "max_length must be at least two");
-        ensure!(
-            self.vocab_size > 0 && self.vocab_size <= U24::MAX as usize,
-            "invalid model vocabulary size"
-        );
+        crate::text_config::checked_vocab_size(self.vocab_size).context("invalid model vocabulary size")?;
         if let Some(eos) = self.eos_token_id {
             ensure!((eos as usize) < self.vocab_size, "EOS token outside model vocabulary");
         }

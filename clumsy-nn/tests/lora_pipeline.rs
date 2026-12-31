@@ -95,7 +95,7 @@ async fn dense() -> Result<Model> {
 }
 fn config() -> LoraConfig {
     LoraConfig {
-        targets: vec!["model.first".into()],
+        targets: Box::new(["model.first".into()]),
         rank: 1,
         alpha: 2.,
     }
@@ -519,15 +519,15 @@ async fn fresh_start_is_strict_and_rejects_invalid_targets_before_initializing()
     let registry = registry()?;
     for config in [
         LoraConfig {
-            targets: vec![],
+            targets: Box::new([]),
             ..config()
         },
         LoraConfig {
-            targets: vec!["model.first".into(), "model.first".into()],
+            targets: Box::new(["model.first".into(), "model.first".into()]),
             ..config()
         },
         LoraConfig {
-            targets: vec!["model.first_extra".into()],
+            targets: Box::new(["model.first_extra".into()]),
             ..config()
         },
         LoraConfig { rank: 0, ..config() },
@@ -792,7 +792,7 @@ async fn adapter_aliases_cannot_overlap_the_base_or_tie_both_factors() -> Result
                 Device::Cpu,
                 &registry,
                 LoraConfig {
-                    targets: vec!["proj".into()],
+                    targets: Box::new(["proj".into()]),
                     rank: 2,
                     alpha: 1.,
                 },
@@ -845,7 +845,7 @@ async fn canonical_bindings_and_an_empty_root_scope_survive_dense_export() -> Re
         Device::Cpu,
         &registry,
         LoraConfig {
-            targets: vec![String::new()],
+            targets: Box::new([Box::default()]),
             rank: 1,
             alpha: 0.75,
         },
@@ -928,7 +928,7 @@ async fn a_weight_shared_by_adapted_and_dense_uses_rejects_merge() -> Result<()>
             Device::Cpu,
             &registry,
             LoraConfig {
-                targets,
+                targets: targets.into(),
                 rank: 1,
                 alpha: 2.,
             },
@@ -947,7 +947,7 @@ async fn a_weight_shared_by_adapted_and_dense_uses_rejects_merge() -> Result<()>
             Device::Cpu,
             &registry,
             LoraConfig {
-                targets: vec!["diagnostic_first".into()],
+                targets: Box::new(["diagnostic_first".into()]),
                 rank: 1,
                 alpha: 2.,
             },
@@ -955,7 +955,10 @@ async fn a_weight_shared_by_adapted_and_dense_uses_rejects_merge() -> Result<()>
         )
         .await,
     );
-    assert!(error.contains("unmatched"), "{error}");
+    assert!(
+        error.contains("LoRA target \"diagnostic_first\" was not constructed"),
+        "{error}"
+    );
     Ok(())
 }
 

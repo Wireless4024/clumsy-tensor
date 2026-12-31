@@ -2,6 +2,7 @@ use super::*;
 use clumsy_transformer::decoder::{
     GenerationContextId,
     ResumeContext,
+    Submission,
 };
 use std::{
     future::poll_fn,
@@ -45,11 +46,41 @@ impl Cancellation {
         }
     }
 }
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RequestPhase {
+    #[default]
+    Queued,
+    Prefill,
+    Decoding,
+    Compacting,
+    Generating,
+    Continuing,
+    GeneratingImage,
+    RunningTool,
+    UnloadingModel,
+    ReloadingModel,
+    Cancelled,
+    Failed,
+    Completed,
+}
+impl RequestPhase {
+    pub fn terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+}
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(super) enum PhaseEvent {
+    Request(RequestPhase),
+    Image(Box<str>),
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub(super) struct Metrics {
     pub request_id: String,
     pub session_id: Option<String>,
-    pub phase: String,
+    pub phase: RequestPhase,
     pub input_tokens: usize,
     pub cached_tokens: u32,
     pub vision_passes: u32,
@@ -59,7 +90,7 @@ pub(super) struct Metrics {
     pub tool_calls: u32,
     pub model_reloads: usize,
     pub releases: Vec<residency::Release>,
-    pub memory_admissions: Vec<clumsy_nn::resource::Report>,
+    pub memory_admissions: Vec<Rc<clumsy_nn::resource::Report>>,
     pub queue_ms: Option<f64>,
     pub ttft_ms: Option<f64>,
     pub decode_tokens_per_second: Option<f64>,
@@ -118,7 +149,7 @@ pub(super) enum Event {
     Thought { delta: Box<str>, answer: Option<Box<str>> },
     Answer(Box<str>),
     Item(response::Item),
-    Phase(String),
+    Phase(PhaseEvent),
     Finished(Completed),
 }
 pub(super) struct Output {
@@ -151,8 +182,8 @@ impl Output {
         }
     }
     // Cancelling a pending borrowed wait leaves queued events in this receiver.
-    pub async fn next(&mut self) -> Option<std::result::Result<Event, ApiError>> {
-        poll_fn(|cx| self.poll_next(cx)).await
+    pub fn next(&mut self) -> impl Future<Output = Option<std::result::Result<Event, ApiError>>> {
+        poll_fn(move |cx| self.poll_next(cx))
     }
     pub async fn finish(&mut self) -> std::result::Result<Completed, ApiError> {
         while let Some(event) = self.next().await {
@@ -177,10 +208,8 @@ pub(super) struct Operation {
     pub cancel: Rc<Cancellation>,
     pub permit: Rc<Admission>,
     pub events: mpsc::Sender<Event>,
-    pub started: Instant,
     histories: Rc<RefCell<HashMap<String, Vec<Vec<U24>>>>>,
     pub image: Rc<RefCell<Option<media::ImageState>>>,
-    pub vision_passes: Rc<Cell<u32>>,
     queue: Option<mpsc::Sender<Command>>,
     pub retention: output::Retention,
 }
@@ -263,7 +292,6 @@ pub(super) struct Job {
     stable_prefix_tokens: Option<usize>,
     image: Option<Box<media::ImageRequest>>,
     image_result: Rc<RefCell<Option<media::ImageState>>>,
-    vision_passes: Rc<Cell<u32>>,
     limit: u32,
     span: RequestSpan,
     tokens: mpsc::Sender<U24>,
@@ -271,7 +299,6 @@ pub(super) struct Job {
     cancel: Rc<Cancellation>,
     _permit: Rc<Admission>,
     queued: Instant,
-    started: Instant,
     compacting: bool,
 }
 struct Active {
@@ -362,26 +389,17 @@ impl Service {
         let cancel = Rc::new(Cancellation::default());
         let (events, receiver) = mpsc::channel(EVENT_BACKLOG);
         let (done, result) = oneshot::channel();
-        self.record(Metrics {
-            request_id: meta.id.clone(),
-            session_id: meta.session_id.clone(),
-            phase: "queued".into(),
-            ..Default::default()
-        });
-        let mut accounting = tools::Accounting::default();
-        accounting.fifo_wait_ms = permit.fifo_wait_ms();
-        let accounting = Rc::new(RefCell::new(accounting));
+        let accounting = Rc::new(RefCell::new(tools::Accounting::new(&meta, &permit)));
+        self.publish(&accounting, RequestPhase::Queued);
         let retention = output::Retention::default();
         let operation = Operation {
             accounting: accounting.clone(),
             meta: meta.clone(),
             cancel: cancel.clone(),
-            started: permit.started,
             permit,
             events,
             histories: self.pending_histories.clone(),
             image: Rc::new(RefCell::new(None)),
-            vision_passes: Rc::new(Cell::new(0)),
             queue: self.ready.borrow().as_ref().map(|ready| ready.queue.clone()),
             retention: retention.clone(),
         };
@@ -424,7 +442,7 @@ impl Service {
                     let input_tokens=prepared.input.prompt.len();
                     let result=service.generate_input(&operation,prepared.input,false).await?;
                     let response = response::Generation::plain(&operation.meta,input_tokens,&result);
-                    Ok(service.completed(&operation,response,&result.generated,None))
+                    Ok(service.completed(&operation,response,None))
                 }.fuse()=>result,
             };
             service.finish_operation(&operation, &result);
@@ -433,10 +451,16 @@ impl Service {
         .detach();
         Ok(output)
     }
+    pub fn request_phase(&self, operation: &Operation, phase: RequestPhase) -> Result<(), ApiError> {
+        operation.emit(Event::Phase(PhaseEvent::Request(phase)))?;
+        self.publish(&operation.accounting, phase);
+        self.changed.notify_waiters();
+        Ok(())
+    }
     pub fn finish_operation(&self, operation: &Operation, result: &std::result::Result<Completed, ApiError>) {
         match result {
             Ok(result) => {
-                self.record(result.metrics.clone());
+                self.publish(&operation.accounting, RequestPhase::Completed);
                 log::info!(
                     "request_completed response_id={} input_tokens={} output_tokens={} cached_tokens={} elapsed_ms={}",
                     operation.meta.id,
@@ -447,20 +471,15 @@ impl Service {
                 );
             }
             Err(error) => {
-                self.record(Metrics {
-                    request_id: operation.meta.id.clone(),
-                    session_id: operation.meta.session_id.clone(),
-                    phase: if error.code == "request_cancelled" {
-                        "cancelled"
+                operation.accounting.borrow_mut().error = Some(error.message.clone());
+                self.publish(
+                    &operation.accounting,
+                    if error.code == "request_cancelled" {
+                        RequestPhase::Cancelled
                     } else {
-                        "failed"
-                    }
-                    .into(),
-                    total_ms: operation.started.elapsed().as_secs_f64() * 1000.0,
-                    vision_passes: operation.vision_passes.get(),
-                    error: Some(error.message.clone()),
-                    ..operation.accounting.borrow().metrics(operation)
-                });
+                        RequestPhase::Failed
+                    },
+                );
                 log::debug!("request_failed response_id={} code={}", operation.meta.id, error.code);
             }
         }
@@ -469,59 +488,21 @@ impl Service {
         &self,
         operation: &Operation,
         response: response::Generation,
-        generated: &Generated,
         compaction: Option<Value>,
     ) -> Completed {
-        let metrics = self.generation_metrics(operation, response.usage.input_tokens, generated, compaction);
         Completed {
             response: response::Body::Generation(response),
-            metrics,
+            metrics: operation.accounting.borrow_mut().completed(compaction),
             retention: operation.retention.clone(),
         }
     }
-    pub fn generation_metrics(
-        &self,
-        operation: &Operation,
-        input_tokens: usize,
-        generated: &Generated,
-        compaction: Option<Value>,
-    ) -> Metrics {
-        Metrics {
-            request_id: operation.meta.id.clone(),
-            session_id: operation.meta.session_id.clone(),
-            phase: "completed".into(),
-            input_tokens,
-            cached_tokens: generated.cached_tokens,
-            vision_passes: operation.vision_passes.get(),
-            output_tokens: generated.tokens.len(),
-            replayed_input_tokens: 0,
-            model_segments: 1,
-            tool_calls: 0,
-            model_reloads: 0,
-            releases: Vec::new(),
-            memory_admissions: Vec::new(),
-            queue_ms: generated.admitted.map(|time| {
-                operation.permit.fifo_wait_ms() + time.duration_since(generated.queued).as_secs_f64() * 1000.0
-            }),
-            ttft_ms: generated
-                .first
-                .map(|time| time.duration_since(operation.started).as_secs_f64() * 1000.0),
-            decode_tokens_per_second: generated.first.zip(generated.last).and_then(|(first, last)| {
-                let seconds = last.duration_since(first).as_secs_f64();
-                (generated.tokens.len() > 1 && seconds > 0.0).then(|| (generated.tokens.len() - 1) as f64 / seconds)
-            }),
-            total_ms: operation.started.elapsed().as_secs_f64() * 1000.0,
-            compaction,
-            error: None,
-        }
-    }
-    pub async fn generate_text(
+    pub fn generate_text(
         &self,
         operation: &Operation,
         prompt: Vec<U24>,
         limit: u32,
         compacting: bool,
-    ) -> std::result::Result<GenerationResult, ApiError> {
+    ) -> impl Future<Output = std::result::Result<GenerationResult, ApiError>> {
         self.generate_input(
             operation,
             GenerationInput {
@@ -533,16 +514,14 @@ impl Service {
             },
             compacting,
         )
-        .await
     }
-    pub async fn generate_input(
+    pub fn generate_input(
         &self,
         operation: &Operation,
         input: GenerationInput,
         compacting: bool,
-    ) -> std::result::Result<GenerationResult, ApiError> {
+    ) -> impl Future<Output = std::result::Result<GenerationResult, ApiError>> {
         self.generate_input_mode(operation, input, compacting, !compacting)
-            .await
     }
     pub async fn generate_input_mode(
         &self,
@@ -589,14 +568,12 @@ impl Service {
             stable_prefix_tokens,
             image: image.map(Box::new),
             image_result: operation.image.clone(),
-            vision_passes: operation.vision_passes.clone(),
             limit,
             tokens,
             reply,
             cancel: operation.cancel.clone(),
             _permit: operation.permit.clone(),
             queued: Instant::now(),
-            started: operation.started,
             span: RequestSpan::new(&operation.meta.id),
             compacting,
         };
@@ -681,15 +658,17 @@ impl Service {
 }
 
 pub(super) fn snapshot(service: &Service, generator: &AutoGenerator) {
-    let cache = generator.cache_usage();
+    let store = generator.backing_store();
     let mut status = service.status.borrow_mut();
-    status.cache = json!({"allocated_bytes":cache.allocated_bytes,"host_bytes":cache.host_bytes,
-        "host_reserved_bytes":cache.host_reserved_bytes,"transfer_bytes":cache.transfer_bytes,"staging_bytes":cache.staging_bytes,"host_store":generator.backing_store().host_usage(),"disk_store":generator.backing_store().disk_status(),
-        "capacity_blocks":cache.capacity_blocks,"live_blocks":cache.live_blocks,"cached_blocks":cache.cached_blocks,
-        "live_references":cache.live_references,"reused_tokens":cache.reused_tokens,
-        "mode":service.cache_mode,"generation":generator.generation_usage()});
+    status.cache = Some(CacheStatus {
+        mode: service.cache_mode,
+        usage: generator.cache_usage(),
+        host_store: store.host_usage(),
+        disk_store: store.disk_status(),
+        generation: generator.generation_usage(),
+    });
     if let Ok(stats) = generator.placement().stats() {
-        status.weight_memory = json!(stats);
+        status.weight_memory = Some(stats);
     }
 }
 // The complete next-turn input is already owned by both submit callers. A
@@ -716,11 +695,10 @@ fn resume_retained(
     let Some(context) = previous else {
         return Ok(None);
     };
-    let resumed = match stable_prefix_tokens {
-        Some(prefix) => generator.resume_context_with_checkpoint(context, prompt.to_vec(), prefix, limit, sampling),
-        None => generator.resume_context(context, prompt.to_vec(), limit, sampling),
-    }
-    .or_else(resume_or_queue)?;
+    let submission = Submission::new(prompt.to_vec(), limit)
+        .with_sampling(sampling)
+        .with_checkpoint(stable_prefix_tokens);
+    let resumed = generator.resume_context(context, submission).or_else(resume_or_queue)?;
     Ok(match resumed {
         ResumeContext::Submitted(id) => Some((id, context)),
         ResumeContext::Missing | ResumeContext::Incompatible => None,
@@ -744,7 +722,7 @@ async fn submit_image(
             error = job.cancel.wait().fuse() => return Err(error),
             result = owner.encode(&image.plan, &images).fuse() => result.map_err(ApiError::internal)?,
         };
-        job.vision_passes.set(1);
+        job.accounting.borrow_mut().vision_passes = 1;
         log::debug!(
             "vision_encoded response_id={} patch_rows={} visual_rows={} elapsed_ms={}",
             job.meta.id,
@@ -760,7 +738,7 @@ async fn submit_image(
     let prepared = owner.prepare(image.plan, &encoded).map_err(ApiError::internal)?;
     if !image.retain {
         return generator
-            .submit_prepared_with_sampling(prepared, job.limit, sampling)
+            .submit(Submission::prepared(prepared, job.limit).with_sampling(sampling))
             .map_err(ApiError::generation);
     }
     let previous_context = image.previous.as_ref().map(|previous| previous.context);
@@ -776,13 +754,10 @@ async fn submit_image(
     let (id, context) = match resumed {
         Some(value) => value,
         None => {
-            let submitted = match job.stable_prefix_tokens {
-                Some(prefix) => {
-                    generator.submit_retained_prepared_with_checkpoint(prepared, prefix, job.limit, sampling)
-                }
-                None => generator.submit_retained_prepared(prepared, job.limit, sampling),
-            }
-            .map_err(ApiError::generation)?;
+            let submission = Submission::prepared(prepared, job.limit)
+                .with_sampling(sampling)
+                .with_checkpoint(job.stable_prefix_tokens);
+            let submitted = generator.submit_retained(submission).map_err(ApiError::generation)?;
             if let Some(previous) = previous_context {
                 generator.release_context(previous);
             }
@@ -927,12 +902,10 @@ async fn admit(
                             return Ok(id);
                         }
                         let prompt = std::mem::take(&mut job.prompt);
-                        let (id, context) = match job.stable_prefix_tokens {
-                            Some(prefix) => {
-                                generator.submit_retained_with_checkpoint(prompt, prefix, job.limit, sampling)
-                            }
-                            None => generator.submit_retained(prompt, job.limit, sampling),
-                        }?;
+                        let submission = Submission::new(prompt, job.limit)
+                            .with_sampling(sampling)
+                            .with_checkpoint(job.stable_prefix_tokens);
+                        let (id, context) = generator.submit_retained(submission)?;
                         if let Some(previous) = previous {
                             generator.release_context(previous);
                         }
@@ -1112,22 +1085,14 @@ async fn generate_loop(
                         admission.request.0,
                         admission.lane
                     );
-                    service.record(Metrics {
-                        request_id: request.job.meta.id.clone(),
-                        session_id: request.job.meta.session_id.clone(),
-                        phase: if request.job.compacting {
-                            "compacting"
+                    service.publish(
+                        &request.job.accounting,
+                        if request.job.compacting {
+                            RequestPhase::Compacting
                         } else {
-                            "prefill"
-                        }
-                        .into(),
-                        vision_passes: request.job.vision_passes.get(),
-                        ..request.job.accounting.borrow().status(
-                            &request.job.meta,
-                            request.job.started,
-                            request.job.vision_passes.get(),
-                        )
-                    });
+                            RequestPhase::Prefill
+                        },
+                    );
                 }
             }
             for (id, error) in step.failed {
@@ -1203,21 +1168,14 @@ async fn generate_loop(
                         queued: request.job.queued,
                     }));
                 } else {
-                    let mut cumulative = request.job.accounting.borrow().status(
-                        &request.job.meta,
-                        request.job.started,
-                        request.job.vision_passes.get(),
+                    service.publish(
+                        &request.job.accounting,
+                        if request.job.compacting {
+                            RequestPhase::Compacting
+                        } else {
+                            RequestPhase::Decoding
+                        },
                     );
-                    cumulative.phase = if request.job.compacting {
-                        "compacting"
-                    } else {
-                        "decoding"
-                    }
-                    .into();
-                    let mut status = service.status.borrow_mut();
-                    if let Some(metrics) = status.recent.iter_mut().find(|m| m.request_id == request.job.meta.id) {
-                        *metrics = cumulative;
-                    }
                 }
             }
         }

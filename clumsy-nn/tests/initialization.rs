@@ -435,7 +435,7 @@ async fn lora_uses_common_seeded_initializers_and_resume_does_not_call_them() ->
                 Device::Cpu,
                 &registry,
                 LoraConfig {
-                    targets: vec![String::new()],
+                    targets: Box::new([Box::default()]),
                     rank: 2,
                     alpha: 2.,
                 },

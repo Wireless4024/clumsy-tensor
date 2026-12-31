@@ -1,7 +1,7 @@
 //! Logical shape/representation survives absent payload. Acquisition is explicit.
 use super::{
     ExecutionGroup,
-    GroupLease,
+    PreparedGroup,
 };
 use crate::{
     DType,
@@ -295,7 +295,7 @@ impl Weight {
 /// Cloning the Tensor explicitly retains its allocation; it is not an eviction API.
 pub struct WeightLease {
     pub(super) tensor: Tensor,
-    pub(super) lease: Option<GroupLease>,
+    pub(super) lease: Option<PreparedGroup>,
 }
 impl std::ops::Deref for WeightLease {
     type Target = Tensor;

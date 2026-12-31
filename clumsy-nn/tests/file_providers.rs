@@ -110,7 +110,7 @@ async fn compare_provider(provider: IoProvider, device: Device, label: &str) -> 
     assert_eq!(stats.source.payload_bytes, 96);
     assert_eq!(stats.source.last_direct, Some(false));
     assert!(stats.cache.reused_allocations >= 2);
-    placement.trim_evictable().await?;
+    placement.trim_evictable()?;
     placement
         .export(
             fixture.0.join("exported"),

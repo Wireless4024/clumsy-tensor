@@ -353,6 +353,13 @@ async fn strict_resume_rejects_partial_buffers_configuration_and_corrupt_host_st
     );
     assert!(empty.is_empty());
     let vb = builder(&state, &Device::Cpu);
+    let mut record: Value = vb.get_metadata("adamw")?.unwrap();
+    assert_eq!(record["algorithm"], "clumsy.optim.adamw");
+    assert_eq!(record["version"], 3);
+    assert!(record.as_object_mut().unwrap().remove("options").is_some());
+    vb.set_metadata("adamw", &record)?;
+    assert!(AdamW::new(parameters.clone(), config(), vb.clone()).await.is_err());
+    state.restore_safetensors(&original).await?;
     for (field, value) in [
         ("algorithm", Value::String("clumsy.optim.adamw.f32".into())),
         ("working_dtype", serde_json::to_value(DType::F64)?),

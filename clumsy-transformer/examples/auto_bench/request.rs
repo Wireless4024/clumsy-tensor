@@ -12,6 +12,7 @@ use clumsy_nn::{
     },
 };
 use clumsy_tensor::memory::MemoryShortfall;
+use clumsy_transformer::decoder::Submission;
 use clumsy_transformer::{
     AutoGenerator,
     PretrainedSource,
@@ -115,7 +116,7 @@ pub(super) async fn run(args: &Args, kv: KvFormat) -> Result<()> {
         line(format_args!("WARMUP_START isl={warmup} osl={warmup}"))?;
         let start = Instant::now();
         let mut history: Vec<_> = prompt(warmup);
-        generator.submit(history.clone(), warmup)?;
+        generator.submit(Submission::new(history.clone(), warmup))?;
         let mut emitted = 0;
         while !generator.is_idle() {
             let step = generator.step().await?;
@@ -146,7 +147,7 @@ pub(super) async fn run(args: &Args, kv: KvFormat) -> Result<()> {
 async fn measure(generator: &mut AutoGenerator, device: &Device, prompt: Vec<U24>, osl: u32) -> Result<()> {
     let isl = prompt.len();
     let start = Instant::now();
-    generator.submit(prompt, osl)?;
+    generator.submit(Submission::new(prompt, osl))?;
     let mut segment = Instant::now();
     let submit = segment.duration_since(start);
     let mut prefill = Duration::ZERO;

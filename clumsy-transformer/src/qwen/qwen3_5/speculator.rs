@@ -4,28 +4,20 @@ use super::{
     Cache,
     Config,
     Model,
-    SpeculativeBlock,
+    SpeculativeState,
     mtp::Mtp,
 };
-use crate::{
-    DraftOptions,
-    Drafter,
-    decoder::{
-        DecoderStep,
-        DeviceProposals,
-        HistoryId,
-        KvFormat,
-        LaneStep,
-        Proposals,
-        StateSpec,
-    },
-    draft_layer::DraftInputs,
-    dspark::{
-        self,
-        inference::{
-            Attached,
-            Target,
-        },
+use crate::decoder::{
+    DecoderStep,
+    DeviceProposals,
+    HistoryId,
+    LaneStep,
+    Proposals,
+    drafting::{
+        DraftHead,
+        DraftInputs,
+        HeadMetadata,
+        Pending,
     },
 };
 use anyhow::{
@@ -33,88 +25,32 @@ use anyhow::{
     ensure,
 };
 use clumsy_nn::{
-    Device,
     Result,
-    SourceArchive,
     Tensor,
     U24,
     VarBuilder,
 };
 use clumsy_tensor::operation::shape;
 
-pub(super) enum Speculator {
-    None,
-    Mtp(Box<Mtp>, usize),
-    Dspark(Box<Attached>),
-}
-
-pub(super) struct HeadMetadata {
-    options: Option<DraftOptions>,
-    draft: Option<dspark::Config>,
-    foreign_mtp: bool,
-}
-
-impl HeadMetadata {
-    pub(super) fn read(source: &mut SourceArchive<'_>, options: Option<DraftOptions>) -> Result<Self> {
-        let selected = options.is_some_and(|o| matches!(o.drafter, Drafter::Auto | Drafter::Dspark));
-        let draft = Attached::metadata(source, selected).context("parse the attached DSpark configuration")?;
-        let foreign_mtp = source
-            .tensors()
-            .keys()
-            .any(|name| name.starts_with("mtp.") && !Mtp::reads(name));
-        Ok(Self {
-            options,
-            draft,
-            foreign_mtp,
-        })
-    }
-
-    pub(super) async fn attach(self, root: &VarBuilder, c: &Config) -> Result<Speculator> {
-        let Some(options) = self.options.filter(|o| o.drafter != Drafter::None) else {
-            return Ok(Speculator::None);
-        };
-        if let Some(draft) = self.draft {
-            let head = Attached::load(
-                root,
-                &draft,
-                Target {
-                    width: c.embedding.hidden_size,
-                    layers: c.decoder.num_hidden_layers,
-                    vocab: c.embedding.vocab_size,
-                    max_positions: c.decoder.max_position_embeddings,
-                },
-                options,
-            )
-            .await?;
-            return Ok(Speculator::Dspark(Box::new(head)));
-        }
-        ensure!(
-            options.drafter != Drafter::Dspark,
-            "DSpark drafting needs a DSpark draft model"
-        );
-        let v = root.pp("mtp");
-        let required = options.drafter == Drafter::Mtp;
-        if v.contains("fc.weight")? {
-            if let Some(kind) = Mtp::target_layer(c).filter(|_| !self.foreign_mtp) {
-                return Ok(Speculator::Mtp(
-                    Box::new(Mtp::load(v, c, kind).await?),
-                    options.max_tokens.unwrap_or(DraftOptions::MTP_TOKENS),
-                ));
-            }
-            let reason = "MTP drafting needs a full-attention target layer and a single MTP layer that shares the model's embeddings";
-            ensure!(!required, "{reason}");
-            log::warn!("MTP head is not loaded: {reason}");
-        } else {
-            ensure!(
-                !required,
-                "MTP drafting needs an MTP head in the model's weights or in a draft model"
-            );
-        }
-        Ok(Speculator::None)
-    }
-}
+pub(super) type Speculator = DraftHead<Mtp>;
 
 impl Speculator {
+    pub(super) fn attach(metadata: HeadMetadata, root: &VarBuilder, c: &Config) -> impl Future<Output = Result<Self>> {
+        metadata.attach(root, c, c.embedding.hidden_size, async move |v, required| {
+            let Some(kind) = Mtp::target_layer(c) else {
+                ensure!(
+                    !required,
+                    "MTP drafting needs a full-attention target layer and a single MTP layer that shares the model's embeddings"
+                );
+                return Ok(None);
+            };
+            if !v.contains("fc.weight")? {
+                ensure!(!required, "MTP drafting needs an MTP head in the model's weights or in a draft model");
+                return Ok(None);
+            }
+            Ok(Some(Mtp::load(v, c, kind).await?))
+        })
+    }
     pub(super) fn mtp(&self) -> Option<&Mtp> {
         if let Self::Mtp(head, _) = self {
             Some(head)
@@ -122,52 +58,9 @@ impl Speculator {
             None
         }
     }
-    pub(super) fn active(&self) -> bool {
-        !matches!(self, Self::None)
-    }
-    pub(super) fn limit(&self) -> usize {
-        match self {
-            Self::None => 0,
-            Self::Mtp(_, n) => *n,
-            Self::Dspark(head) => head.limit,
-        }
-    }
-    pub(super) fn inputs(&self) -> DraftInputs<'_> {
-        match self {
-            Self::None => DraftInputs::Layers(&[]),
-            Self::Mtp(..) => DraftInputs::FinalNorm,
-            Self::Dspark(head) => DraftInputs::Layers(&head.taps),
-        }
-    }
-    pub(super) fn declare(
-        &self,
-        spec: &mut StateSpec,
-        c: &Config,
-        device: &Device,
-        format: KvFormat,
-    ) -> Option<HistoryId> {
-        Some(match self {
-            Self::None => return None,
-            Self::Mtp(..) => spec.history_with_format(
-                device.clone(),
-                c.attention.num_key_value_heads,
-                c.attention.head_dim,
-                None,
-                format,
-            ),
-            Self::Dspark(head) => head.declare_history(spec, device),
-        })
-    }
     /// MTP consumes a row with its following committed token; DSpark consumes the row itself.
     fn unread(&self) -> usize {
         usize::from(matches!(self, Self::Mtp(..)))
-    }
-    async fn context(&self, captured: &[Tensor]) -> Result<Tensor> {
-        match self {
-            Self::None => anyhow::bail!("no draft head to consume features"),
-            Self::Mtp(..) => Ok(captured[0].clone()),
-            Self::Dspark(head) => head.context_from_layers(captured).await,
-        }
     }
     pub(super) async fn record(&self, cache: &mut Cache, lane: &LaneStep<'_>, captured: &[Tensor]) -> Result<()> {
         if captured.is_empty() {
@@ -282,8 +175,8 @@ impl Speculator {
             Self::Dspark(head) => {
                 self.catch_up(model, cache, step, lane).await?;
                 let ids = model.dspark_proposals(head, cache, step, count).await?;
-                model.placement.trim_evictable().await?;
-                Proposals::Device(DeviceProposals::from_head(ids, model.config.embedding.vocab_size)?)
+                model.placement.trim_evictable()?;
+                ids
             }
             Self::Mtp(head, _) => {
                 if state.tokens.len() > CATCH_UP_ROWS {
@@ -307,13 +200,13 @@ impl Speculator {
                     block_size: step.block_size,
                     max_seq_len: step.max_seq_len,
                 };
-                let ids = head
-                    .propose(model, cache, &step, &rows, count, None::<fn(String, &Tensor)>)
-                    .await?;
-                Proposals::Device(DeviceProposals::from_head(ids, model.config.embedding.vocab_size)?)
+                head.propose(model, cache, &step, &rows, count, None::<fn(String, &Tensor)>)
+                    .await?
             }
         };
-        Ok(Some(drafts))
+        Ok(Some(
+            Proposals::from_head(drafts, model.config.embedding.vocab_size, &model.embedding).await?,
+        ))
     }
 }
 
@@ -401,23 +294,15 @@ impl DraftState {
         Ok(())
     }
 }
-/// A drafted block between its forward and the rows kept from it.
-struct StagedBlock {
-    lane: u32,
-    position: u32,
-    /// The drafter read every pending row to draft for this block.
-    drafted: bool,
-    block: SpeculativeBlock,
-}
 /// Drafting state of a cache: one entry per lane when the model has a drafter.
 #[derive(Default)]
 pub(super) struct Drafting {
     history: Option<HistoryId>,
     lanes: Box<[DraftState]>,
-    staged: Option<StagedBlock>,
+    staged: Option<Pending<SpeculativeState>>,
     /// The DSpark draft model's recorded query pass, once one has run.
     #[cfg(any(feature = "cuda", feature = "hip"))]
-    pub(super) recording: Option<dspark::inference::Recording>,
+    pub(super) recording: Option<crate::dspark::inference::Recording>,
 }
 impl Drafting {
     pub(super) fn new(lanes: usize, history: Option<HistoryId>) -> Self {
@@ -453,34 +338,21 @@ impl Model {
             DraftInputs::FinalNorm => &final_layer,
         };
         let block = self.verify_block(cache, step, layers, ids).await?;
-        let logits = block.logits.clone();
-        cache.draft.staged = Some(StagedBlock {
-            lane: lane.lane,
-            position: lane.position,
-            drafted: block.rows > 1,
-            block,
-        });
-        Ok(logits)
+        cache.draft.staged = Some(Pending::new(lane, block.hidden, block.state));
+        Ok(block.logits)
     }
     /// Keep the target state at the end of the accepted prefix and make only
     /// that prefix's features available to the head for the next round.
     pub(super) async fn keep_block(&self, cache: &mut Cache, tokens: &[U24]) -> Result<()> {
         let rows = tokens.len();
-        let staged = cache.draft.staged.take().context("no drafted block is staged")?;
-        ensure!(
-            (1..=staged.block.rows).contains(&rows),
-            "kept rows outside the drafted block"
-        );
-        if rows < staged.block.rows {
-            cache.keep_rows(&staged.block, rows).await?;
+        let staged = Pending::take(&mut cache.draft.staged, rows)?;
+        if rows < staged.target.rows {
+            cache.keep_states(&staged.target, rows).await?;
         }
-        let mut kept = Vec::with_capacity(staged.block.hidden.len());
-        for hidden in &staged.block.hidden {
-            kept.push(hidden.narrow(0, 0, rows)?);
-        }
-        let kept = self.speculator.context(&kept).await?;
+        let kept = self.speculator.context(&staged.hidden).await?;
         let state = cache.draft.lane(staged.lane).context("drafting lane")?;
-        let pending = match (&state.rows, staged.drafted) {
+        // A multi-row block consumed all pending context when it drafted.
+        let pending = match (&state.rows, staged.target.rows > 1) {
             (Some(earlier), false) => Some(shape::cat(&[earlier, &kept], 0).await?),
             _ => None,
         };
@@ -502,7 +374,17 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        Drafter,
+        ModelLoadOptions,
+        decoder::drafting::EmbeddedHeads,
+        dspark,
+    };
     use clumsy_nn::DType;
+    use clumsy_nn::{
+        Device,
+        SourceArchive,
+    };
     use serde_json::json;
     use std::collections::BTreeMap;
 
@@ -519,13 +401,14 @@ mod tests {
         let mut source = SourceArchive::from_bytes(&bytes)?;
         source.attach_metadata(dspark::CONFIG_KEY, json!(null))?;
         let root = VarBuilder::new(BTreeMap::new(), DType::BF16, Device::Cpu);
-        let options = DraftOptions {
-            drafter: Drafter::Mtp,
-            ..Default::default()
-        };
-        let metadata = HeadMetadata::read(&mut source, Some(options))?;
+        let mut load = ModelLoadOptions::default();
+        load.drafting.drafter = Drafter::Mtp;
+        let metadata = HeadMetadata::read(&mut source, &load, EmbeddedHeads::DsparkThenMtp, Mtp::reads)?;
         assert!(source.metadata().document(dspark::CONFIG_KEY).is_none());
-        let err = metadata.attach(&root, &c).await.err().expect("MTP weights are absent");
+        let err = Speculator::attach(metadata, &root, &c)
+            .await
+            .err()
+            .expect("MTP weights are absent");
         assert!(err.to_string().contains("needs an MTP head"), "{err:#}");
         Ok(())
     }
@@ -540,22 +423,20 @@ mod tests {
             DType::BF16,
             Device::Cpu,
         );
-        let metadata = |options| HeadMetadata {
-            options: Some(options),
-            draft: None,
-            foreign_mtp: false,
-        };
-        assert!(!metadata(DraftOptions::default()).attach(&root, &c).await?.active());
-        let options = DraftOptions {
-            drafter: Drafter::Mtp,
-            ..Default::default()
-        };
-        let error = metadata(options)
-            .attach(&root, &c)
-            .await
-            .err()
-            .expect("MTP requires a full-attention target layer");
-        assert!(error.to_string().contains("full-attention"), "{error:#}");
+        let bytes = clumsy_nn::VarStore::new().to_safetensors().await?;
+        let mut source = SourceArchive::from_bytes(&bytes)?;
+        for drafter in [Drafter::Auto, Drafter::Mtp] {
+            let mut load = ModelLoadOptions::default();
+            load.drafting.drafter = drafter;
+            let metadata = HeadMetadata::read(&mut source, &load, EmbeddedHeads::DsparkThenMtp, Mtp::reads)?;
+            let result = Speculator::attach(metadata, &root, &c).await;
+            if drafter == Drafter::Auto {
+                assert!(!result?.active());
+            } else {
+                let error = result.err().expect("MTP requires a full-attention target layer");
+                assert!(error.to_string().contains("full-attention"), "{error:#}");
+            }
+        }
         Ok(())
     }
 }

@@ -2,6 +2,7 @@
 use super::{
     KvFormat,
     LoadedModel,
+    ModelFuture,
     ModelLoadOptions,
 };
 use anyhow::{
@@ -18,8 +19,6 @@ use clumsy_nn::{
 use std::{
     any::Any,
     fmt::Debug,
-    future::Future,
-    pin::Pin,
     rc::Rc,
 };
 
@@ -27,6 +26,10 @@ use std::{
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ModelCapabilities {
     pub training: bool,
+    /// Recompute decoder blocks during resident LoRA training.
+    pub activation_checkpointing: bool,
+    /// Native projection export using the registered decoder's layer geometry.
+    pub projection_encoding: bool,
     pub resident_placement: bool,
     /// Default for an omitted text inference request, not a list of allowed codecs.
     pub default_kv_format: KvFormat,
@@ -40,6 +43,8 @@ pub struct ModelCapabilities {
 impl ModelCapabilities {
     pub(crate) const INFERENCE_ONLY: Self = Self {
         training: false,
+        activation_checkpointing: false,
+        projection_encoding: false,
         resident_placement: false,
         default_kv_format: KvFormat::Bf16,
         packed_weights: true,
@@ -63,9 +68,8 @@ impl ModelCapabilities {
         Ok(format)
     }
 }
-pub(crate) type ModelLoadFuture<'a> = Pin<Box<dyn Future<Output = Result<LoadedModel>> + 'a>>;
-pub(crate) type AdapterFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<(clumsy_nn::LoraConfig, clumsy_nn::LoraFactors)>> + 'a>>;
+pub(crate) type ModelLoadFuture<'a> = ModelFuture<'a, LoadedModel>;
+pub(crate) type AdapterFuture<'a> = ModelFuture<'a, (clumsy_nn::LoraConfig, clumsy_nn::LoraFactors)>;
 pub(crate) trait ModelConfig: Debug {
     fn as_any(&self) -> &dyn Any;
     fn to_json(&self) -> Result<serde_json::Value>;
@@ -79,6 +83,7 @@ pub(crate) trait ModelConfig: Debug {
         false
     }
     fn vocab_size(&self) -> usize;
+    fn layer_count(&self) -> usize;
     fn max_seq_len(&self) -> usize;
     fn evaluation_bos(&self) -> Result<Option<clumsy_nn::U24>> {
         Ok(None)
@@ -312,6 +317,14 @@ impl TransformerConfig {
     }
     pub fn vocab_size(&self) -> usize {
         self.inner.vocab_size()
+    }
+    pub(super) fn projection_layer_count(&self) -> Result<usize> {
+        ensure!(
+            self.capabilities().projection_encoding,
+            "no export encoding policy for {}",
+            self.model_type()
+        );
+        Ok(self.inner.layer_count())
     }
     pub fn max_seq_len(&self) -> usize {
         self.inner.max_seq_len()

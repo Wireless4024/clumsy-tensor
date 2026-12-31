@@ -21,9 +21,7 @@ use clumsy_compute::ops::Clamp;
 use clumsy_nn::{
     DType,
     Device,
-    LoadMode,
     Placement,
-    PlacementOwner,
     Result,
     SourceArchive,
     Tensor,
@@ -35,7 +33,7 @@ mod config;
 mod layers;
 mod stream;
 mod transformer;
-use config::extent;
+use clumsy_nn::resource::bytes;
 pub use config::{
     Codes,
     Config,
@@ -53,24 +51,15 @@ use transformer::Transformer;
 
 /// Resident file-backed loading. Phase memory covers model/loading backing;
 /// execution tensors and retained observations require additional memory.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct LoadOptions {
-    pub weight_budget: u64,
-    pub weight_block_bytes: Option<u64>,
-    pub phase_memory: clumsy_nn::resource::MemoryPolicy,
-    pub retained_host_bytes: u64,
-    pub progress: Option<crate::progress::LoadProgress>,
-}
-impl Default for LoadOptions {
-    fn default() -> Self {
-        Self {
-            weight_budget: u64::MAX,
-            weight_block_bytes: crate::ModelLoadOptions::default().weight_block_bytes,
-            phase_memory: Default::default(),
-            retained_host_bytes: 0,
-            progress: None,
-        }
-    }
+    pub resident: crate::ResidentOptions,
+    /// Training without a selection optimizes the full dense component.
+    pub mode: clumsy_nn::LoadMode,
+    /// Train only the selected adapter factors.
+    pub lora: Option<clumsy_nn::LoraConfig>,
+    /// Apply captured PEFT factors for frozen inference.
+    pub adapter: Option<clumsy_nn::peft::AdapterFile>,
 }
 
 /// Resident waveform decoder. It loads only executed `decoder.*`
@@ -123,66 +112,10 @@ impl Decoder {
 
     /// Load a tokenizer directory, or a safetensors file/index with adjacent
     /// config.json. For a TTS bundle, pass its `speech_tokenizer` directory.
-    pub async fn load(path: impl AsRef<Path>, device: Device) -> Result<Self> {
-        Self::load_with_options(path, device, LoadOptions::default()).await
-    }
     pub async fn load_with_options(path: impl AsRef<Path>, device: Device, options: LoadOptions) -> Result<Self> {
-        Self::load_mode(path.as_ref(), device, options, Default::default()).await
-    }
-    /// Decode with frozen PEFT factors on top of the original F32 codec checkpoint.
-    /// In a TTS bundle, `path` is the `speech_tokenizer` directory, not the talker root.
-    pub async fn load_with_adapter(
-        path: impl AsRef<Path>,
-        device: Device,
-        adapter: &clumsy_nn::peft::AdapterFile,
-    ) -> Result<Self> {
-        let (config, factors) = adapter.read().await?;
-        Self::load_mode(
-            path.as_ref(),
-            device,
-            LoadOptions::default(),
-            crate::ModelLoadOptions {
-                lora: Some(config),
-                lora_factors: Some(factors),
-                ..Default::default()
-            },
-        )
-        .await
-    }
-    /// Train the dense F32 decoder or only selected Linear and 1×1 convolution adapters on offline waveform losses.
-    pub async fn load_for_training(
-        path: impl AsRef<Path>,
-        device: Device,
-        lora: Option<clumsy_nn::LoraConfig>,
-    ) -> Result<Self> {
-        Self::load_mode(
-            path.as_ref(),
-            device,
-            LoadOptions::default(),
-            crate::ModelLoadOptions {
-                mode: LoadMode::Training,
-                lora,
-                ..Default::default()
-            },
-        )
-        .await
-    }
-    async fn load_mode(
-        path: &Path,
-        device: Device,
-        options: LoadOptions,
-        policy: crate::ModelLoadOptions,
-    ) -> Result<Self> {
+        let path = path.as_ref();
         let config = Config::from_json(crate::pretrained::checkpoint_sidecar(path)?)?;
-        Self::from_archive_admitted(
-            config,
-            SourceArchive::open(path).await?,
-            device,
-            options,
-            policy,
-            |_| Ok(()),
-        )
-        .await
+        Self::from_archive(config, SourceArchive::open(path).await?, device, options).await
     }
     pub async fn from_archive(
         config: Config,
@@ -190,58 +123,28 @@ impl Decoder {
         device: Device,
         options: LoadOptions,
     ) -> Result<Self> {
-        Self::from_archive_admitted(config, source, device, options, Default::default(), |_| Ok(())).await
+        let policy = crate::model::ComponentWeights::speech(options.mode, options.lora, options.adapter)?;
+        Self::from_archive_admitted(config, source, device, options.resident, policy, |_| Ok(())).await
     }
     pub(crate) async fn from_archive_admitted(
         config: Config,
         source: SourceArchive<'_>,
         device: Device,
-        options: LoadOptions,
-        policy: crate::ModelLoadOptions,
+        options: crate::ResidentOptions,
+        policy: crate::model::ComponentWeights,
         admit: impl FnOnce(&Placement) -> Result<()>,
     ) -> Result<Self> {
         config.supports()?;
-        options.phase_memory.validate()?;
-        ensure!(
-            options.retained_host_bytes <= isize::MAX as u64,
-            "retained host usage exceeds addressable extent"
-        );
+        let load = options.begin(policy.mode)?;
         Self::validate_source(&source)?;
-        let policy = crate::ModelLoadOptions {
-            weight_block_bytes: options.weight_block_bytes,
-            phase_memory: options.phase_memory,
-            retained_host_bytes: options.retained_host_bytes,
-            progress: options.progress,
-            ..policy
-        };
-        if let Some(progress) = &policy.progress {
-            progress.clear_memory();
-        }
-        let loading = crate::model::ResidentLoading::new(&source, &device, &policy);
-        let placement = Placement::from_archive(
-            source.into_owned(),
-            vec![PlacementOwner::new(
-                "qwen3_tts_codec",
-                device.clone(),
-                options.weight_budget,
-            )],
-        )?;
-        if let Some(config) = &policy.lora {
-            placement.configure_lora(config)?;
-        }
-        let mut model = Self::declare(config, placement, device).await?;
-        model.training = loading
-            .materialize_admitted(
-                &model.placement,
-                None,
-                || Ok(crate::decoder::StateSpec::default()),
+        load.component("qwen3_tts_codec", source, &device)?
+            .load(
+                &policy,
                 admit,
+                |placement| Self::declare(config, placement, device),
+                |model| &mut model.training,
             )
-            .await?;
-        if let Some(progress) = &policy.progress {
-            progress.stage("ready");
-        }
-        Ok(model)
+            .await
     }
     async fn declare(config: Config, placement: Placement, device: Device) -> Result<Self> {
         let v = placement.builder(DType::F32)?.pp("decoder");
@@ -312,15 +215,24 @@ impl Decoder {
 
     /// Return F32 `[batch, 1, frames * 1920]` on the model's device, clamped to
     /// [-1,1]. No resampling, persistent KV state or audio history is retained.
-    pub async fn decode(&self, codes: &Codes) -> Result<Tensor> {
-        self.decode_observed(codes, |_, _| {}).await
+    pub fn decode(&self, codes: &Codes) -> impl Future<Output = Result<Tensor>> {
+        self.decode_observed(codes, |_, _| {})
     }
     /// Observation tensors retain their full batch axes. Keeping clones extends
     /// allocation lifetimes and can use substantially more memory than decoding.
-    pub async fn decode_observed(&self, codes: &Codes, mut observe: impl FnMut(&str, &Tensor)) -> Result<Tensor> {
+    pub async fn decode_observed(&self, codes: &Codes, observe: impl FnMut(&str, &Tensor)) -> Result<Tensor> {
         self.validate_codes(codes)?;
+        self.execute(codes, None, observe, || Ok(())).await
+    }
+    async fn execute(
+        &self,
+        codes: &Codes,
+        state: Option<&mut stream::State>,
+        mut observe: impl FnMut(&str, &Tensor),
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<Tensor> {
         let execution = self.placement.prepare_execution(&self.device).await?;
-        let result = self.decode_inner(codes, &mut observe).await;
+        let result = self.decode_inner(codes, state, &mut observe, &mut check).await;
         execution.finish().await?;
         result
     }
@@ -339,43 +251,92 @@ impl Decoder {
             codes.values.iter().all(|&id| (id as usize) < c.codebook_size),
             "codec ID is outside its codebook"
         );
-        extent(&[codes.batch, codes.frames, 1920, c.decoder_dim / 16])?;
-        extent(&[
-            codes.batch,
-            c.transformer.num_attention_heads,
-            codes.frames,
-            codes.frames,
-        ])?;
+        bytes(
+            4,
+            &[codes.batch, codes.frames, super::SAMPLES_PER_FRAME, c.decoder_dim / 16],
+        )?;
+        bytes(
+            4,
+            &[
+                codes.batch,
+                c.transformer.num_attention_heads,
+                codes.frames,
+                codes.frames,
+            ],
+        )?;
         Ok(())
     }
-    async fn decode_inner(&self, codes: &Codes, observe: &mut impl FnMut(&str, &Tensor)) -> Result<Tensor> {
+    // Whole utterances and chunks run the same stages. Only the stream carries
+    // causal history across calls; the two stride-sized kernels need none.
+    async fn decode_inner(
+        &self,
+        codes: &Codes,
+        mut state: Option<&mut stream::State>,
+        observe: &mut impl FnMut(&str, &Tensor),
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Tensor> {
         let x = self.quantizer.forward(codes, &self.device, observe).await?;
         observe("quantizer", &x);
-        let x = self.pre_conv.forward(&x).await?;
+        check()?;
+        let x = self
+            .pre_conv
+            .forward_with_history(&x, state.as_deref_mut().map(|s| &mut s.pre_conv))
+            .await?;
         observe("pre_conv", &x);
+        check()?;
         let mut x = self
             .transformer
-            .forward(&x.transpose(1, 2)?.contiguous().await?, observe)
+            .forward(
+                &x.transpose(1, 2)?.contiguous().await?,
+                state.as_ref().map_or(0, |s| s.position),
+                state.as_deref_mut().map(|s| &mut s.transformer),
+                observe,
+            )
             .await?
             .transpose(1, 2)?
             .contiguous()
             .await?;
+        check()?;
         for (i, (conv, next)) in self.upsample.iter().enumerate() {
             x = conv.forward(&x).await?;
             observe(&format!("upsample.{i}.0"), &x);
-            x = next.forward(&x, &format!("upsample.{i}.1"), observe).await?;
+            x = next
+                .forward(
+                    &x,
+                    state.as_deref_mut().map(|s| &mut s.upsample[i]),
+                    &format!("upsample.{i}.1"),
+                    observe,
+                )
+                .await?;
+            check()?;
         }
-        x = self.input.forward(&x).await?;
+        x = self
+            .input
+            .forward_with_history(&x, state.as_deref_mut().map(|s| &mut s.input))
+            .await?;
         observe("decoder.0", &x);
+        check()?;
         for (i, block) in self.blocks.iter().enumerate() {
-            x = block.forward(&x, &format!("decoder.{}", i + 1), observe).await?;
+            x = block
+                .forward(
+                    &x,
+                    state.as_deref_mut().map(|s| &mut s.blocks[i]),
+                    &format!("decoder.{}", i + 1),
+                    observe,
+                )
+                .await?;
+            check()?;
         }
         x = self.activation.forward(&x).await?;
         observe("decoder.5", &x);
-        x = self.output.forward(&x).await?;
+        x = self
+            .output
+            .forward_with_history(&x, state.map(|s| &mut s.output))
+            .await?;
         observe("decoder.6", &x);
         x = x.apply(Clamp::new(-1f32, 1f32)?).await?;
         observe("waveform", &x);
+        check()?;
         Ok(x)
     }
 }
@@ -396,15 +357,14 @@ struct Codebook {
     width: usize,
 }
 impl Codebook {
-    async fn load(v: VarBuilder, bins: usize, width: usize) -> Result<Self> {
-        v.with_group("codebook", async |v| {
+    fn load(v: VarBuilder, bins: usize, width: usize) -> impl Future<Output = Result<Self>> {
+        v.with_group("codebook", async move |v| {
             Ok(Self {
                 sum: dense_weight(&v, &[bins, width], "embedding_sum").await?,
                 usage: dense_weight(&v, &[bins], "cluster_usage").await?,
                 width,
             })
         })
-        .await
     }
     async fn forward(&self, ids: &[u32], batch: usize, frames: usize, device: &Device) -> Result<Tensor> {
         let ids = Tensor::from_slice_on(ids, &[ids.len()], device).await?;

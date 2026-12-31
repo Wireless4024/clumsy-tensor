@@ -47,7 +47,7 @@ impl Placement {
         let runtime = self.inner.runtime.try_borrow()?;
         runtime.ready()?;
         ensure!(
-            runtime.training.is_none()
+            runtime.training().is_none()
                 && self.inner.lora.try_borrow()?.is_none()
                 && runtime.pending_qat_scopes.is_none()
                 && runtime.qat.is_none(),
@@ -90,7 +90,7 @@ impl Placement {
             .try_borrow_mut()
             .context("placement store is borrowed")?;
         runtime.ready()?;
-        ensure!(runtime.training.is_none(), "training state is already materialized");
+        ensure!(runtime.training().is_none(), "training state is already materialized");
         ensure!(
             runtime.pending_qat_scopes.is_none() && runtime.qat.is_none(),
             "full-rank selection excludes QAT"
@@ -223,7 +223,7 @@ impl Placement {
             .context("adapter materialization is busy")?
             .as_mut()
         {
-            return lora.materialize(self, true).await;
+            return lora.materialize(self, super::lora::Materialization::Training).await;
         }
         let mut runtime = self
             .inner
@@ -243,7 +243,7 @@ impl Placement {
                 .is_some_and(crate::HfFp8Config::is_tensorwide),
             "HF tensorwide FP8 training materialization cannot preserve its activation policy in native state"
         );
-        if let Some(store) = &runtime.training {
+        if let Some(store) = runtime.training() {
             return Ok(store.clone());
         }
         let store = VarStore::for_training()?;
@@ -255,7 +255,7 @@ impl Placement {
             "resident training requires inactive protected groups, not streamed residency"
         );
         ensure!(
-            runtime.loading.is_none(),
+            matches!(runtime.mode, super::Mode::Synchronous),
             "resident training materialization uses the synchronous source path, not a concurrent immutable loader"
         );
         ensure!(
@@ -284,7 +284,7 @@ impl Placement {
             .into_iter()
             .collect::<Option<Vec<_>>>()
             .context("training state is outside any group")?;
-        for (entry, &owner) in runtime.entries.iter().zip(&owners) {
+        for entry in &runtime.entries {
             let info = &entry.info;
             ensure!(
                 info.role != Role::Buffer,
@@ -297,7 +297,6 @@ impl Placement {
                 "resident trainable parameter {} requires BF16/F32/F64 storage; encoded parameters remain frozen",
                 info.name
             );
-            let _ = owner;
         }
         // Reuse the configured bounded staging allocation. Publishing happens only
         // after every tensor, alias, policy, group and generation check succeeds.
@@ -306,12 +305,21 @@ impl Placement {
             let mut values = Vec::with_capacity(runtime.entries.len());
             let mut allocated = vec![0u64; self.inner.owners.len()];
             for (entry, &owner) in owners.iter().enumerate() {
+                let block = runtime.entries[entry].slots[owner]
+                    .context("training weight has no allocation")?
+                    .block;
                 let info = runtime.entries[entry].info.clone();
                 let source = runtime.entries[entry].source.clone();
                 let device = &self.inner.owners[owner].device;
                 let count = source.len();
-                let resident_bytes = runtime.entries[entry].resident_bytes();
+                let resident_bytes = runtime.blocks[block].bytes as u64;
                 let master = runtime.entries[entry].master_bytes.is_some();
+                let remaining = runtime.cache.budgets[owner] - allocated[owner] - resident_bytes;
+                if info.encoding.is_none() {
+                    // Dense variables allocate outside the pool and cannot reuse
+                    // idle encoded storage left by a previous projection.
+                    runtime.cache.pools[owner].trim_to(usize::try_from(remaining)?);
+                }
                 let mut bytes = std::mem::take(&mut runtime.cache.source_buffer);
                 let read = async {
                     if bytes.len() < count {
@@ -384,10 +392,14 @@ impl Placement {
                 .await;
                 runtime.cache.source_buffer = bytes;
                 let value = loaded.with_context(|| format!("resident state {}", info.name))?;
-                values.push(value);
-                allocated[owner] += resident_bytes as u64;
-                runtime.cache.stats.peak_allocated_bytes[owner] =
-                    runtime.cache.stats.peak_allocated_bytes[owner].max(allocated[owner]);
+                allocated[owner] += resident_bytes;
+                if master && info.encoding.is_some() {
+                    // The temporary encoded projection has returned to the
+                    // pool. Keep only idle space that fits beside the masters.
+                    runtime.cache.pools[owner].trim_to(usize::try_from(remaining)?);
+                }
+                runtime.cache.charge(owner, allocated[owner])?;
+                values.push((block, value));
             }
             for (alias, target) in runtime.aliases() {
                 if store.contains(target)? {
@@ -396,7 +408,7 @@ impl Placement {
             }
             let registry = store.group_registry();
             for group in self.groups()?.into_iter().filter(|_| !selective) {
-                let declaration = registry.begin(&group.id, group.kind)?;
+                let declaration = registry.begin(group.id, group.kind)?;
                 for member in group.members {
                     declaration.scope.member(member)?;
                 }
@@ -413,18 +425,12 @@ impl Placement {
                 return Err(error);
             }
         };
-        for (entry, (value, owner)) in values.into_iter().zip(owners).enumerate() {
-            let block = runtime.entries[entry].slots[owner]
-                .context("training weight has no allocation")?
-                .block;
-            let slot = &mut runtime.blocks[block].replica;
-            slot.tensor = Some(value);
-            slot.loads = 1;
-            slot.state = ResidencyState::Ready;
+        for (block, value) in values {
+            runtime.publish(block, value);
         }
         runtime.loaded_groups = runtime.groups.len() as u64;
         let store = store.into_existing();
-        runtime.training = Some(store.clone());
+        runtime.mode = super::Mode::Training(store.clone());
         Ok(store)
     }
 }

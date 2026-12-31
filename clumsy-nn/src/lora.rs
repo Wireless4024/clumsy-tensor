@@ -3,12 +3,118 @@ use crate::{
     DType,
     Device,
     Result,
+    StateInfo,
     Tensor,
     TensorMut,
+    resource,
 };
-use anyhow::ensure;
+use anyhow::{
+    Context,
+    ensure,
+};
 use clumsy_compute::ops::UMul;
-use std::collections::BTreeMap;
+use serde::{
+    Deserialize,
+    Serialize,
+};
+use std::collections::{
+    BTreeMap,
+    BTreeSet,
+    btree_map,
+};
+
+/// Exact construction scopes, including an empty string for a root Linear.
+/// Fresh factors use the model's A initializer or placement's seeded uniform draw;
+/// B starts at zero so the base projection is unchanged.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoraConfig {
+    pub targets: Box<[Box<str>]>,
+    pub rank: usize,
+    pub alpha: f64,
+}
+impl LoraConfig {
+    pub fn check(&self) -> Result<()> {
+        ensure!(!self.targets.is_empty(), "LoRA targets must not be empty");
+        ensure!(
+            self.targets.iter().collect::<BTreeSet<_>>().len() == self.targets.len(),
+            "duplicate LoRA target scope"
+        );
+        self.scaling()?;
+        Ok(())
+    }
+    pub(crate) fn scaling(&self) -> Result<f64> {
+        ensure!(self.rank > 0, "LoRA rank must be positive");
+        ensure!(self.alpha.is_finite(), "LoRA alpha must be finite");
+        let scale = f64::from((self.alpha / self.rank as f64) as f32);
+        ensure!(
+            scale.is_finite() && (self.alpha == 0. || scale != 0.),
+            "LoRA scale must be representable in F32"
+        );
+        Ok(scale)
+    }
+    pub(crate) const FACTOR_SUFFIXES: [&'static str; 2] = ["lora.a.weight", "lora.b.weight"];
+    /// Logical A and B parameter names. A root projection has no leading dot.
+    pub fn factor_names(scope: &str) -> [String; 2] {
+        let separator = if scope.is_empty() { "" } else { "." };
+        Self::FACTOR_SUFFIXES.map(|suffix| format!("{scope}{separator}{suffix}"))
+    }
+    pub(crate) fn factor_shapes(&self, input: usize, output: usize) -> [[usize; 2]; 2] {
+        [[self.rank, input], [output, self.rank]]
+    }
+    /// Checked storage for both F32 factors of one projection, in bytes.
+    pub fn factor_bytes(&self, input: usize, output: usize) -> Result<u64> {
+        let [a, b] = self.factor_shapes(input, output);
+        resource::add(&[resource::bytes(4, &a)?, resource::bytes(4, &b)?])
+    }
+    pub(crate) fn selects(&self, scope: &str) -> bool {
+        self.targets.iter().any(|target| target.as_ref() == scope)
+    }
+    /// Only selected projections enter the construction report, once per scope.
+    pub(crate) fn declare<'a, T>(
+        &self,
+        built: &'a mut BTreeMap<String, T>,
+        scope: &str,
+        input: usize,
+        output: usize,
+    ) -> Result<Option<btree_map::VacantEntry<'a, String, T>>> {
+        if !self.selects(scope) {
+            return Ok(None);
+        }
+        check_dimensions(scope, input, output)?;
+        let btree_map::Entry::Vacant(entry) = built.entry(scope.into()) else {
+            anyhow::bail!("LoRA scope {scope:?} was constructed more than once");
+        };
+        Ok(Some(entry))
+    }
+    pub(crate) fn check_constructed<T>(&self, built: &BTreeMap<String, T>) -> Result<()> {
+        for target in &self.targets {
+            ensure!(
+                built.contains_key(target.as_ref()),
+                "LoRA target {target:?} was not constructed as an adapter-capable projection"
+            );
+        }
+        Ok(())
+    }
+    pub(crate) async fn fresh_factors(
+        &self,
+        input: usize,
+        output: usize,
+        device: &Device,
+        init_a: impl AsyncFnOnce(&[usize]) -> Result<TensorMut>,
+    ) -> Result<(TensorMut, TensorMut)> {
+        let [a, b] = self.factor_shapes(input, output);
+        Ok((init_a(&a).await?, TensorMut::full(0f32, &b, device).await?))
+    }
+}
+
+pub(crate) fn check_dimensions(scope: &str, input: usize, output: usize) -> Result<()> {
+    ensure!(
+        input > 0 && output > 0,
+        "LoRA target {scope:?} has an empty feature dimension"
+    );
+    Ok(())
+}
 
 /// Bias-free adapter factors. The projection retains ownership of its base weight.
 #[derive(Clone, Debug)]
@@ -31,6 +137,25 @@ impl LoraState {
     pub fn scaling(&self) -> f64 {
         self.scale
     }
+    /// Multiply before scaling: folding the scale into a factor can overflow in F32.
+    async fn delta(&self, device: &Device) -> Result<Tensor> {
+        let a = self.a.detach().to_device(device).await?;
+        let b = self.b.detach().to_device(device).await?;
+        b.matmul(&a, None).await?.apply(UMul(self.scale as f32)).await
+    }
+    /// Merge on the F32 base's device. Native weights keep their owner; an archive
+    /// decoded on the host brings only the factors across. Export also measures the delta.
+    pub(crate) async fn merge_weight(&self, base: Tensor, info: &StateInfo) -> Result<(Tensor, Tensor)> {
+        let mut delta = self.delta(&base.device().to_owned()).await?;
+        if info.shape.len() > 2 {
+            // A pointwise convolution stores the matrix with trailing unit axes.
+            delta = delta
+                .reshape(info.shape.as_slice())
+                .with_context(|| format!("LoRA factors do not match the shape of {}", info.name))?;
+        }
+        let merged = base.detach().add_same_shape(&delta).await?;
+        Ok((merged, delta))
+    }
     /// The scaled update for a projection's input, in factor precision.
     pub(crate) async fn residual(&self, input: &Tensor) -> Result<Tensor> {
         let mut input = input.to_dtype(self.a.dtype()).await?;
@@ -48,6 +173,16 @@ impl LoraState {
         update.apply(UMul(self.scale as f32)).await
     }
 }
+
+/// Check host F32 values before packing or after rounding to the dense storage type.
+pub(crate) fn check_merged_weight(name: &str, values: &Tensor) -> Result<()> {
+    ensure!(
+        values.as_slice::<f32>()?.iter().all(|value| value.is_finite()),
+        "non-finite merged weight {name}"
+    );
+    Ok(())
+}
+
 /// Add a factor-precision residual to the output of its projection. A half-precision
 /// output is widened to factor precision for the add, so the sum is rounded to the
 /// output's type once, as PEFT adds an adapter to a half-precision layer; rounding the
@@ -84,18 +219,14 @@ impl LoraFactors {
         Self::default()
     }
     /// Snapshot the selected trainable A/B parameters without retaining the base.
-    pub async fn from_parameters(config: &crate::LoraConfig, parameters: &crate::Parameters) -> Result<Self> {
+    pub async fn from_parameters(config: &LoraConfig, parameters: &crate::Parameters) -> Result<Self> {
         let mut factors = Self::new();
         config.check()?;
         for target in &config.targets {
-            let prefix = if target.is_empty() {
-                String::new()
-            } else {
-                format!("{target}.")
-            };
-            let a = parameters.get(&format!("{prefix}lora.a.weight"))?.variable().tensor();
-            let b = parameters.get(&format!("{prefix}lora.b.weight"))?.variable().tensor();
-            factors.insert(target, a, b).await?;
+            let [a, b] = LoraConfig::factor_names(target);
+            let a = parameters.get(&a)?.variable().tensor();
+            let b = parameters.get(&b)?.variable().tensor();
+            factors.insert(target.as_ref(), a, b).await?;
         }
         Ok(factors)
     }
@@ -137,20 +268,19 @@ impl LoraFactors {
     }
 }
 
-pub(crate) fn scaling(rank: usize, alpha: f64) -> Result<f64> {
-    ensure!(rank > 0, "LoRA rank must be positive");
-    ensure!(alpha.is_finite(), "LoRA alpha must be finite");
-    let scale = f64::from((alpha / rank as f64) as f32);
-    ensure!(
-        scale.is_finite() && (alpha == 0. || scale != 0.),
-        "LoRA scale must be representable in F32"
-    );
-    Ok(scale)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn factor_pair_must_fit_even_when_each_matrix_fits() {
+        let config = LoraConfig {
+            targets: Box::new([Box::default()]),
+            rank: isize::MAX as usize / 8 + 1,
+            alpha: 1.,
+        };
+        assert!(config.factor_bytes(1, 1).is_err());
+    }
 
     /// The residual is half a step of the output type plus a part too small for that
     /// type to hold. Rounded by itself it is exactly half a step, and one added to it

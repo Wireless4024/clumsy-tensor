@@ -12,6 +12,7 @@ use clumsy_nn::{
         MemoryPolicy,
     },
 };
+use clumsy_transformer::ResidentOptions;
 use clumsy_transformer::{
     PretrainedOptions,
     qwen::qwen3_tts::{
@@ -21,13 +22,11 @@ use clumsy_transformer::{
         codec::{
             Codes,
             Decoder,
-            LoadOptions,
         },
         generator::{
             CodeSelection,
             FinishReason,
             GenerationOptions,
-            GreedyOptions,
             Model,
             TextProcessor,
         },
@@ -176,15 +175,12 @@ async fn check(root: &Path, device: Device, seeded: bool) -> Result<()> {
     let mut answers = SourceArchive::open(root.join(reference.tensor_file)).await?;
     for case in reference.cases {
         let synthesis = Synthesizer::resolve(&case.checkpoint, PretrainedOptions::default()).await?;
-        let generation = GreedyOptions {
-            max_frames: case.max_frames,
-            ..Default::default()
-        };
+        let generation = GenerationOptions::greedy(case.max_frames);
         synthesis.validate_request(
             &case.text,
             clumsy_transformer::qwen::qwen3_tts::Voice::Preset(&case.speaker),
             &case.language,
-            &generation.clone().into(),
+            &generation,
         )?;
         assert!(
             synthesis
@@ -192,7 +188,7 @@ async fn check(root: &Path, device: Device, seeded: bool) -> Result<()> {
                     " ",
                     clumsy_transformer::qwen::qwen3_tts::Voice::Preset(&case.speaker),
                     &case.language,
-                    &generation.clone().into()
+                    &generation,
                 )
                 .is_err()
         );
@@ -202,7 +198,7 @@ async fn check(root: &Path, device: Device, seeded: bool) -> Result<()> {
                     &case.text,
                     clumsy_transformer::qwen::qwen3_tts::Voice::Preset("unknown"),
                     &case.language,
-                    &generation.clone().into()
+                    &generation,
                 )
                 .is_err()
         );
@@ -212,21 +208,17 @@ async fn check(root: &Path, device: Device, seeded: bool) -> Result<()> {
                     &case.text,
                     clumsy_transformer::qwen::qwen3_tts::Voice::Preset(&case.speaker),
                     &case.language,
-                    &GreedyOptions {
-                        max_frames: 301,
-                        ..Default::default()
-                    }
-                    .into()
+                    &GenerationOptions::greedy(301),
                 )
                 .is_err()
         );
         if !seeded {
-            let model = Model::load(&case.checkpoint, device.clone()).await?;
+            let model = Model::load_with_options(&case.checkpoint, device.clone(), Default::default()).await?;
             let text = TextProcessor::load(&case.checkpoint, model.config())?;
             let codes = model
-                .generate_greedy(
+                .generate(
                     &text.encode(&case.text)?,
-                    clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset(&case.speaker),
+                    clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice::Preset(&case.speaker),
                     &case.language,
                     generation.clone(),
                 )
@@ -256,8 +248,8 @@ async fn check(root: &Path, device: Device, seeded: bool) -> Result<()> {
                     &case.language,
                     device.clone(),
                     SynthesisOptions {
-                        generation: generation.clone().into(),
-                        load: LoadOptions {
+                        generation: generation.clone(),
+                        load: ResidentOptions {
                             phase_memory: MemoryPolicy {
                                 host_bytes: Some(1),
                                 ..Default::default()
@@ -281,14 +273,15 @@ async fn check(root: &Path, device: Device, seeded: bool) -> Result<()> {
                 &case.language,
                 device.clone(),
                 SynthesisOptions {
-                    generation: generation.into(),
+                    generation,
                     ..Default::default()
                 },
             )
             .await?;
-        assert_eq!(actual.sample_rate, 24_000);
-        assert_eq!(actual.frames, case.frames);
-        assert_eq!(actual.samples.len(), case.frames * 1920);
+        assert_eq!(synthesis.sample_rate(), 24_000);
+        assert_eq!(actual.waveform.frames(), case.frames);
+        let samples = actual.waveform.samples();
+        assert_eq!(samples.len(), case.frames * 1920);
         let reason = match actual.finish_reason {
             FinishReason::Eos => "stop",
             FinishReason::Length => "length",
@@ -298,10 +291,10 @@ async fn check(root: &Path, device: Device, seeded: bool) -> Result<()> {
             .load_tensor(&format!("{}.waveform", case.name), &Device::Cpu)
             .await?;
         let expected = expected.as_slice::<f32>()?;
-        assert_eq!(expected.len(), actual.samples.len());
+        assert_eq!(expected.len(), samples.len());
         let mut max_abs = 0f32;
         let mut failures = 0;
-        for (&a, &b) in actual.samples.iter().zip(expected.iter()) {
+        for (&a, &b) in samples.iter().zip(expected.iter()) {
             ensure!(
                 a.is_finite() && b.is_finite() && a.abs() <= 1.,
                 "nonfinite or unclamped speech sample"
@@ -313,8 +306,8 @@ async fn check(root: &Path, device: Device, seeded: bool) -> Result<()> {
         println!(
             "TTS_SYNTHESIS {}: frames={} reason={reason} samples={} mismatches={failures} max_abs={max_abs:.9} elapsed={:.3}s",
             case.name,
-            actual.frames,
-            actual.samples.len(),
+            actual.waveform.frames(),
+            samples.len(),
             started.elapsed().as_secs_f64()
         );
         ensure!(failures == 0, "{}: strict F32 waveform gate failed", case.name);
@@ -372,11 +365,11 @@ async fn cpu_sampled_synthesis_replays_native_seed() -> Result<()> {
             },
         )
         .await?;
-    assert_eq!(first.samples, second.samples);
+    assert_eq!(first.waveform, second.waveform);
     assert_eq!(first.seed, 721);
-    assert_eq!(first.frames, 2);
+    assert_eq!(first.waveform.frames(), 2);
     assert_eq!(first.finish_reason, FinishReason::Length);
-    assert_eq!(first.sample_rate, 24000);
+    assert_eq!(synthesis.sample_rate(), 24000);
     Ok(())
 }
 
@@ -398,22 +391,16 @@ async fn streaming_reference(root: &Path, device: Device) -> Result<()> {
                     &case.language,
                     device.clone(),
                     SynthesisOptions {
-                        generation: GreedyOptions {
-                            max_frames: case.max_frames,
-                            ..Default::default()
-                        }
-                        .into(),
+                        generation: GenerationOptions::greedy(case.max_frames),
                         ..Default::default()
                     },
                     StreamingOptions { chunk_frames },
                     async |chunk| {
-                        assert_eq!(chunk.sample_rate, 24_000);
                         assert_eq!(chunk.seed, 0);
                         assert_eq!(chunk.sample_offset, samples.len());
-                        assert!((1..=chunk_frames).contains(&chunk.frames));
-                        assert_eq!(chunk.samples.len(), chunk.frames * 1920);
-                        assert_eq!(chunk.samples.capacity(), chunk.samples.len());
-                        samples.extend_from_slice(&chunk.samples);
+                        assert!((1..=chunk_frames).contains(&chunk.waveform.frames()));
+                        assert_eq!(chunk.waveform.samples().len(), chunk.waveform.frames() * 1920);
+                        samples.extend_from_slice(chunk.waveform.samples());
                         chunks += 1;
                         clumsy_runtime::yield_now().await;
                         Ok(())
@@ -471,13 +458,13 @@ async fn streaming_lifecycle(root: &Path, device: Device) -> Result<()> {
         },
         ..Default::default()
     };
-    let model = Model::load(&checkpoint, device.clone()).await?;
+    let model = Model::load_with_options(&checkpoint, device.clone(), Default::default()).await?;
     let processor = TextProcessor::load(&checkpoint, model.config())?;
     let tokens = processor.encode(input)?;
     let expected = model
         .generate(
             &tokens,
-            clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset("ryan"),
+            clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice::Preset("ryan"),
             "english",
             options.clone(),
         )
@@ -486,7 +473,7 @@ async fn streaming_lifecycle(root: &Path, device: Device) -> Result<()> {
     let actual = model
         .generate_frames_checked(
             &tokens,
-            clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset("ryan"),
+            clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice::Preset("ryan"),
             "english",
             options.clone(),
             || Ok(()),
@@ -508,7 +495,7 @@ async fn streaming_lifecycle(root: &Path, device: Device) -> Result<()> {
     let error = model
         .generate_frames_checked(
             &tokens,
-            clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset("ryan"),
+            clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice::Preset("ryan"),
             "english",
             options.clone(),
             || Ok(()),
@@ -529,7 +516,7 @@ async fn streaming_lifecycle(root: &Path, device: Device) -> Result<()> {
     let error = model
         .generate_frames_checked(
             &tokens,
-            clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset("ryan"),
+            clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice::Preset("ryan"),
             "english",
             options.clone(),
             || {
@@ -551,7 +538,7 @@ async fn streaming_lifecycle(root: &Path, device: Device) -> Result<()> {
     let retry = model
         .generate(
             &tokens,
-            clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset("ryan"),
+            clumsy_transformer::qwen::qwen3_tts::generator::TokenizedVoice::Preset("ryan"),
             "english",
             options.clone(),
         )
@@ -563,7 +550,8 @@ async fn streaming_lifecycle(root: &Path, device: Device) -> Result<()> {
     // An independent invocation of the same native codec chunk boundary proves
     // synthesis forwards its exact F32 bits, rather than applying output DSP or
     // an integer conversion. Full-waveform reference parity is checked above.
-    let decoder = Decoder::load(checkpoint.join("speech_tokenizer"), device.clone()).await?;
+    let decoder =
+        Decoder::load_with_options(checkpoint.join("speech_tokenizer"), device.clone(), Default::default()).await?;
     let mut stream = decoder.stream(1, options.max_frames)?;
     let mut expected_bits = Vec::new();
     for frames in expected.frames.chunks(4) {
@@ -617,8 +605,7 @@ async fn streaming_lifecycle(root: &Path, device: Device) -> Result<()> {
                 StreamingOptions::default(),
                 async |chunk| {
                     assert_eq!(chunk.sample_offset, bits.len());
-                    assert_eq!(chunk.samples.capacity(), chunk.samples.len());
-                    bits.extend(chunk.samples.iter().map(|sample| sample.to_bits()));
+                    bits.extend(chunk.waveform.samples().iter().map(|sample| sample.to_bits()));
                     Ok(())
                 },
             )
@@ -637,7 +624,7 @@ async fn streaming_lifecycle(root: &Path, device: Device) -> Result<()> {
             device.clone(),
             SynthesisOptions {
                 generation: options,
-                load: LoadOptions {
+                load: ResidentOptions {
                     phase_memory: MemoryPolicy {
                         host_bytes: Some(1),
                         ..Default::default()

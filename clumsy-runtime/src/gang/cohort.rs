@@ -1569,7 +1569,7 @@ impl Publisher {
         // The window is opened in a span that ends here, and every member of every gang it is
         // sealed with is handed that span with the window.
         #[cfg(feature = "fastrace")]
-        let opening = super::tracing::Opening::begin(&window, &back);
+        let opening = super::tracing::Step::opening(&window, &back);
         #[cfg(feature = "fastrace")]
         let above = opening.above();
         #[cfg(not(feature = "fastrace"))]

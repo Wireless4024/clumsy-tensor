@@ -73,7 +73,7 @@ async fn linear_parent_mlp_and_independent_experts_share_canonical_dependencies(
     );
     let groups = store.residency_groups()?;
     assert_eq!(
-        groups.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(),
+        groups.iter().map(|g| g.id.as_ref()).collect::<Vec<_>>(),
         [
             "model.experts.0",
             "model.experts.1",
@@ -88,10 +88,10 @@ async fn linear_parent_mlp_and_independent_experts_share_canonical_dependencies(
     assert!(
         !groups
             .iter()
-            .any(|g| g.id == "model" || g.id == "model.experts" || g.id.ends_with(".in"))
+            .any(|g| g.id.as_ref() == "model" || g.id.as_ref() == "model.experts" || g.id.ends_with(".in"))
     );
     assert_eq!(
-        groups[3].members,
+        groups[3].members.as_ref(),
         ["model.projection.bias", "model.projection.weight"].map(std::rc::Rc::from)
     );
     let model = Model::build(
@@ -144,7 +144,7 @@ async fn prefixes_bindings_and_root_keep_the_outer_group_but_buffers_stay_separa
         [ResidencyGroup {
             id: "box".into(),
             kind: "outer".into(),
-            members: vec!["constant".into(), "outside.bias".into(), "outside.weight".into()]
+            members: Box::new(["constant".into(), "outside.bias".into(), "outside.weight".into()])
         }]
     );
     let readonly = BTreeMap::from([
@@ -152,13 +152,17 @@ async fn prefixes_bindings_and_root_keep_the_outer_group_but_buffers_stay_separa
         ("cache".into(), Tensor::from_slice(&[0f32], &[1])?),
     ]);
     let vb = VarBuilder::new(readonly, DType::F32, Device::Cpu);
-    vb.with_group("readonly", async |group| {
-        group.get(&[1], "weight", Default::default()).await?;
-        group.get_buffer(&[1], "cache", Init::Zeros).await?;
-        Ok(())
-    })
-    .await?;
-    assert_eq!(vb.residency_groups()?[0].members, ["weight"].map(std::rc::Rc::from));
+    vb.clone()
+        .with_group("readonly", async |group| {
+            group.get(&[1], "weight", Default::default()).await?;
+            group.get_buffer(&[1], "cache", Init::Zeros).await?;
+            Ok(())
+        })
+        .await?;
+    assert_eq!(
+        vb.residency_groups()?[0].members.as_ref(),
+        ["weight"].map(std::rc::Rc::from)
+    );
     Ok(())
 }
 
@@ -194,6 +198,7 @@ async fn failed_or_escaped_declarations_cannot_publish_incomplete_membership() -
     let store = VarStore::new();
     let vb = VarBuilder::from_store(store.clone(), DType::F32, Device::Cpu).pp("retry");
     let failed: Result<()> = vb
+        .clone()
         .with_group("custom", async |group| {
             group.get(&[2], "a", Default::default()).await?;
             assert!(store.to_safetensors().await.is_ok());
@@ -204,14 +209,15 @@ async fn failed_or_escaped_declarations_cannot_publish_incomplete_membership() -
     assert_eq!(store.len(), 1);
     assert!(store.residency_groups().is_err());
     assert!(store.to_safetensors().await.is_ok());
-    vb.with_group("custom", async |group| {
-        group.get(&[2], "a", Default::default()).await?;
-        group.get(&[2], "b", Default::default()).await?;
-        Ok(())
-    })
-    .await?;
+    vb.clone()
+        .with_group("custom", async |group| {
+            group.get(&[2], "a", Default::default()).await?;
+            group.get(&[2], "b", Default::default()).await?;
+            Ok(())
+        })
+        .await?;
     assert_eq!(
-        store.residency_groups()?[0].members,
+        store.residency_groups()?[0].members.as_ref(),
         ["retry.a", "retry.b"].map(std::rc::Rc::from)
     );
     let escaped = vb
@@ -282,7 +288,7 @@ async fn model_and_state_archives_do_not_control_runtime_groups() -> Result<()> 
     );
     for member in ["missing", "tied", "runtime"] {
         let mut bad = expected.clone();
-        bad[0].members.push(member.into());
+        bad[0].members = bad[0].members.iter().cloned().chain([member.into()]).collect();
         assert!(report.clone().with_groups(bad).is_err());
     }
     let mut duplicate = expected.clone();

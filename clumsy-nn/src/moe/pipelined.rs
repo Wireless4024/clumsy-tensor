@@ -3,7 +3,6 @@ use super::{
     ExpertRouting,
     MoeStats,
     RoutedOutput,
-    asynchronous,
 };
 use crate::{
     Module,
@@ -62,8 +61,7 @@ impl ExpertRouting {
             experts.len() == self.expert_count(),
             "expert table differs from routing expert count"
         );
-        let mut output = self.start(input, output_features, max_routed_rows).await?;
-        let owner = input.device().to_owned();
+        let (mut output, owner) = self.start(input, output_features, max_routed_rows).await?;
         let mut pipeline = PipelineStats::default();
         let mut stats = MoeStats {
             routed_rows: self.choices.len(),
@@ -77,23 +75,24 @@ impl ExpertRouting {
             let mut ready: Option<PreparedGroup> = None;
             while let Some(job) = current {
                 let module = &experts[job.id];
-                let group = module
-                    .placement_group(std::slice::from_ref(&job.input))?
-                    .context("selected expert has no single placement group")?;
                 let prepared = match ready.take() {
                     Some(held) => held,
-                    None => loader.prepare(&group).await?,
+                    None => {
+                        let group = module
+                            .placement_group(std::slice::from_ref(&job.input))?
+                            .context("selected expert has no single placement group")?;
+                        loader.prepare(&group).await?
+                    }
                 };
                 // Pack and allocate the next request before enqueueing current
                 // compute; synchronous native allocation must not drain that work.
                 let next = batch.next(input).await?;
                 let run = async {
-                    let result = group
-                        .execute(std::slice::from_ref(&job.input), false, async |inputs| {
+                    let result = prepared
+                        .execute(std::slice::from_ref(&job.input), async |inputs| {
                             module.forward(inputs).await
                         })
                         .await;
-                    prepared.finish().await?;
                     let result = result.with_context(|| format!("execute selected expert {}", job.id))?;
                     ensure!(
                         result.as_tensors().len() == 1,
@@ -136,15 +135,6 @@ impl ExpertRouting {
                 .combine(self, &mut output, output_features, &owner, &mut stats)
                 .await?;
         }
-        let result = RoutedOutput {
-            output: output.into_tensor(),
-            stats,
-        };
-        let result = if self.tokens() == 0 {
-            result
-        } else {
-            asynchronous::finish(result, &owner).await?
-        };
-        Ok((result, pipeline))
+        Ok((self.finish(output, stats, &owner).await?, pipeline))
     }
 }

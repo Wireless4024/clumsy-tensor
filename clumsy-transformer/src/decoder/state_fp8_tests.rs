@@ -6,6 +6,7 @@ use super::super::{
     TokenModel,
 };
 use super::*;
+use crate::decoder::Submission;
 use clumsy_nn::U24;
 use clumsy_tensor::operation::shape;
 use std::cell::Cell;
@@ -79,14 +80,9 @@ impl TokenModel for Model {
     }
 }
 async fn page(storage: &LaneStorage, index: u32) -> Result<(Vec<u8>, Vec<BF16>)> {
-    let fp8 = storage.pools[0].storages()[0]
-        .narrow(2, index as usize, 1)?
-        .copy()
-        .await?;
-    let bf16 = storage.pools[1].storages()[0]
-        .narrow(2, index as usize * 4, 4)?
-        .copy()
-        .await?;
+    let mut tensors = storage.history_storages();
+    let fp8 = tensors.next().unwrap().narrow(2, index as usize, 1)?.copy().await?;
+    let bf16 = tensors.next().unwrap().narrow(2, index as usize * 4, 4)?.copy().await?;
     Ok((fp8.as_slice::<u8>()?.to_vec(), bf16.as_slice::<BF16>()?.to_vec()))
 }
 #[clumsy_compute_macros::test]
@@ -94,7 +90,6 @@ async fn one_shared_fp8_spare_runs_fitting_subsets_and_rejects_a_full_batch_befo
     use crate::decoder::{
         CapacityError,
         ContinuousBatcher,
-        Sampling,
     };
     let model = Model { mode: Cell::new(0) };
     let config = DecoderConfig {
@@ -134,8 +129,8 @@ async fn one_shared_fp8_spare_runs_fitting_subsets_and_rejects_a_full_batch_befo
     }
     decoder.clear();
     let mut batcher = ContinuousBatcher::from_decoder(decoder, std::num::NonZeroUsize::new(8).unwrap(), None)?;
-    let (first, _) = batcher.submit_retained(a.to_vec(), 3, Sampling::default())?;
-    let (second, _) = batcher.submit_retained(b.to_vec(), 3, Sampling::default())?;
+    let (first, _) = batcher.submit_retained(Submission::new(a.to_vec(), 3))?;
+    let (second, _) = batcher.submit_retained(Submission::new(b.to_vec(), 3))?;
     batcher.force_tokens(first, &[U24::new(3); 3])?;
     batcher.force_tokens(second, &[U24::new(4); 3])?;
     assert_eq!(batcher.step().await?.processed_tokens, 2);

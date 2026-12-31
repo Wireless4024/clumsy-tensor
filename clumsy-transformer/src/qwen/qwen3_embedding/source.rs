@@ -16,9 +16,9 @@ use clumsy_nn::resource::{
 pub enum WeightSource {
     Local(PathBuf),
     Hub {
-        repository: String,
-        filename: String,
-        revision: String,
+        repository: Box<str>,
+        filename: Box<str>,
+        revision: Box<str>,
     },
 }
 
@@ -116,17 +116,15 @@ impl Embedder {
         options: LoadOptions,
     ) -> Result<Model> {
         let batch = Batch::new(&self.config, inputs, dimensions, &options)?;
-        let mut policy = crate::ModelLoadOptions::default();
-        if let Some(adapter) = &self.adapter {
-            let (config, factors) = adapter.read().await?;
-            policy.lora = Some(config);
-            policy.lora_factors = Some(factors);
-        }
+        let policy = crate::model::ComponentWeights {
+            adapter: self.adapter.clone(),
+            ..Default::default()
+        };
         Model::from_archive_admitted(
             self.config.clone(),
             self.source.fork(),
             device.clone(),
-            options.clone(),
+            &options.resident,
             policy,
             |placement| batch.admit(placement, &device, &options, false),
         )
@@ -159,8 +157,8 @@ impl Model {
         batch.admit(&self.placement, &self.device, &options, true)?;
         let mut output = Vec::with_capacity(inputs.len());
         for input in inputs {
-            if let Some(progress) = &options.progress {
-                progress.stage("embedding");
+            if let Some(progress) = &options.resident.progress {
+                progress.stage(crate::progress::LoadStage::Embedding);
             }
             output.push(self.embedding(input, Some(batch.dimensions)).await?);
         }
@@ -181,7 +179,7 @@ impl Batch {
             ensure!(
                 !input.is_empty()
                     && input.len() <= config.backbone.max_position_embeddings
-                    && input.iter().all(|id| (id.get() as usize) < config.embedding.vocab_size),
+                    && crate::input::tokens_in_vocab(input, config.embedding.vocab_size),
                 "embedding sequence outside checkpoint bounds"
             );
         }
@@ -199,6 +197,7 @@ impl Batch {
             .and_then(|n| n.checked_add(output_bytes))
             .context("embedding host extent overflow")? as u64;
         let host_bytes = options
+            .resident
             .retained_host_bytes
             .checked_add(host_bytes)
             .context("embedding retained host extent overflow")?;
@@ -250,7 +249,7 @@ pub(super) fn admit_resources(
     let report = bundle.evaluate(
         &[Phase::new("qwen3_embedding", bundle.all_components())],
         &live,
-        options.phase_memory,
+        options.resident.phase_memory,
         |selector| {
             if selector == device.memory_domain() {
                 return placement.resource_capacity(selector);
@@ -263,7 +262,7 @@ pub(super) fn admit_resources(
             anyhow::bail!("retained resource has no execution owner")
         },
     )?;
-    if let Some(progress) = &options.progress {
+    if let Some(progress) = &options.resident.progress {
         progress.memory(bundle, report.clone());
     }
     report.require()
@@ -293,11 +292,11 @@ pub(super) async fn open_local(directory: &Path, weights: Option<&Path>) -> Resu
 }
 
 impl Config {
-    async fn open_weights(&self, path: &Path) -> Result<SourceArchive<'static>> {
+    fn open_weights(&self, path: &Path) -> impl Future<Output = Result<SourceArchive<'static>>> {
         crate::qwen::open_weights(
             path,
             #[cfg(feature = "ggml")]
-            |archive| {
+            move |archive| {
                 use crate::model::gguf::HeadGeometry;
                 self.backbone.geometry(&self.rope)?.check(
                     archive,
@@ -316,7 +315,6 @@ impl Config {
                 Ok(())
             },
         )
-        .await
     }
 }
 

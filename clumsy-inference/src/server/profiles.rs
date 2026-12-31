@@ -9,10 +9,13 @@ use super::configuration::{
     LoadOptions,
     LoadRequest,
     PlacementOverride,
-    Streaming,
-    text,
+    Settings,
 };
-use super::tuning::Options as TuningOptions;
+#[cfg(test)]
+use super::{
+    configuration::Streaming,
+    tuning::Options as TuningOptions,
+};
 use anyhow::{
     Context,
     Result,
@@ -24,10 +27,9 @@ use clumsy_nn::{
     WeightBlocks,
 };
 use clumsy_tensor::DeviceSelector;
-use clumsy_transformer::{
-    WeightSource,
-    decoder::KvFormat,
-};
+#[cfg(test)]
+use clumsy_transformer::WeightSource;
+use clumsy_transformer::decoder::KvFormat;
 use serde::{
     Deserialize,
     Serialize,
@@ -46,13 +48,25 @@ use std::{
     },
 };
 
-const FORMAT: &str = "clumsy.inference.settings.v1";
+pub(super) const FORMAT: &str = "clumsy.inference.settings.v1";
 const GENERATION: &str = "generation_config.json";
 const FIRST_BOOT: &str = include_str!("profiles/generation_config.json");
 const MAX_PROFILE_DEPTH: usize = 32;
 
 pub(super) mod catalog;
+pub(super) mod media;
 pub(super) mod models;
+pub(super) mod store;
+
+// Text keys and media directories can overlap: their file names are disjoint.
+// Only the private allocation tree is outside the profile namespace.
+const MANAGED_DIRECTORY: &str = "model-cache";
+const DISABLED: &str = "profile saving is disabled by --no-profile";
+
+/// A PEFT package can link its sidecar and factors to separate allocations.
+fn adapter_files(directory: &Path) -> [PathBuf; 2] {
+    [clumsy_nn::peft::CONFIG, clumsy_nn::peft::WEIGHTS].map(|name| directory.join(name))
+}
 
 /// Do not follow a symlink in place of a profile or cache directory.
 pub(super) fn real_directory(path: &Path, allow_missing: bool) -> Result<bool> {
@@ -79,45 +93,14 @@ impl GenerationDefaults {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Settings {
-    #[serde(default)]
-    tuning: TuningOptions,
-    #[serde(default)]
-    phase_memory: clumsy_nn::resource::MemoryPolicy,
-    format: String,
-    source: Option<Source>,
-    #[serde(default, with = "text")]
-    device: Option<DeviceSelector>,
-    max_seq_len: Option<u32>,
-    #[serde(default, with = "text")]
-    kv_format: Option<KvFormat>,
-    max_cache_bytes: Option<u64>,
-    max_host_bytes: Option<u64>,
-    disk_cache_dir: Option<PathBuf>,
-    max_disk_bytes: Option<u64>,
-    max_disk_files: Option<usize>,
-    cache_mode: Option<clumsy_transformer::decoder::CacheMode>,
-    host_backup_policy: Option<clumsy_transformer::decoder::HostBackupPolicy>,
-    max_batch_tokens: Option<usize>,
-    max_queued_tokens: Option<usize>,
-    lanes: Option<u32>,
-    prefill_chunk_size: Option<std::num::NonZeroUsize>,
-    spec_type: Option<super::configuration::SpecType>,
-    spec_draft_n_max: Option<usize>,
-    spec_draft_model: Option<PathBuf>,
-    compaction_max_tokens: Option<u32>,
-    weight_streaming: Option<Streaming>,
-}
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Source {
+pub(super) struct Source {
     kind: SourceKind,
     /// Informational only: the invocation always supplies the loading source.
-    id: String,
-    revision: Option<String>,
-    subfolder: Option<String>,
+    id: Box<str>,
+    revision: Option<Box<str>>,
+    subfolder: Option<Box<str>>,
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -196,8 +179,8 @@ impl Profile {
         if let Some(settings) = &saved.settings {
             settings.apply(&mut options);
         }
-        request.overrides.apply(&mut options);
-        options.validate(&request.overrides)?;
+        request.overrides.apply(&mut options)?;
+        options.validate()?;
         if let Some(directory) = &selection.profile_directory {
             saved.placement = read_placement(directory)?;
             saved.generation = read_generation(directory)?;
@@ -227,7 +210,7 @@ impl Profile {
         if request.overrides.weight_block_mib.is_some() {
             placement.weight_blocks = weight_blocks;
         }
-        let settings = Settings::from_options(&options, selection.hint())?;
+        let settings = Settings::from_options(&options, selection.hint());
         let generation = request.generation.map(|value| GenerationDefaults {
             temperature: value.temperature,
             top_p: value.top_p,
@@ -256,6 +239,16 @@ impl Profile {
             Some(WeightBlocks::Compact(bytes)) if bytes.get().is_multiple_of(MIB) => Some(bytes.get() / MIB),
             Some(_) => None,
         };
+        // Form values are the resolved snapshot, not a patch. For example an
+        // unset draft count is displayed as null but JSON cannot request null.
+        let mut overrides = json!(self.settings);
+        let fields = overrides.as_object_mut().expect("settings object");
+        fields.remove("format");
+        fields.remove("source");
+        fields.insert("revision".into(), json!(self.selection.revision()));
+        fields.insert("subfolder".into(), json!(self.selection.subfolder()));
+        fields.insert("weight_block_mib".into(), json!(weight_block_mib));
+        fields.insert("placement".into(), json!(self.placement));
         json!({
             "profile_directory": self.directory(),
             "form_values": {
@@ -264,24 +257,7 @@ impl Profile {
                 "adapter": self.selection.adapter_id(), "adapter_revision": self.selection.adapter_revision(),
                 "offline": self.selection.offline, "served_model_name": self.options.served_model_name,
                 "generation": self.generation.or(self.saved.generation),
-                "overrides": {
-                    "tuning": self.settings.tuning,
-                    "device": self.options.device.to_string(), "max_seq_len": self.settings.max_seq_len,
-                    "kv_format": self.settings.kv_format.map(|value| value.to_string()), "lanes": self.settings.lanes,
-                    "prefill_chunk_size": self.settings.prefill_chunk_size,
-                    "spec_type": self.settings.spec_type, "spec_draft_n_max": self.settings.spec_draft_n_max,
-                    "spec_draft_model": self.settings.spec_draft_model,
-                    "max_cache_bytes": self.settings.max_cache_bytes, "max_host_bytes": self.settings.max_host_bytes,
-                    "disk_cache_dir": self.settings.disk_cache_dir, "max_disk_bytes": self.settings.max_disk_bytes,
-                    "max_disk_files": self.settings.max_disk_files,
-                    "cache_mode": self.settings.cache_mode, "host_backup_policy":self.settings.host_backup_policy, "max_batch_tokens": self.settings.max_batch_tokens,
-                    "max_queued_tokens": self.settings.max_queued_tokens,
-                    "compaction_max_tokens": self.settings.compaction_max_tokens,
-                    "revision": self.selection.revision(), "subfolder": self.selection.subfolder(),
-                    "weight_block_mib": weight_block_mib,
-                    "placement": self.placement, "weight_streaming": self.settings.weight_streaming,
-                    "phase_memory": self.settings.phase_memory
-                }
+                "overrides": overrides
             },
             "saved": self.saved,
             "requested": {
@@ -350,52 +326,52 @@ impl Profile {
         initial.validated().context("invalid initial generation defaults")
     }
 
-    /// Save explicitly edited preferences without acquiring a source or touching
-    /// the running instance. Sampling is required because the action writes all
-    /// three profile files and reads no source that could supply generation defaults.
+    /// Explicit edits replace sampling too; an ordinary load only seeds it.
     pub(super) fn save_defaults(mut self) -> Result<Value> {
         let generation = self
             .generation
             .context("supply generation.temperature and generation.top_p to save defaults")?;
         generation.validated()?;
-        let directory = self.directory().context("profile saving is disabled by --no-profile")?;
-        self.selection.recheck()?;
-        let files = [
-            ("settings.json", serde_json::to_string_pretty(&self.settings)? + "\n"),
-            ("placement.json", self.placement.to_json()? + "\n"),
-            (GENERATION, serde_json::to_string_pretty(&generation)? + "\n"),
-        ];
-        fs::create_dir_all(directory).with_context(|| format!("create profile {}", directory.display()))?;
-        for (name, json) in files {
-            write_atomic(&directory.join(name), &json).with_context(|| format!("save {name}"))?;
-        }
-        self.saved = SavedProfile::read(directory)?;
+        self.saved = self.persist(generation, Save::Defaults)?;
         Ok(self.snapshot())
     }
 
     pub(super) fn save(&self, generation: Sampling, replace: bool) -> Result<SavedProfile> {
+        self.persist(
+            GenerationDefaults {
+                temperature: generation.temperature(),
+                top_p: generation.top_p(),
+            },
+            if replace { Save::Replace } else { Save::Initialize },
+        )
+    }
+
+    fn persist(&self, generation: GenerationDefaults, policy: Save) -> Result<SavedProfile> {
         let Some(directory) = self.directory() else {
+            ensure!(policy != Save::Defaults, DISABLED);
             return Ok(SavedProfile::default());
         };
         self.selection.recheck()?;
-        let settings = serde_json::to_string_pretty(&self.settings)? + "\n";
-        let placement = self.placement.to_json()? + "\n";
-        fs::create_dir_all(directory).with_context(|| format!("create profile {}", directory.display()))?;
-        let path = directory.join(GENERATION);
-        if !path.try_exists()? {
-            let defaults = GenerationDefaults {
-                temperature: generation.temperature(),
-                top_p: generation.top_p(),
-            };
-            write_atomic(&path, &(serde_json::to_string_pretty(&defaults)? + "\n"))
-                .with_context(|| format!("initialize {}", path.display()))?;
+        let mut files = [
+            ("settings.json", pretty(&self.settings)?),
+            ("placement.json", self.placement.to_json()? + "\n"),
+            (GENERATION, pretty(&generation)?),
+        ];
+        if policy != Save::Defaults {
+            files.rotate_right(1);
         }
-        for (name, json) in [("settings.json", settings), ("placement.json", placement)] {
+        fs::create_dir_all(directory).with_context(|| format!("create profile {}", directory.display()))?;
+        for (name, json) in files {
             let path = directory.join(name);
+            let replace = policy == Save::Defaults || (policy == Save::Replace && name != GENERATION);
             if !replace && path.try_exists()? {
                 continue;
             }
-            write_atomic(&path, &json).with_context(|| format!("save {}", path.display()))?;
+            write_atomic(&path, &json).with_context(|| match policy {
+                Save::Defaults => format!("save {name}"),
+                _ if name == GENERATION => format!("initialize {}", path.display()),
+                _ => format!("save {}", path.display()),
+            })?;
         }
         // Some files may have been preserved while others were initialized.
         // Report the actual disk snapshot, not the requested replacement policy.
@@ -403,109 +379,56 @@ impl Profile {
     }
 }
 
-fn read_settings<T: serde::de::DeserializeOwned>(path: &Path, format: fn(&T) -> &str) -> Result<Option<T>> {
-    let Some(json) = read_optional(path)? else {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Save {
+    Initialize,
+    Replace,
+    Defaults,
+}
+
+fn pretty(value: &impl Serialize) -> Result<String> {
+    Ok(serde_json::to_string_pretty(value)? + "\n")
+}
+
+fn read_versioned<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    expected: &str,
+    format: fn(&T) -> &str,
+    limit: Option<usize>,
+    parse: impl FnOnce(serde_json::Error) -> anyhow::Error,
+    unsupported: impl FnOnce(&str) -> String,
+) -> Result<Option<T>> {
+    let bytes = if let Some(maximum) = limit {
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+            Ok(_) => store::read_bounded(path, maximum)?,
+        }
+    } else if let Some(json) = read_optional(path)? {
+        json.into_bytes()
+    } else {
         return Ok(None);
     };
-    let settings = serde_json::from_str(&json).with_context(|| format!("parse {}", path.display()))?;
-    ensure!(
-        format(&settings) == FORMAT,
-        "unsupported settings format {:?} in {}",
-        format(&settings),
-        path.display()
-    );
-    Ok(Some(settings))
+    let value = serde_json::from_slice(&bytes).map_err(parse)?;
+    let actual = format(&value);
+    ensure!(actual == expected, unsupported(actual));
+    Ok(Some(value))
+}
+
+fn read_settings<T: serde::de::DeserializeOwned>(path: &Path, format: fn(&T) -> &str) -> Result<Option<T>> {
+    read_versioned(
+        path,
+        FORMAT,
+        format,
+        None,
+        |e| anyhow::Error::from(e).context(format!("parse {}", path.display())),
+        |actual| format!("unsupported settings format {actual:?} in {}", path.display()),
+    )
 }
 
 impl Settings {
     fn read(path: &Path) -> Result<Option<Self>> {
         read_settings(path, |settings| &settings.format)
-    }
-
-    fn from_options(options: &LoadOptions, source: Source) -> Result<Self> {
-        Ok(Self {
-            tuning: options.tuning,
-            phase_memory: options.phase_memory,
-            format: FORMAT.into(),
-            source: Some(source),
-            device: Some(options.device),
-            max_seq_len: options.max_seq_len,
-            kv_format: options.kv_format,
-            max_cache_bytes: options.max_cache_bytes,
-            max_host_bytes: options.max_host_bytes,
-            disk_cache_dir: options.disk_cache_dir.clone(),
-            max_disk_bytes: options.max_disk_bytes,
-            max_disk_files: Some(options.max_disk_files),
-            cache_mode: Some(options.cache_mode),
-            host_backup_policy: Some(options.host_backup_policy),
-            max_batch_tokens: Some(options.max_batch_tokens),
-            max_queued_tokens: Some(options.max_queued_tokens),
-            lanes: Some(options.lanes),
-            prefill_chunk_size: Some(options.prefill_chunk_size),
-            spec_type: Some(options.spec_type),
-            spec_draft_n_max: options.spec_draft_n_max,
-            spec_draft_model: options.spec_draft_model.clone(),
-            compaction_max_tokens: Some(options.compaction_max_tokens),
-            weight_streaming: options.weight_streaming()?.map(|policy| match policy.source {
-                WeightSource::Disk => Streaming::Disk {
-                    budget_mib: policy.budget_bytes / (1024 * 1024),
-                    slots: policy.slots as u32,
-                },
-                WeightSource::Pinned { budget } => Streaming::Pinned {
-                    budget_mib: policy.budget_bytes / (1024 * 1024),
-                    slots: policy.slots as u32,
-                    host_budget_mib: budget / (1024 * 1024),
-                },
-            }),
-        })
-    }
-
-    fn apply(&self, options: &mut LoadOptions) {
-        options.tuning = self.tuning;
-        options.phase_memory = self.phase_memory;
-        if let Some(value) = self.device {
-            options.device = value;
-        }
-        options.max_seq_len = self.max_seq_len;
-        options.kv_format = self.kv_format;
-        options.max_cache_bytes = self.max_cache_bytes;
-        options.max_host_bytes = self.max_host_bytes;
-        options.disk_cache_dir = self.disk_cache_dir.clone();
-        options.max_disk_bytes = self.max_disk_bytes;
-        if let Some(value) = self.max_disk_files {
-            options.max_disk_files = value;
-        }
-        if let Some(value) = self.cache_mode {
-            options.cache_mode = value;
-        }
-        if let Some(value) = self.host_backup_policy {
-            options.host_backup_policy = value;
-        }
-        if let Some(value) = self.max_batch_tokens {
-            options.max_batch_tokens = value;
-        }
-        if let Some(value) = self.max_queued_tokens {
-            options.max_queued_tokens = value;
-        }
-        if let Some(value) = self.lanes {
-            options.lanes = value;
-        }
-        if let Some(value) = self.prefill_chunk_size {
-            options.prefill_chunk_size = value;
-        }
-        if let Some(value) = self.spec_type {
-            options.spec_type = value;
-        }
-        if let Some(value) = self.spec_draft_n_max {
-            options.spec_draft_n_max = Some(value);
-        }
-        options.spec_draft_model = self.spec_draft_model.clone();
-        if let Some(value) = self.compaction_max_tokens {
-            options.compaction_max_tokens = value;
-        }
-        if let Some(streaming) = &self.weight_streaming {
-            streaming.apply(options);
-        }
     }
 }
 
@@ -583,7 +506,7 @@ fn profile_key(location: &clumsy_transformer::pretrained::Source) -> Result<Path
         }
         let basename = absolute.file_name().context("local model path needs a basename")?;
         ensure!(
-            basename != models::MANAGED_DIRECTORY,
+            basename != MANAGED_DIRECTORY,
             "model-cache is reserved for managed storage"
         );
         return Ok(PathBuf::from(basename));
@@ -591,7 +514,7 @@ fn profile_key(location: &clumsy_transformer::pretrained::Source) -> Result<Path
     let source = location.identifier();
     let parts: Vec<_> = source.split('/').collect();
     ensure!(
-        parts.first().copied() != Some(models::MANAGED_DIRECTORY),
+        parts.first().copied() != Some(MANAGED_DIRECTORY),
         "model-cache is reserved for managed storage"
     );
     ensure!(
@@ -704,18 +627,27 @@ mod tests {
         assert_eq!(overridden.selection.revision(), "main");
         let overridden = &overridden.options;
         assert_eq!(overridden.device, DeviceSelector::Cpu);
-        assert_eq!(overridden.weight_budget_mib, Some(64));
-        assert_eq!(overridden.weight_slots, 4);
-        assert_eq!(overridden.host_weight_budget_mib, Some(128));
-        assert!(!overridden.disk_weights);
+        assert!(matches!(
+            overridden.streaming,
+            Some(Streaming::Pinned {
+                budget_mib: 64,
+                slots: 4,
+                host_budget_mib: 128
+            })
+        ));
         let mut settings: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
         settings["weight_streaming"] =
             serde_json::json!({"source":"pinned","budget_mib":32,"slots":2,"host_budget_mib":64});
         fs::write(&path, settings.to_string())?;
         let disk = resolve(&["--disk-weights"])?;
         let disk = &disk.options;
-        assert!(disk.disk_weights);
-        assert!(disk.host_weight_budget_mib.is_none());
+        assert!(matches!(
+            disk.streaming,
+            Some(Streaming::Disk {
+                budget_mib: 32,
+                slots: 2
+            })
+        ));
         settings["weight_streaming"] = serde_json::Value::Null;
         fs::write(&path, settings.to_string())?;
         assert!(resolve(&["--weight-slots", "4"]).is_err());

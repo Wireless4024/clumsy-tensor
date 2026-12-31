@@ -12,6 +12,7 @@ use clumsy_tensor::operation::reduction::{
 };
 use clumsy_transformer::ModelLoadOptions;
 use clumsy_transformer::decoder::DecoderConfig;
+use clumsy_transformer::decoder::Submission;
 use clumsy_transformer::progress::AssetState;
 use clumsy_transformer::{
     AutoTransformerModel,
@@ -38,6 +39,8 @@ mod peft;
 mod fixtures;
 #[path = "pretrained/preparation.rs"]
 mod preparation;
+#[path = "pretrained/recognition.rs"]
+mod recognition;
 #[cfg(feature = "ggml")]
 #[path = "pretrained/split_gguf.rs"]
 mod split_gguf;
@@ -484,7 +487,7 @@ async fn reload_plan_keeps_opened_files_configuration_and_eos() -> Result<()> {
     let second = plan.load(Device::Cpu).await?;
     same(&second, "smollm3").await?;
     let mut generator = second.into_generator(NonZeroUsize::new(8).unwrap())?;
-    let request = generator.submit(prompt, 2)?;
+    let request = generator.submit(Submission::new(prompt, 2))?;
     let step = generator.step().await?;
     assert_eq!(step.tokens.len(), 1);
     assert_eq!(step.tokens[0].request, request);
@@ -522,7 +525,7 @@ async fn local_model_loading_is_independent_of_tokenizer_assets() -> Result<()> 
         )
         .await?;
     let status = progress.snapshot();
-    assert_eq!(status.stage, "ready");
+    assert_eq!(status.stage, clumsy_transformer::progress::LoadStage::Ready);
     assert_eq!(status.completed_groups, status.total_groups);
     assert!(status.total_groups > 0);
     assert!(
@@ -913,7 +916,7 @@ async fn generation_metadata_overrides_model_eos_and_rejects_invalid_ids_before_
             AutoTransformerModel::from_pretrained(report.index.to_str().unwrap(), Device::Cpu, lanes()).await?;
         for model in [model, reloaded, pretrained, bundled] {
             let mut generator = model.into_generator(NonZeroUsize::new(8).unwrap())?;
-            let request = generator.submit(prompt.clone(), 1)?;
+            let request = generator.submit(Submission::new(prompt.clone(), 1))?;
             let step = generator.step().await?;
             assert_eq!(step.tokens.len(), 1);
             assert_eq!(step.tokens[0].request, request);
@@ -1098,7 +1101,7 @@ mod hub {
             .await?;
             same(&model, name).await?;
             let mut generator = model.into_generator(NonZeroUsize::new(8).unwrap())?;
-            generator.submit(vec![U24::new(1)], 4)?;
+            generator.submit(Submission::new(vec![U24::new(1)], 4))?;
             let step = generator.step().await?;
             assert_eq!(
                 step.tokens[0].finish,

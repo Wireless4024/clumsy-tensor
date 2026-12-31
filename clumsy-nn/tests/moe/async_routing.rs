@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-async fn loader(p: &Placement, slot_bytes: usize) -> Result<WeightLoader> {
+fn loader(p: &Placement, slot_bytes: usize) -> Result<WeightLoader> {
     WeightLoader::new(
         p.clone(),
         LoadOptions {
@@ -19,13 +19,12 @@ async fn loader(p: &Placement, slot_bytes: usize) -> Result<WeightLoader> {
             slots_per_owner: 4,
         },
     )
-    .await
 }
 async fn exercise_async(device: Device, label: &str) -> Result<()> {
     let fixture = Fixture::new(label)?;
     let p = fixture.placement(device.clone()).await?;
     let modules = experts(p.builder(DType::F32)?).await?;
-    let loader = loader(&p, 16).await?;
+    let loader = loader(&p, 16)?;
     p.resolve(Some(&PlacementProfile {
         default_residency: Residency::Streamed,
         staging_bytes: Some(64),
@@ -103,7 +102,7 @@ async fn exercise_async(device: Device, label: &str) -> Result<()> {
     );
     assert_eq!(p.stats()?.active_leases, 0);
     assert!(p.stats()?.failure.is_none());
-    p.trim_evictable().await?;
+    p.trim_evictable()?;
     assert_eq!(p.stats()?.cache.allocated_bytes, [0]);
     println!(
         "ASYNC_ROUTING_PASS {label}: exact nine-choice combination, three selected experts, 144 source bytes, one-expert cache, real pending read progress"
@@ -190,7 +189,7 @@ fn cancelling_routing_releases_only_completed_ownership() -> Result<()> {
         let fixture = Fixture::new("async-cancel")?;
         let p = fixture.placement(Device::Cpu).await?;
         let modules = experts(p.builder(DType::F32)?).await?;
-        let loader = loader(&p, 16).await?;
+        let loader = loader(&p, 16)?;
         p.resolve(Some(&PlacementProfile {
             default_residency: Residency::Streamed,
             ..Default::default()
@@ -231,7 +230,7 @@ fn cancelling_routing_releases_only_completed_ownership() -> Result<()> {
 async fn quantized_async(device: Device, label: &str) -> Result<()> {
     let fixture = Fixture::new(label)?;
     let (p, modules, input) = encoded_experts(&fixture, &device, 1).await?;
-    let loader = loader(&p, EXPERT_BYTES as usize / 2).await?;
+    let loader = loader(&p, EXPERT_BYTES as usize / 2)?;
     p.resolve(Some(&PlacementProfile {
         default_residency: Residency::Streamed,
         ..Default::default()
@@ -316,14 +315,14 @@ fn async_mixed_owners_and_weight_views_remain_bounded() -> Result<()> {
             ],
         )?;
         let modules = experts(p.builder(DType::F32)?).await?;
-        let loader = loader(&p, 16).await?;
+        let loader = loader(&p, 16)?;
         let mut profile = PlacementProfile {
             default_residency: Residency::Streamed,
             ..Default::default()
         };
         for (id, owner) in [(2, "amd"), (3, "nvidia")] {
             profile.rules.push(PlacementRule {
-                select: PlacementSelector::Group(format!("experts.{id}")),
+                select: PlacementSelector::Group(format!("experts.{id}").into()),
                 compute: owner.into(),
                 residency: Residency::Streamed,
             });
@@ -347,7 +346,7 @@ fn async_mixed_owners_and_weight_views_remain_bounded() -> Result<()> {
         // previous replica when the scheduler retains the results for combination.
         let q = fixture.placement(cuda.clone()).await?;
         let modules = experts(q.builder(DType::F32)?).await?;
-        let loader = super::async_routing::loader(&q, 16).await?;
+        let loader = super::async_routing::loader(&q, 16)?;
         q.resolve(Some(&PlacementProfile {
             default_residency: Residency::Streamed,
             ..Default::default()

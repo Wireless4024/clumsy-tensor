@@ -23,12 +23,22 @@ enum Format<'a> {
     Component { name: &'a str, weights: &'a str },
 }
 
+fn relative_layer_path(relative: &str) -> Option<&str> {
+    relative
+        .strip_prefix("language_model.")
+        .unwrap_or(relative)
+        .strip_prefix("layers.")
+}
+
+/// Exported projection paths require the HF task head, unlike incoming PEFT modules.
+pub(crate) fn text_layer_path(scope: &str) -> Option<&str> {
+    relative_layer_path(scope.strip_prefix("model.")?)
+}
+
 /// Map a model-relative PEFT layer path to the loaded decoder, not its physical
 /// GGUF key. The family decides whether a task head's `model.` prefix is required.
 pub(crate) fn text_decoder_target(decoder: &str, relative: &str) -> Option<String> {
-    let path = relative.strip_prefix("language_model.").unwrap_or(relative);
-    path.strip_prefix("layers.")
-        .map(|layer| format!("{decoder}.layers.{layer}"))
+    relative_layer_path(relative).map(|layer| format!("{decoder}.layers.{layer}"))
 }
 
 #[derive(Debug, Clone)]
@@ -66,8 +76,8 @@ impl AdapterSource {
     }
 
     /// Acquire PEFT factors without reconsidering a previously chosen origin.
-    pub async fn from_source(source: Source) -> Result<Self> {
-        Self::acquire(source, Format::Peft).await
+    pub fn from_source(source: Source) -> impl Future<Output = Result<Self>> {
+        Self::acquire(source, Format::Peft)
     }
 
     pub(crate) async fn resolve_component(
