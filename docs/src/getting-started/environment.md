@@ -334,8 +334,8 @@ image store are ignored in favor of current PTX, while a family's CUDA
 distribution archive there is embedded in its place; HIP code objects are
 embedded. Normal packaging does not automatically choose the local GPU.
 A [registry package](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/builtin/README.md#registry-packages)
-has no current PTX, so for CUDA it embeds only the families' archives from
-`CLUMSY_KERNEL_BUNDLE`.
+has no current PTX. Use [download-kernels](installation.md#gpu-kernels-for-a-registry-package)
+to embed release archives or `CLUMSY_KERNEL_BUNDLE` to supply them locally.
 See [kernel build selection](../kernels/build-configuration.md).
 
 ## Authoring tool executables

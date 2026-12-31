@@ -97,10 +97,11 @@ depends on its target.
   `clumsy-transformer` and the Clumsy crates they depend on are on crates.io.
   A project that depends on `clumsy-tensor` builds and runs on the CPU with a
   nightly toolchain that has the `llvm-tools` component. For CUDA or HIP a
-  registry build takes its
-  [kernels from a release download](docs/src/getting-started/installation.md#gpu-kernels-for-a-registry-package);
-  that route has run one small tensor program on an RTX 4080 and an RX 9070 XT,
-  with the kernels embedded at build time and with them loaded at run time.
+  registry build takes its [kernels from a release download](docs/src/getting-started/installation.md#gpu-kernels-for-a-registry-package).
+  The published 0.1.0 crates need a manual download. A local 0.1.0 build with
+  `download-kernels` fetched and embedded both archives and ran `hello_tensor`
+  on CUDA and HIP. The manual route has run the same example with images
+  embedded at build time and loaded at run time on an RTX 4080 and an RX 9070 XT.
   `clumsy-inference`, `clumsy-misc`,
   `clumsy-gymnasium` and `clumsy-reinforcement-learning` are not on the
   registry: build them from a checkout, or take the inference executable from a

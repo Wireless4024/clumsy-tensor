@@ -108,6 +108,9 @@ pre-release qualification or manual tag handoff.
   actual `gfx` target and required wave size with `xtask amdgpu`.
   Rebuild a changed device image before building or running a host consumer
   that embeds it.
+- **Registry CUDA/HIP:** test [download-kernels](../../../docs/src/getting-started/installation.md#gpu-kernels-for-a-registry-package)
+  with the CUDA carrier stripped and `CLUMSY_KERNEL_BUNDLE` and `CLUMSY_KERNEL_IMAGES`
+  unset. A release download cannot verify local device source edits.
 - **WGPU:** `cargo xtask spirv --locked --family <family> --verify` checks
   [published SPIR-V](../../../docs/src/backends/spirv.md#verify-the-published-spir-v),
   including cached records, without a GPU. Build the host consumer against that

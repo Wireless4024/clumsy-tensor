@@ -77,19 +77,25 @@ never from a checkout. The release is `clumsy-tensor`, `clumsy-nn` and
 dev-dependencies, less the CUDA carrier `clumsy-kernels-builtin`.
 `clumsy-inference`, `clumsy-misc`, `clumsy-gymnasium`,
 `clumsy-reinforcement-learning`, the examples and the build tooling are not
-uploaded. With `$packages` naming the release, prepare the export and get the
-upload order:
+uploaded. Set `$packages` to the package names and `$downloads` to the directory
+printed by the [full release build](#release-assets-come-from-the-dockerfile) for
+this tag, without target overrides. Prepare the export and get the upload order:
 
 ```sh
 mkdir -p "$export"
 git archive "$tag" | tar -x -C "$export"
-tools/prepare-publication.py "$export" $packages > order.txt
+tools/prepare-publication.py --kernel-assets "$downloads" "$export" $packages > order.txt
 ```
 
 [`tools/prepare-publication.py`](https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/prepare-publication.py)
 explains each change it makes: it marks the named packages publishable, removes
 the CUDA carrier, the development lock file and the dev-dependencies that would
 make a loop, and prints the packages with every dependency before its user.
+For `clumsy-kernels` it hashes the **local** `cuda.tar` and `hip.tar` before
+publication and writes their versioned SHA-256 pins into the export's
+`clumsy-kernels/build/release.sha256`. Use those exact files for the release.
+Consumers trust the pins in the crate, not a checksum served with the download.
+Only the pins go to crates.io, not the archives.
 
 Upload one package at a time, in that order, from the export:
 

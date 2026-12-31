@@ -4,6 +4,8 @@ This page covers selected shader entries, gradient destinations, accumulation,
 selection adjoints and the built-in GEMM routes. Native
 selection requires a compatible loaded image and a launch that fits the
 device's reported resources.
+The `download-kernels` feature [embeds prebuilt release archives](../getting-started/installation.md#gpu-kernels-for-a-registry-package)
+for enabled CUDA and HIP backends. It does not select a backend or change target selection.
 
 On `wasm32-unknown-unknown` the catalogue uses the built-in family list. The
 `backend` SDK supports initialized devices through `Adapter::new`, but linker
