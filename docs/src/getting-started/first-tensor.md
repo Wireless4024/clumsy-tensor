@@ -12,6 +12,53 @@ CLUMSY_DEVICE=cpu cargo run --locked -p clumsy-tensor \
 Look for `HELLO_TENSOR_PASS`: the example checks a `[2, 3]` tensor, a shared
 transposed view, a matrix product and a sum of `36`.
 
+## Try it in your browser
+
+In the [interactive book](../development/documentation.md#interactive-book),
+choose **Edit** on any of these examples, change an input, then choose **Run**.
+The first run asks before downloading the compiler and libraries. The code
+compiles and runs on the CPU in this tab. Without the controls, you can still
+read the examples and try them in a Rust project.
+
+**Compute** describes where the numbers live. In a row of three `f32` values,
+each row occupies 12 bytes. Row 1, column 2 starts at byte 20 (count from zero).
+
+```rust,runnable
+use clumsy_compute::layout::Layout;
+
+fn main() {
+    let layout = Layout::row_major::<f32>([2, 3]);
+    println!("{}", layout.offset([1, 2]));
+}
+```
+
+**Tensor** can reduce a whole row to one number. Here `..` selects all axes
+and `false` removes them, so the sum `6` is a scalar indexed by `&[]`.
+
+```rust,runnable
+use clumsy_tensor::{Tensor, block_on};
+
+fn main() {
+    let row = Tensor::from_slice(&[-1.0f32, 2.0, 5.0], &[3]).unwrap();
+    let sum = block_on(row.sum(.., false)).unwrap();
+    println!("{}", sum.get::<f32>(&[]).unwrap());
+}
+```
+
+**NN** applies layers to tensors. ReLU leaves the positive numbers alone
+and sets negative ones to zero. Expect `[0.0, 2.0, 5.0]`.
+
+```rust,runnable
+use clumsy_nn::{Activation, Module, Tensor};
+use clumsy_tensor::block_on;
+
+fn main() {
+    let row = Tensor::from_slice(&[-1.0f32, 2.0, 5.0], &[3]).unwrap();
+    let output = block_on(Activation::Relu.forward_single(&row)).unwrap();
+    println!("{:?}", output.as_slice::<f32>().unwrap());
+}
+```
+
 ## Compare a view with a copy
 
 Now try a smaller example. Create a tensor from a vector, multiply it by its

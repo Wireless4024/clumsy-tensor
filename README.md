@@ -1,8 +1,8 @@
 # ![Clumsy's Tensor](docs/assets/clumsys-tensor-banner.svg)
 
-**[Documentation](https://wireless4024.github.io/clumsy-tensor/)** ·
-[Getting started](https://wireless4024.github.io/clumsy-tensor/getting-started/installation.html) ·
-[Inference](https://wireless4024.github.io/clumsy-tensor/inference/index.html) ·
+**[Documentation](https://clumsy-tensor.pages.dev/)** ·
+[Getting started](https://clumsy-tensor.pages.dev/getting-started/installation) ·
+[Inference](https://clumsy-tensor.pages.dev/inference/) ·
 [Releases](https://github.com/Wireless4024/clumsy-tensor/releases) ·
 [Discord](https://discord.gg/pZw7XxVDar)
 

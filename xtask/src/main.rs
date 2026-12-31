@@ -43,7 +43,7 @@ use toolchain::{
 #[derive(Parser, Debug)]
 #[command(
     name = "cargo xtask",
-    about = "GPU artifact builds, cross builds, fixture preparation, release tests, gang fault checks and build cleanup"
+    about = "Build artifacts and documentation, prepare fixtures, run checks and clean build outputs"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -65,6 +65,15 @@ enum Task {
     },
     /// Prepare reusable per-crate fixtures once; tests never generate them.
     Fixture,
+    /// Build the interactive mdBook with the pinned WebSandbox release.
+    Book {
+        /// Fetch the verified kit and bake the workspace's browser libraries.
+        #[arg(long, required = true)]
+        websandbox: bool,
+        /// Serve the generated book on loopback with cross-origin isolation.
+        #[arg(long)]
+        serve: bool,
+    },
     /// Lint the host feature sets, macOS and cross-compiled kernels, or one named case.
     Clippy(clippy::Options),
     /// Run the fixed pre-release suite, or a single named case.
@@ -141,6 +150,16 @@ fn main() -> Result<()> {
             Ok(())
         }
         Task::Fixture => fixture::run(root),
+        Task::Book { serve, .. } => {
+            let mut command = std::process::Command::new("python3");
+            command.current_dir(root).args(["-I", "docs/websandbox/build.py"]);
+            if serve {
+                command.arg("--serve");
+            }
+            let status = command.status().context("run docs/websandbox/build.py")?;
+            anyhow::ensure!(status.success(), "WebSandbox book build failed: {status}");
+            Ok(())
+        }
         Task::Clippy(options) => clippy::run(root, options),
         Task::Test(options) => release_test::run(root, options),
         Task::Dist(options) => dist::run(root, options),

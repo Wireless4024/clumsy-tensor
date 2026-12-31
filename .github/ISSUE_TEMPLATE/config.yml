@@ -1,7 +1,7 @@
 blank_issues_enabled: true
 contact_links:
   - name: Read the documentation
-    url: https://wireless4024.github.io/clumsy-tensor/
+    url: https://clumsy-tensor.pages.dev/
     about: Find installation instructions, tensor examples and the inference guide.
   - name: Just want to chat?
     url: https://github.com/Wireless4024/clumsy-tensor/discussions

@@ -27,6 +27,7 @@ puts one of four labels on each crate, from eyeballed to smoke test.
 | Understand why the components are designed this way | [Component design](design/index.md) |
 | Choose a CPU or GPU | [Devices](getting-started/devices.md) |
 | Run on Vulkan or Apple Metal through WGPU | [WGPU provider](backends/wgpu.md), [SPIR-V and WGSL artifacts](backends/spirv.md) |
+| Try editable Rust examples on the CPU | [Your first tensor in the browser](getting-started/first-tensor.md#try-it-in-your-browser) |
 | Run tensors in a browser worker | [Browser CPU](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/README.md#run-on-the-browser-cpu), [browser WebGPU](backends/wgpu.md#browser-webgpu) |
 | Configure runtime, builds and diagnostics | [Environment variables](getting-started/environment.md) |
 | Load a transformer or Hub model | [Transformer loading](models/transformers.md) |
