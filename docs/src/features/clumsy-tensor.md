@@ -917,10 +917,13 @@ The row derives the backward exchanges for each group of uses that contribute
 in the same layout. Each changed axis takes one all-reduce, all-gather or
 broadcast. A replica shared across both sample and head cuts gets the sum
 across both axes, slices before replicas. The [ZeRO MLP](../training/mesh-training.md#shard-weights-across-replicas)
-supports unequal or disjoint update pieces. Stage 1 keeps the all-reduced
+and [Qwen3.5 decoder](../training/mesh-training.md#qwen35-text-on-slices)
+support unequal update pieces. Stage 1 keeps the all-reduced
 gradient on each replica. Stages 2 and 3 reduce-scatter each use's partial
 cotangent to the owners. Stages 1 and 2 keep weights replicated and gather
 updates on commit. Stage 3 gathers named weight shards per use.
+One `local` step can take several such weights. It replays once for the
+derivative, not once per weight.
 `Run::backward_with` delivers completed input gradients during backward;
 `Run::backward` collects them all.
 
@@ -934,7 +937,7 @@ updates on commit. Stage 3 gathers named weight shards per use.
 | Payload accounting | `World::payload_bytes` counts this process's sends and receives inside its gang, including `card_bytes` and host routes. Both ends count each transfer; no framing, control messages or inter-gang traffic |
 | Windows of a state that changes in steps | `World::open`, `opened` and `close` in a process alone, one gang or several. Slot 0 of gang 0 decides in a job. With several gangs, `asking` and `admit` take back a gang that was lost |
 | Differentiation | First order, through `Run::backward`. The cotangent of a BF16 value is F32 |
-| Element types run | F64, F32 and BF16 on the CPU. F32 in a gang with CUDA at slot 0 and HIP at slot 1, within the F32 reference bound of the CPU; BF16 in a [small Qwen3.5 training window](../training/mesh-training.md#qwen35-text-on-slices) on the same pair of backends. F32 and F64 in a job that trains with a CUDA card or a HIP card for each replica. No region has run on WGPU |
+| Element types run | F64, F32 and BF16 on the CPU. F32 in a gang with CUDA at slot 0 and HIP at slot 1, within the F32 reference bound of the CPU. F32 and F64 with one card per replica. A [small BF16 Qwen3.5 window](../training/mesh-training.md#two-card-decoder-window) ran with CUDA and HIP as two slices or as two replicas, and with both axes split on CPU. No region has run on WGPU |
 
 ## Runtime
 

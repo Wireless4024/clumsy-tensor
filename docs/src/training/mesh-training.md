@@ -138,8 +138,9 @@ publish nothing.
   to replay the operation for backward. The same reduce-scatter sends
   gradients to the owners. They can step the stored pieces in place.
 
-The block's `linear`, `linear_partial`, `mul` and `add` uses each contribute
-a partial sum across replicas and match the compute layout on other axes.
+The block's `linear`, `linear_partial`, `mul` and `add` uses and the decoder's
+[`local` operations](../tensors/mesh.md#declaring-a-local-operation) contribute
+a partial sum across replicas and match the weight's compute layout on other axes.
 ZeRO-2 requires such uses; other operations or returning the weight as an
 output are refused. ZeRO-3 can materialize a whole replica for such a run.
 With several slices, cut the inner dimension across slices and width across
@@ -214,27 +215,46 @@ each delta key takes its value heads, including their sections in the packed
 projection and convolution. The decoder adds an output bias or residual only
 after summing the slices. A tied head uses the embedding's parameter and cut.
 
+Split sequences between gangs independently of the weights. For example,
+give two gangs one and two sequences, but three quarters and one quarter
+of the hidden width to update. Use `MatrixPlacement::Zero1`, `Zero2` or
+`Zero3` for the [three stages](#shard-weights-across-replicas):
+
 ```rust,ignore
-let policy = Weights { selection, ..Default::default() };
+let samples = PieceMap::from_shares(3, &[1, 2])?;
+let width = PieceMap::from_shares(config.embedding.hidden_size, &[3, 1])?;
+let policy = Weights {
+    selection,
+    matrices: Some(MatrixPlacement::Zero3(width.into())),
+    ..Default::default()
+};
 let decoder = Training::declare(config, &archive, mesh, samples, length, &cuts, &policy).await?;
 world.agree(decoder.plan()).await?;
 let weights = decoder.load(coord, &mut archive, &device).await?;
 ```
 
 The declaration checks the ordinary decoder inventory and resolves `FullRank`
-without reading payloads. Each seat loads only its storage ranges, including
-columns of output projections. Trainable ranges live on replica 0; frozen
-copies load where they compute. Use `AdamW::for_seat` and `Trainer::new` or
-`Trainer::resume` with `decoder.samples()`.
+without reading payloads. Each seat loads only its storage ranges. The matrix
+cut applies to **selected** projections and tables, including small matrices.
+It splits input columns for Q/K/V, gate/up and vocabulary tables, and output
+rows for down and attention output projections. Every replica needs a piece;
+the declaration rejects an invalid cut or a cut with no selected matrix.
+Frozen copies load where they compute and get no optimizer state.
 
-The decoder keeps each selected parameter of at most 256 elements on slice 0
-of replica 0. It fits in one [BNB8 block](optimizers.md#values-held-in-parts),
-so there is no legal split between updaters. This placement also applies with
-dense moments. The **compute** cut is unchanged: for example, two slices can
-each use 16 entries of a 32-entry `A_log` or `dt_bias`. Their gradients return
-to the one owner. For larger sharded weights, choose cuts that keep whole
-blocks together when using BNB8. AdamW rejects a split block rather than
-switching to dense moments.
+Use `AdamW::for_mesh` and `Trainer::new` or `Trainer::resume` with
+`decoder.samples()`. The fixture uses BF16 matrices and F32 gradients and
+dense moments, without a master copy. Stages 1 and 2 require dense moments
+and no separate master for the replicated matrices. At stage 3 the ordinary
+[moment policy](optimizers.md#values-held-in-parts) applies: BNB8 needs whole
+global blocks in each storage cut. A width cut through a block fails at
+optimizer construction; it does not switch to dense moments.
+
+With `matrices: None` (the default), trainable state lives on replica 0.
+This also applies to vectors and the convolution kernel with a matrix cut.
+Outside the matrix cut, a selected parameter of at most 256 elements has one
+updater on slice 0 even with dense moments, so one BNB8 block stays intact.
+The **compute** cut is unchanged: two slices can each use 16 entries of a
+32-entry `A_log` or `dt_bias` and return their gradients to the same owner.
 
 `Weights` keeps the source precision by default. With `ggml`, set
 `q8_frozen_rows: true` to encode frozen BF16 input projections of the decoder
@@ -254,23 +274,56 @@ the driver averages **sequences**, not unmasked tokens across the batch.
 
 Each tracked local operation keeps its ports and replays its ordinary forward
 for backward, including decoding any frozen rows to BF16. It does not retain
-those decoded matrices or interior activations between operations. Exchanges
-and residual joins are outside the replay. Gradients flow through a frozen
+those decoded matrices, gathered weights or interior activations between
+operations. The mesh gathers the stage-3 ports again before replay and
+returns each gradient after one local backward pass. A tied table contributes
+at lookup and at the head but steps once. Gradients flow through a frozen
 block to selected layers before it.
 
 See the [small training window](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/tests/qwen3_5_mesh.rs):
 
 ```sh
-cargo test --locked --no-default-features -p clumsy-transformer --lib -- qwen3_5::mesh::tests::declared_operations
-cargo test --locked --no-default-features -p clumsy-transformer --features ggml --test qwen3_5_mesh
+cargo test --locked --no-default-features -p clumsy-transformer --test qwen3_5_mesh -- --exact decoder_across_gangs_of_slices --nocapture
 ```
 
-The CPU checks compare individual operations and a training window with
-dense F32 moments on one owner, two slices and two gangs of two slices. A
-separate BNB8 check trains the gated-delta weights on one owner and on two
-slices, comparing decoded moments and updated weights. Neither setup uses a
-master weight. The [CUDA + HIP checks](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/manual-tests/qwen/qwen3_5.md#qwen35-on-two-slices)
-compare the pair with CUDA alone. Split BF16 sums [round differently](../tensors/mesh.md#limits).
+This CPU test compares the resident decoder, one mesh owner, two slices
+and two gangs of two slices. The last runs all three ZeRO stages. It checks
+the loss over three sequences, all 19,136 selected elements, both moments
+and counters. With AdamW's `beta1` set to zero the first moment is the
+applied mean gradient. A veto leaves the committed state intact; a stage-3
+checkpoint restores exactly on one owner, which takes the next step.
+Run the whole target with `--features ggml` for the two-sequence comparisons
+including untied projections, BNB8 and frozen Q8_0 rows.
+
+Splitting BF16 sums changes [where rounding happens](../tensors/mesh.md#limits).
+Even a small gradient difference can reverse a near-zero component. In a
+three-sequence variant of the untied CPU fixture, a key norm gradient of
+`1.68e-5` on one owner became `-9.75e-6` on two slices. AdamW stepped in
+opposite directions: a `0.00195` difference, or 2.27% relative L2 for that
+eight-element weight, above the two-sequence test's 2% bound.
+
+### Two-card decoder window
+
+The [native fixture](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/manual-tests/qwen/qwen3_5.md#qwen35-on-two-slices)
+uses the same three sequences and tied table. Each slot is a separate process.
+TP uses slots 0 and 1 in gang 0. DP uses slot 0 in gangs 0 and 1. In each
+pair the first is CUDA:0 (sm89), the second HIP:0 (gfx1201). **Only CPU ran
+DP × TP together.**
+
+| Run | CUDA bytes: weights / gradients / moments | HIP bytes: weights / gradients / moments | Payload sent, both ways (bytes) | Window (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| CUDA owner | 55856 / 76544 / 153088 | — | 0 | 516.475 |
+| TP | 23856 / 33024 / 66048 | 32160 / 43520 / 87040 | 53232 | 584.406 |
+| DP ZeRO-1 | 55856 / 76544 / 115712 | 54944 / 74752 / 37376 | 191376 | 635.785 |
+| DP ZeRO-2 | 55856 / 57856 / 115712 | 54944 / 18688 / 37376 | 120720 | 620.608 |
+| DP ZeRO-3 | 46512 / 57856 / 115712 | 26912 / 18688 / 37376 | 162192 | 654.696 |
+
+Weights include frozen copies. Gradients include host staging; these are
+retained tensors, not peak allocations. Time is the slower member's first
+synchronized window in the default test profile, including logit and loss
+readback, not a throughput benchmark. All three DP runs matched the CUDA
+owner's updated weights exactly. The largest absolute mean-gradient
+difference was below `4.48e-8` for DP and `0.00313` for TP.
 
 This path does not run cached generation, vision or draft heads. It materializes
 all-row logits. Budget for the boundary activations, live gradient contributions,

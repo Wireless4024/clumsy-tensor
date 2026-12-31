@@ -40,6 +40,7 @@ use clumsy_tensor::{
 use std::{
     collections::BTreeMap,
     rc::Rc,
+    sync::Arc,
 };
 mod operations;
 #[cfg(test)]
@@ -67,10 +68,28 @@ pub struct Slices {
     pub mlp: PieceMap,
 }
 
-/// Weight policy independent of the cut. Selected weights are always dense.
+/// Ownership of selected projection matrices and embedding/head tables.
+/// Cut the hidden width between replicas, independently of both the samples
+/// and the heads, vocabulary or neurons split between slices. Use
+/// `AdamW::for_mesh` with dense moments and no master copy for stages 1 and 2.
+pub enum MatrixPlacement {
+    /// Shard the update and moments; keep complete reduced gradients.
+    Zero1(Arc<PieceMap>),
+    /// Also reduce each gradient contribution directly to its owner.
+    Zero2(Arc<PieceMap>),
+    /// Store only the owned weights. Gather at each use and replay.
+    Zero3(Arc<PieceMap>),
+}
+
+/// Selected weights are always dense.
 #[derive(Default)]
 pub struct Weights {
     pub selection: FullRank,
+    /// Without a replica cut the trainable weights and state live on replica 0.
+    /// An explicit cut needs at least one selected matrix and a nonempty
+    /// piece of the hidden dimension on every replica. Vectors and the
+    /// convolution kernel still use replica 0 for their updates.
+    pub matrices: Option<MatrixPlacement>,
     /// Opt into lossy Q8_0 for frozen row-partitioned block projections.
     /// Requires `ggml` and whole 32-element blocks per row. Tables, column
     /// projections, convolutions, norms and biases stay in source precision.
@@ -102,9 +121,9 @@ pub struct Training {
 
 impl Training {
     /// `samples` assigns sequences to replicas. `length` includes masked rows.
-    /// Selected weights that fit in one BNB8 block have one update owner at
-    /// the origin, even with dense moments. `cuts` still governs computation.
-    /// For larger sharded weights, BNB8 requires block-aligned storage cuts.
+    /// Outside explicit matrix cuts, weights of at most one BNB8 block have
+    /// one update owner at the origin. Larger ones follow the slice cut on
+    /// replica 0. BNB8 requires block-aligned storage cuts.
     pub async fn declare(
         config: Config,
         source: &SourceArchive<'_>,
@@ -142,6 +161,10 @@ impl Training {
         model.placement.resolve(None)?;
         model.placement.select_full_rank(&weights.selection)?;
         let inventory = model.placement.mesh_parameters()?;
+        ensure!(
+            weights.matrices.is_none() || inventory.iter().any(|p| p.policy.enabled && p.dims.len() == 2),
+            "a replica cut needs a selected matrix"
+        );
         // The fork has its own counters: checking the caller's reader alone
         // would miss an accidental resident load during declaration.
         debug_assert_eq!(model.placement.stats()?.source.requested_bytes, 0);
@@ -150,6 +173,7 @@ impl Training {
         let mut bind = Bind {
             inventory: inventory.into_vec().into_iter().map(|p| (p.name.clone(), p)).collect(),
             origin: origin.clone(),
+            matrices: weights.matrices.as_ref(),
             placed: Vec::new(),
         };
         let program = Program::bind(&mut bind, prefix, c, cuts)?;
@@ -226,13 +250,14 @@ impl Training {
     }
 }
 
-struct Bind {
+struct Bind<'a> {
+    matrices: Option<&'a MatrixPlacement>,
     inventory: BTreeMap<Rc<str>, Parameter>,
     origin: MeshLayout,
     placed: Vec<PlacedParameter>,
 }
 
-impl Bind {
+impl Bind<'_> {
     fn parameter(&mut self, name: &str, shard: Option<Spread>) -> Result<usize> {
         let p = self
             .inventory
@@ -243,7 +268,35 @@ impl Bind {
             .clone()
             .across(Slice, shard.clone().unwrap_or(Spread::Replica))?
             .across(Replica, Spread::Replica)?;
-        let (storage, gradient) = if p.policy.enabled {
+        let (storage, gradient) = if !p.policy.enabled {
+            // Frozen copies read the source independently.
+            (compute.clone(), GradientPlacement::Frozen)
+        } else if let Some(placement) = self.matrices.filter(|_| p.dims.len() == 2) {
+            let Some(Spread::Shard { tensor_axis, .. }) = shard else {
+                anyhow::bail!("{name} has no matrix slice axis");
+            };
+            // The hidden dimension is the input of gate/up/QKV and the
+            // output of down/O. The other dimension already belongs to TP.
+            let update = |pieces: &Arc<PieceMap>| {
+                compute.clone().across(
+                    Replica,
+                    Spread::Shard {
+                        tensor_axis: 1 - tensor_axis,
+                        pieces: pieces.clone(),
+                    },
+                )
+            };
+            match placement {
+                MatrixPlacement::Zero1(cut) => {
+                    (compute.clone(), GradientPlacement::Replicated { update: update(cut)? })
+                }
+                MatrixPlacement::Zero2(cut) => (compute.clone(), GradientPlacement::Sharded { update: update(cut)? }),
+                MatrixPlacement::Zero3(cut) => {
+                    let shard = update(cut)?;
+                    (shard.clone(), GradientPlacement::Via(shard))
+                }
+            }
+        } else {
             // A single global block has no legal cut between updaters. The
             // mesh distributes the weight and returns the complete gradient.
             let owner = match shard {
@@ -253,9 +306,6 @@ impl Bind {
                 _ => self.origin.clone(),
             };
             (owner.clone(), GradientPlacement::Via(owner))
-        } else {
-            // Frozen replicas read the source independently.
-            (compute.clone(), GradientPlacement::Frozen)
         };
         let index = self.placed.len();
         self.placed.push(p.place(storage, gradient, compute)?);
@@ -313,7 +363,7 @@ enum MixerPorts {
 }
 
 impl Program {
-    fn bind(bind: &mut Bind, prefix: &str, c: &Config, cuts: &Slices) -> Result<Self> {
+    fn bind(bind: &mut Bind<'_>, prefix: &str, c: &Config, cuts: &Slices) -> Result<Self> {
         let embedding = bind.op(
             &format!("{prefix}.embed_tokens"),
             Lookup(c.embedding.clone()),

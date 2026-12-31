@@ -187,6 +187,11 @@ terms, the dry run checks that Tensor addition supports the output dtype.
 Layout checks cannot prove independence. Compare the output and each gradient
 with one owner, as in the [CPU fixture](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/tests/mesh_local.rs).
 
+Set `LocalOperation::CHECKPOINT` to keep the input ports and recompute the
+operation for its derivative instead of retaining its interior tensors.
+Borrowing a ZeRO-3 weight always uses replay. Keep the local math repeatable:
+the mesh handles the gathers and reductions outside `forward`.
+
 ## Going backward
 
 For a [named weight](../training/optimizers.md#values-held-in-parts),
@@ -229,11 +234,12 @@ the forward value.
 The exchanges a backward pass needs are entries of the row, beside the forward
 ones. A replica that the slices read together with their shards is owed a
 share of its cotangent by each of them, and the block's one backward exchange
-carries those shares. Except for per-use gathers, uses in the same layout share a single
-local sum. When it must cross several axes, the row carries that sum through
-each intermediate layout in slice, stage, replica order, skipping unchanged
-axes. Only the last result is added to the value's cotangent. A coordinate
-with nothing to send sends zeros, because silence would leave its peers waiting.
+carries those shares. Except for ZeRO-2 and ZeRO-3 per-use reduce-scatters,
+uses in the same layout share a single local sum. The row carries that sum
+through the intermediate layouts in slice, stage, replica order, skipping
+unchanged axes. Only the last result is added to the value's cotangent.
+A coordinate with nothing to send sends zeros, because silence would leave
+its peers waiting.
 
 The agreed row counts uses reachable from the outputs. After the last use
 of a value it combines its contributions and releases the local tape for
@@ -273,7 +279,9 @@ when the devices compute alike.
 With every gang present, a named input sharded across replicas can instead
 use an all-gather. For [ZeRO-3](../training/mesh-training.md#shard-weights-across-replicas),
 the row lists `ExchangeEntry::Gather` at the consuming operand, first for
-forward and again before its local backward computation. ZeRO-2 keeps
+forward and again before its local backward computation. For a `local` step
+with several such ports it gathers them in operand order, runs the local
+derivative once and returns each contribution. ZeRO-2 keeps
 the weights resident and omits both gathers. In both cases each use sends
 a reduce-scatter straight to the gradient owners, which add only the terms
 for their pieces in gang order. Even a replica with no seed participates.

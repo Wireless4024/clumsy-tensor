@@ -24,6 +24,7 @@ use clumsy_nn::{
     mesh::{
         At,
         Decision,
+        Lineage,
         Position,
         Seat,
         Trainer,
@@ -43,6 +44,7 @@ use clumsy_tensor::{
         backward,
     },
     mesh::{
+        ExchangeEntry,
         MeshAxis,
         MeshCoord,
         MeshShape,
@@ -61,6 +63,7 @@ use clumsy_transformer::{
     qwen::qwen3_5::{
         Config,
         mesh::{
+            MatrixPlacement,
             Slices,
             Training,
             Weights,
@@ -76,7 +79,10 @@ use serde::{
     Serialize,
 };
 use std::{
-    cell::RefCell,
+    cell::{
+        Cell,
+        RefCell,
+    },
     collections::{
         BTreeMap,
         BTreeSet,
@@ -86,10 +92,13 @@ use std::{
         PathBuf,
     },
     process::Command,
-    time::Duration,
+    time::{
+        Duration,
+        Instant,
+    },
 };
 
-const TOKENS: [[u32; 6]; 2] = [[1, 17, 13, 4, 29, 2], [31, 1, 9, 22, 3, 1]];
+const TOKENS: [[u32; 6]; 3] = [[1, 17, 13, 4, 29, 2], [31, 1, 9, 22, 3, 1], [4, 5, 1, 3, 11, 7]];
 const LENGTH: usize = TOKENS[0].len();
 
 fn labels(mut row: [u32; LENGTH]) -> [u32; LENGTH] {
@@ -104,9 +113,13 @@ impl Drop for Fixture {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Case {
     Dense,
+    Uneven,
+    Zero1,
+    Zero2,
+    Zero3,
     FrozenQ8,
     Bnb8,
 }
@@ -225,6 +238,7 @@ async fn values(x: &Tensor) -> Result<Box<[f32]>> {
 #[derive(Serialize, Deserialize)]
 struct Shard {
     held: Held,
+    storage: Held,
     first: Box<[f32]>,
     second: Box<[f32]>,
     updated: Box<[f32]>,
@@ -232,6 +246,7 @@ struct Shard {
 
 #[derive(Default, Serialize, Deserialize)]
 struct Report {
+    total: f64,
     start: usize,
     logits: Box<[f32]>,
     losses: Box<[f32]>,
@@ -254,7 +269,35 @@ fn positions(held: &Held) -> Vec<usize> {
     positions
 }
 
-async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case) -> Result<Report> {
+// Compare the committed shards either in place after a veto, or reassembled
+// on one owner after reopening the checkpoint. Neither operation rounds.
+async fn unchanged(seat: &Seat<f32>, reports: &[Report]) -> Result<()> {
+    let adam = seat.optimizer();
+    assert_eq!(adam.step_count()?, 1);
+    for report in reports {
+        for (name, shard) in &report.parameters {
+            assert_eq!(adam.parameter_update_count(name)?, 1);
+            let (first, second) = adam.moments(name)?;
+            let weight = seat.model().get(name)?;
+            for (tensor, held, expected) in [
+                (first, &shard.held, &shard.first),
+                (second, &shard.held, &shard.second),
+                (&weight, &shard.storage, &shard.updated),
+            ] {
+                let data = values(tensor).await?;
+                if reports.len() == 1 {
+                    assert_eq!(&data, expected, "{name}");
+                } else {
+                    let part: Box<[_]> = positions(held).iter().map(|&i| data[i]).collect();
+                    assert_eq!(&part, expected, "{name}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case, saved: Option<&[Report]>) -> Result<Report> {
     let world = World::enter(mesh, &device).await?;
     let [coord] = *world.coords() else {
         anyhow::bail!("expected one local seat")
@@ -274,9 +317,22 @@ async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case) -> Resu
         delta: cut(MeshAxis::Slice, keys, keys / 2)?,
         mlp: cut(MeshAxis::Slice, 48, 16)?,
     };
-    let samples = cut(MeshAxis::Replica, 2, 1)?;
+    // Preserve the two-sequence resident, BNB8 and frozen comparisons. The
+    // ZeRO runs and their single-owner and TP references use three for 1:2 DP.
+    let count = match case {
+        Case::Dense | Case::Bnb8 | Case::FrozenQ8 => 2,
+        Case::Uneven | Case::Zero1 | Case::Zero2 | Case::Zero3 => TOKENS.len(),
+    };
+    let samples = cut(MeshAxis::Replica, count, 1)?;
+    let width = || PieceMap::from_shares(32, &[3, 1]).map(Into::into);
     let q8_frozen_rows = case == Case::FrozenQ8;
     let weights = Weights {
+        matrices: match case {
+            Case::Zero1 => Some(MatrixPlacement::Zero1(width()?)),
+            Case::Zero2 => Some(MatrixPlacement::Zero2(width()?)),
+            Case::Zero3 => Some(MatrixPlacement::Zero3(width()?)),
+            _ => None,
+        },
         selection: if case == Case::Bnb8 {
             FullRank {
                 subtrees: ["model.layers.0.linear_attn".into()].into(),
@@ -295,11 +351,29 @@ async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case) -> Resu
     let mut bytes = 0;
     let mut resident_bytes = 0;
     let mut gradient_bytes = 0;
+    let mut updates = BTreeMap::new();
     let mut initial = BTreeMap::new();
     for (i, weight) in decoder.parameters().iter().enumerate() {
         let p = weight.parameter();
         let local = weight.local(coord)?;
         assert_eq!(plan.cotangent(ValueId(i as u32 + 2)).is_some(), p.policy.enabled);
+        if case == Case::Zero3 && p.policy.enabled && p.dims.len() == 2 {
+            let uses = if p.name.as_ref() == "model.embed_tokens.weight" {
+                2
+            } else {
+                1
+            };
+            for entries in [plan.forward_entries(), plan.backward_entries()] {
+                let gathered = entries
+                    .iter()
+                    .filter(|entry| {
+                        matches!(entry,
+                    ExchangeEntry::Gather { shard, .. } if shard.0 as usize == i + 2)
+                    })
+                    .count();
+                assert_eq!(gathered, uses, "{} must gather once per use", p.name);
+            }
+        }
         assert_eq!(store.contains(&p.name)?, local.storage.is_some());
         if mesh.extent(MeshAxis::Slice) == 2
             && let Some(port @ ("A_log" | "dt_bias" | "conv1d.weight")) =
@@ -324,7 +398,20 @@ async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case) -> Resu
             bytes += value.numel() * p.dtype.size_in_bytes();
             resident_bytes += value.format().bytes_for_shape(&value.shape())?;
             if p.policy.enabled {
-                gradient_bytes += value.numel() * 4;
+                let update = local.update.unwrap();
+                let gradient = local.gradient.unwrap();
+                if p.dims.len() == 2 && weights.matrices.is_some() {
+                    let owned = if coord.index(MeshAxis::Replica) == 0 { 24 } else { 8 };
+                    let full = local.compute.unwrap();
+                    assert_eq!(
+                        update.dims().iter().product::<usize>() * 32,
+                        full.dims().iter().product::<usize>() * owned
+                    );
+                    assert_eq!(&held, if case == Case::Zero3 { &update } else { &full });
+                    assert_eq!(&gradient, if case == Case::Zero1 { &full } else { &update });
+                }
+                gradient_bytes += gradient.dims().iter().product::<usize>() * 4;
+                updates.insert(p.name.clone(), update);
             }
             let value = if value.quantization().is_some() {
                 assert!(q8_frozen_rows && !p.policy.enabled && store.named_parameter(&p.name).is_err());
@@ -338,11 +425,10 @@ async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case) -> Resu
     assert_eq!(file.stats().requested_bytes, bytes as u64);
     assert_eq!(file.stats().payload_bytes, bytes as u64);
     assert_eq!(resident_bytes < bytes, q8_frozen_rows);
-    eprintln!("{coord}: {bytes} payload bytes, {resident_bytes} stored, {gradient_bytes} prepared gradient bytes");
     let state = VarStore::new();
     // With beta1 zero the first moment exposes the applied gradient,
     // up to quantization in the BNB8 case.
-    let adam = AdamW::for_seat(
+    let adam = AdamW::for_mesh(
         store.parameters(),
         AdamWConfig {
             beta1: 0f32,
@@ -358,6 +444,8 @@ async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case) -> Resu
             ..Default::default()
         },
         VarBuilder::from_store(state.clone(), DType::F32, device.clone()).pp("optimizer"),
+        plan,
+        coord,
     )
     .await?;
     let seat = Seat::new(coord, store, state, adam)?;
@@ -368,12 +456,27 @@ async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case) -> Resu
     } else {
         gradient_bytes as u64 / 2
     };
-    let mut trainer = Trainer::new(&world, vec![seat], decoder.samples(), 0, Position::default())?;
+    let mut trainer = if saved.is_some() || world.lineage().is_some() {
+        let directory = path.join("lineage");
+        let lineage = Lineage::enter(&world, saved.map(|_| directory.as_path()))?;
+        Trainer::resume(&world, vec![seat], decoder.samples(), 0, &lineage).await?
+    } else {
+        Trainer::new(&world, vec![seat], decoder.samples(), 0, Position::default())?
+    };
+    let n = count as u64;
+    if let Some(saved) = saved {
+        assert_eq!(trainer.position(), Position { version: 1, cursor: n });
+        unchanged(&trainer.seats()[0], saved).await?;
+    }
+    device.synchronize().await?;
     world.start().await?;
     let report = RefCell::new(Report::default());
+    let gpu = Cell::new(0);
     let each = async |at: &At<'_, f32>| {
         let range = at.samples();
-        let batch = &TOKENS[range.start as usize..range.end as usize];
+        // Repeat the dataset for the veto and continuation windows.
+        let start = (range.start % n) as usize;
+        let batch = &TOKENS[start..start + (range.end - range.start) as usize];
         let ids = async |rows: Box<[U24]>| Tensor::from_slice_on(&rows, &[batch.len(), LENGTH], &device).await;
         let tokens = ids(batch.as_flattened().iter().copied().map(U24::new).collect()).await?;
         let targets = ids(batch.iter().copied().flat_map(labels).map(U24::new).collect()).await?;
@@ -395,14 +498,18 @@ async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case) -> Resu
         let losses = values(loss).await?;
         at.loss(losses.iter().copied().map(f64::from).sum());
         *report.borrow_mut() = Report {
-            start: range.start as usize,
+            start,
             logits,
             losses,
             ..Default::default()
         };
         let seed = TensorMut::full(1f32, &[batch.len()], &device).await?.into_tensor();
         at.backward(run, [None, Some(seed)], budget).await?;
+        if world.lineage().is_some() && range.start >= n && coord == MeshCoord::new(1, 0, 1) {
+            at.loss(f64::NAN);
+        }
         let bytes = at.gradient_bytes();
+        gpu.set(bytes.gpu);
         assert_eq!(bytes.host + bytes.gpu, gradient_bytes);
         if matches!(device, Device::Cpu) {
             assert_eq!(bytes.gpu, 0);
@@ -416,16 +523,25 @@ async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case) -> Resu
         }
         Ok(())
     };
-    let end = Position { version: 1, cursor: 2 };
+    let version = trainer.position().version + 1;
+    let end = Position {
+        version,
+        cursor: version * n,
+    };
+    let start = Instant::now();
     let step = trainer.step(end, plan, &each).await?.context("missing window")?;
+    device.synchronize().await?;
+    let ms = start.elapsed().as_secs_f64() * 1000.;
     assert_eq!(step.verdict, Decision::Commit);
     assert_eq!(step.at, end);
-    assert_eq!(step.loss.unwrap().1, 2);
-    let mut report = report.into_inner();
+    let (loss, count) = step.loss.unwrap();
+    assert_eq!(count, n);
+    let mut report = report.take();
+    report.total = loss;
     report.initial = initial;
     let seat = &trainer.seats()[0];
     let adam = seat.optimizer();
-    assert_eq!(adam.step_count()?, 1);
+    assert_eq!(adam.step_count()?, version);
     for p in &seat.model().parameters() {
         let name = p.name();
         if !p.options().enabled {
@@ -434,7 +550,7 @@ async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case) -> Resu
             assert_eq!(values(p.variable().tensor()).await?, report.initial[name].1, "{name}");
             continue;
         }
-        assert_eq!(adam.parameter_update_count(name)?, 1);
+        assert_eq!(adam.parameter_update_count(name)?, version);
         assert!(adam.master_weight(name)?.is_none());
         let (first, second) = if case == Case::Bnb8 {
             adam.encoded_moments(name)?.decode().await?
@@ -445,11 +561,25 @@ async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case) -> Resu
         report.parameters.insert(
             name.into(),
             Shard {
-                held: p.variable().held().unwrap().clone(),
+                held: updates.remove(name).unwrap(),
+                storage: p.variable().held().unwrap().clone(),
                 first: values(&first).await?,
                 second: values(&second).await?,
                 updated: values(p.variable().tensor()).await?,
             },
+        );
+    }
+    assert!(updates.is_empty());
+    if case != Case::Bnb8 {
+        let moments = report
+            .parameters
+            .values()
+            .map(|v| (v.first.len() + v.second.len()) * 4)
+            .sum::<usize>();
+        let gpu = gpu.get();
+        let host = gradient_bytes - gpu;
+        eprintln!(
+            "{case:?} {coord} {device:?}: read {bytes}, stored/gradient/moment bytes {resident_bytes}/{gradient_bytes}/{moments}, gradients GPU/host {gpu}/{host}, window {ms:.3} ms"
         );
     }
     if case == Case::Bnb8 && coord == MeshCoord::ORIGIN {
@@ -460,6 +590,25 @@ async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case) -> Resu
                 assert_ne!(gate.updated[half.clone()], report.initial[name].1[half], "{name}");
             }
         }
+    }
+    if world.lineage().is_some() {
+        let saved = trainer.checkpoint(Duration::from_secs(30)).await?.unwrap();
+        saved.kept.map_err(|cause| anyhow::anyhow!("checkpoint: {cause}"))?;
+        let next = Position {
+            version: 2,
+            cursor: 2 * n,
+        };
+        let skipped = trainer.step(next, plan, &each).await?.unwrap();
+        assert_eq!(skipped.verdict, Decision::Skip);
+        assert_eq!(
+            skipped.at,
+            Position {
+                version: 1,
+                cursor: 2 * n
+            }
+        );
+        assert!(skipped.loss.is_none());
+        unchanged(&trainer.seats()[0], std::slice::from_ref(&report)).await?;
     }
     world.finish().await?;
     Ok(report)
@@ -472,7 +621,7 @@ fn member() -> Result<()> {
     let result = clumsy_runtime::run(async {
         let device = b
             .member
-            .get("device")
+            .get(&format!("device{}", b.gang.gang))
             .unwrap()
             .parse::<clumsy_tensor::DeviceSelector>()?
             .open_with_env_images()?;
@@ -482,6 +631,7 @@ fn member() -> Result<()> {
             MeshShape::new(b.gangs, 1, b.gang.slots)?,
             device,
             serde_json::from_str(b.job.get("case").unwrap())?,
+            None,
         )
         .await
     })?;
@@ -492,7 +642,13 @@ fn member() -> Result<()> {
     Ok(())
 }
 
-fn launch_mesh<const N: usize>(path: &Path, gangs: u32, devices: [&str; N], case: Case) -> Result<Box<[Report]>> {
+fn launch_mesh<const G: usize, const S: usize>(
+    path: &Path,
+    devices: [[&str; S]; G],
+    case: Case,
+    lineage: Option<PathBuf>,
+) -> Result<Box<[Report]>> {
+    let gangs = G as u32;
     let job = Job {
         name: "Qwen decoder".into(),
         rendezvous_deadline: Duration::from_secs(300),
@@ -501,14 +657,16 @@ fn launch_mesh<const N: usize>(path: &Path, gangs: u32, devices: [&str; N], case
             ("path", path.to_str().unwrap()),
             ("case", &serde_json::to_string(&case)?),
         ])?,
-        members: devices.map(|d| Entries::new([("device", d)]).unwrap()).into(),
+        members: (0..S)
+            .map(|s| Entries::new((0..G).map(|g| (format!("device{g}"), devices[g][s]))))
+            .collect::<std::io::Result<_>>()?,
         gangs,
         starts: None,
         memory_node_per_run: false,
         fabric: Fabric::LOOPBACK,
-        record: false,
+        record: true,
         restarts: 0,
-        lineage: None,
+        lineage: lineage.map(PathBuf::into_boxed_path),
         base: None,
         holds: Box::default(),
         trace: None,
@@ -517,7 +675,7 @@ fn launch_mesh<const N: usize>(path: &Path, gangs: u32, devices: [&str; N], case
     command.args(["--exact", "member", "--nocapture"]);
     assert_eq!(launch(&job, &mut command)?, End::Finished);
     (0..gangs)
-        .flat_map(|g| (0..N).map(move |s| (g, s)))
+        .flat_map(|g| (0..S).map(move |s| (g, s)))
         .map(|(g, s)| {
             let file = path.join(format!("{g}-{s}"));
             let result = serde_json::from_slice(&std::fs::read(&file)?)?;
@@ -556,7 +714,7 @@ async fn resident(path: &Path, owner: &Report, tied: bool, q8_frozen_rows: bool)
     }
     let mut losses = Vec::new();
     let mut logits = Vec::new();
-    for row in TOKENS {
+    for &row in &TOKENS[..owner.losses.len()] {
         let scores = model.forward(&row.map(U24::new), Logits::All).await?;
         logits.extend(values(&scores).await?);
         losses.push(causal_lm_loss(&scores, &labels(row).map(U24::new)).await?);
@@ -565,7 +723,11 @@ async fn resident(path: &Path, owner: &Report, tied: bool, q8_frozen_rows: bool)
     for (i, loss) in losses.iter().enumerate() {
         assert_eq!(owner.losses[i], values(loss).await?[0]);
     }
-    let mean = losses[0].add(&losses[1]).await?.affine(0.5f32, 0.).await?;
+    let mut sum = losses[0].clone();
+    for loss in &losses[1..] {
+        sum = sum.add(loss).await?;
+    }
+    let mean = sum.affine(1f32 / losses.len() as f32, 0.).await?;
     let grads = backward(&mean, None, BackwardMode::Detached).await?;
     let mut worst = 0f32;
     for p in &model.parameters()? {
@@ -609,8 +771,15 @@ fn compare(name: &str, got: &[f32], expected: &[f32], tolerance: f32) -> Result<
 
 fn check(owner: &Report, reports: Box<[Report]>) -> Result<()> {
     let mut coverage = BTreeSet::new();
+    let mut samples = BTreeMap::new();
     let mut worst = [0f32; 5];
     for report in reports {
+        for (i, &loss) in report.losses.iter().enumerate() {
+            if let Some(other) = samples.insert(report.start + i, loss) {
+                assert_eq!(loss, other, "two slices disagree on loss");
+            }
+        }
+        assert!((report.total - owner.total).abs() <= 0.002 * owner.total.abs());
         // Check columns and packed sections against a whole read by the
         // owner. A member never opens a second reader for an oracle.
         for (name, (held, data)) in report.initial {
@@ -633,20 +802,22 @@ fn check(owner: &Report, reports: Box<[Report]>) -> Result<()> {
         )?);
         for (name, shard) in report.parameters {
             let (name, reference) = owner.parameters.get_key_value(&name).unwrap();
-            let positions = positions(&shard.held);
-            for &i in &positions {
+            let owned = positions(&shard.held);
+            let stored = positions(&shard.storage);
+            for &i in &owned {
                 assert!(coverage.insert((name, i)), "two updates for {name}[{i}]");
             }
-            for (field, got, expected, tolerance) in [
-                (2, shard.first, &reference.first, 0.08),
-                (3, shard.second, &reference.second, 0.16),
-                (4, shard.updated, &reference.updated, 0.02),
+            for (field, got, expected, indices, tolerance) in [
+                (2, shard.first, &reference.first, &owned, 0.08),
+                (3, shard.second, &reference.second, &owned, 0.16),
+                (4, shard.updated, &reference.updated, &stored, 0.02),
             ] {
-                let part: Box<[_]> = positions.iter().map(|&i| expected[i]).collect();
+                let part: Box<[_]> = indices.iter().map(|&i| expected[i]).collect();
                 worst[field] = worst[field].max(compare(&format!("{name} field {field}"), &got, &part, tolerance)?);
             }
         }
     }
+    assert_eq!(samples.len(), owner.losses.len());
     assert_eq!(
         coverage.len(),
         owner.parameters.values().map(|p| p.first.len()).sum::<usize>()
@@ -659,17 +830,81 @@ fn check(owner: &Report, reports: Box<[Report]>) -> Result<()> {
 }
 
 #[test]
+fn refuse_invalid_matrix_cuts_before_loading() -> Result<()> {
+    let path = fixture(true, "invalid", Case::Dense)?;
+    clumsy_runtime::run(async {
+        let (config, file) = clumsy_transformer::open_archive::<Config>(&path.0).await?;
+        let mesh = MeshShape::new(2, 1, 1)?;
+        let cuts = Slices {
+            vocabulary: PieceMap::whole(32),
+            attention: PieceMap::whole(2),
+            delta: PieceMap::whole(2),
+            mlp: PieceMap::whole(48),
+        };
+        let norm = FullRank {
+            subtrees: ["model.norm".into()].into(),
+            ..Default::default()
+        };
+        for (selection, cut, reason) in [
+            (selection(), PieceMap::from_shares(31, &[3, 1])?, "Shape"),
+            (selection(), PieceMap::new(32, 1, &[], &[0], 2)?, "EmptyShard"),
+            (norm, PieceMap::from_shares(32, &[3, 1])?, "selected matrix"),
+        ] {
+            let policy = Weights {
+                selection,
+                matrices: Some(MatrixPlacement::Zero2(cut.into())),
+                ..Default::default()
+            };
+            let samples = PieceMap::from_shares(TOKENS.len(), &[1, 2])?;
+            let err = Training::declare(config.clone(), &file, mesh, samples, LENGTH, &cuts, &policy)
+                .await
+                .err()
+                .context("accepted invalid cut")?;
+            assert!(err.to_string().contains(reason), "{err:#}");
+            assert_eq!(file.stats().requested_bytes, 0);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn decoder_across_gangs_of_slices() -> Result<()> {
+    let path = fixture(true, "distributed", Case::Uneven)?;
+    let owner = clumsy_runtime::run(async {
+        let owner = train(&path.0, MeshShape::ONE, Device::Cpu, Case::Uneven, None).await?;
+        resident(&path.0, &owner, true, false).await?;
+        Ok::<_, anyhow::Error>(owner)
+    })?;
+    check(&owner, launch_mesh(&path.0, [["cpu"; 2]], Case::Uneven, None)?)?;
+    for case in [Case::Zero1, Case::Zero2, Case::Zero3] {
+        let lineage = (case == Case::Zero3).then(|| path.0.join("lineage"));
+        let reports = launch_mesh(&path.0, [["cpu"; 2]; 2], case, lineage)?;
+        if case == Case::Zero3 {
+            clumsy_runtime::run(train(
+                &path.0,
+                MeshShape::ONE,
+                Device::Cpu,
+                Case::Uneven,
+                Some(&reports),
+            ))?;
+        }
+        check(&owner, reports)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn decoder_training_on_slices() -> Result<()> {
     for tied in [false, true] {
         let path = fixture(tied, "cpu", Case::Dense)?;
         let owner = clumsy_runtime::run(async {
-            let owner = train(&path.0, MeshShape::ONE, Device::Cpu, Case::Dense).await?;
+            let owner = train(&path.0, MeshShape::ONE, Device::Cpu, Case::Dense, None).await?;
             resident(&path.0, &owner, tied, false).await?;
             Ok::<_, anyhow::Error>(owner)
         })?;
-        check(&owner, launch_mesh(&path.0, 1, ["cpu"; 2], Case::Dense)?)?;
+        check(&owner, launch_mesh(&path.0, [["cpu"; 2]], Case::Dense, None)?)?;
         if !tied {
-            check(&owner, launch_mesh(&path.0, 2, ["cpu"; 2], Case::Dense)?)?;
+            check(&owner, launch_mesh(&path.0, [["cpu"; 2]; 2], Case::Dense, None)?)?;
         }
     }
     Ok(())
@@ -678,8 +913,8 @@ fn decoder_training_on_slices() -> Result<()> {
 #[test]
 fn bnb8_delta_on_slices() -> Result<()> {
     let path = fixture(false, "bnb8", Case::Bnb8)?;
-    let owner = clumsy_runtime::run(train(&path.0, MeshShape::ONE, Device::Cpu, Case::Bnb8))?;
-    check(&owner, launch_mesh(&path.0, 1, ["cpu"; 2], Case::Bnb8)?)
+    let owner = clumsy_runtime::run(train(&path.0, MeshShape::ONE, Device::Cpu, Case::Bnb8, None))?;
+    check(&owner, launch_mesh(&path.0, [["cpu"; 2]], Case::Bnb8, None)?)
 }
 
 #[cfg(feature = "ggml")]
@@ -687,11 +922,11 @@ fn bnb8_delta_on_slices() -> Result<()> {
 fn frozen_rows_are_encoded_once_and_replayed_through_the_middle_block() -> Result<()> {
     let path = fixture(false, "frozen", Case::FrozenQ8)?;
     let owner = clumsy_runtime::run(async {
-        let owner = train(&path.0, MeshShape::ONE, Device::Cpu, Case::FrozenQ8).await?;
+        let owner = train(&path.0, MeshShape::ONE, Device::Cpu, Case::FrozenQ8, None).await?;
         resident(&path.0, &owner, false, true).await?;
         Ok::<_, anyhow::Error>(owner)
     })?;
-    check(&owner, launch_mesh(&path.0, 2, ["cpu"; 2], Case::FrozenQ8)?)
+    check(&owner, launch_mesh(&path.0, [["cpu"; 2]; 2], Case::FrozenQ8, None)?)
 }
 
 #[cfg(all(feature = "cuda", feature = "hip"))]
@@ -707,8 +942,21 @@ fn cuda_and_hip_decoder_training() -> Result<()> {
         Case::FrozenQ8,
     ] {
         let path = fixture(false, "native", case)?;
-        let owner = launch_mesh(&path.0, 1, ["cuda"], case)?;
-        check(&owner[0], launch_mesh(&path.0, 1, ["cuda", "hip"], case)?)?;
+        let owner = launch_mesh(&path.0, [["cuda"]], case, None)?;
+        check(&owner[0], launch_mesh(&path.0, [["cuda", "hip"]], case, None)?)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "cuda", feature = "hip"))]
+#[test]
+#[ignore = "requires CUDA and HIP devices with matching kernel images"]
+fn cuda_and_hip_decoder_replicas() -> Result<()> {
+    let path = fixture(true, "replicas", Case::Uneven)?;
+    let owner = launch_mesh(&path.0, [["cuda"]], Case::Uneven, None)?;
+    check(&owner[0], launch_mesh(&path.0, [["cuda", "hip"]], Case::Uneven, None)?)?;
+    for case in [Case::Zero1, Case::Zero2, Case::Zero3] {
+        check(&owner[0], launch_mesh(&path.0, [["cuda"], ["hip"]], case, None)?)?;
     }
     Ok(())
 }
