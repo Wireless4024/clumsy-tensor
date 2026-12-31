@@ -269,6 +269,11 @@ const Operations = () => {
         if (!this.job && this.modal === 'progress') this.close();
       }
     },
+    // A new user selection supersedes notices, never another active operation.
+    startTransfer(job) {
+      if (this.loadJob?.step !== 'loading') this.loadJob = null;
+      this.transferJob = job;
+    },
     async loadText(body, model, expectedPolicy) {
       if (expectedPolicy) {
         const { form_values } = await api('/api/models/resolve', post(body));
@@ -277,6 +282,7 @@ const Operations = () => {
         }
       }
       const s = await api('/api/models/load', post(body));
+      if (this.transferJob?.step !== 'download') this.transferJob = null;
       this.loadJob = { step: 'loading', model, instance: s.instance_id };
       this.server = s;
       this.observeText(s);
@@ -392,7 +398,7 @@ const Operations = () => {
     retryAttempt(t) {
       return this.action(async () => {
         const job = await api(`/api/downloads/${encodeURIComponent(t.id)}/retry`, post());
-        if (this.transferJob?.download === t.id) this.transferJob = { ...this.transferJob, step: 'download', download: job.id };
+        if (this.transferJob?.download === t.id) this.startTransfer({ ...this.transferJob, step: 'download', download: job.id });
       });
     },
     cancelJob() {

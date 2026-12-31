@@ -495,13 +495,13 @@ const Catalog = () => {
           m = { ...m, direct: true };
           if (!m.saved && m.origin === 'hub' && !request.offline) {
             const job = await api('/api/downloads', post(acquisition));
-            this.transferJob = { step: 'download', model: m, download: job.id, body };
+            this.startTransfer({ step: 'download', model: m, download: job.id, body });
             this.navigate('Chat');
             return;
           }
           if (body) await this.loadText(body, m);
           else {
-            this.transferJob = { model: m, step: 'disk' };
+            this.startTransfer({ model: m, step: 'disk' });
             this.navigate('Chat');
           }
           return;
@@ -538,7 +538,7 @@ const Catalog = () => {
           }
           await this.refreshLibrary();
           if (result.job) {
-            this.transferJob = { step: 'download', model: m, download: result.job.id, body, expectedPolicy };
+            this.startTransfer({ step: 'download', model: m, download: result.job.id, body, expectedPolicy });
             this.navigate('Chat');
             return;
           }

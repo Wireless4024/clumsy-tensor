@@ -171,7 +171,7 @@ test('cancel and retry keep the load continuation on the new download ID and con
     requests.push(url);
     return Response.json({ id: 'retry' });
   });
-  app.transferJob = { download: 'first', model: { id: 'x' }, body: { model: '@x' }, step: 'download' };
+  app.startTransfer({ download: 'first', model: { id: 'x' }, body: { model: '@x' }, step: 'download' });
   const attempt = {
     id: 'first',
     state: 'running',
@@ -207,7 +207,7 @@ test('independent download failure cannot hide or retarget an accepted load', as
     downloads: { jobs: [{ id: 'file', state: 'failed', source: { model: 'repo/x' } }] },
   };
   app.observeText(app.server);
-  app.transferJob = { step: 'download', model: { id: 'x' }, download: 'file' };
+  app.startTransfer({ step: 'download', model: { id: 'x' }, download: 'file' });
   await app.observeTransfer();
   assert.equal(app.jobTitle, 'Loading model');
   await app.cancelJob();
@@ -218,6 +218,27 @@ test('independent download failure cannot hide or retarget an accepted load', as
   assert.equal(app.attached({ local_path: 'adapter' }), false);
   app.dismissJob();
   assert.equal(app.jobTitle, 'Download interrupted');
+});
+
+test('an explicit transfer or load supersedes terminal notices from the other operation', async () => {
+  const model = { id: 'x', saved: true, download: { id: 'file' } };
+  const app = studio(() => Response.json({ state: 'loading', instance_id: 2, load: {} }));
+  app.library = [model];
+  app.server = { state: 'cancelled', downloads: { jobs: [{ id: 'file', state: 'succeeded', source: {} }] } };
+  app.loadJob = { step: 'cancelled', instance: 1, model };
+  app.startTransfer({ step: 'download', model, download: 'file', body: { model: '@x' } });
+  assert.equal(app.jobTitle, 'Downloading model');
+  await app.observeTransfer();
+  assert.equal(app.loadJob.instance, 2);
+  const ready = () => {
+    Object.assign(app.server, { state: 'ready', ready: true });
+    app.observeText(app.server);
+    assert.equal(app.job, null);
+  };
+  ready();
+  app.startTransfer({ step: 'disk', model });
+  await app.loadText({ model: '@x' }, model);
+  ready();
 });
 
 function imageApp(fetch) {
