@@ -30,6 +30,38 @@ For example, `DType::BigDecimal { limbs: NonZeroU32::new(3).unwrap() }` is
 still stores a numeric count such as `"limbs": 3`. Scalar type parameters such
 as `BigDecimal<3>` remain compile-time `usize` counts.
 
+## Parse numeric strings
+
+Which precisions keep `1.00000000000000000001` distinct from `1`? Run this
+example and compare the second row of each matrix. Only the dtype changes.
+
+```sh
+cargo run --locked -p clumsy-tensor --no-default-features --example parse
+```
+
+```rust
+{{#include ../../../clumsy-tensor/examples/parse.rs}}
+```
+
+F32 and F64 round both numbers to one. Both Decimal widths keep the difference
+because `Tensor::parse` reads the original digits, not a rounded binary float.
+The result is a contiguous CPU vector in input order. Use `reshape` for a
+different shape; the strings themselves contain only numbers, not brackets.
+
+The [supported dtypes](../features/clumsy-tensor.md#data) use their own scalar
+parsers. No whitespace is stripped.
+
+- Integers take base-ten digits with an optional `+` or, for signed types, `-`.
+  The value must fit the type: U8 accepts `0` through `255`, not `-1`, `256` or `0.1`.
+- F32 and F64 accept Rust's floating-point syntax, including exponents, `inf`
+  and `NaN`. Overflow can round to infinity and underflow to zero.
+- [Decimal](#bigdecimal) takes an optional sign, at least one digit and at most
+  one decimal point. No exponents or rounding. The signed coefficient and I32
+  scale must fit; trailing zeros may move into the scale to make the value fit.
+
+`TensorError::Parse` reports the first failing index (starting at zero) and
+the requested dtype. Unsupported dtypes fail even for an empty input.
+
 ## Complex numbers
 
 `Complex<f32>` is one C64 element (8 bytes), and `Complex<f64>` is one C128

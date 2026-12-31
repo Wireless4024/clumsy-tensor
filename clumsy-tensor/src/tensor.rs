@@ -43,6 +43,8 @@ pub enum TensorError {
     AllocationLayout { bytes: usize, alignment: usize },
     #[error("requested {expected:?}, storage contains {actual:?}")]
     DType { expected: DType, actual: DType },
+    #[error("cannot parse element {index} as {dtype:?}")]
+    Parse { index: usize, dtype: DType },
     #[error("no conversion from {from:?} to {to:?}")]
     UnsupportedCast { from: DType, to: DType },
     #[error("conversion from {from:?} to {to:?} failed at logical element {index}: {reason}")]
@@ -422,6 +424,70 @@ impl Tensor {
     /// ```
     pub async fn tanh(&self) -> Result<Self> {
         self.apply(clumsy_compute::ops::Tanh::default()).await
+    }
+
+    /// Parse a flat array, slice or vector of strings into a contiguous 1-D CPU tensor.
+    /// Each string goes directly to the destination's [`FromStr`](std::str::FromStr)
+    /// parser, without trimming or conversion through another numeric type.
+    ///
+    /// - U8/I8, U16/I16, U32/I32 and U64/I64 require in-range base-ten integers.
+    /// - F32 and F64 use Rust's float syntax and rounding, including infinities and NaN.
+    /// - DECIMAL128 and DECIMAL512 require exact plain decimals (no exponent) with a signed 96- or 480-bit coefficient
+    ///   and an I32 scale, respectively.
+    ///
+    /// [`TensorError::Parse`] identifies the first failing zero-based index and dtype.
+    /// Other dtypes return [`TensorError::UnsupportedOperation`].
+    ///
+    /// ```
+    /// use clumsy_tensor::{DType, Tensor};
+    /// let dtype = DType::DECIMAL512;
+    /// let x = Tensor::parse(["0.1", "0.2", "0.3", "0.4"], dtype)?.reshape([2, 2])?;
+    /// assert_eq!(x.dtype(), dtype);
+    /// println!("{x}");
+    /// # Ok::<(), clumsy_tensor::Error>(())
+    /// ```
+    pub fn parse<S: AsRef<str>>(values: impl AsRef<[S]>, dtype: DType) -> Result<Self> {
+        use anyhow::Context;
+        use clumsy_compute::BigDecimal;
+
+        fn parse_as<T: TensorElement + std::str::FromStr>(values: &[impl AsRef<str>]) -> Result<Tensor>
+        where
+            T::Err: std::error::Error + Send + Sync + 'static,
+        {
+            let mut parsed = Vec::new();
+            parsed
+                .try_reserve_exact(values.len())
+                .map_err(|_| TensorError::Layout(LayoutError::AllocationFailed))?;
+            for (index, text) in values.iter().enumerate() {
+                parsed.push(
+                    text.as_ref()
+                        .parse::<T>()
+                        .context(TensorError::Parse { index, dtype: T::DTYPE })?,
+                );
+            }
+            Tensor::from_vec(parsed, &[values.len()])
+        }
+
+        let values = values.as_ref();
+        match dtype {
+            DType::U8 => parse_as::<u8>(values),
+            DType::I8 => parse_as::<i8>(values),
+            DType::U16 => parse_as::<u16>(values),
+            DType::I16 => parse_as::<i16>(values),
+            DType::U32 => parse_as::<u32>(values),
+            DType::I32 => parse_as::<i32>(values),
+            DType::U64 => parse_as::<u64>(values),
+            DType::I64 => parse_as::<i64>(values),
+            DType::F32 => parse_as::<f32>(values),
+            DType::F64 => parse_as::<f64>(values),
+            DType::DECIMAL128 => parse_as::<BigDecimal<3>>(values),
+            DType::DECIMAL512 => parse_as::<BigDecimal<15>>(values),
+            _ => Err(TensorError::UnsupportedOperation {
+                operation: "parse",
+                dtype,
+            }
+            .into()),
+        }
     }
 
     /// Convert a Vec into fixed-size CPU backing after validating its shape.

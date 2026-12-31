@@ -1,3 +1,4 @@
+use clumsy_compute::BigDecimal;
 use clumsy_tensor::bytes::{
     from_le_bytes,
     to_le_bytes,
@@ -12,6 +13,88 @@ use clumsy_tensor::{
     TensorError,
 };
 use core::num::NonZeroU32;
+
+#[test]
+fn parse_uses_the_destination_scalar_and_preserves_order_on_reshape() {
+    fn check<T: TensorElement + std::str::FromStr + PartialEq + std::fmt::Debug>(input: [&str; 4])
+    where
+        T::Err: std::fmt::Debug,
+    {
+        let expected = input.map(|text| text.parse::<T>().unwrap());
+        let flat = Tensor::parse(input, T::DTYPE).unwrap();
+        let matrix = flat.reshape([2, 2]).unwrap();
+        assert_eq!(flat.shape(), [4]);
+        assert_eq!(matrix.shape(), [2, 2]);
+        assert!(flat.shares_storage(&matrix));
+        for tensor in [&flat, &matrix] {
+            assert_eq!(tensor.dtype(), T::DTYPE);
+            assert_eq!(tensor.as_slice::<T>().unwrap(), expected);
+        }
+    }
+
+    let whole = ["1", "2", "3", "4"];
+    check::<u8>(whole);
+    check::<i8>(whole);
+    check::<u16>(whole);
+    check::<i16>(whole);
+    check::<u32>(whole);
+    check::<i32>(whole);
+    check::<u64>(["0", "1", "9007199254740993", "18446744073709551615"]);
+    check::<i64>(whole);
+    check::<f64>(whole);
+    for input in [whole, ["0.1", "0.2", "0.3", "0.4"]] {
+        check::<f32>(input);
+        check::<BigDecimal<3>>(input);
+        check::<BigDecimal<15>>(input);
+    }
+}
+
+#[test]
+fn parse_keeps_digits_that_an_f64_intermediate_would_lose() -> clumsy_tensor::Result<()> {
+    let pair = ["1", "1.00000000000000000001"];
+    assert_eq!(pair[1].parse::<f64>()?, 1.0);
+    let short = Tensor::parse(pair.as_slice(), DType::DECIMAL128)?;
+    let wide = Tensor::parse(Vec::from(pair.map(str::to_owned)), DType::DECIMAL512)?;
+    let short = short.as_slice::<BigDecimal<3>>()?;
+    let wide = wide.as_slice::<BigDecimal<15>>()?;
+    assert_ne!(short[0], short[1]);
+    assert_ne!(wide[0], wide[1]);
+    assert_eq!(short[1], pair[1].parse()?);
+    assert_eq!(wide[1], pair[1].parse()?);
+
+    // Just above the F32 midpoint; parsing as F64 first would tie and round down.
+    let above = "1.00000005960464477539062501";
+    assert_eq!(Tensor::parse([above], DType::F32)?.get::<f32>(&[0])?, 1.0f32.next_up());
+    Ok(())
+}
+
+#[test]
+fn parse_reports_the_first_invalid_element_or_unsupported_dtype() {
+    for (dtype, invalid) in [
+        (DType::U8, "0.1"),
+        (DType::U8, "-1"),
+        (DType::U8, "256"),
+        (DType::F32, " 1"),
+        (DType::DECIMAL128, "39614081257132168796771975168"),
+        (DType::DECIMAL512, "1e2"),
+    ] {
+        let error = Tensor::parse(["1", invalid, "bad"], dtype).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<TensorError>(),
+            Some(&TensorError::Parse { index: 1, dtype })
+        );
+    }
+    let empty: [&str; 0] = [];
+    assert_eq!(Tensor::parse(empty, DType::F64).unwrap().shape(), [0]);
+    let error = Tensor::parse(empty, DType::C64).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<TensorError>(),
+        Some(TensorError::UnsupportedOperation {
+            operation: "parse",
+            dtype: DType::C64
+        })
+    ));
+}
 
 fn storage_roundtrip<T: TensorElement + PartialEq + std::fmt::Debug>(values: Vec<T>) {
     let values = values.into_boxed_slice();
@@ -110,10 +193,7 @@ async fn array_backed_scalars_keep_components_and_use_only_supported_conversions
 
 #[clumsy_compute_macros::test]
 async fn decimals_preserve_coefficient_and_i32_scale_in_typed_storage() {
-    use clumsy_compute::{
-        BigDecimal,
-        BigInteger,
-    };
+    use clumsy_compute::BigInteger;
     type Decimal = BigDecimal<2>;
     let values = vec![
         Decimal::from_parts(BigInteger::from(120u8), 2),
@@ -271,7 +351,6 @@ async fn ones_like_is_an_independent_scalar_view_without_an_autograd_requirement
     assert!(empty.is_empty());
     assert_eq!(empty.dtype(), DType::F64);
     assert_eq!(empty.storage().len(), 1);
-    use clumsy_compute::BigDecimal;
     let short = Tensor::from_slice(&[BigDecimal::<3>::ZERO; 2], &[2]).unwrap();
     let wide = Tensor::from_slice(&[BigDecimal::<15>::ZERO; 2], &[2]).unwrap();
     let one = creation::ones_like(&short).await.unwrap();
