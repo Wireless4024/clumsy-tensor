@@ -495,13 +495,13 @@ const Catalog = () => {
           m = { ...m, direct: true };
           if (!m.saved && m.origin === 'hub' && !request.offline) {
             const job = await api('/api/downloads', post(acquisition));
-            this.job = { step: 'download', model: m, download: job.id, body };
+            this.transferJob = { step: 'download', model: m, download: job.id, body };
             this.navigate('Chat');
             return;
           }
           if (body) await this.loadText(body, m);
           else {
-            this.job = { model: m, step: 'disk' };
+            this.transferJob = { model: m, step: 'disk' };
             this.navigate('Chat');
           }
           return;
@@ -538,7 +538,7 @@ const Catalog = () => {
           }
           await this.refreshLibrary();
           if (result.job) {
-            this.job = { step: 'download', model: m, download: result.job.id, body, expectedPolicy };
+            this.transferJob = { step: 'download', model: m, download: result.job.id, body, expectedPolicy };
             this.navigate('Chat');
             return;
           }
@@ -547,7 +547,7 @@ const Catalog = () => {
           try {
             await this.loadText(body, m, expectedPolicy);
           } catch (error) {
-            this.job = { model: m, step: 'failed', error: error.message };
+            this.loadJob = { model: m, step: 'failed', error: error.message };
             this.navigate('Chat');
           }
         } else this.openResult(m.id);
@@ -689,6 +689,7 @@ const Catalog = () => {
       return ['adapter', 'drafter'].includes(m.kind);
     },
     attached(m) {
+      if (!this.server.ready) return false;
       const c = this.server.configuration?.requested;
       return !!m.local_path && [c?.adapter, c?.settings?.spec_draft_model].includes(m.local_path);
     },

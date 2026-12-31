@@ -169,6 +169,8 @@ recovery path.
 | --- | --- |
 | `idle` | No selected model, device or effective configuration |
 | `loading` | One identified attempt is retiring its predecessor or loading |
+| `cancelling` | The attempt no longer accepts work; wait for retirement and cleanup |
+| `cancelled` | Cleanup finished without a loaded model; another load can start |
 | `ready` | The selected instance accepts inference |
 | `error` | The attempted instance failed; `load.error` carries the diagnostic |
 | `unloading` | Retirement is in progress; further changes are rejected |
@@ -176,8 +178,8 @@ recovery path.
 | `released` | Text numerical resources are absent; the next text request restores the captured model on demand |
 | `reloading` | The FIFO head or an internal tool response is restoring the captured model variant |
 
-Status `model` names the selected attempt in loading/error states as well as
-ready state. OpenAI `/v1/models` includes registered text IDs and the selected
+Status `model` names the attempted model even after cancellation or failure.
+Check `ready` before using it. OpenAI `/v1/models` includes registered text IDs and the selected
 alias while loading or suspended, plus configured media aliases marked
 with `capabilities.chat: false`. Listing an ID does not load it: ordinary Responses
 requests must still name the exact selected text ID. Every explicit load has fresh

@@ -59,7 +59,13 @@ const Operations = () => {
     catalog: {},
     encoding: {},
     pending: false,
-    job: null,
+    // Downloads have their own controls in Downloads. Keep the load visible
+    // here even if a separate transfer starts or fails while it is running.
+    loadJob: null,
+    transferJob: null,
+    get job() {
+      return this.loadJob || this.transferJob;
+    },
     attemptFilter: 'All',
     attemptSearch: '',
     transferStatus: ['All', 'Running', 'Completed', 'Failed', 'Cancelled'],
@@ -249,18 +255,17 @@ const Operations = () => {
         subfolder: source?.subfolder,
       };
       this.loaded = source && (s.ready || ['released', 'releasing', 'reloading'].includes(s.state)) ? model : null;
-      if (this.job?.download) return;
       if (this.working)
-        this.job = {
+        this.loadJob = {
           step: 'loading',
-          model: this.job?.instance === s.instance_id ? this.job.model : model,
+          model: this.loadJob?.instance === s.instance_id ? this.loadJob.model : model,
           instance: s.instance_id,
           cancelId: s.load.cancel_id,
         };
-      else if (this.job?.step === 'loading' || this.job?.step === 'cancelled') {
-        if (s.instance_id !== this.job.instance) this.job = null;
-        else if (s.state === 'cancelled') this.job = { model: this.job.model, instance: s.instance_id, step: 'cancelled' };
-        else this.job = s.load.error ? { model: this.job.model, step: 'failed', error: s.load.error } : null;
+      else if (this.loadJob?.step === 'loading' || this.loadJob?.step === 'cancelled') {
+        if (s.instance_id !== this.loadJob.instance) this.loadJob = null;
+        else if (s.state === 'cancelled') this.loadJob = { model: this.loadJob.model, instance: s.instance_id, step: 'cancelled' };
+        else this.loadJob = s.load.error ? { model: this.loadJob.model, step: 'failed', error: s.load.error } : null;
         if (!this.job && this.modal === 'progress') this.close();
       }
     },
@@ -268,12 +273,11 @@ const Operations = () => {
       if (expectedPolicy) {
         const { form_values } = await api('/api/models/resolve', post(body));
         if (form_values.overrides.subfolder || loadPolicy(form_values) !== expectedPolicy) {
-          this.job = null;
           return this.review({ ...model, profileChanged: true });
         }
       }
       const s = await api('/api/models/load', post(body));
-      this.job = { step: 'loading', model, instance: s.instance_id };
+      this.loadJob = { step: 'loading', model, instance: s.instance_id };
       this.server = s;
       this.observeText(s);
       this.navigate('Chat');
@@ -282,7 +286,7 @@ const Operations = () => {
       return this.action(async () => {
         this.server = await api('/api/models/unload', post());
         this.loaded = null;
-        this.job = null;
+        this.loadJob = null;
         this.close();
       });
     },
@@ -388,7 +392,7 @@ const Operations = () => {
     retryAttempt(t) {
       return this.action(async () => {
         const job = await api(`/api/downloads/${encodeURIComponent(t.id)}/retry`, post());
-        if (this.job?.download === t.id) this.job = { ...this.job, step: 'download', download: job.id };
+        if (this.transferJob?.download === t.id) this.transferJob = { ...this.transferJob, step: 'download', download: job.id };
       });
     },
     cancelJob() {
@@ -397,7 +401,8 @@ const Operations = () => {
       if (id) return this.action(() => api(`/api/models/load/${encodeURIComponent(id)}/cancel`, post()));
     },
     dismissJob() {
-      this.job = null;
+      if (this.loadJob) this.loadJob = null;
+      else this.transferJob = null;
       if (this.modal === 'progress') this.close();
     },
     recover() {
@@ -407,25 +412,26 @@ const Operations = () => {
       this.review(model);
     },
     async observeTransfer() {
-      if (!this.isDownload || this.pending) return;
-      const { download, body, model, expectedPolicy } = this.job;
+      if (this.transferJob?.step !== 'download' || this.pending) return;
+      const { download, body, model, expectedPolicy } = this.transferJob;
       const t = this.attempts.find((t) => t.id === download);
       if (running(t)) return;
       const record = model.direct
         ? { ...model, saved: true }
         : this.library.find((m) => m.id === model.id && m.download?.id === download);
       if (!t || t.state !== 'succeeded') {
-        this.job = { ...this.job, step: 'failed', error: t?.error || this.tr(t ? 'Cancelled' : 'Unavailable') };
+        this.transferJob = { ...this.transferJob, step: 'failed', error: t?.error || this.tr(t ? 'Cancelled' : 'Unavailable') };
         return;
       }
       // Consume the continuation before awaiting. Never re-submit a load after a lost acknowledgement.
-      this.job = { model: record || model, step: 'disk' };
-      if (body && !this.busy && record?.saved) {
+      this.transferJob = { model: record || model, step: 'disk' };
+      if (body && !this.loadJob && !this.busy && record?.saved) {
+        this.transferJob = null;
         await this.action(async () => {
           try {
             await this.loadText(body, record, expectedPolicy);
           } catch (error) {
-            this.job = { model: record, step: 'failed', error: error.message };
+            this.loadJob = { model: record, step: 'failed', error: error.message };
           }
         });
       }

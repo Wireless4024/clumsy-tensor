@@ -171,7 +171,7 @@ test('cancel and retry keep the load continuation on the new download ID and con
     requests.push(url);
     return Response.json({ id: 'retry' });
   });
-  app.job = { download: 'first', model: { id: 'x' }, body: { model: '@x' }, step: 'download' };
+  app.transferJob = { download: 'first', model: { id: 'x' }, body: { model: '@x' }, step: 'download' };
   const attempt = {
     id: 'first',
     state: 'running',
@@ -193,6 +193,31 @@ test('cancel and retry keep the load continuation on the new download ID and con
   app.loadText = (body) => loads.push(body);
   await Promise.all([app.observeTransfer(), app.observeTransfer()]);
   assert.deepEqual(loads, [{ model: '@x' }]);
+});
+
+test('independent download failure cannot hide or retarget an accepted load', async () => {
+  const requests = [];
+  const app = studio((url) => {
+    requests.push(url);
+    return Response.json({});
+  });
+  app.server = {
+    state: 'loading', instance_id: 3, model: 'base', load: { cancel_id: 'attempt3' },
+    configuration: { requested: { adapter: 'adapter' } },
+    downloads: { jobs: [{ id: 'file', state: 'failed', source: { model: 'repo/x' } }] },
+  };
+  app.observeText(app.server);
+  app.transferJob = { step: 'download', model: { id: 'x' }, download: 'file' };
+  await app.observeTransfer();
+  assert.equal(app.jobTitle, 'Loading model');
+  await app.cancelJob();
+  assert.deepEqual(requests, ['/api/models/load/attempt3/cancel']);
+  Object.assign(app.server, { state: 'cancelled', load: {} });
+  app.observeText(app.server);
+  assert.equal(app.jobTitle, 'Load cancelled');
+  assert.equal(app.attached({ local_path: 'adapter' }), false);
+  app.dismissJob();
+  assert.equal(app.jobTitle, 'Download interrupted');
 });
 
 function imageApp(fetch) {
