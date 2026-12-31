@@ -51,8 +51,9 @@ Check the source and library name. For example, `my-chat` can be used as
    local files or **Download & load** for a new download.
 2. Watch the activity in Chat. **Downloaded** means the files are on disk;
    loading checks compatibility and available memory. **Downloads** shows
-   individual files, cancellation and retry. If you unchecked **Load for chat
-   after download**, select the model in **Model library** to load it later.
+   individual files, cancellation and retry. If the downloaded alias has different
+   defaults, Studio shows its settings for review before loading. If you unchecked
+   **Load for chat after download**, select the model in **Model library** to load it later.
 3. Once the model is ready, send a short message. The answer appears as it is
    generated. You can switch workspaces without losing the draft.
 
@@ -69,6 +70,9 @@ Open **Advanced configuration** in the review dialog to edit settings. **Use inh
 the saved or default value shown in a field; uncheck it to edit that value.
 **Save defaults** changes future loads; apply a load/reload to change the running
 text model. Reply controls are under **Reply settings** beside Send.
+When you select a local subfolder, the first load uses the parent folder’s
+profile you reviewed. Opening the registered `@alias` later selects the child
+path directly, which can have its own defaults.
 
 ## 4. Choose another task
 

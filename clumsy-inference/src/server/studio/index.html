@@ -1523,6 +1523,7 @@
       <section x-show="modal === 'review'">
         <form @submit.prevent="commit">
           <div class="inset">
+            <p class="hint caution" role="alert" x-show="candidate.profileChanged" x-text="tr('The downloaded files use different defaults. Review the settings before loading.')"></p>
             <div class="line"><strong class="wrap" x-text="candidate.name"></strong><span class="size" x-text="size(candidate)"></span></div>
             <small class="wrap" x-text="candidate.source"></small>
             <div class="status"><i class="led muted" x-show="candidate.saved"></i><span x-text="tr(reviewState)"></span></div>
@@ -1601,14 +1602,14 @@
   <p class="hint caution" x-show="!connected" x-text="tr('Reconnect to continue. Your draft is here.')"></p>
   <div class="eng-actions">
     <button type="button" class="btn compact" @click="advSave" :disabled="!advCanSave"><svg class="icon" aria-hidden="true"><use href="#i-Save"></use></svg><span x-text="tr('Save defaults')"></span></button>
-    <button type="button" class="btn compact" @click="advApply" x-show="candidate.saved" :disabled="busy || !connected || !!advError() || draftBlocked"><svg class="icon" aria-hidden="true"><use href="#i-RotateCw"></use></svg><span x-text="isActive(candidate) ? tr('Reload with settings') : tr('Apply temporarily')"></span></button>
+    <button type="button" class="btn compact" @click="advApply" x-show="candidate.saved" :disabled="busy || !connected || !!advError() || draftBlocked"><svg class="icon" aria-hidden="true"><use href="#i-RotateCw"></use></svg><span x-text="reviewingActive ? tr('Reload with settings') : tr('Apply temporarily')"></span></button>
   </div>
   <p class="hint eng-good" role="status" x-show="advMessage" x-text="tr(advMessage)"></p>
 </details>
 
 <details class="pl-editor" x-show="!advRaw" x-ref="placementDetails">
   <summary><span x-text="tr('Device placement')"></span><span class="pl-summary" x-text="plSummary"></span></summary>
-  <label class="check"><input type="checkbox" x-model="placementEnabled" @change="placementMode($event)" :disabled="!plCount"><span x-text="tr('Assign layers and groups to devices')"></span></label>
+  <label class="check"><input type="checkbox" x-model="placementEnabled" @change="placementMode($event)" :disabled="!plCount && !placementEnabled"><span x-text="tr('Assign layers and groups to devices')"></span></label>
   <p class="hint" x-show="!plCount" x-text="tr('Load this model to discover layer groups. You can also edit placement JSON.')"></p>
   <p class="hint" x-show="!placementEnabled" x-text="tr('By default, all groups run on the selected device.')"></p>
   <div class="pl-quick">
@@ -1617,7 +1618,7 @@
       <button type="button" class="btn compact" @click="plQuick('mixed')" :disabled="!plCanHost || !plCanPair"><svg class="icon" aria-hidden="true"><use href="#i-Network"></use></svg><span x-text="tr('CPU embedding + two GPUs')"></span></button>
   </div>
   <p class="hint" x-show="!plCanPair || !plCanHost" x-text="tr('Mixed placement needs a host, two accelerators and at least two layers.')"></p>
-  <div x-show="placementEnabled">
+  <div x-show="placementEnabled && plCount">
     <p class="hint" x-text="tr('CPU placement runs the group on the host. Disk and host caching are separate settings.')"></p>
     <p class="hint" x-show="plOwners.length > 1" x-text="tr('The loader checks whether this model supports multiple devices.')"></p>
     <div class="pl-heading"><b x-text="tr('Decoder layers')"></b><small x-text="plCount"></small></div>
@@ -1673,7 +1674,7 @@
       <option value="inherit" x-text="tr('Inherit')"></option><option value="draft-mtp" x-text="tr('Built-in MTP')"></option>
       <option :selected="draftId === 'auto'" value="auto" x-text="tr('Auto · built-in head if available')"></option>
       <option :selected="draftId === 'none'" value="none" x-text="tr('Off')"></option>
-      <template x-for="item in matchingDrafters" :key="item.id"><option :selected="draftId === item.id" :value="item.id" x-text="item.name || tr('Assistant')"></option></template>
+      <template x-for="item in matchingDrafters" :key="item.id"><option :selected="draftId === '@' + item.id" :value="'@' + item.id" x-text="'@' + item.id"></option></template>
     </select>
   </label>
   <p class="hint" x-show="!matchingDrafters.length" x-text="tr('No separate drafter for this model yet.')"></p>

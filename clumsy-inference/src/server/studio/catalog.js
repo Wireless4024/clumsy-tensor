@@ -6,7 +6,7 @@ const Catalog = () => {
   const drafts = new Map();
   // The Library owns aliases, not speculative roles. Keep the user's choices
   // for this page, keyed by the registered source so alias reuse cannot retarget them.
-  const drafterKey = (m) => JSON.stringify([m.id, m.source, m.resolvedRevision, m.subfolder, m.entrypoint]);
+  const sourceKey = (m) => JSON.stringify([m.id, m.source, m.resolvedRevision || m.revision, m.subfolder, m.entrypoint]);
   let revision = 0,
     form,
     inspected,
@@ -66,7 +66,31 @@ const Catalog = () => {
       if (this.isDraftTab && !this.draftTargets.includes(this.draftTarget)) this.draftTarget = this.draftTargets[0] || '';
     },
     isActive(m) {
-      return !!this.loaded && !!m?.source && modelRef(m) === modelRef(this.loaded);
+      const active = this.loaded;
+      if (!active || !m?.source) return false;
+      if (active.id) return m.id === active.id;
+      return (
+        (!m.id || modelRef(m) === this.server.model) &&
+        m.origin === active.origin &&
+        m.source === active.source &&
+        m.revision === active.revision &&
+        m.subfolder === active.subfolder
+      );
+    },
+    get reviewingActive() {
+      const active = this.server.configuration?.requested?.settings?.source;
+      if (!active || !this.loaded || !this.preview || !this.overrides.model) return false;
+      if (this.candidate.id && !this.isActive(this.candidate)) return false;
+      // Resolve supplies the canonical base (including alias expansion). Edits
+      // override inherited selectors immediately, even before Check settings.
+      const source = this.preview.requested.settings.source,
+        { revision, subfolder } = this.acquisitionFields();
+      return (
+        source.kind === active.kind &&
+        source.id === active.id &&
+        revision === active.revision &&
+        subfolder === active.subfolder
+      );
     },
     uniqueAlias(name) {
       const root =
@@ -219,7 +243,7 @@ const Catalog = () => {
     },
     async review(m, back = '') {
       const ticket = ++revision;
-      const key = JSON.stringify([modelRef(m), m.revision, m.subfolder, m.entrypoint]);
+      const key = sourceKey(m);
       this.candidate = { kind: 'model', family: m.name, cached: m.saved, ...m, key };
       this.alias = m.id || this.uniqueAlias(m.name);
       this.overrides = {};
@@ -230,17 +254,25 @@ const Catalog = () => {
       this.advMessage = '';
       this.advQuery = '';
       this.$refs.loadDetails.open = false;
-      this.$refs.advDetails.open = false;
+      this.$refs.advDetails.open = !!m.profileChanged;
       this.$refs.files.open = false;
       this.draftChooser = false;
       this.resetPlacement();
       this.open('review', back);
       const model = m.id && !m.saved && m.origin === 'hub' ? 'https://huggingface.co/' + m.source : modelRef(m);
-      const values = copyJson(drafts.get(key) || { model, overrides: {} });
-      if ((!m.id || !m.saved) && m.revision && !drafts.has(key))
+      const draft = drafts.get(key);
+      const values = draft?.model === model ? copyJson(draft) : { model, overrides: {} };
+      if (values.overrides.placement !== undefined) {
+        const placement = values.overrides.placement;
+        delete values.overrides.placement;
+        this.advPlaceMode = placement === null ? 'auto' : 'raw';
+        if (placement !== null) this.advJson = jsonText(placement);
+      }
+      if ((!m.id || !m.saved) && m.revision && draft?.model !== model)
         Object.assign(values.overrides, { revision: m.resolvedRevision || m.revision, subfolder: m.subfolder || '' });
-      if (this.isActive(m) && !drafts.has(key)) {
+      if (this.isActive(m) && draft?.model !== model) {
         const live = this.server.configuration.requested;
+        if (m.direct && live.served_model_name) values.served_model_name = live.served_model_name;
         if (live.adapter) Object.assign(values, { adapter: live.adapter, adapter_revision: live.adapter_revision });
       }
       try {
@@ -350,7 +382,7 @@ const Catalog = () => {
       return body;
     },
     advInspect(key) {
-      const effective = this.isActive(this.candidate) ? this.server.configuration?.effective : null;
+      const effective = this.reviewingActive ? this.server.configuration?.effective : null;
       if (key === 'changes') {
         const before = effective?.settings || this.preview?.saved?.settings || {},
           after = this.preview?.requested?.settings || {};
@@ -437,7 +469,12 @@ const Catalog = () => {
         const acquisition = this.acquisitionFields();
         if (this.needsAlias && aliasIssue(alias, this.library))
           throw new Error(this.tr(aliasIssue(alias, this.library)));
-        if (body) await api('/api/models/resolve', post(body));
+        // A local subfolder alias expands to the child path, but the reviewed
+        // profile belongs to the parent basename. Keep that request for loading
+        // and use the library name only for the default public model ID.
+        const localFolder = this.needsAlias && m.origin === 'local' && acquisition.subfolder;
+        if (body && localFolder) body.served_model_name ??= '@' + alias + (body.adapter ? '+' + body.adapter : '');
+        const reviewed = body && (await api('/api/models/resolve', post(body))).form_values;
         if (direct) {
           m = { ...m, direct: true };
           if (!m.saved && m.origin === 'hub' && !request.offline) {
@@ -453,6 +490,7 @@ const Catalog = () => {
           }
           return;
         }
+        let expectedPolicy;
         if (!m.id || !m.saved) {
           const registration = { alias, source: m.source, download: !m.saved && load !== false };
           if (!m.id && m.origin === 'local') {
@@ -467,26 +505,31 @@ const Catalog = () => {
               entrypoint: m.entrypoint,
             });
           const result = await api('/api/library', post(registration));
-          m = resource(result.entry);
+          m = body && localFolder
+            ? { ...m, direct: true, revision: acquisition.revision, subfolder: acquisition.subfolder }
+            : resource(result.entry);
           this.candidate = m;
-          // Library aliases already resolve the selected revision and entry point.
           if (body) {
             body.model = modelRef(m);
-            delete body.overrides.revision;
-            delete body.overrides.subfolder;
+            // A Hub alias pins the revision and entry point. Local root aliases
+            // still need an explicit empty subfolder to clear a saved choice.
+            if (m.origin === 'hub') {
+              expectedPolicy = loadPolicy(reviewed);
+              delete body.overrides.revision;
+              delete body.overrides.subfolder;
+            }
+            drafts.set(sourceKey(m), body);
           }
           await this.refreshLibrary();
-          if (body) drafts.set(JSON.stringify([modelRef(m), m.revision, m.subfolder, m.entrypoint]), body);
           if (result.job) {
-            this.job = { step: 'download', model: m, download: result.job.id, body };
+            this.job = { step: 'download', model: m, download: result.job.id, body, expectedPolicy };
             this.navigate('Chat');
             return;
           }
         }
         if (body) {
-          body.model = modelRef(m);
           try {
-            await this.loadText(body, m);
+            await this.loadText(body, m, expectedPolicy);
           } catch (error) {
             this.job = { model: m, step: 'failed', error: error.message };
             this.navigate('Chat');
@@ -527,7 +570,7 @@ const Catalog = () => {
       const settings = this.server.configuration?.effective?.settings;
       if (m.local_path && m.local_path === settings?.spec_draft_model)
         return { target: this.loaded?.id || this.loaded?.source, specType: settings.spec_type };
-      return this.drafterChoices.get(drafterKey(m));
+      return this.drafterChoices.get(sourceKey(m));
     },
     get drafters() {
       return this.library.flatMap((m) => {
@@ -581,12 +624,12 @@ const Catalog = () => {
     },
     syncExtras() {
       const o = this.overrides.overrides || {};
-      this.draftId = o.spec_draft_model?.replace(/^@/, '') || o.spec_type || 'inherit';
+      this.draftId = o.spec_draft_model || o.spec_type || 'inherit';
       this.draftTokens = o.spec_draft_n_max ?? '';
       this.adapterId = this.overrides.adapter?.replace(/^@/, '') || '';
     },
     pickDrafter(id, type) {
-      const external = this.matchingDrafters.find((m) => m.id === id);
+      const external = this.matchingDrafters.find((m) => modelRef(m) === id);
       const spec = external && (type || this.drafterChoice(external)?.specType || this.draftType);
       this.editSettings({
         'overrides.spec_type': external ? spec : id === 'inherit' ? undefined : id,
@@ -621,9 +664,9 @@ const Catalog = () => {
           alias = this.uniqueAlias(sourceName(source));
         const result = await api('/api/library', post({ source, alias, download: !localSource(source) }));
         this.draftAlias = result.entry.id;
-        this.drafterChoices.set(drafterKey(resource(result.entry)), choice);
+        this.drafterChoices.set(sourceKey(resource(result.entry)), choice);
         await this.refreshLibrary();
-        if (!result.job && this.modal === 'review' && this.candidate === review) this.pickDrafter(result.entry.id);
+        if (!result.job && this.modal === 'review' && this.candidate === review) this.pickDrafter(modelRef(result.entry));
       });
     },
     isExtra(m) {
@@ -664,8 +707,8 @@ const Catalog = () => {
         this.pickAdapter(id);
         this.$refs.adapterPanel.open = true;
       } else {
-        this.drafterChoices.set(drafterKey(asset), { target: target.id, specType });
-        this.pickDrafter(id, specType);
+        this.drafterChoices.set(sourceKey(asset), { target: target.id, specType });
+        this.pickDrafter(modelRef(asset), specType);
         this.$refs.specPanel.open = true;
       }
     },

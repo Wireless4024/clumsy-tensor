@@ -1,5 +1,6 @@
 const LibraryTH = {
   "Advanced source": "แหล่งโมเดลขั้นสูง",
+  "The downloaded files use different defaults. Review the settings before loading.": "ไฟล์ที่ดาวน์โหลดใช้ค่าเริ่มต้นต่างจากเดิม โปรดตรวจสอบการตั้งค่าก่อนโหลด",
   "Build support": "รายการที่รองรับ",
   "Export / Quantize": "ส่งออก / ควอนไทซ์",
   "Retained files": "ไฟล์ที่เก็บไว้",

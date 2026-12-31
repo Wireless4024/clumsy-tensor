@@ -218,7 +218,7 @@ document.addEventListener('alpine:init', () => {
       get reviewAction() {
         if (this.overrides.offline) return 'Load for chat';
         if (!this.candidate.saved) return this.autoLoad ? 'Download & load' : 'Download only';
-        return this.isActive(this.candidate) ? 'Reload model' : 'Load for chat';
+        return this.reviewingActive ? 'Reload model' : 'Load for chat';
       },
       get percent() {
         return this.progress == null ? '—' : this.progress + '%';

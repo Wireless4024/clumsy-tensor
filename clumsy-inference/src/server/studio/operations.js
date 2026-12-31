@@ -34,6 +34,13 @@ const percentOf = (done, total) => (done == null || !total ? null : Math.min(100
 const totalBytes = (files) =>
   files.length && files.every((f) => f.bytes != null) ? files.reduce((n, f) => n + f.bytes, 0) : null;
 
+// A downloaded alias already selects the pinned revision and entry point.
+// Compare the remaining resolved settings, including placement and sampling.
+const loadPolicy = ({ generation, overrides }) => {
+  const { revision, subfolder, ...settings } = overrides;
+  return JSON.stringify([generation, settings]);
+};
+
 // One status owner. A write invalidates in-flight observations, never a user's draft.
 const Operations = () => {
   let poll,
@@ -253,7 +260,14 @@ const Operations = () => {
         if (!this.job && this.modal === 'progress') this.close();
       }
     },
-    async loadText(body, model) {
+    async loadText(body, model, expectedPolicy) {
+      if (expectedPolicy) {
+        const { form_values } = await api('/api/models/resolve', post(body));
+        if (form_values.overrides.subfolder || loadPolicy(form_values) !== expectedPolicy) {
+          this.job = null;
+          return this.review({ ...model, profileChanged: true });
+        }
+      }
       const s = await api('/api/models/load', post(body));
       this.job = { step: 'loading', model, instance: s.instance_id };
       this.server = s;
@@ -388,7 +402,7 @@ const Operations = () => {
     },
     async observeTransfer() {
       if (!this.isDownload || this.pending) return;
-      const { download, body, model } = this.job;
+      const { download, body, model, expectedPolicy } = this.job;
       const t = this.attempts.find((t) => t.id === download);
       if (running(t)) return;
       const record = model.direct
@@ -403,7 +417,7 @@ const Operations = () => {
       if (body && !this.busy && record?.saved) {
         await this.action(async () => {
           try {
-            await this.loadText(body, record);
+            await this.loadText(body, record, expectedPolicy);
           } catch (error) {
             this.job = { model: record, step: 'failed', error: error.message };
           }

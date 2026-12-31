@@ -174,16 +174,24 @@ async function main() {
     await page.locator('#text-offline').check();
     await page.locator('#text-generation-inherit').uncheck();
     await page.locator('#text-generation-temperature').fill('0');
-    await page.locator('#text-generation-top_p').fill('0.95');
+    await page.locator('#text-generation-top_p').fill('0.875');
     await button('Save defaults', dialog).click();
     await dialog.getByText('Defaults saved', { exact: true }).waitFor();
     assert.equal((await status()).ready, false);
+    // The inherited values belong to the parent profile, not the child alias.
+    await page.locator('#text-generation-inherit').check();
     await setField(page, 'text-overrides-subfolder', 'small');
     await button('Load for chat', dialog).click();
     await wait(() => Alpine.$data(document.body).server.ready);
     assert.equal(posts.find((p) => p.path === '/api/library').body.subfolder, 'small');
-    assert.equal(posts.find((p) => p.path === '/api/models/load').body.offline, true);
-    assert.equal((await status()).configuration.requested.offline, true);
+    const load = posts.find((p) => p.path === '/api/models/load').body;
+    assert.deepEqual(load, posts.findLast((p) => p.path === '/api/models/resolve').body);
+    assert.equal(load.generation, undefined);
+    const loaded = await status();
+    assert.equal(loaded.model, '@models');
+    assert.equal(loaded.configuration.requested.offline, true);
+    assert.equal(loaded.configuration.requested.settings.source.subfolder, 'small');
+    assert.deepEqual(loaded.configuration.effective.generation, { temperature: 0, top_p: 0.875 });
     assert.equal(await composer.inputValue(), 'draft across workspaces');
     const reply = await chat();
     const first = (await status()).sessions[0].id;
@@ -285,6 +293,18 @@ async function main() {
     await dialog.locator('.thread-item').filter({ hasText: first }).locator('.list-item').click();
     await wait(() => Alpine.$data(document.body).active.revision === 2);
     assert.equal(await composer.inputValue(), 't5');
+    // The saved root and its loaded subfolder are distinct direct selections.
+    await page.locator('.model-button').click();
+    await button('Use a local model Open a model file or folder.', dialog).click();
+    await button(parent + ' · main', dialog).click();
+    await wait(() => !Alpine.$data(document.body).resolving);
+    await dialog.getByText('Advanced configuration', { exact: true }).click();
+    const jsonPanel = dialog.getByText('Placement profile · JSON', { exact: true });
+    const copyRules = button('Copy visual rules to JSON', dialog);
+    await jsonPanel.click();
+    assert(await copyRules.isDisabled());
+    await jsonPanel.click();
+    await close();
     await nav('Runtime');
     await button('Edit placement').click();
     await input('placementEnabled').check();
@@ -295,6 +315,15 @@ async function main() {
     assert.equal(placement.rules.length, (await status()).configuration.effective.placement.groups.length);
     await input('placementEnabled').uncheck();
     assert.equal(await page.evaluate(() => Alpine.$data(document.body).advChecked), false);
+    await jsonPanel.click();
+    assert(await copyRules.isEnabled());
+    await setField(page, 'text-overrides-revision', 'other');
+    assert(await copyRules.isDisabled());
+    await setField(page, 'text-overrides-revision', 'main');
+    assert(await copyRules.isEnabled());
+    await setField(page, 'text-overrides-subfolder', 'sibling');
+    assert(await copyRules.isDisabled());
+    await jsonPanel.click();
     await close();
     await nav('Fine-tune');
     await button('Use sample data').click();
@@ -304,7 +333,7 @@ async function main() {
     await nav('Model library');
     await button('Drafters').click();
     const drafterForm = page.locator('.draft-entry');
-    for (const [name, target, type] of [['donor-a', 'target-b', 'draft-mtp'], ['donor-b', 'models', 'draft-dspark']]) {
+    for (const [name, target, type] of [['draft-mtp', 'target-b', 'draft-mtp'], ['donor-b', 'models', 'draft-dspark']]) {
       const dir = path.join(root, name);
       fs.cpSync(model, dir, { recursive: true });
       await drafterForm.getByLabel('Architecture').selectOption(type);
@@ -313,7 +342,7 @@ async function main() {
       await button('Add', drafterForm).click();
       await page.locator('.library-row').getByText(name, { exact: true }).waitFor();
     }
-    const donor = page.locator('.library-row').filter({ hasText: 'donor-a' });
+    const donor = page.locator('.library-row').filter({ hasText: 'draft-mtp' });
     await button('Fine-tune', donor).click();
     await page.getByText('Frozen target · target-b', { exact: true }).waitFor();
     await nav('Model library');
@@ -322,17 +351,25 @@ async function main() {
     assert.equal(await dialog.getByRole('combobox', { name: 'Target model', exact: true }).inputValue(), 'target-b');
     assert.equal(await input('libBindSpec').inputValue(), 'draft-mtp');
     await button('Register and review', dialog).click();
-    await wait(() => Alpine.$data(document.body).draftId === 'donor-a');
+    await wait(() => Alpine.$data(document.body).draftId === '@draft-mtp');
+    const drafter = dialog.getByRole('combobox', { name: 'Drafter', exact: true });
+    assert.equal(await drafter.inputValue(), '@draft-mtp');
     await dialog.getByText('Advanced configuration', { exact: true }).click();
-    await dialog.getByText('Placement profile · JSON', { exact: true }).click();
-    assert(await button('Copy visual rules to JSON', dialog).isDisabled());
+    await jsonPanel.click();
+    assert(await copyRules.isDisabled());
     await setField(page, 'text-overrides-cache_mode', 'resident');
     await button('Check settings', dialog).click();
     await wait(() => Alpine.$data(document.body).advChecked);
     const paired = posts.findLast((p) => p.path === '/api/models/resolve').body;
     assert.equal(paired.model, '@target-b');
     assert.equal(paired.overrides.spec_type, 'draft-mtp');
-    assert.equal(paired.overrides.spec_draft_model, '@donor-a');
+    assert.equal(paired.overrides.spec_draft_model, '@draft-mtp');
+    await drafter.selectOption({ label: 'Built-in MTP' });
+    await button('Check settings', dialog).click();
+    await wait(() => Alpine.$data(document.body).advChecked);
+    const builtIn = posts.findLast((p) => p.path === '/api/models/resolve').body.overrides;
+    assert.equal(builtIn.spec_type, 'draft-mtp');
+    assert.equal(builtIn.spec_draft_model, null);
     await close();
     await nav('Images');
     await page.locator('[x-ref=imageSetup] > summary').click();

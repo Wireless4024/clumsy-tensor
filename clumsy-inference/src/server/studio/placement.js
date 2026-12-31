@@ -54,7 +54,7 @@ const Placement = () => {
       return this.server.device || '—';
     },
     get plCount() {
-      return this.layerCount(this.candidate);
+      return this.reviewingActive ? this.layers.length : 0;
     },
     get plTied() {
       return this.activeGroups.some((g) => g.kind === 'tied_embedding');
