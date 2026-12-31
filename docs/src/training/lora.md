@@ -138,7 +138,7 @@ inference-only: they refuse a training load, with or without replay.
 
 Replay reproduces the eager forward values. On CUDA/HIP, gradients can still
 differ between identical runs beyond short sequences, with replay on or off: the
-[paged attention adjoint](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/nn/src/paged/backward.rs)
+[paged attention adjoint](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/nn/src/flash/backward.rs)
 adds key and value contributions in no fixed order before rounding to BF16.
 The CPU backend visits rows serially and repeats exactly.
 

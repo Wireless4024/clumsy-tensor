@@ -5,7 +5,7 @@ use clumsy_kernels::{
     nn::{
         PreparedMatmul,
         gemm::clumsy_gemm_shader_bf16,
-        paged::portable::{
+        stream::{
             StreamArgs,
             clumsy_attention_stream_bf16,
         },

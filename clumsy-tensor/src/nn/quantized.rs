@@ -13,6 +13,7 @@ use crate::{
     TensorError,
 };
 use anyhow::ensure;
+use clumsy_compute::nn::quantized::QuantizedMatmulArgs;
 #[cfg(feature = "ggml")]
 use clumsy_kernels::ggml::{
     MMQ_MIN_ROWS,
@@ -21,9 +22,10 @@ use clumsy_kernels::ggml::{
 };
 use clumsy_kernels::nn::{
     PreparedMatmul,
-    quantized::{
-        QuantizedMatmulArgs,
-        QuantizedMatmulKernel,
+    gemm::{
+        Fp8Weight,
+        Fp8WeightArgs,
+        Fp8WeightProduct,
     },
 };
 use futures_util::{
@@ -306,12 +308,10 @@ fn validate(lhs: &Tensor, rhs: &Tensor) -> Result<()> {
 
 pub(super) fn preflight(lhs: &Tensor, rhs: &Tensor, prepared: &PreparedMatmul) -> Result<()> {
     validate(lhs, rhs)?;
-    fn target<T: TensorElement + QuantizedMatmulKernel>(
-        lhs: &Tensor,
-        rhs: &Tensor,
-        prepared: &PreparedMatmul,
-    ) -> Result<()> {
-        let kernels = T::kernels(rhs.quantization().expect("validated encoded RHS"), rhs.dtype());
+    fn target<T: TensorElement>(lhs: &Tensor, rhs: &Tensor, prepared: &PreparedMatmul) -> Result<()>
+    where
+        Fp8WeightArgs<T>: Fp8WeightProduct,
+    {
         // Native allocations have at least the 16-byte CUDA selector alignment.
         // Retain the view's low address bits in the planning-only packet; no
         // backing is accessed until execute binds the actual guarded pointers.
@@ -332,14 +332,14 @@ pub(super) fn preflight(lhs: &Tensor, rhs: &Tensor, prepared: &PreparedMatmul) -
                 return Ok(());
             }
             // Without one the weight decodes and the dense product plans itself.
-            if let Some(kernel) = kernels.and_then(|entries| entries.optimized(&args)) {
+            if let Some((kernel, args)) = weight_product(prepared, rhs, &args)? {
                 lhs.device().to_owned().plan(&clumsy_kernels::NN, &kernel, &args, &())?;
             }
             Ok(())
         }
         #[cfg(not(any(feature = "cuda", feature = "hip")))]
         {
-            let _ = kernels;
+            let _ = rhs;
             Err(TensorError::UnsupportedBackend {
                 operation: "automatic quantized transfer",
             }
@@ -621,13 +621,41 @@ async fn product(inputs: [Tensor; 2], prepared: PreparedMatmul, operand: Operand
 }
 /// The product through an entry that multiplies the weight as stored, or
 /// `None` when no entry does.
-fn execute<T: TensorElement + QuantizedMatmulKernel>(
+fn weight_product<T: TensorElement>(
+    prepared: &PreparedMatmul,
+    rhs: &Tensor,
+    packet: &QuantizedMatmulArgs<T>,
+) -> Result<Option<(clumsy_compute::TypedKernel<Fp8WeightArgs<T>>, Fp8WeightArgs<T>)>>
+where
+    Fp8WeightArgs<T>: Fp8WeightProduct,
+{
+    use clumsy_compute::memory::Memory;
+    let Some(weight) = Fp8Weight::new(
+        rhs.quantization().expect("validated encoded RHS"),
+        rhs.dtype(),
+        packet.rhs_offset,
+    ) else {
+        return Ok(None);
+    };
+    let mut gemm = prepared.gemm(
+        packet.lhs.as_ptr(),
+        packet.rhs.as_ptr(),
+        packet.output.as_ptr().cast_mut(),
+    )?;
+    gemm.axes = packet.axes;
+    let args = Fp8WeightArgs { gemm, weight };
+    Ok(args.select().map(|entry| (entry, args)))
+}
+
+fn execute<T: TensorElement>(
     lhs: &Tensor,
     rhs: &Tensor,
     prepared: &PreparedMatmul,
     _operand: Operand,
-) -> Result<Option<Allocation>> {
-    let kernels = T::kernels(rhs.quantization().expect("validated encoded RHS"), rhs.dtype());
+) -> Result<Option<Allocation>>
+where
+    Fp8WeightArgs<T>: Fp8WeightProduct,
+{
     let bytes = prepared
         .output_layout()
         .numel()
@@ -691,7 +719,7 @@ fn execute<T: TensorElement + QuantizedMatmulKernel>(
                             break 'product;
                         }
                     }
-                    let Some(kernel) = kernels.as_ref().and_then(|entries| entries.optimized(&args)) else {
+                    let Some((kernel,args)) = weight_product(prepared,rhs,&args)? else {
                         return Ok(None);
                     };
                     // SAFETY: the selected entry matches the validated weight format and view;
@@ -748,7 +776,7 @@ fn execute<T: TensorElement + QuantizedMatmulKernel>(
                 }
                 return Ok(Some(Allocation::Cpu(output)));
             }
-            let Some(kernel) = kernels.as_ref().and_then(|entries| entries.optimized(&args)) else {
+            let Some((kernel, args)) = weight_product(prepared, rhs, &args)? else {
                 return Ok(None);
             };
             // SAFETY: `kernel` matches the RHS format and decode dtype; the RHS block base is aligned (checked above)

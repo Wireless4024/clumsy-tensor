@@ -46,14 +46,14 @@ fn transformer_inventory() -> Result<()> {
 #[ignore = "requires the all-generated NN inventory and embedded bundle"]
 fn inventory() -> Result<()> {
     use clumsy_kernels::nn::{
+        cache,
         gemm,
-        paged,
         rotary,
         spectral,
+        stream,
         triangular,
     };
-    let mut routes = Routes::<Box<str>>::new();
-    for (name, route) in [
+    let routes = Routes::from([
         (spectral::clumsy_rfft_stft_f32::TYPED.name(), "RFFT and STFT"),
         (
             spectral::clumsy_complex_power_f32::TYPED.name(),
@@ -69,38 +69,26 @@ fn inventory() -> Result<()> {
             "cached rotary input VJP",
         ),
         (
-            paged::portable::clumsy_attention_stream_bf16::TYPED.name(),
+            stream::clumsy_attention_stream_bf16::TYPED.name(),
             "dense and paged BF16 streaming attention",
         ),
         (
-            paged::portable::clumsy_attention_stream_training_bf16::TYPED.name(),
+            stream::clumsy_attention_stream_training_bf16::TYPED.name(),
             "tracked BF16 streaming attention and LSE",
         ),
         (
-            paged::portable::clumsy_attention_stream_backward_bf16::TYPED.name(),
+            stream::clumsy_attention_stream_backward_bf16::TYPED.name(),
             "dense and paged BF16 streaming gradients",
         ),
-        (paged::clumsy_paged_qk_f32::TYPED.name(), "F32PagedKv attention scores"),
-        (paged::clumsy_paged_av_f32::TYPED.name(), "F32PagedKv attention values"),
-        (paged::clumsy_kv_append_bf16::TYPED.name(), "F32 to BF16 KV append"),
-        (paged::clumsy_kv_append_f32::TYPED.name(), "F32 KV append"),
-        (paged::clumsy_kv_append_native_bf16::TYPED.name(), "BF16 KV append"),
         (
-            "clumsy_attention_backward_prepare",
-            "blocked: tiled backward only; streaming computes its own delta",
-        ),
-        (
-            paged::flash::finalize::clumsy_attention_backward_finalize::TYPED.name(),
+            stream::clumsy_attention_backward_finalize::TYPED.name(),
             "round and reduce streaming KV gradients",
         ),
-        (
-            "clumsy_turboquant_query",
-            "blocked: TurboQuant attention lacks the tiled consumer",
-        ),
-        (
-            "clumsy_turboquant_output",
-            "blocked: TurboQuant attention lacks the tiled producer",
-        ),
+        (cache::clumsy_cache_qk::TYPED.name(), "F32PagedKv attention scores"),
+        (cache::clumsy_cache_av::TYPED.name(), "F32PagedKv attention values"),
+        (cache::clumsy_slab_narrow::TYPED.name(), "F32 to BF16 KV append"),
+        (cache::clumsy_slab_bf16::TYPED.name(), "BF16 KV append"),
+        (cache::clumsy_slab_f32::TYPED.name(), "F32 KV append"),
         (
             gemm::clumsy_gemm_bf16_f32_16x16::TYPED.name(),
             "kernel only: BF16 product with F32 output",
@@ -112,105 +100,8 @@ fn inventory() -> Result<()> {
         (gemm::clumsy_gemm_shader_f16::TYPED.name(), "matmul and GEMM"),
         (gemm::clumsy_gemm_shader_e4m3fn::TYPED.name(), "matmul and GEMM"),
         (gemm::clumsy_gemm_shader_e5m2::TYPED.name(), "matmul and GEMM"),
-    ] {
-        routes.insert(name.into(), route);
-    }
-    for kind in ["", "bf16_", "basis_"] {
-        for width in [32, 64, 256, 512] {
-            for splits in [2, 4, 8, 16, 32, 64, 128] {
-                routes.insert(
-                    format!("clumsy_flash_combine_{kind}d{width}_s{splits}").into(),
-                    "blocked: no flash split producer",
-                );
-            }
-        }
-    }
-    encoded_products(&mut routes);
-    coverage::verify(&clumsy_kernels::NN, routes, &[], exclusions())
-}
-
-fn encoded_products(routes: &mut Routes<Box<str>>) {
-    for lhs in ["f32", "bf16", "f16"] {
-        for weights in ["scaled_f8e4m3fn", "scaled_f8e5m2", "block_scaled_f8e4m3fn"] {
-            for decoded in ["f32", "bf16", "f16"] {
-                for mode in ["mmq", "mmvq"] {
-                    routes.insert(
-                        format!("clumsy_matmul_{lhs}_{weights}_{decoded}_{mode}").into(),
-                        "encoded matmul alternatives: WGPU decodes before the product",
-                    );
-                }
-            }
-        }
-    }
-}
-
-fn exclusions() -> Routes<Box<str>> {
-    let mut entries = Routes::<Box<str>>::new();
-    let mut exclude = |name: &str, reason| {
-        entries.insert(format!("clumsy_{name}").into(), reason);
-    };
-    let bf16 = "tiled attention requires the BF16 matrix engine and launch-owned scratch";
-    for tile in [
-        "32_n128",
-        "32_n256",
-        "64_n64",
-        "64_n128",
-        "64_n256",
-        "128_n64",
-        "128_n128",
-        "256_n32",
-        "256_n64",
-        "512_n16",
-        "32_m128_n128",
-        "64_m128_n128",
-        "128_m128_n32",
-        "128_m128_n64",
-    ] {
-        exclude(&format!("bf16_d{tile}"), bf16);
-        exclude(&format!("bf16_d{tile}_native"), bf16);
-        if !tile.contains("_m") {
-            exclude(&format!("bf16_d{tile}_turboquant"), bf16);
-        }
-    }
-    for width in [32, 64, 128, 256, 512] {
-        exclude(&format!("masked_d{width}"), bf16);
-        for suffix in ["", "_single"] {
-            exclude(
-                &format!("fp8_d{width}{suffix}"),
-                "tiled attention requires the FP8 matrix engine and launch-owned scratch",
-            );
-            exclude(
-                &format!("fp8_backward_d{width}{suffix}"),
-                "FP8 attention backward requires matrix fragments and device F32 atomic add",
-            );
-        }
-    }
-    for kind in ["masked", "paged"] {
-        exclude(
-            &format!("{kind}_backward_bf16"),
-            "attention backward requires device F32 atomic add",
-        );
-    }
-    for kind in ["query", "output"] {
-        exclude(
-            &format!("turboquant_{kind}_tiled"),
-            "tiled rotation requires the native TF32 matrix engine",
-        );
-    }
-    exclude(
-        "attention_backward_convert",
-        "dQ conversion requires the producing BF16 matrix engine's fragment layout",
-    );
-    exclude("fp8_kv_append", "FP8 page append requires a trap on nonfinite input");
-    exclude(
-        "matmul_bf16_mxfp8_bf16_matrix",
-        "MXFP8 requires the BF16 matrix engine and launch-owned scratch",
-    );
-    exclude(
-        "turboquant_append",
-        "TurboQuant append dynamically indexes arrays of storage bindings",
-    );
-    entries
+    ]);
+    coverage::verify(&clumsy_kernels::NN, routes, &[], Routes::new())
 }
 
 #[clumsy_compute_macros::test]

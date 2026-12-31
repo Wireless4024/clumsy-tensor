@@ -824,7 +824,7 @@ be accepted. See [model loading](../models/loading.md) and
 | --- | --- | --- | --- | --- |
 | `Bf16PagedKv` | BF16 or F32 projections and queries | Yes | BF16 or F32 append to BF16 storage; streaming with optional window | First order for BF16 projections, including Vulkan SPIR-V |
 | `F32PagedKv` | F32 | Yes | F32 append and QK → softmax → AV forward, no sliding window | No |
-| `Fp8PagedKv`, `sdpa_fp8` | BF16 or F32 projections, scaled FP8 storage | Yes; CUDA needs [an image built for SM89 or later](../tensors/paged-attention.md#scaled-fp8-attention) | No | First order, straight-through |
+| `Fp8PagedKv`, `sdpa_fp8` | BF16 or F32 projections, scaled FP8 storage | Yes; CUDA needs [SM89 or later and PTX 8.4 or later](../tensors/paged-attention.md#scaled-fp8-attention) | No | First order, straight-through |
 | `TurboQuantPagedKv` | BF16 projections, 1 to 8 bits each for keys and values | Yes | No | No |
 | `Q8PagedKv`, with `ggml` | BF16 projections | Yes | No | No |
 | `sdpa`, `sdpa_masked_window`, `sdpa_noncausal` | BF16 keys and values, BF16 or F32 queries | Yes | Vulkan SPIR-V | First order with BF16 Q/K/V |
@@ -844,18 +844,16 @@ stage (including the packet), and the finalization entry for the groups below.
 Keep the batch, cache and projections on one initialized owner.
 
 BF16 attention backward prepares raw Q, K and V gradient buffers together.
-Fast tiled attention skips matrix products and publication for unrequested
-gradients, including the score derivative when only V is requested. The scalar
-numerical-policy path still computes all three raw gradients. Both paths run
-final conversion, scaling and grouped-head reduction only for inputs that
-request a gradient. Frozen inputs remain saved numerical
-dependencies, and requested K/V gradients retain the per-query-head BF16
-rounding before grouped-head reduction. Groups below
-128 use one NN finalization pass per requested K/V gradient when the retained
-output has more than one element; a group of one also uses this pass and
-performs no reduction. Larger groups and the native single-output reduction
-keep their existing composition. Both routes round the grouped result to BF16
-before widening it for an F32 cotangent request.
+On CPU, CUDA and HIP the [FlashAttention entries](clumsy-kernels.md#bf16-flashattention)
+use the requested gradient mask. The dense causal specialization requires all
+three gradients. Frozen inputs remain saved numerical dependencies.
+
+K/V gradients round to BF16 per query head before grouped-head reduction.
+On Vulkan, groups below 128 use one NN finalization pass per requested K/V
+gradient, except when reducing to a single element. A group of one always
+uses the pass without a reduction. Larger groups and single-element reductions
+use separate conversion and reduction operations. The grouped result rounds
+to BF16 before widening for an F32 cotangent request.
 
 ### Distributed values
 

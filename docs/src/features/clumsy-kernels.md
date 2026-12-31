@@ -266,10 +266,7 @@ Bind every packet view, even an unused input such as the weights in QK.
 | `nn` | Paged F32 QK and AV. Map query heads to KV groups; the block table need only cover visible keys. | 32 |
 | `nn` | Streaming BF16 forward, dense or paged. One workgroup per token and query head; dimensions 1–512, key tiles of 16, 32, 64 or 128. Requires 2,576 bytes of workgroup memory. The training entry also writes one F32 natural-log LSE per row. | 64 |
 | `nn` | Streaming BF16 backward. One workgroup per query head traverses all tokens and accumulates F32 gradients without atomics. Bind ten storage views plus the packet. Initialize dK/dV to zero in physical-slot, query-head, channel order. | 32 |
-| `nn` | Flash split combine: 2–128 splits, head widths 1–512. F32 partials, BF16-rounded F32 or BF16 output, or unrounded F32 basis output. | 128 |
-| `nn` | Attention backward preparation: BF16 output and BF16 or F32 upstream gradient. Bind separate F32 row deltas and dQ scratch. Only the BF16 gradient permits a padded scratch count. | 32 |
 | `nn` | Attention backward finalization: optionally scale each physical K or V gradient and round to BF16 before summing groups of 1–127 query heads. | 32 |
-| `nn` | TurboQuant query and output transforms: row-major F32 rotation, strided BF16 queries to F32, or F32 values through the transpose to BF16. | 64 |
 | `nn` | Rotary on the first 64 of 256 channels: BF16 forward, F32 backward with saved BF16 factors. | 64 |
 | `nn` | Strided complex F32 [magnitude or power](../tensors/spectral.md), forward only. Requires Float64 and its float controls. | 64 |
 | `transformer` | Four-tap causal delta convolution: token-major BF16 input and output, F32 weights and separate BF16 history buffers in channel-major order. Bind the past buffer even when `has_past` is zero. | 128 |
@@ -287,25 +284,14 @@ head for the recurrent step. The normalization backward entry remains standalone
 tracked fusion requires the eager column-sum reduction order, while WGPU uses
 indexed axis sums. The two paired-slot replay packets have no shader form.
 
-For split combine, select the smallest covering dimension bucket (32, 64,
-256 or 512) and round the split count **up** to a power of two for the
-entry name, not the packet. Supply initialized partials and natural-log LSE
-in split-major order. Bind a writable F32 final LSE for every row, including
-inference: byte offset zero is not a null pointer. Empty splits carry
-negative infinity; a completely empty row publishes positive infinity.
-The split and backward entries are separate stages. Matrix-engine tiled attention,
-its atomic adjoint, matrix-layout dQ conversion, FP8 and TurboQuant cache
-encoding and TF32 tiled rotations are not shader exports.
+The native FlashAttention kernels, split combine and encoded caches are not shader exports.
 
 ## Additional NN matrix shader builds
 
 The `nn` [dense products](../kernels/alu-gemm.md#launch-packet) require
 the output length and each input matrix span to be below 2³¹ elements.
-Biased, scaled FP8 and split-K products are not available. The separate
-[weight-only products](../kernels/alu-gemm.md#weight-only-fp8-and-mxfp8)
-bind the batch dimensions and both stride planes in a U64 buffer, and
-take the **whole** encoded allocation including its scale header. `rhs_offset`
-and both RHS strides count decoded elements, not compressed bytes.
+Biased, scaled FP8, weight-only and split-K products have no shader entry.
+Tensor decodes supported FP8 weights on WGPU before dense multiplication.
 
 | Entry | Values and launch contract | Workgroup X |
 | --- | --- | --- |
@@ -314,7 +300,6 @@ and both RHS strides count decoded elements, not compressed bytes.
 | `clumsy_gemm_bf16_f32_16x16` | BF16 inputs, F32 accumulation and output. One group per 16×16 tile, 2 KiB per group. Requires [16×16×16 subgroup cooperative matrices](../backends/spirv.md#bf16-cooperative-matrices). No portable record. | 64 |
 | `clumsy_gemm_shader_{bf16,f16,e4m3fn,e5m2}` | Matching inputs and output, F32 sums. One group per 32×32 tile. | 128 |
 | `clumsy_gemm_shader_bf16_coop` | BF16 inputs and output, F32 sums. One group per 16×16 tile, same cooperative requirement as the F32-output entry. Writes pairs of BF16 values; the output must be word aligned with an even column count. | 64 |
-| Weight-only MMVQ / MMQ | F32, BF16 or F16 activations and output. Scalar-scaled E4M3FN or E5M2, or grid-scaled E4M3FN weights. Decode to F32, BF16 or F16 before F32 accumulation. | 32 / 128 |
 | Unit-lower solve | Dense F32, implicit diagonal. Reserve 16 KiB per workgroup. Shader admission counts one group per eight RHS columns per batch through 256 rows, then one invocation per column per batch. | 256 |
 
 ## Optimizer shader builds
@@ -564,6 +549,55 @@ overwritten base cells receive zero. Scalar searches cover excluded shapes.
 The low-level entry and packet contract are described in the
 [indexing family](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/indexing/README.md).
 
+## BF16 FlashAttention
+
+Tensor uses the NN `flash` entries on CPU, CUDA and HIP. See
+[paged attention](../tensors/paged-attention.md) for the Tensor and shader routes.
+
+| Operation | Support |
+| --- | --- |
+| Forward | BF16 K/V, BF16 or F32 Q, independent strides, head widths 1–512. F32 Q narrows to BF16; the output uses the Q type with BF16 rounding. |
+| Addressing and masking | Direct or block-table K/V, packed sequences, GQA, grouped single-token decode, causal and windowed attention, noncausal rectangular attention and prefix bounds. |
+| Split-KV | F32 partials and natural-log LSE. Combine to BF16 or BF16-rounded F32; the basis entry keeps F32 precision. |
+| First-order backward | BF16 Q/K/V and cotangent. Prepare with saved output, use the final forward LSE, then finalize requested gradients. Physical aliases accumulate in F32 before per-head BF16 rounding and GQA reduction. |
+| Backward schedules | `Backward::entry()` selects a 40 KiB kernel on CPU, CUDA and HIP: `clumsy_flash_backward` through width 128 and `clumsy_flash_backward_256` above it. At widths 64 and 128, CPU and CUDA BF16 MMA images also offer `clumsy_flash_backward_resident` for direct and paged K/V. On CUDA, opt in to `RESIDENT_BYTES` (80 KiB) with `Modules<Cuda>::set_max_dynamic_shared_bytes` on that entry before planning. |
+| Dense causal backward | For all three gradients of one direct self-attention sequence without a window or padding mask, use `DenseBackward::entry()`. Width 128 uses `clumsy_flash_backward_dense` on CPU or CUDA BF16 MMA (configure `RESIDENT_BYTES` on this entry on CUDA). Widths 256 and 512 use `clumsy_flash_backward_dense_256` on CPU, CUDA or HIP (40 KiB). |
+| Dense gradient buffers | Run `Prepare`, dense backward, then `Finalize` for dQ. dK and dV each need BF16 `[tokens, query_heads, dim]` without a prior clear. For MHA these are final; for shared K/V reduce each with `clumsy_flash_finalize_bf16`, `group = query_heads / kv_heads` and `scale = 1`. |
+
+## KV cache and encoded attention
+
+Use the NN `cache` writers on CPU, CUDA or HIP. Supply a physical slot per
+token and independent K and V strides. Write only private slots; scaled FP8
+may also rewrite the live prefix of the page. The [Tensor caches](../tensors/paged-attention.md)
+use these entries on native backends. Only F32 and BF16 slabs have shader writers.
+
+| Storage | Append and attention |
+| --- | --- |
+| Dense | Append F32 to F32 or BF16, or BF16 to BF16. For F32 Q/K/V, `Forward<f32, Global<f32>>` selects `clumsy_flash_full_f32` for widths 1–128. It keeps F32 products, probabilities and output. Use `clumsy_flash_combine_basis` for split-KV, **not** the BF16-rounded `clumsy_flash_combine_f32`. |
+| Separate F32 products | For causal paged GQA with any head width, run `clumsy_cache_qk`, softmax over the last axis, then `clumsy_cache_av`. These use per-token positions instead of FlashAttention tiles. |
+| Q8_0 (`ggml`) | Append BF16 projections, padding the last block of each head with zeros. Use BF16 queries and output. `Forward::entry()` selects `clumsy_flash_q8_256` above width 128, except in grouped decode with a window shorter than `max_len`. Enable `ggml` in both the host and NN image. |
+| TurboQuant-MSE | Append BF16 projections with independent 1–8 bit key and value codes. Rotate Q, attend in the encoded bases, then inverse-rotate the F32 result to BF16. For split-KV use `clumsy_flash_combine_basis` before the inverse. Rotations use F32; `Fast` callers on CPU and CUDA `sm_80+` can opt into TF32. |
+| Scaled E4M3FN | Append BF16, F32, tensor-scaled E4M3FN or E5M2. Supply one contiguous run per touched page. Submit `AppendArgs::entries()` in order with the same packet and scratch (four F32 values per token for multi-token appends). K and V have separate page scales. Use E4M3FN Q and direct or paged K/V for BF16 output. |
+
+The encoded FlashAttention entries support head widths 1–512. Q8_0 and
+TurboQuant decode the current panel to BF16, not the whole history. Both are
+forward only. Scaled FP8 attention requires CUDA `sm_89+` with PTX 8.4 or
+later, or a CPU or HIP build. HIP uses native FP8 matrix instructions on
+`gfx1200`/`gfx1201` wave32 and widens in registers otherwise. For first-order
+straight-through gradients, save the **unsplit** output and natural-log LSE.
+Prepare delta with F32 dO and supply its E4M3FN encoding to backward. dQ, dK
+and dV are F32; zero the physical dK and dV buffers before launch. Scales
+are not differentiated.
+
+## Pointwise convolution
+
+On CPU, CUDA and HIP the `conv` family's ordinary BF16 Conv1D and Conv2D
+entries can use [matrix tiles](clumsy-compute.md#matrix-tiles) for wide
+pointwise projections under `clumsy.numerical.policy=Fast`. The
+[pointwise layout requirements](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/conv/README.md#pointwise-convolution)
+determine which schedule the entry plans. All schedules accumulate BF16
+products in F32 and round once at output.
+
 ## GEMM routes
 
 For [single-row GGML projections](clumsy-tensor.md#matrix-products), the
@@ -667,12 +701,18 @@ GPU. CPU can exercise every tile. Figures are workers / shared KiB.
 | `_bt_128x128` | 128×128, transposed B, full | — | 256 / 8 |
 
 The [weight-only entries](../kernels/alu-gemm.md#weight-only-fp8-and-mxfp8)
-take F32, BF16 or F16 activations and output, with F32 sums. MMVQ and MMQ
-cover all three activation and reconstruction types for tensor-scaled E4M3FN,
-tensor-scaled E5M2 and grid-scaled E4M3FN on CPU, CUDA, HIP and in the
-[standalone shaders](#additional-nn-matrix-shader-builds). For BF16 activations
-and BF16 reconstruction of Row32 weights, CPU, CUDA and HIP can also use
-`clumsy_matmul_bf16_mxfp8_bf16_matrix` (32×64 output, four subgroups).
+on CPU, CUDA and HIP take dense activations and return the same type, with F32
+sums. The MMVQ and MMQ entries accept tensor-scaled E4M3FN and E5M2 or
+grid-scaled E4M3FN. Substitute `f32`, `f16` or `bf16` for `T`. The dedicated
+MXFP8 entry takes BF16 activations and reconstructs Row32 weights to BF16.
+
+| Entry | Output tile | Workers / shared KiB |
+| --- | --- | --- |
+| `clumsy_gemm_T_fp8_mmvq` | Up to four elements | 128 / 0 |
+| `clumsy_gemm_T_fp8_mmq` | 32×32 | 128 / 4 |
+| `clumsy_gemm_bf16_mxfp8` | 32×32 | 128 / 2 |
+
+None of these FP8 GEMM variants has a shader entry.
 
 Packed GGML matrix and vector
 workers still cover every registered format for their admitted physical-F32

@@ -1670,7 +1670,7 @@ Model preferences in this table show the built-in defaults, before profile mergi
 | `--host-backup-policy` | `early` | `early` also backs up eligible idle contexts; `pressure` preserves on demand |
 | `--max-batch-tokens` | `512` | Aggregate prefill/decode work per model step |
 | `--max-queued-tokens` | `1048576` | Waiting prompt-token occupancy |
-| `--kv-format` | Saved preference, otherwise the [model/build default](limitations.md#paged-attention-and-cache-formats) | `bf16`, `fp8`, `q8_0` or `turboquant:K:V`; select `bf16` for dense history or reference comparisons. On CUDA, `fp8` needs an SM89 or later card |
+| `--kv-format` | Saved preference, otherwise the [model/build default](limitations.md#paged-attention-and-cache-formats) | `bf16`, `fp8`, `q8_0` or `turboquant:K:V`; select `bf16` for dense history or reference comparisons. On CUDA, `fp8` needs an SM89+ image with PTX 8.4 or later |
 | `--compaction-max-tokens` | `1024` | Reserved handover output allowance, paired with the automatic 4096-token context; terminal instruction/template overhead is additional |
 | `--lanes` | `1` | Decoder lanes; also bounds evictable retained image contexts |
 | `--prefill-chunk-size` | `512` | Maximum prefill tokens per lane per tick |

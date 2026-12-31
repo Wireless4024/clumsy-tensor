@@ -194,25 +194,29 @@ one partial covers 32 K terms, not 16. K = 0 reads no scales.
 
 ## Weight-only FP8 and MXFP8
 
-Use `clumsy_kernels_nn::quantized::QuantizedMatmulArgs` for dense F32, F16
-or BF16 activations and matching output. Pass the **whole** [encoded
-allocation](../tensors/scaled-fp8.md) as the right operand, including its
-scale header. Count `rhs_offset` and strides in decoded elements.
+Use `Fp8WeightArgs<T>` for F32, F16 or BF16 activations and output.
+Set `gemm` to `GemmArgs<T, u8>` with `rhs` pointing at the **16-byte-aligned
+header** of the original [encoded allocation](../tensors/scaled-fp8.md), not
+at the first code. `Fp8Weight::new(format, dtype, offset)` returns `Some(weight)`
+for tensor-scaled E4M3FN and E5M2 or grid-scaled E4M3FN with F32, F16 or BF16
+reconstruction. Choose `dtype` independently of `T`. Count `offset` in codes
+from the start of the payload to the view origin.
 
-`QuantizedMatmulKernel::kernels` takes the weight format and reconstruction
-dtype. Choose F32, F16 or BF16 reconstruction independently of the activation
-type. Each weight is scaled at its original physical position and rounded
-to the reconstruction type before F32 accumulation. Only the final sum is
-converted to the activation type. The activations are not quantized.
+Import `Fp8WeightProduct` and call `args.select()` on CPU, CUDA or HIP.
+For K < 64 or a nonunit K stride on either input, it returns `None`: decode
+the weights once at their working precision and use dense GEMM on the same
+device. Otherwise use the entry's CPU admission or native plan with `()`.
 
-Call `optimized(&args)` on the returned entries. For K < 64 or a nonunit K
-stride on either input it returns `None`: decode the weights at their working
-precision and use dense GEMM on the same device. Otherwise:
+At load time the kernel selects the scale by original physical position,
+multiplies in F32 and rounds to `dtype` before the dot product. Sums are F32,
+with one final conversion to `T`.
 
-- M < 16: MMVQ reduces each output across 32 lanes.
-- M ≥ 16: MMQ shares decoded weights across a 16×32 output tile. BF16
-  activations with [Row32 MXFP8 weights](../tensors/scaled-fp8.md#imported-1x32-weights)
-  reconstructed to BF16 use a dedicated 32×64 matrix worker instead.
+- M < 16: MMVQ reduces each output across 32 lanes, independent of the dense
+  GEMV policy.
+- M ≥ 16: MMQ shares decoded weights across a 32×32 output tile. For BF16
+  activations and [Row32 MXFP8 weights](../tensors/scaled-fp8.md#imported-1x32-weights)
+  reconstructed to BF16, the tile uses the BF16 matrix step where available
+  and scalar FMAs otherwise. This is weight-only, not FP8 activation quantization.
 
 ## Short rows and vectors
 
@@ -555,9 +559,8 @@ storage or bare graph capture selects the direct entry before either pass.
 
 ## Launch packet
 
-For `GemmArgs`, point each input at its logical origin. Strides count
-elements, not bytes. [Weight-only FP8](#weight-only-fp8-and-mxfp8) uses a
-different packet.
+Point each input at its logical origin except for the
+[weight-only FP8 header](#weight-only-fp8-and-mxfp8). Strides count elements, not bytes.
 `m`, `n`, `k`, the batch rank and matrix strides are `u32`. On devices and
 for packet-only CPU entries, offsets inside each staged panel must also fit
 `u32`. Masked CPU entries gather wider views using pointer-width offsets.

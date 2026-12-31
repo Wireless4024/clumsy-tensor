@@ -1,41 +1,24 @@
 # Clumsy's Neural Network Kernels
 
-The NN family exports typed dense and scaled-FP8 matmul, quantized products,
-paged attention, rotary embedding, spectral and triangular-solve kernels. [Dense GEMM](../../docs/src/kernels/alu-gemm.md)
-uses the [shared tile interface](../../docs/src/features/clumsy-compute.md#matrix-tiles).
-The [`gemm` module](src/gemm.rs) owns concrete kernel entries, launch plans,
-typed arguments and shared-memory declarations.
+The NN family exports [matrix products](../../docs/src/kernels/alu-gemm.md),
+[BF16 FlashAttention](../../docs/src/features/clumsy-kernels.md#bf16-flashattention),
+[KV caches and encoded attention](../../docs/src/features/clumsy-kernels.md#kv-cache-and-encoded-attention),
+rotary embedding, spectral transforms and the unit-lower triangular solve.
 
 Building this crate needs nightly Rust; the [installation guide](../../docs/src/getting-started/installation.md#rust-toolchain)
 names the tested toolchain.
 
-`PreparedMatmul` handles broadcast batch metadata, input strides, starting
-offsets and a new dense output. Use `gemm` to build the [dense packet](../../docs/src/kernels/alu-gemm.md#launch-packet)
-or `bind` for a packed product. Empty outputs touch no pointers and K=0
-writes positive zero for an unbiased dense product. Parallel reductions
-may differ in rounding. See [selection and tuning](../../docs/src/kernels/autotune.md#dense-matrix-products)
-and [shader entries](../../docs/src/features/clumsy-kernels.md#additional-nn-matrix-shader-builds).
+| Module | Entries |
+| --- | --- |
+| [`cache`](src/cache.rs) | Append K/V into physical slots. Includes F32 paged QK and AV, Q8_0 (`ggml`), TurboQuant-MSE rotations and scaled FP8 page growth. |
+| [`flash`](src/flash.rs) | BF16 and scaled FP8 forward and first-order backward on CPU/CUDA/HIP, plus full F32 (head widths 1–128), Q8_0 and TurboQuant-MSE forward. Use `block_size = 0` for direct K/V or supply a page table. Backward reuses the saved addressing and accumulates gradients into physical slots. |
+| [`gemm`](src/gemm.rs) | Strided inputs, broadcast batch axes and dense row-major results on CPU/CUDA/HIP. F32, F16 and BF16 inputs accumulate in F32; BF16 output can add column bias. [Raw FP8](../../docs/src/kernels/alu-gemm.md#raw-fp8) stores the input type after F32 or F16 accumulation. See [tile selection](../../docs/src/kernels/alu-gemm.md#tiled-products) and [shader entries](../../docs/src/features/clumsy-kernels.md#additional-nn-matrix-shader-builds). |
+| [`rotary`](src/rotary.rs) | Partial split-half rotary embedding for one row of 256-channel heads: BF16 forward, F32 backward with saved BF16 factors |
+| [`spectral`](src/spectral.rs) | Real FFT/STFT launch and memory adapters over the shared compute body, and strided complex power |
+| [`triangular`](src/triangular.rs) | Unit-lower F32 triangular systems with workgroup-local right-hand-side state |
 
-Flash attention's entry-specific plans share pure metadata admission with
-the generated `entry::dispatch_checked` CPU functions. Runtime head dimensions
-may be smaller than the compiled dimension; grouped work must use the same
-row schedule. Combine entries check their dimension and split buckets, and
-the FP8 adjoint requires unsplit saved work. Invalid metadata is rejected even
-for empty packets, while valid zero work skips raw dispatch and its scale
-loads. These unsafe checked functions do not inspect tile tables, scales or
-memory regions. Raw `TypedKernel::dispatch`, including existing Tensor CPU
-bindings, retains its caller-validated contract.
-
-For scaled FP8 weights, [`QuantizedMatmulKernel::kernels`](src/quantized.rs)
-looks up the activation and weight reconstruction types. `optimized(&args)`
-picks the MMVQ or MMQ entry for a contraction that is contiguous in both
-operands and at least 64 values long. BF16 activations and BF16
-reconstruction of 1×32 E4M3FN weights can also select the dedicated MXFP8
-matrix entry. These weight-only products do not allocate a dense weight copy.
-Every other layout returns `None`: its caller decodes the weight through the
-format's dequantize entry and multiplies the dense values.
-
-GGML weights have no entry here. The [GGML family](../ggml/README.md) owns
-their decoders, activation packing and packed MMVQ/MMQ; with `ggml`, NN
-exports the `paged::q8` entries. The logical backward does not quantize the
-cotangent.
+[`MatmulArgs`](src/arguments.rs) and `PreparedMatmul` remain as the launch
+packet and host preparation of the [GGML family](../ggml/README.md)'s packed
+MMVQ and MMQ products, which have no entry here. `PreparedMatmul` handles
+broadcast batch metadata, input strides, starting offsets and a new dense
+output.

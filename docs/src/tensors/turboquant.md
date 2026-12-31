@@ -18,7 +18,7 @@ placement. Paged attention and KV compression can be used together.
 | Rust value | Parsed spelling | Requirement |
 | --- | --- | --- |
 | `KvFormat::Bf16` | `bf16` | Dense BF16 history |
-| `KvFormat::Fp8` | `fp8` | Scaled E4M3FN pages; CUDA attention needs [an image built for SM89 or later](paged-attention.md#scaled-fp8-attention) |
+| `KvFormat::Fp8` | `fp8` | Scaled E4M3FN pages; CUDA attention needs [SM89 or later and PTX 8.4 or later](paged-attention.md#scaled-fp8-attention) |
 | `KvFormat::Q8_0` | `q8_0` | `ggml` feature |
 | `KvFormat::TurboQuant { k: 6, v: 4 }` | `turboquant:6:4` | Independent K/V widths from 1 through 8 |
 
@@ -118,9 +118,9 @@ the combined F32 basis and rounds its output to BF16. The stored rotation
 matrices remain F32.
 
 With `clumsy.numerical.policy=Fast`, CUDA can use tiled TF32 multiplication
-with F32 accumulation for these rotations. Selection requires native TF32 in
-the loaded image, a compatible 32-lane device, at least one full 64-by-64
-output tile, and enough tile jobs to cover the device's SMs. Smaller workloads
+with F32 accumulation for these rotations. Selection requires a TF32-capable
+device, both rotation entries in the loaded image and enough 32×32 output
+tiles to supply at least one per SM. Smaller workloads
 keep the scalar F32 entries and their lower register demand. `Pytorch` and
 `Accuracy`, and every device other than CUDA, use the scalar F32 rotation path.
 

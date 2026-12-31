@@ -303,10 +303,10 @@ Decoder construction allocates a fixed cache slab. Reset, eviction and compactio
 release page references for reuse; they do not shrink the allocation. Live lanes,
 protected session prefixes and cached descendants can retain shared pages.
 
-On CUDA, the FP8 cache format needs an SM89 or later card. The image for an
-older processor has [no FP8 attention](../tensors/paged-attention.md#scaled-fp8-attention),
-so a model loaded there with `--kv-format fp8` fails at its first attention;
-choose `bf16` or `q8_0` instead.
+On CUDA, the [FP8 cache format](../tensors/paged-attention.md#scaled-fp8-attention)
+requires an image built for SM89 or later with PTX 8.4 or later. Without the
+FP8 matrix instructions, the image omits the attention kernel and `--kv-format fp8`
+fails at the first attention. Choose `bf16` or `q8_0` instead.
 
 Resident mode forbids additional lower-tier KV preservation. The server defaults to Host;
 Host and configured Disk modes permit exact BF16, Q8_0, FP8 and TurboQuant checkpoints, offload, restore
@@ -352,13 +352,10 @@ attention has its separate graph-preserving path.
 FP8 partial tails need private provisional pages because scale growth rewrites
 valid values. Automatic decoder capacity includes one extra page per lane when
 page size exceeds one. Explicit byte budgets include provisional pages within
-the pool; generation can run fitting subsets using one shared spare. CUDA FP8 attention
-needs [an image built for SM89 or later](../tensors/paged-attention.md#scaled-fp8-attention),
-which runs it on matrix instructions or software atoms by its PTX level. The HIP shared F32 matrix adapter selects native FP8
-WMMA for gfx1200/gfx1201 wave32 code objects with WMMA enabled; other HIP
-targets/waves retain software execution. This matrix capability does not establish
-wider model/training or performance qualification. See the
-[HIP matrix adapter](../backends/hip.md#fp8-matrix-adapter).
+the pool; generation can run fitting subsets using one shared spare. The
+[HIP matrix adapter](../backends/hip.md#fp8-matrix-adapter) uses native FP8
+WMMA on gfx1200/gfx1201 wave32 and widens in registers on other HIP targets
+and wave sizes. This does not establish model or performance parity.
 
 TurboQuant implements the MSE variant. A bit width or passing codec fixture does
 not establish full-model quality or speed. The CLI accepts `--kv-format` and saved

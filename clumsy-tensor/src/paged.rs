@@ -30,19 +30,15 @@ use anyhow::{
     Context,
     ensure,
 };
-use clumsy_compute::memory::Global;
-use clumsy_kernels::nn::paged::{
-    AppendArgs,
-    AttentionArgs,
-    clumsy_kv_append_bf16,
-    clumsy_kv_append_f32,
-    clumsy_kv_append_native_bf16,
-    clumsy_paged_av_f32,
-    clumsy_paged_qk_f32,
+use clumsy_compute::memory::{
+    Global,
+    Memory,
+};
+use clumsy_kernels::nn::{
+    cache,
     flash::{
         self,
-        CombineArgs,
-        FlashArgs,
+        Select,
     },
 };
 use std::collections::HashSet;
@@ -83,37 +79,24 @@ fn validate_attention_scale(scale: f32) -> Result<()> {
 
 /// Conservative inference capacity bound with unchanged attention split geometry.
 /// Every end from `required_end` through the returned bound has the same pre-split
-/// key-block count and capacity-dependent kernel branch. BF16 histories admit
-/// both BF16 and F32 queries, so their bounds are intersected. Callers must also
-/// cap this by their admitted context limit; physical page size is independent.
-pub fn attention_capacity_limit(device: &Device, layout: EncodedLayout, required_end: u32) -> Result<u32> {
+/// key-block count. Callers must also cap this by their admitted context
+/// limit; physical page size is independent.
+pub fn attention_capacity_limit(_device: &Device, layout: EncodedLayout, required_end: u32) -> Result<u32> {
     ensure!(required_end > 0, "attention capacity needs a visible token");
     #[cfg(feature = "dynamic")]
-    if layout.codec == EncodedCodec::Bf16 && matches!(device, Device::Dynamic(_)) {
+    if layout.codec == EncodedCodec::Bf16 && matches!(_device, Device::Dynamic(_)) {
         return Ok(required_end);
     }
     if layout.codec == EncodedCodec::F32 {
         return Ok(required_end);
     }
-    let dim = u32::try_from(layout.dim)?
-        .checked_next_power_of_two()
-        .context("attention dimension overflow")?
-        .max(32) as usize;
-    let upper = |columns: usize| {
-        (u64::from(required_end).div_ceil(columns as u64) * columns as u64).min(u64::from(u32::MAX)) as u32
+    let dim = u32::try_from(layout.dim)?;
+    let columns = if layout.codec == EncodedCodec::Fp8 {
+        flash::fp8::Scaled::columns(dim)
+    } else {
+        flash::ForwardShape::columns(dim, false)
     };
-    if layout.codec == EncodedCodec::Fp8 {
-        return Ok(upper(flash::fp8::columns(dim)));
-    }
-    let (_, shared_limit) = flash_device_limits(device)?;
-    let mut limit = upper(flash_columns(dim, true, false, shared_limit)?);
-    if layout.codec == EncodedCodec::Bf16 {
-        limit = limit.min(upper(flash_columns(dim, false, false, shared_limit)?));
-    }
-    if short_flash_keys(device, dim, required_end) {
-        limit = limit.min(64);
-    }
-    Ok(limit)
+    Ok(required_end.div_ceil(columns).saturating_mul(columns))
 }
 
 /// One lane's committed position and new query count. The caller owns validity:
@@ -147,13 +130,28 @@ struct FlashBatch {
     rows: usize,
     causal: bool,
     padding_mask: bool,
-    selection: Option<FlashSelection>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FlashSelection {
-    rows: usize,
-    columns: usize,
-    splits: usize,
+impl FlashBatch {
+    fn shape(
+        &self,
+        heads: u32,
+        kv_heads: u32,
+        dim: u32,
+        max_len: u32,
+        window: Option<u32>,
+    ) -> Result<flash::ForwardShape> {
+        ensure!(self.rows == flash::ROWS, "invalid KV query tile size");
+        Ok(flash::ForwardShape {
+            heads,
+            kv_heads,
+            dim,
+            max_len,
+            window: window.unwrap_or(0),
+            tile_count: u32::try_from(self.tiles.layout().dim(0))?,
+            grouped: self.grouped,
+            padding_mask: self.padding_mask,
+        })
+    }
 }
 struct BatchMetadata {
     tables: Vec<u32>,
@@ -288,7 +286,6 @@ impl PagedBatch {
                     rows,
                     causal: true,
                     padding_mask: false,
-                    selection: None,
                 })
             } else {
                 None
@@ -383,7 +380,6 @@ impl PagedBatch {
                 rows: flash.rows,
                 causal: flash.causal,
                 padding_mask: flash.padding_mask,
-                selection: flash.selection,
             }),
             tokens: self.tokens,
             max_len: self.max_len,
@@ -438,7 +434,6 @@ impl PagedBatch {
                 rows,
                 causal: false,
                 padding_mask: false,
-                selection: None,
             }),
             tokens: count,
             max_len: length,
@@ -629,11 +624,7 @@ impl<const BF16_STORAGE: bool> PagedKv<BF16_STORAGE> {
     /// Fix an attention extent for native replay. Positions above each query are
     /// masked by the same kernel, and never read their padded block-table entries.
     pub async fn prepare_capacity(&self, sequences: &[KvSequence<'_>], max_len: u32) -> Result<PagedBatch> {
-        let rows = if BF16_STORAGE {
-            flash::tile_rows(self.dim as usize)
-        } else {
-            0
-        };
+        let rows = if BF16_STORAGE { flash::ROWS } else { 0 };
         PagedBatch::new(
             sequences,
             self.block_count,
@@ -719,7 +710,9 @@ impl<const BF16_STORAGE: bool> PagedKv<BF16_STORAGE> {
         if BF16_STORAGE {
             if key.dtype() == DType::BF16 {
                 self.append(
-                    &clumsy_kv_append_native_bf16::TYPED,
+                    &cache::clumsy_cache_bf16::TYPED,
+                    #[cfg(feature = "dynamic")]
+                    &cache::clumsy_slab_bf16::TYPED,
                     batch,
                     key,
                     value,
@@ -729,7 +722,9 @@ impl<const BF16_STORAGE: bool> PagedKv<BF16_STORAGE> {
                 .await
             } else {
                 self.append(
-                    &clumsy_kv_append_bf16::TYPED,
+                    &cache::clumsy_cache_narrow::TYPED,
+                    #[cfg(feature = "dynamic")]
+                    &cache::clumsy_slab_narrow::TYPED,
                     batch,
                     key,
                     value,
@@ -740,7 +735,9 @@ impl<const BF16_STORAGE: bool> PagedKv<BF16_STORAGE> {
             }
         } else {
             self.append(
-                &clumsy_kv_append_f32::TYPED,
+                &cache::clumsy_cache_f32::TYPED,
+                #[cfg(feature = "dynamic")]
+                &cache::clumsy_slab_f32::TYPED,
                 batch,
                 key,
                 value,
@@ -851,23 +848,18 @@ impl<const BF16_STORAGE: bool> PagedKv<BF16_STORAGE> {
             .0);
         }
         let slab = self.slab.to_tensor();
-        let inputs = [query, &slab, &batch.tables, &batch.queries];
         let packet = |input: &[crate::operation::kernel::Input<'_>],
                       output: &crate::operation::kernel::Output<'_>,
-                      weights: *const f32,
-                      len: usize|
-         -> Result<AttentionArgs> {
-            Ok(AttentionArgs {
-                query: Global::new(input[0].dense()?),
-                cache: Global::new(input[1].dense()?),
+                      offset: usize|
+         -> Result<cache::Paged> {
+            Ok(cache::Paged {
+                input: Global::new(input[0].dense()?),
+                cache: Global::new(input[1].dense()?).offset_elements(offset),
                 tables: Global::new(input[2].dense()?),
                 queries: Global::new(input[3].dense()?),
-                weights: Global::new(weights),
                 output: Global::new_mut(output.dense()?),
                 query_strides: strides(query),
-                key_offset: key_offset as u64,
-                value_offset: value_offset as u64,
-                len: len as u64,
+                tokens: u32::try_from(batch.tokens)?,
                 heads,
                 kv_heads: self.heads,
                 dim: self.dim,
@@ -892,17 +884,19 @@ impl<const BF16_STORAGE: bool> PagedKv<BF16_STORAGE> {
             &[batch.tokens, heads as usize, batch.max_len as usize],
             self.device.clone(),
         )?;
-        let score_len = scores.layout.numel();
         // SAFETY: the checks above fix an F32 query [tokens, heads, dim] with heads % kv_heads == 0 and this cache's
         // batch geometry; `BatchMetadata::new` bounded every visible table entry, the slab is initialized, and QK
-        // writes all `score_len` values.
+        // writes all score values.
         let [scores] = unsafe {
-            Kernel::new(&self.device, &MODULE, &clumsy_paged_qk_f32::TYPED)
+            Kernel::new(&self.device, &MODULE, &cache::clumsy_cache_qk::TYPED)
                 .read_ranges_with(&|| cache_reads(key_offset))
-                .allocate(&inputs, [scores], &[], &(), |input, output, _| {
-                    // QK never reads weights, but every shader field must name a bound resource.
-                    packet(input, &output[0], input[0].dense()?, score_len)
-                })
+                .allocate(
+                    &[query, &slab, &batch.tables, &batch.queries],
+                    [scores],
+                    &[],
+                    &(),
+                    |input, output, _| packet(input, &output[0], key_offset),
+                )
                 .await?
         };
         let weights = scores.softmax(-1).await?;
@@ -910,14 +904,14 @@ impl<const BF16_STORAGE: bool> PagedKv<BF16_STORAGE> {
         // SAFETY: AV uses QK's validated mapping; `weights` is the contiguous [tokens, heads, max_len] F32 softmax of
         // the scores, and the kernel writes all `query.numel()` values of the fresh [tokens, heads, dim] output.
         let [output] = unsafe {
-            Kernel::new(&self.device, &MODULE, &clumsy_paged_av_f32::TYPED)
+            Kernel::new(&self.device, &MODULE, &cache::clumsy_cache_av::TYPED)
                 .read_ranges_with(&|| cache_reads(value_offset))
                 .allocate(
-                    &[query, &slab, &batch.tables, &batch.queries, &weights],
+                    &[&weights, &slab, &batch.tables, &batch.queries],
                     [output],
                     &[],
                     &(),
-                    |input, output, _| packet(input, &output[0], input[4].dense()?, query.numel()),
+                    |input, output, _| packet(input, &output[0], value_offset),
                 )
                 .await?
         };
@@ -936,7 +930,8 @@ impl<const BF16_STORAGE: bool> PagedKv<BF16_STORAGE> {
     }
     async fn append<T: TensorElement, I: TensorElement>(
         &mut self,
-        kernel: &clumsy_compute::TypedKernel<AppendArgs<T, I>, ()>,
+        kernel: &clumsy_compute::TypedKernel<cache::Append<I, T>>,
+        #[cfg(feature = "dynamic")] shader: &clumsy_compute::TypedKernel<cache::Slab<I, T>>,
         batch: &PagedBatch,
         key: &Tensor,
         value: &Tensor,
@@ -958,6 +953,33 @@ impl<const BF16_STORAGE: bool> PagedKv<BF16_STORAGE> {
         // SAFETY: `append_kv` matched K/V to [tokens, heads, dim] and the cache dtype; `BatchMetadata::new` made slots
         // unique and below capacity inside this layer's region, and `write_into` rejects slab/input aliasing.
         unsafe {
+            #[cfg(feature = "dynamic")]
+            if matches!(self.device, Device::Dynamic(_)) {
+                return Kernel::new(&self.device, &MODULE, shader)
+                    .write_ranges(&writes)
+                    .write_into(
+                        &[key, value, &batch.slots],
+                        &mut [&mut self.slab],
+                        &[],
+                        &(),
+                        |input, output, _| {
+                            Ok(cache::Slab {
+                                key: Global::new(input[0].dense()?),
+                                value: Global::new(input[1].dense()?),
+                                slots: Global::new(input[2].dense()?),
+                                cache: Global::new_mut(output[0].dense()?),
+                                key_strides: strides(key),
+                                value_strides: strides(value),
+                                key_offset: key_offset as u64,
+                                value_offset: value_offset as u64,
+                                tokens: u32::try_from(batch.tokens)?,
+                                heads: self.heads,
+                                dim: self.dim,
+                            })
+                        },
+                    )
+                    .await;
+            }
             Kernel::new(&self.device, &MODULE, kernel)
                 .write_ranges(&writes)
                 .write_into(
@@ -966,16 +988,13 @@ impl<const BF16_STORAGE: bool> PagedKv<BF16_STORAGE> {
                     &[],
                     &(),
                     |input, output, _| {
-                        Ok(AppendArgs {
-                            key: Global::new(input[0].dense()?),
-                            value: Global::new(input[1].dense()?),
+                        let slab = Global::new_mut(output[0].dense::<T>()?);
+                        Ok(cache::Append {
+                            input: [Global::new(input[0].dense()?), Global::new(input[1].dense()?)],
                             slots: Global::new(input[2].dense()?),
-                            cache: Global::new_mut(output[0].dense()?),
-                            key_strides: strides(key),
-                            value_strides: strides(value),
-                            key_offset: key_offset as u64,
-                            value_offset: value_offset as u64,
-                            len: key.numel() as u64,
+                            cache: [key_offset, value_offset].map(|offset| slab.offset_elements(offset)),
+                            strides: [strides(key), strides(value)],
+                            tokens: u32::try_from(batch.tokens)?,
                             heads: self.heads,
                             dim: self.dim,
                         })
@@ -1124,72 +1143,19 @@ async fn sdpa_dense_on_owner(
     );
     ensure!(window != Some(0), "invalid SDPA window");
     let tracked = tracks_attention(query, key, value);
-    let padded = dim.next_power_of_two().max(32) as usize;
-    let reference_rows = flash::tile_rows(padded);
-    let grouped = count == 1;
     let padding_mask = position.is_none() && round_probability;
-    let work_heads = if grouped {
-        kv_heads as usize * (heads / kv_heads).div_ceil(reference_rows as u32) as usize
-    } else {
-        heads as usize
-    };
     #[cfg(feature = "dynamic")]
-    if matches!(device, Device::Dynamic(_)) {
-        if !tracked {
-            // Build only host metadata until the provider admits the operation.
-            let batch = dense_batch(position, count, length, reference_rows, &Device::Cpu).await?;
-            return Ok(
-                stream_attention(&device, &batch, query, key, value, scale, window, padding_mask, false)
-                    .await?
-                    .0,
-            );
-        }
-        ensure!(query.dtype() == DType::BF16, "SDPA backward requires BF16 Q");
-        let mut batch = dense_batch(position, count, length, reference_rows, &device).await?;
-        batch
-            .flash
-            .as_mut()
-            .context("missing dense tile metadata")?
-            .padding_mask = padding_mask;
-        return training::apply(&batch, query, key, value, scale, window, round_probability).await;
-    }
-    // Decide split-KV on its original row geometry before constructing metadata.
-    // Halving the job count after selecting M128 must not trigger a new split.
-    let mut selection = select_flash(
-        &device,
-        padded,
-        query.dtype() == DType::BF16,
-        tracked,
-        count.div_ceil(reference_rows) * work_heads,
-        length,
-        padding_mask,
-    )?;
-    if !grouped && !padding_mask && !short_flash_keys(&device, padded, length) {
-        let (shared_per_processor, multiprocessors) = match &device {
-            #[cfg(feature = "cuda")]
-            Device::Cuda(device) => (
-                device.gpu().shared_bytes_per_multiprocessor,
-                device.gpu().compute_unit_count as usize,
-            ),
-            #[cfg(feature = "hip")]
-            Device::Hip(device) => (
-                device.gpu().shared_bytes_per_multiprocessor,
-                device.gpu().compute_unit_count as usize,
-            ),
-            _ => (usize::MAX, 0),
-        };
-        selection = selection.dense(
-            padded,
-            position.is_some(),
-            shared_per_processor,
-            flash_device_limits(&device)?.1,
-            count.div_ceil(128) * heads as usize,
-            multiprocessors,
+    if matches!(device, Device::Dynamic(_)) && !tracked {
+        // Build only host metadata until the provider admits the operation.
+        let batch = dense_batch(position, count, length, flash::ROWS, &Device::Cpu).await?;
+        return Ok(
+            stream_attention(&device, &batch, query, key, value, scale, window, padding_mask, false)
+                .await?
+                .0,
         );
     }
-    let mut batch = dense_batch(position, count, length, selection.rows, &device).await?;
-    batch.flash.as_mut().context("missing dense tile metadata")?.selection = Some(selection);
-    if position.is_none() && round_probability {
+    let mut batch = dense_batch(position, count, length, flash::ROWS, &device).await?;
+    if padding_mask {
         batch
             .flash
             .as_mut()
@@ -1253,7 +1219,7 @@ async fn stream_attention(
     padding_mask: bool,
     save_lse: bool,
 ) -> Result<(Tensor, Option<Tensor>)> {
-    use clumsy_kernels::nn::paged::portable::{
+    use clumsy_kernels::nn::stream::{
         StreamArgs,
         TrainingArgs,
         clumsy_attention_stream_bf16,
@@ -1263,21 +1229,7 @@ async fn stream_attention(
     let causal = batch.flash.as_ref().context("missing attention metadata")?.causal;
     let heads = query.layout().dim(1);
     let dim = query.layout().dim(2);
-    let padded = dim.next_power_of_two().max(32);
-    // The streamed row uses the unsplit reference key order, without staging
-    // entire Q/K/V tiles in shared memory.
-    let columns = select_flash_limits(
-        padded,
-        query.dtype() == DType::BF16,
-        save_lse,
-        0,
-        batch.max_len,
-        padding_mask,
-        short_flash_keys(device, padded, batch.max_len),
-        0,
-        usize::MAX,
-    )?
-    .columns;
+    let columns = flash::ForwardShape::columns(dim as u32, padding_mask);
     let dtype = query.dtype();
     let spec = ValueSpec::dense::<BF16>(&[batch.tokens, heads, dim], device.clone())?;
     use crate::operation::kernel::{
@@ -1310,7 +1262,7 @@ async fn stream_attention(
             window: window.unwrap_or(0),
             causal: u32::from(causal),
             ascending: u32::from(padding_mask),
-            columns: columns as u32,
+            columns,
             scale,
         })
     };
@@ -1381,7 +1333,7 @@ pub async fn sdpa_fp8(
 ) -> Result<Tensor> {
     fp8::sdpa(query, key, value, position, scale, window).await
 }
-async fn flash_attention<T: TensorElement + flash::Element>(
+async fn flash_attention<T: TensorElement>(
     device: &Device,
     key: &Tensor,
     value: &Tensor,
@@ -1394,7 +1346,10 @@ async fn flash_attention<T: TensorElement + flash::Element>(
     scale: f32,
     window: Option<u32>,
     save_lse: bool,
-) -> Result<(Tensor, Option<Tensor>)> {
+) -> Result<(Tensor, Option<Tensor>)>
+where
+    flash::Forward<T>: Select<T>,
+{
     #[cfg(feature = "dynamic")]
     if matches!(device, Device::Dynamic(_)) {
         let padding = batch.flash.as_ref().context("missing attention metadata")?.padding_mask;
@@ -1421,11 +1376,10 @@ async fn flash_attention<T: TensorElement + flash::Element>(
         scale,
         window,
         save_lse,
-        T::DTYPE == DType::BF16,
     )
     .await
 }
-async fn flash_attention_from<T: TensorElement + flash::Element<S>, S: flash::Source + 'static>(
+async fn flash_attention_from<T: TensorElement, S: Copy + 'static>(
     device: &Device,
     cache: &[&Tensor],
     sources: impl Fn(&[crate::operation::kernel::Input<'_>]) -> Result<([S; 2], [[u64; 3]; 2])>,
@@ -1438,89 +1392,50 @@ async fn flash_attention_from<T: TensorElement + flash::Element<S>, S: flash::So
     scale: f32,
     window: Option<u32>,
     save_lse: bool,
-    bf16_query: bool,
-) -> Result<(Tensor, Option<Tensor>)> {
-    let flash = batch.flash.as_ref().context("missing BF16 attention metadata")?;
-    let dim = head_dim.next_power_of_two().max(32) as usize;
-    let tile_count = flash.tiles.layout().dim(0);
-    let reference_rows = flash::tile_rows(dim);
-    let work_heads = if flash.grouped {
-        kv_heads as usize * (heads / kv_heads).div_ceil(reference_rows as u32) as usize
-    } else {
-        heads as usize
-    };
-    let selection = match flash.selection {
-        Some(selection) => selection,
-        None => select_flash(
-            device,
-            dim,
-            bf16_query,
-            save_lse,
-            tile_count * work_heads,
-            batch.max_len,
-            flash.padding_mask,
-        )?,
-    };
-    let FlashSelection {
-        rows,
-        columns: n,
-        splits,
-    } = selection;
-    // The kernel writes at most `rows` query rows per tile; a batch prepared on a
-    // cache with another head size would leave the rest of each tile unwritten.
-    ensure!(
-        flash.rows == rows,
-        "KV batch was prepared for {}-row attention tiles; this cache needs {rows}",
-        flash.rows
-    );
-    let entry = if flash.padding_mask {
-        T::masked_noncausal_entry(dim)
-    } else if rows != reference_rows {
-        ensure!(
-            block_size == 0 && !flash.grouped && splits == 1,
-            "dense attention geometry requires an unsplit ungrouped batch"
-        );
-        T::dense_entry(dim, rows, n)
-    } else {
-        T::entry(dim, n)
-    }
-    .context("missing attention tile for the selected geometry")?;
-    #[cfg(feature = "cuda")]
-    if let Device::Cuda(device) = device {
-        device.set_max_dynamic_shared_bytes(&MODULE, entry, (rows + 2 * n) * dim * 2)?;
-    }
+) -> Result<(Tensor, Option<Tensor>)>
+where
+    flash::Forward<T, S>: Select<T>,
+{
+    let flash = batch.flash.as_ref().context("missing attention metadata")?;
+    let shape = flash.shape(heads, kv_heads, head_dim, batch.max_len, window)?;
+    let splits = shape.splits(flash_units(device)?, shape.keys());
+    let entry = flash::Forward::<T, S>::select(shape);
     let mut inputs = Vec::with_capacity(cache.len() + 3);
     inputs.push(query);
     inputs.extend_from_slice(cache);
     inputs.extend([&batch.tables, &flash.tiles]);
-    let packet = |input: &[crate::operation::kernel::Input<'_>], output, partial, lse| -> Result<FlashArgs<T, S>> {
-        let ([key, value], [key_strides, value_strides]) = sources(&input[1..1 + cache.len()])?;
-        Ok(FlashArgs {
-            query: Global::new(input[0].dense()?),
-            key,
-            value,
-            tables: Global::new(input[1 + cache.len()].dense()?),
-            tiles: Global::new(input[2 + cache.len()].dense()?),
-            output: Global::new_mut(output),
-            partial: Global::new_mut(partial),
-            lse: Global::new_mut(lse),
-            query_strides: std::array::from_fn(|axis| query.layout().stride(axis) as u64),
-            key_strides,
-            value_strides,
-            tokens: u32::try_from(batch.tokens)?,
-            tile_count: u32::try_from(tile_count)?,
-            heads,
-            kv_heads,
-            dim: head_dim,
-            block_size,
-            max_len: batch.max_len,
-            splits: splits as u32,
-            grouped: u32::from(flash.grouped),
-            scale,
-            causal: u32::from(flash.causal),
-            window: window.unwrap_or(0),
-        })
-    };
+    let packet =
+        |input: &[crate::operation::kernel::Input<'_>], output, partial, lse| -> Result<flash::Forward<T, S>> {
+            let ([key, value], [key_strides, value_strides]) = sources(&input[1..1 + cache.len()])?;
+            Ok(flash::Forward {
+                output: Global::new_mut(output),
+                partial: Global::new_mut(partial),
+                lse: Global::new_mut(lse),
+                splits,
+                grouped: u32::from(flash.grouped),
+                input: flash::Attention {
+                    query: Global::new(input[0].dense()?),
+                    key,
+                    value,
+                    tables: Global::new(input[1 + cache.len()].dense()?),
+                    tiles: Global::new(input[2 + cache.len()].dense()?),
+                    query_strides: std::array::from_fn(|axis| query.layout().stride(axis) as u64),
+                    key_strides,
+                    value_strides,
+                    tokens: u32::try_from(batch.tokens)?,
+                    tile_count: shape.tile_count,
+                    heads,
+                    kv_heads,
+                    dim: head_dim,
+                    block_size,
+                    max_len: batch.max_len,
+                    masked: u32::from(flash.padding_mask),
+                    scale,
+                    causal: u32::from(flash.causal),
+                    window: shape.window,
+                },
+            })
+        };
     let footprints = || {
         if block_size == 0 {
             return Ok(Vec::new());
@@ -1533,24 +1448,40 @@ async fn flash_attention_from<T: TensorElement + flash::Element<S>, S: flash::So
             .collect::<Vec<_>>();
         batch.read_parts(&parts)
     };
-    flash_outputs::<T, S, _>(
+    flash_outputs::<T, _>(
         device,
         &inputs,
-        entry,
+        &entry,
         batch,
         heads,
         head_dim,
-        dim,
-        splits,
+        &flash::Forward::<T, S>::COMBINE,
+        splits as usize,
         save_lse,
         &footprints,
         packet,
     )
     .await
 }
-fn flash_device_limits(device: &Device) -> Result<(usize, usize)> {
+#[cfg(feature = "cuda")]
+struct AttentionImage {
+    resident: bool,
+    rotate: bool,
+}
+#[cfg(feature = "cuda")]
+impl clumsy_kernels::ImageFact for AttentionImage {
+    type Value = Self;
+    fn read(image: &clumsy_kernels::ImageReader<'_>) -> Result<Self> {
+        Ok(Self {
+            resident: image.has_export(c"clumsy_flash_backward_resident")?
+                && image.has_export(c"clumsy_flash_backward_dense")?,
+            rotate: image.has_export(c"clumsy_rotate_query_tf32")? && image.has_export(c"clumsy_rotate_output_tf32")?,
+        })
+    }
+}
+fn flash_units(device: &Device) -> Result<u32> {
     Ok(match device {
-        Device::Cpu => (0, usize::MAX),
+        Device::Cpu => 0,
         #[cfg(feature = "dynamic")]
         Device::Dynamic(device) => {
             return Err(clumsy_kernels::backend::UnsupportedOperation {
@@ -1560,145 +1491,19 @@ fn flash_device_limits(device: &Device) -> Result<(usize, usize)> {
             .into());
         }
         #[cfg(feature = "cuda")]
-        Device::Cuda(device) => (
-            device.gpu().compute_unit_count as usize * 2,
-            device.gpu().shared_bytes_per_workgroup_optin,
-        ),
+        Device::Cuda(device) => device.gpu().compute_unit_count,
         #[cfg(feature = "hip")]
-        Device::Hip(device) => (
-            device.gpu().compute_unit_count as usize * 2,
-            device.gpu().shared_bytes_per_workgroup,
-        ),
+        Device::Hip(device) => device.gpu().compute_unit_count,
     })
 }
-fn select_flash(
-    device: &Device,
-    dim: usize,
-    bf16_query: bool,
-    save_lse: bool,
-    jobs: usize,
-    max_len: u32,
-    padding_mask: bool,
-) -> Result<FlashSelection> {
-    let (split_slots, shared_limit) = flash_device_limits(device)?;
-    select_flash_limits(
-        dim,
-        bf16_query,
-        save_lse,
-        jobs,
-        max_len,
-        padding_mask,
-        short_flash_keys(device, dim, max_len),
-        split_slots,
-        shared_limit,
-    )
-}
-fn select_flash_limits(
-    dim: usize,
-    bf16_query: bool,
-    save_lse: bool,
-    jobs: usize,
-    max_len: u32,
-    padding_mask: bool,
-    short_keys: bool,
-    split_slots: usize,
-    shared_limit: usize,
-) -> Result<FlashSelection> {
-    let rows = flash::tile_rows(dim);
-    let mut columns = flash_columns(dim, bf16_query, save_lse, shared_limit)?;
-    let splits = if padding_mask {
-        1
-    } else {
-        flash::num_splits(jobs, split_slots, (max_len as usize).div_ceil(columns))
-    };
-    if splits == 1 {
-        columns = columns.min(if dim <= 64 { 128 } else { 64 });
-    }
-    if padding_mask || short_keys {
-        columns = 64;
-    }
-    ensure!(
-        (rows + 2 * columns) * dim * 2 <= shared_limit,
-        "insufficient shared memory for BF16 FA2"
-    );
-    Ok(FlashSelection { rows, columns, splits })
-}
-impl FlashSelection {
-    fn dense(
-        self,
-        dim: usize,
-        causal: bool,
-        shared_per_processor: usize,
-        shared_limit: usize,
-        jobs: usize,
-        multiprocessors: usize,
-    ) -> Self {
-        if self.splits != 1 {
-            return self;
-        }
-        // Prefer the compact D128 arena when it permits two resident workgroups
-        // but the wider arena permits only one. Both choices use four subgroups;
-        // this is a shared-memory residency decision independent of GPU model.
-        let two_compact_workgroups = dim == 128
-            && shared_per_processor / ((128 + 2 * 32) * dim * 2) >= 2
-            && shared_per_processor / ((128 + 2 * 64) * dim * 2) < 2;
-        let (rows, columns) = match dim {
-            32 | 64 => (128, 128),
-            128 if two_compact_workgroups && causal => (64, 64),
-            128 if two_compact_workgroups => (128, 32),
-            128 => (128, 64),
-            _ => return self,
-        };
-        // Wider row tiles must still supply at least one workgroup per processor.
-        // Short key ranges cannot recover that parallelism through split-KV.
-        if (rows > self.rows && jobs < multiprocessors) || (rows + 2 * columns) * dim * 2 > shared_limit {
-            return self;
-        }
-        Self {
-            rows,
-            columns,
-            splits: 1,
-        }
-    }
-}
-fn flash_columns(dim: usize, bf16_query: bool, save_lse: bool, shared_limit: usize) -> Result<usize> {
-    let rows = flash::tile_rows(dim);
-    // BF16 D128 inference uses N64 to reduce live fragment pressure. Tracked
-    // execution retains the reference split geometry for its saved O/LSE.
-    let mut columns = if dim <= 64 {
-        256
-    } else if dim <= 128 && (!bf16_query || save_lse) {
-        128
-    } else if dim <= 256 {
-        64
-    } else {
-        16
-    };
-    while (rows + 2 * columns) * dim * 2 > shared_limit && columns > 32 {
-        columns /= 2;
-    }
-    ensure!(
-        (rows + 2 * columns) * dim * 2 <= shared_limit,
-        "insufficient shared memory for BF16 FA2"
-    );
-    Ok(columns)
-}
-fn short_flash_keys(device: &Device, dim: usize, max_len: u32) -> bool {
-    let short_keys = match device {
-        #[cfg(feature = "cuda")]
-        Device::Cuda(_) => false,
-        _ => true,
-    };
-    short_keys && dim == 64 && max_len <= 64
-}
-async fn flash_outputs<T: TensorElement + flash::Element<S>, S, A>(
+async fn flash_outputs<T: TensorElement, A>(
     device: &Device,
     inputs: &[&Tensor],
     entry: &clumsy_compute::TypedKernel<A>,
     batch: &PagedBatch,
     heads: u32,
     head_dim: u32,
-    dim: usize,
+    combine_entry: &clumsy_compute::TypedKernel<flash::Combine<T>>,
     splits: usize,
     save_lse: bool,
     footprints: &dyn Fn() -> Result<footprint::Footprints>,
@@ -1710,10 +1515,7 @@ async fn flash_outputs<T: TensorElement + flash::Element<S>, S, A>(
     if splits == 1 {
         if save_lse {
             // SAFETY: `packet` binds the validated inputs to the fresh dense outputs, and the FA2 entry writes
-            // the output and LSE rows of every tile it is launched for: no tile holds more query rows than
-            // this entry writes, because `flash_attention_from` rejects a batch whose tile rows differ from
-            // the entry's and the FP8 path validates `flash.rows == tile_rows(self.dim)` in `validate_batch`
-            // or builds its batch with the query's own tile rows.
+            // every output and LSE row: FlashBatch::shape checked the fixed query tile size.
             let [output, lse] = unsafe {
                 Kernel::new(device, &MODULE, entry)
                     .read_ranges_with(footprints)
@@ -1735,7 +1537,6 @@ async fn flash_outputs<T: TensorElement + flash::Element<S>, S, A>(
         };
         return Ok((output, None));
     }
-    let combine_entry = T::combine(dim, splits).context("unsupported FA2 split combination")?;
     let partial = ValueSpec::dense::<f32>(
         &[splits, batch.tokens, heads as usize, head_dim as usize],
         device.clone(),
@@ -1751,19 +1552,19 @@ async fn flash_outputs<T: TensorElement + flash::Element<S>, S, A>(
             })
             .await?
     };
-    let combine = |input: &[crate::operation::kernel::Input<'_>], output, final_lse| -> Result<CombineArgs<T>> {
-        Ok(CombineArgs {
+    let combine = |input: &[crate::operation::kernel::Input<'_>], output, final_lse| -> Result<flash::Combine<T>> {
+        Ok(flash::Combine {
             partial: Global::new(input[0].dense()?),
             lse: Global::new(input[1].dense()?),
             output: Global::new_mut(output),
             final_lse: Global::new_mut(final_lse),
-            rows: u32::try_from(batch.tokens * heads as usize)?,
+            rows: u64::try_from(batch.tokens * heads as usize)?,
             dim: head_dim,
             splits: splits as u32,
         })
     };
     if save_lse {
-        // SAFETY: `combine_entry` is `T::combine(dim, splits)` for this packet; `partial` and `lse` are published,
+        // SAFETY: `combine_entry` matches the output and rounding of this packet; `partial` and `lse` are published,
         // initialized split results, and the combine kernel writes every output value and final LSE row.
         let [output, final_lse] = unsafe {
             Kernel::new(device, &MODULE, combine_entry)
@@ -1778,7 +1579,7 @@ async fn flash_outputs<T: TensorElement + flash::Element<S>, S, A>(
         };
         return Ok((output, Some(final_lse)));
     }
-    // SAFETY: `combine_entry` is `T::combine(dim, splits)` for this packet; `partial` and `lse` are published,
+    // SAFETY: `combine_entry` matches the output and rounding of this packet; `partial` and `lse` are published,
     // initialized split results, and the combine kernel writes every output value.
     let [output] = unsafe {
         Kernel::new(device, &MODULE, combine_entry)

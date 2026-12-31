@@ -11,11 +11,6 @@ use crate::operation::{
     },
     sink::Targets,
 };
-use clumsy_kernels::nn::paged::flash::fp8_backward as backward;
-use clumsy_kernels::nn::paged::flash::prepare::{
-    PrepareArgs,
-    clumsy_attention_backward_prepare,
-};
 use futures_util::FutureExt;
 use futures_util::future::LocalBoxFuture;
 
@@ -317,13 +312,12 @@ impl Attention {
     async fn gradients(&self, grad: &Tensor) -> Result<[Tensor; 3]> {
         let device = self.query.device().to_owned();
         let shape = self.query.layout().dims().collect::<Vec<_>>();
-        let dim = shape[2].next_power_of_two().max(32);
         let grad = grad.to_dtype(DType::F32).await?.contiguous().await?;
         let encoded = crate::quantized::quantize_with::<ScaledF8E4M3FN>(&grad, Fp8Scale::AbsMax).await?;
         // SAFETY: `output` is the saved dense BF16 [tokens, heads, dim] FA2 result and `grad` a contiguous F32 of the
         // same shape; preparation initializes every fresh delta row and dQ element.
         let [delta, mut dq] = unsafe {
-            Kernel::new(&device, &MODULE, &clumsy_attention_backward_prepare::TYPED)
+            Kernel::new(&device, &MODULE, &flash::clumsy_flash_prepare_f32::TYPED)
                 .allocate_mut(
                     &[&self.output, &grad],
                     [
@@ -333,15 +327,13 @@ impl Attention {
                     &[],
                     &(),
                     |input, output, _| {
-                        Ok(PrepareArgs {
+                        Ok(flash::Prepare {
                             output: Global::new(input[0].dense()?),
-                            grad: Global::new(input[1].dense::<f32>()?.cast::<u8>()),
+                            grad: Global::new(input[1].dense()?),
                             delta: Global::new_mut(output[0].dense()?),
                             dq: Global::new_mut(output[1].dense()?),
                             rows: u64::try_from(shape[0] * shape[1])?,
                             dim: u32::try_from(shape[2])?,
-                            grad_is_f32: 1,
-                            dq_elements: u64::try_from(shape.iter().product::<usize>())?,
                         })
                     },
                 )
@@ -360,27 +352,12 @@ impl Attention {
             &device,
         )
         .await?;
-        let shared_limit = match &device {
-            Device::Cpu => usize::MAX,
-            #[cfg(feature = "dynamic")]
-            Device::Dynamic(_) => anyhow::bail!("dynamic backend does not provide native FP8 attention backward"),
-            #[cfg(feature = "cuda")]
-            Device::Cuda(device) => device.gpu().shared_bytes_per_workgroup_optin,
-            #[cfg(feature = "hip")]
-            Device::Hip(device) => device.gpu().shared_bytes_per_workgroup,
-        };
-        let (entry, _shared) = backward::entry(dim, shared_limit)
-            .context("unsupported FP8 backward tile or insufficient shared memory")?;
-        #[cfg(feature = "cuda")]
-        if let Device::Cuda(device) = &device {
-            device.set_max_dynamic_shared_bytes(&MODULE, entry, _shared)?;
-        }
         let metadata = self.batch.flash.as_ref().context("missing FP8 backward metadata")?;
         // SAFETY: the forward saved splits-one metadata, the final LSE (read only despite its mutable binding) and
         // immutable Q/K/V; dq/dk/dv are fresh zero-filled F32 covering tokens and `capacity` slots, and `write_into`
         // rejects aliasing.
         unsafe {
-            Kernel::new(&device, &MODULE, entry)
+            Kernel::new(&device, &MODULE, &flash::fp8::clumsy_flash_fp8_backward::TYPED)
                 .write_into(
                     &[
                         &self.query,
@@ -398,9 +375,9 @@ impl Attention {
                     |input, output, _| {
                         let mut forward =
                             arguments(input, &self.batch, [&self.query, &self.key, &self.value], self.options)?;
-                        forward.attention.lse = Global::new_mut(input[7].dense::<f32>()?.cast_mut());
-                        Ok(backward::Args {
-                            forward,
+                        forward.work.lse = Global::new_mut(input[7].dense::<f32>()?.cast_mut());
+                        Ok(flash::fp8::Adjoint {
+                            saved: forward,
                             grad: Global::new(input[5].encoded::<ScaledF8E4M3FN>()?.cast::<crate::F8E4M3FN>()),
                             grad_scale: Global::new(input[5].encoded_parameters::<ScaledF8E4M3FN>()?.cast::<f32>()),
                             delta: Global::new(input[6].dense()?),

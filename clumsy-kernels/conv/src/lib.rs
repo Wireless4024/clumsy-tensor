@@ -1,9 +1,8 @@
 //! Convolution kernels with an ordered direct path on CPU/CUDA/HIP. Fast
-//! pointwise contractions use cooperative row reductions or shared BF16 tiles;
-//! the matrix path stages existing operands without an im2col allocation.
+//! pointwise contractions use cooperative row reductions and BF16 matrix tiles.
 #![no_std]
 #![feature(stmt_expr_attributes)]
-#![cfg_attr(clumsy_cuda, feature(abi_ptx))]
+#![cfg_attr(clumsy_cuda, feature(abi_ptx, asm_experimental_arch))]
 #![cfg_attr(clumsy_hip, feature(abi_gpu_kernel))]
 #![cfg_attr(clumsy_hip, allow(improper_gpu_kernel_arg))]
 

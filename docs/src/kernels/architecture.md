@@ -61,7 +61,7 @@ the name is an undeclared `cfg`. The processor sets the lowest level that
 compiles, 7.8 for `sm_89`. Where a specific export needs an instruction,
 check the loaded image before dispatch. For example, [dense FP8](alu-gemm.md#raw-fp8)
 can widen inputs to F16, but [paged FP8 attention](../tensors/paged-attention.md#scaled-fp8-attention)
-has no CUDA entry below `sm_89`.
+requires both `sm_89` or later and PTX 8.4 or later.
 
 Report compilation, native correctness, and measured performance separately.
 For example, a compatible target whose image builds but has not run on hardware

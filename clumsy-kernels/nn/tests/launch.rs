@@ -1,10 +1,4 @@
 use clumsy_compute::{
-    BF16,
-    encoding::{
-        Fp8BlockLayout,
-        Fp8Grid,
-        QuantizedFormat,
-    },
     launch::{
         Backend,
         Gpu,
@@ -15,20 +9,6 @@ use clumsy_compute::{
     },
     memory::Global,
 };
-use clumsy_kernels_nn::{
-    arguments::MatmulArgs,
-    paged::flash::{
-        self,
-        CombineArgs,
-        Element,
-        FlashArgs,
-    },
-    quantized::{
-        QuantizedMatmulArgs,
-        QuantizedMatmulKernel,
-    },
-};
-
 use clumsy_kernels_nn::gemm::{
     Bf16Args,
     F32Image,
@@ -86,174 +66,6 @@ fn gpu() -> Gpu {
     }
 }
 
-#[test]
-#[cfg(feature = "ggml")]
-fn q8_append_plans_complete_subgroups_and_checks_lane_count_overflow() {
-    use clumsy_kernels_nn::paged::q8::{
-        AppendArgs,
-        clumsy_q8_kv_append,
-    };
-    let mut args = AppendArgs {
-        input: [Global::new(core::ptr::null()); 2],
-        cache: [Global::new_mut(core::ptr::null_mut()); 2],
-        slots: Global::new(core::ptr::null()),
-        strides: [[0; 3]; 2],
-        tokens: 1,
-        heads: 1,
-        dim: 65,
-    };
-    let entry = clumsy_q8_kv_append::TYPED;
-    let function = resources();
-    for lanes in [32, 64] {
-        let gpu = Gpu {
-            subgroup_size: lanes,
-            ..gpu()
-        };
-        let LaunchDecision::Run(plan) = entry
-            .plan(
-                &args,
-                &(),
-                &LaunchContext {
-                    gpu: &gpu,
-                    function: &function,
-                },
-            )
-            .unwrap()
-        else {
-            panic!("nonempty append skipped");
-        };
-        assert_eq!(plan.work_items, 3 * 8);
-        assert!(plan.config.workgroup_size[0].is_multiple_of(lanes));
-        let limited = KernelResources {
-            max_work_items_per_workgroup: lanes - 1,
-            ..function
-        };
-        assert!(matches!(
-            entry.plan(
-                &args,
-                &(),
-                &LaunchContext {
-                    gpu: &gpu,
-                    function: &limited
-                }
-            ),
-            Err(LaunchError::InvalidGeometry(_))
-        ));
-    }
-    args.tokens = u32::MAX;
-    args.heads = u32::MAX;
-    args.dim = 512;
-    assert_eq!(
-        entry.plan(
-            &args,
-            &(),
-            &LaunchContext {
-                gpu: &gpu(),
-                function: &function
-            }
-        ),
-        Err(LaunchError::ArithmeticOverflow)
-    );
-    args.tokens = 0;
-    assert_eq!(
-        entry.plan(
-            &args,
-            &(),
-            &LaunchContext {
-                gpu: &gpu(),
-                function: &function
-            }
-        ),
-        Ok(LaunchDecision::Skip)
-    );
-}
-
-#[test]
-fn turboquant_rotations_keep_complete_matrix_blocks_and_scalar_fallbacks() {
-    use clumsy_compute::ops::NumericalPolicy;
-    use clumsy_kernels_nn::paged::turboquant::{
-        TransformArgs,
-        clumsy_turboquant_query,
-        clumsy_turboquant_query_tiled,
-        prefer_tiled_transform,
-    };
-
-    let entry = clumsy_turboquant_query_tiled::TYPED;
-    let mut args = TransformArgs {
-        input: Global::new(core::ptr::null()),
-        rotation: Global::new(core::ptr::null()),
-        output: Global::new_mut(core::ptr::null_mut()),
-        strides: [2048, 128, 1],
-        len: 2048,
-        heads: 16,
-        dim: 128,
-    };
-    let facts = gpu();
-    let function = resources();
-    let plan = |args: &TransformArgs<BF16, f32>, gpu: &Gpu, function: &KernelResources| {
-        entry.plan(args, &(), &LaunchContext { gpu, function })
-    };
-    let LaunchDecision::Run(selected) = plan(&args, &facts, &function).unwrap() else {
-        panic!("nonempty rotation was skipped");
-    };
-    assert_eq!(selected.config.workgroup_size, [128, 1, 1]);
-    assert_eq!(selected.config.workgroup_count, [2, 1, 1]);
-    let limited = KernelResources {
-        max_work_items_per_workgroup: 64,
-        ..function
-    };
-    assert!(matches!(
-        plan(&args, &facts, &limited),
-        Err(LaunchError::InvalidGeometry(_))
-    ));
-    args.len = 1;
-    let LaunchDecision::Run(small) = plan(&args, &facts, &function).unwrap() else {
-        panic!("prefix rotation was skipped");
-    };
-    assert_eq!(small.config.workgroup_size, [128, 1, 1]);
-    args.len = 2048;
-    assert!(!prefer_tiled_transform(args.len, args.dim, &facts));
-    let row_tiles = u64::from(facts.compute_unit_count).div_ceil(2);
-    assert!(!prefer_tiled_transform((row_tiles - 1) * 64 * 128, 128, &facts));
-    assert_eq!(
-        prefer_tiled_transform(row_tiles * 64 * 128, 128, &facts),
-        matches!(NumericalPolicy::default(), NumericalPolicy::Fast)
-    );
-    assert!(!prefer_tiled_transform(1 << 20, 0, &facts));
-    assert!(!prefer_tiled_transform(1 << 20, 1, &facts));
-    let older = Gpu {
-        compute_capability: (7, 5),
-        ..facts
-    };
-    assert!(matches!(
-        plan(&args, &older, &function),
-        Err(LaunchError::InvalidGeometry(_))
-    ));
-    assert!(!prefer_tiled_transform(1 << 20, 128, &older));
-    let LaunchDecision::Run(scalar) = clumsy_turboquant_query::TYPED
-        .plan(
-            &args,
-            &(),
-            &LaunchContext {
-                gpu: &older,
-                function: &function,
-            },
-        )
-        .unwrap()
-    else {
-        panic!("scalar rotation was skipped");
-    };
-    assert_eq!(scalar.config.workgroup_size, [256, 1, 1]);
-    assert_eq!(scalar.config.workgroup_count, [8, 1, 1]);
-    args.dim = 0;
-    assert!(matches!(
-        plan(&args, &facts, &function),
-        Err(LaunchError::InvalidWork(_))
-    ));
-    args.heads = 0;
-    args.len = 0;
-    assert_eq!(plan(&args, &facts, &function), Ok(LaunchDecision::Skip));
-}
 fn resources() -> KernelResources {
     KernelResources {
         max_work_items_per_workgroup: 1024,
@@ -262,6 +74,83 @@ fn resources() -> KernelResources {
         local_bytes: 0,
         max_dynamic_shared_bytes: 98304,
     }
+}
+
+#[test]
+fn fp8_weight_dispatch_checks_bound_operands_and_reconstruction() {
+    use clumsy_compute::{
+        BF16,
+        DType,
+        encoding::{
+            Fp8BlockLayout,
+            Fp8Grid,
+            QuantizedFormat,
+        },
+    };
+    use clumsy_kernels_nn::gemm::{
+        Fp8Weight,
+        Fp8WeightArgs,
+        Fp8WeightProduct,
+        GemmArgs,
+    };
+
+    let format = QuantizedFormat::BlockScaledF8E4M3FN(Fp8BlockLayout::new(33, 64, Fp8Grid::Row32).unwrap());
+    assert!(Fp8Weight::new(format, DType::F64, 0).is_none());
+    let args = |m, dtype| Fp8WeightArgs {
+        gemm: GemmArgs::<BF16, u8> {
+            lhs: Global::new(core::ptr::null()),
+            rhs: Global::new(core::ptr::null()),
+            axes: Global::new(core::ptr::null()),
+            output: Global::new_mut(core::ptr::null_mut()),
+            m,
+            n: 33,
+            k: 64,
+            len: u64::from(m) * 33,
+            lhs_strides: [64, 1],
+            rhs_strides: [1, 64],
+            batch_rank: 0,
+        },
+        weight: Fp8Weight::new(format, dtype, 0).unwrap(),
+    };
+    let ctx = LaunchContext {
+        gpu: &gpu(),
+        function: &resources(),
+    };
+    for (m, dtype, suffix, groups, bytes) in [
+        (15, DType::BF16, "_mmvq", 15 * 9, 0),
+        (16, DType::F32, "_mmq", 2, 4096),
+        (16, DType::BF16, "_mxfp8", 2, 2048),
+    ] {
+        let original = args(m, dtype);
+        let kernel = original.select().unwrap();
+        assert!(kernel.name().ends_with(suffix));
+        let plan = |a: &_| kernel.plan(a, &(), &ctx);
+        let LaunchDecision::Run(run) = plan(&original).unwrap() else {
+            panic!()
+        };
+        assert_eq!(run.config.workgroup_size, [128, 1, 1]);
+        assert_eq!(run.config.workgroup_count, [groups, 1, 1]);
+        assert_eq!(run.config.dynamic_shared_bytes, bytes);
+        let mut other = original;
+        other.gemm.len = 0;
+        assert!(matches!(plan(&other), Ok(LaunchDecision::Skip)));
+        for i in 0..3 {
+            let mut rebound = original;
+            match i {
+                0 => rebound.gemm.k = 63,
+                1 => rebound.gemm.lhs_strides[1] = 2,
+                _ => rebound.gemm.rhs_strides[0] = 2,
+            }
+            assert!(rebound.select().is_none());
+            assert!(plan(&rebound).is_err());
+        }
+        other = original;
+        other.gemm.rhs = Global::new(core::ptr::without_provenance(1));
+        assert!(plan(&other).is_err());
+        assert!(kernel.admission().unwrap()(&other).is_err());
+    }
+    let matrix = args(16, DType::BF16).select().unwrap();
+    assert!(matrix.plan(&args(16, DType::F16), &(), &ctx).is_err());
 }
 
 #[test]
@@ -3831,206 +3720,4 @@ fn spectral_frames_use_independent_blocks_with_checked_limits() {
         plan(&args, &facts, &function),
         Err(LaunchError::InvalidWork(_))
     ));
-}
-
-fn matrix<T>(m: u64, n: u64, k: u64) -> MatmulArgs<T> {
-    MatmulArgs {
-        lhs: Global::new(core::ptr::null()),
-        rhs: Global::new(core::ptr::null()),
-        output: Global::new_mut(core::ptr::null_mut()),
-        len: m * n,
-        m,
-        n,
-        k,
-        lhs_strides: [k, 1],
-        rhs_strides: [1, k],
-        axes: Global::new(core::ptr::null()),
-        batch_rank: 0,
-    }
-}
-
-#[test]
-fn attention_subgroup_rejection_is_geometry() {
-    let args: FlashArgs = FlashArgs {
-        query: Global::new(core::ptr::null()),
-        key: Global::new(core::ptr::null()),
-        value: Global::new(core::ptr::null()),
-        tables: Global::new(core::ptr::null()),
-        tiles: Global::new(core::ptr::null()),
-        output: Global::new_mut(core::ptr::null_mut()),
-        partial: Global::new_mut(core::ptr::null_mut()),
-        lse: Global::new_mut(core::ptr::null_mut()),
-        query_strides: [32, 32, 1],
-        key_strides: [32, 32, 1],
-        value_strides: [32, 32, 1],
-        tokens: 37,
-        tile_count: 37,
-        heads: 1,
-        kv_heads: 1,
-        dim: 32,
-        block_size: 32,
-        max_len: 32,
-        splits: 1,
-        grouped: 0,
-        scale: 1.,
-        causal: 0,
-        window: 0,
-    };
-    let combine = CombineArgs::<f32> {
-        partial: Global::new(core::ptr::null()),
-        lse: Global::new(core::ptr::null()),
-        output: Global::new_mut(core::ptr::null_mut()),
-        final_lse: Global::new_mut(core::ptr::null_mut()),
-        rows: 16 * 37,
-        dim: 32,
-        splits: 2,
-    };
-    let forward = flash::clumsy_bf16_d32_n128::TYPED;
-    let finish = <f32 as Element<Global<BF16>>>::combine(32, 2).unwrap();
-    for subgroup_size in [16, 32, 64] {
-        let facts = Gpu {
-            backend: Backend::Hip,
-            subgroup_size,
-            compute_unit_count: 2,
-            multiprocessor_count: 1,
-            ..gpu()
-        };
-        for result in [
-            forward.plan(
-                &args,
-                &(),
-                &LaunchContext {
-                    gpu: &facts,
-                    function: &resources(),
-                },
-            ),
-            finish.plan(
-                &combine,
-                &(),
-                &LaunchContext {
-                    gpu: &facts,
-                    function: &resources(),
-                },
-            ),
-        ] {
-            if subgroup_size == 16 {
-                assert!(matches!(result, Err(LaunchError::InvalidGeometry(_))), "{result:?}");
-            } else {
-                let Ok(LaunchDecision::Run(plan)) = result else {
-                    panic!("expected work: {result:?}");
-                };
-                assert_eq!(plan.work_items, 37);
-                assert_eq!(plan.config.workgroup_count, [37, 1, 1]);
-                assert_eq!(plan.config.workgroup_size, [4 * subgroup_size, 1, 1]);
-            }
-        }
-    }
-}
-
-#[test]
-fn mxfp8_matrix_grid_scales_with_compute_units() {
-    let quantized_args = QuantizedMatmulArgs::new(matrix::<BF16>(2048, 1024, 128), core::ptr::null(), 0);
-    for (backend, subgroup_size) in [(Backend::Cuda, 32), (Backend::Hip, 32), (Backend::Hip, 64)] {
-        let facts = Gpu {
-            backend,
-            subgroup_size,
-            compute_unit_count: 2,
-            multiprocessor_count: 1,
-            ..gpu()
-        };
-        let LaunchDecision::Run(plan) = clumsy_kernels_nn::quantized::plan_mxfp8(
-            &quantized_args,
-            &(),
-            &LaunchContext {
-                gpu: &facts,
-                function: &resources(),
-            },
-        )
-        .unwrap() else {
-            panic!("expected work")
-        };
-        assert!(plan.work_items > 16);
-        assert_eq!(plan.config.workgroup_count, [16, 1, 1]);
-        assert_eq!(plan.config.workgroup_size, [4 * subgroup_size, 1, 1]);
-        assert!(plan.config.dynamic_shared_bytes > 0);
-    }
-}
-
-#[test]
-fn quantized_zero_matrix_is_work_and_overflow_is_arithmetic() {
-    let mut args = QuantizedMatmulArgs::new(matrix::<f32>(16, 33, 128), core::ptr::null(), 0);
-    let entry = f32::kernels(QuantizedFormat::ScaledF8E4M3FN, clumsy_compute::DType::F32)
-        .unwrap()
-        .optimized(&args)
-        .unwrap();
-    args.n = 0;
-    assert!(matches!(
-        entry.plan(
-            &args,
-            &(),
-            &LaunchContext {
-                gpu: &gpu(),
-                function: &resources()
-            }
-        ),
-        Err(LaunchError::InvalidWork(_))
-    ));
-    args.n = 33;
-    args.m = u64::MAX;
-    assert_eq!(
-        entry.plan(
-            &args,
-            &(),
-            &LaunchContext {
-                gpu: &gpu(),
-                function: &resources()
-            }
-        ),
-        Err(LaunchError::ArithmeticOverflow)
-    );
-
-    let format = QuantizedFormat::BlockScaledF8E4M3FN(Fp8BlockLayout::new(33, 128, Fp8Grid::Row32).unwrap());
-    let mut args = QuantizedMatmulArgs::new(matrix::<BF16>(16, 33, 128), core::ptr::null(), 0);
-    let entry = BF16::kernels(format, clumsy_compute::DType::BF16)
-        .unwrap()
-        .optimized(&args)
-        .unwrap();
-    for facts in [
-        gpu(),
-        Gpu {
-            subgroup_size: 16,
-            ..gpu()
-        },
-        Gpu {
-            compute_unit_count: 0,
-            ..gpu()
-        },
-    ] {
-        args.m = 16;
-        args.n = 0;
-        assert!(matches!(
-            entry.plan(
-                &args,
-                &(),
-                &LaunchContext {
-                    gpu: &facts,
-                    function: &resources()
-                }
-            ),
-            Err(LaunchError::InvalidWork(_))
-        ));
-        args.n = 33;
-        args.m = u64::MAX;
-        assert_eq!(
-            entry.plan(
-                &args,
-                &(),
-                &LaunchContext {
-                    gpu: &facts,
-                    function: &resources()
-                }
-            ),
-            Err(LaunchError::ArithmeticOverflow)
-        );
-    }
 }

@@ -105,7 +105,7 @@ fn weight_tile_plan_requires_complete_channel_groups_and_strips() {
 }
 
 #[test]
-fn pointwise_plans_match_full_subgroups_and_shared_tile_extents() {
+fn pointwise_plans_match_full_subgroups() {
     use clumsy_compute::{
         BF16,
         ops::NumericalPolicy,
@@ -126,7 +126,7 @@ fn pointwise_plans_match_full_subgroups_and_shared_tile_extents() {
             gpu: &device,
             function: &FUNCTION,
         };
-        for positions in [1, 3, 17] {
+        for positions in [1, 3, 8, 17] {
             let source = DynLayout::contiguous(&[1, 65, positions]).unwrap();
             let weight = DynLayout::contiguous(&[19, 65, 1]).unwrap();
             let prepared = conv::PreparedConv1d::new(&source, &weight, Default::default()).unwrap();
@@ -135,56 +135,23 @@ fn pointwise_plans_match_full_subgroups_and_shared_tile_extents() {
                 panic!()
             };
             assert!(plan.config.workgroup_size[0].is_multiple_of(width));
-            if fast && positions == 17 && width == 32 && units == 1 {
-                assert_eq!(plan.config.workgroup_size, [128, 1, 1]);
-                assert_eq!(plan.config.workgroup_count, [2, 1, 1]);
-                assert_eq!(plan.config.dynamic_shared_bytes, 6144);
-                let resources = KernelResources {
-                    max_dynamic_shared_bytes: 6143,
-                    ..FUNCTION
-                };
-                assert!(
-                    conv::reference::plan(
-                        &args,
-                        &(),
-                        &LaunchContext {
-                            gpu: &device,
-                            function: &resources
-                        }
-                    )
-                    .is_err()
-                );
-            } else if fast && positions <= 4 {
+            if fast && positions <= 4 {
                 assert_eq!(plan.config.workgroup_size, [128, 1, 1]);
                 assert_eq!(
                     plan.config.workgroup_count[0],
                     (args.len.div_ceil(128 / u64::from(width))).min(u64::from(units) * 4) as u32
                 );
                 assert_eq!(plan.config.dynamic_shared_bytes, 0);
+            } else if fast && positions >= 16 {
+                assert_eq!(
+                    LaunchDecision::Run(plan),
+                    LaunchPlan::fixed_workgroup(1, 1, 128, 0, &context).unwrap()
+                );
             } else {
                 assert_eq!(
                     LaunchDecision::Run(plan),
                     LaunchPlan::elementwise(args.len, &context).unwrap()
                 );
-                if fast && positions == 17 && width == 32 {
-                    let resources = KernelResources {
-                        max_work_items_per_workgroup: 128,
-                        ..FUNCTION
-                    };
-                    let LaunchDecision::Run(limited) = conv::reference::plan(
-                        &args,
-                        &(),
-                        &LaunchContext {
-                            gpu: &device,
-                            function: &resources,
-                        },
-                    )
-                    .unwrap() else {
-                        panic!()
-                    };
-                    assert_eq!(limited.config.workgroup_size, [64, 1, 1]);
-                    assert_eq!(limited.config.dynamic_shared_bytes, 0);
-                }
             }
         }
     }

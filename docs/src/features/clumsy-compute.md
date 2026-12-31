@@ -464,6 +464,12 @@ starts each K32 product from zero, even when two products share a K64 panel.
 The epilogue can operate across
 the workgroup and then on each complete register fragment.
 
+`nn::tile::projection` uses F32 accumulators for a single matrix with
+caller-defined input strides and output conversion. It supports BF16
+[pointwise convolution](clumsy-kernels.md#pointwise-convolution) on CPU,
+CUDA and HIP, and TF32 [basis rotations](clumsy-kernels.md#kv-cache-and-encoded-attention)
+on CPU and CUDA `sm_80+`.
+
 On CPU, `Decimal` implements both `Tile` and `Epilogue`. `Identity` stages
 DECIMAL128 or DECIMAL512 values unchanged. Each dot product keeps its
 [wider coefficient and scale](../development/bigdecimal-scientific.md#portable-gemm-contract) local.
@@ -506,22 +512,8 @@ Widening GEMM images stage F16 instead and use the ordinary F16 step:
 `mma::Mma<F16, A>` on CUDA and HIP with matching half matrix instructions,
 `Fma` otherwise. This includes F16 WMMA for raw FP8 with F16 sums on
 gfx12 wave32.
-
-## Matrix atoms
-
-[Paged attention](../tensors/paged-attention.md), pointwise convolution and
-[weight-only MXFP8](../kernels/alu-gemm.md#weight-only-fp8-and-mxfp8) also use
-packed matrix arithmetic outside `nn::tile`. The `mma` atoms have these
-instruction gates; a software atom follows the same fragment layout.
-
-| Input to accumulator | CUDA | HIP | CPU, SPIR-V |
-| --- | --- | --- | --- |
-| F16 to F32 | Native: `sm_80+` | Software | Software |
-| F16 to F16 | Native: `sm_80+` | Software | Software |
-| BF16 to F32 | Native: `sm_80+` | Native: `gfx1200`, `gfx1201` in wave32 | Software |
-| TF32 | Native: `sm_80+` | Software | Software |
-| FP8 to F32 | Native: `sm_89+` with PTX 8.4 | Native: `gfx1200`, `gfx1201` in wave32 | Software |
-| FP8 to F16 | Native: `sm_89+` with PTX 8.7. With PTX 8.4 to 8.6 the F32 instruction runs and the result is rounded to F16 | Software | Software |
+Scaled FP8 attention on HIP keeps the bytes in shared memory and widens
+in registers when the FP8 matrix step is unavailable.
 
 ## Instruction gates
 

@@ -10,6 +10,7 @@ use clumsy_compute::{
     Scalar,
     encoding::QuantizedFormat,
     memory::MemoryValue,
+    nn::quantized::QuantizedMatmulArgs,
 };
 use clumsy_gpu_driver::{
     GpuBackend,
@@ -30,10 +31,7 @@ use clumsy_kernels::{
         PackedProduct,
         PackedRecipe,
     },
-    nn::{
-        PreparedMatmul,
-        quantized::QuantizedMatmulArgs,
-    },
+    nn::PreparedMatmul,
     packed_ggml::PackedInvocation,
 };
 use clumsy_tensor::Result;

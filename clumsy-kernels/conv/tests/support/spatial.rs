@@ -112,6 +112,67 @@ fn values(shape: [usize; 4], strides: [usize; 4], modulus: usize, shift: f32) ->
     (0..span).map(|i| (i % modulus) as f32 - shift).collect()
 }
 
+pub fn pointwise<R: Runner>(r: &mut R) -> Result<(), R::Error> {
+    use clumsy_compute::BF16;
+    use clumsy_kernels_conv::{
+        PreparedConv1d,
+        exports,
+    };
+    // Same strided plane in both ranks. Exercise a second tile on each
+    // output axis and a K tail, with products exact in any F32 sum order.
+    let (cin, cout, h, w) = (65, 33, 5, 7);
+    let positions = h * w;
+    let pitch = 2 * positions + 1;
+    let x = (0..cin * pitch)
+        .map(|i| BF16::from_f32((i % 17) as f32 - 8.))
+        .collect::<Vec<_>>();
+    let weight = (0..cout * (cin + 1))
+        .map(|i| BF16::from_f32((i % 13) as f32 - 6.))
+        .collect::<Vec<_>>();
+    let wanted = (0..cout * positions)
+        .map(|i| {
+            let (row, col) = (i / positions, i % positions);
+            BF16::from_f32(
+                (0..cin)
+                    .map(|k| weight[row * (cin + 1) + k].to_f32() * x[k * pitch + 2 * col].to_f32())
+                    .sum(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let data = [wrap(&x), wrap(&weight), wrap(&vec![BF16::from_f32(999.); wanted.len()])];
+    let len = wanted.len() as u64;
+    let expected = wrap(&wanted);
+    let one = PreparedConv1d::new(
+        &DynLayout::strided(&[1, cin, positions], &[0, pitch, 2]).unwrap(),
+        &DynLayout::strided(&[cout, cin, 1], &[cin + 1, 1, 0]).unwrap(),
+        Default::default(),
+    )
+    .unwrap();
+    let two = PreparedConv2d::new(
+        &DynLayout::strided(&[1, cin, h, w], &[0, pitch, 2 * w, 2]).unwrap(),
+        &DynLayout::strided(&[cout, cin, 1, 1], &[cin + 1, 1, 0, 0]).unwrap(),
+        Default::default(),
+    )
+    .unwrap();
+    let ptr = |p: &[usize], i: usize| (p[i] + PREFIX) as *mut BF16;
+    r.case(
+        "pointwise1d",
+        exports::clumsy_conv1d_bf16::TYPED,
+        len,
+        &data,
+        &expected,
+        |p| one.bind(ptr(p, 0), ptr(p, 1), ptr(p, 2)),
+    )?;
+    r.case(
+        "pointwise2d",
+        exports::clumsy_conv2d_bf16::TYPED,
+        len,
+        &data,
+        &expected,
+        |p| two.bind(ptr(p, 0), ptr(p, 1), ptr(p, 2)),
+    )
+}
+
 pub fn convolutions<R: Runner>(r: &mut R) -> Result<(), R::Error> {
     for transposed in [false, true] {
         for flat in [false, true] {

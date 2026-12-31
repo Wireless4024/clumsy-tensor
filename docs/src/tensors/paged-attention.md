@@ -92,13 +92,10 @@ head together, so shared pages need no floating-point atomics. The F32 cache is
 forward only, allocates scores and needs both the `nn` and `reduce` shader families.
 
 On CPU, CUDA and HIP the BF16 path uses tiled online softmax and F32 accumulation.
-Dense attention chooses its split count before creating query-tile metadata and
-retains that decision through saved backward state. Ordinary unsplit dense calls
-can use 128-row query tiles when they still supply at least one block per GPU
-multiprocessor. The head dimension, causal mode and available shared memory
-determine the tile width. Prepared paged batches, grouped decode and
-explicit padding-mask attention retain their own row geometry. A batch must
-match the selected entry's row count so that every output row is written.
+The batch describes 64-row query tiles. The forward kernel visits 128 keys per
+panel for head widths through 64 and 64 keys for wider heads. Explicit padding
+masks use 64 keys and a single split. When the kernel splits the key sequence,
+the combine step produces the final output and log-sum-exp for backward.
 
 ## Scaled FP8 attention
 
@@ -108,8 +105,9 @@ unrelated pages do not share a scale. It accepts head dimensions 1–512 and loc
 logical BF16/F32 inputs. Queries and K/V append independently accept dense values
 or tensor-scaled E4M3FN/E5M2 storage, including mixtures of those representations.
 See [scaled tensor storage](scaled-fp8.md) for the header and decode convention.
-On CUDA, FP8 attention needs an image built for SM89 or later. An image for an
-older processor does not export it, and the first attention reports that.
+On CUDA, [FP8 attention](../features/clumsy-kernels.md#kv-cache-and-encoded-attention)
+needs an image built for SM89 or later with PTX 8.4 or later. An older image
+does not export it, and the first attention reports that.
 
 `paged::sdpa_fp8(query, key, value, position, scale, window)` explicitly selects
 E4M3FN matrix arithmetic for direct causal attention. Each operand may be dense
@@ -145,17 +143,8 @@ the scale when values fit and grow it only when needed. Growth requantizes valid
 prefix bytes with the old/new scale ratio; no-growth appends leave them unchanged.
 Repeated growth is not equivalent to quantizing a completed page once.
 
-A CUDA image built for SM89 or later feeds FP8 shared-memory operands to FP8
-matrix instructions when its
-[PTX level](../features/clumsy-compute.md#instruction-gates) has them.
-An older PTX level on such a processor runs the same entries on software
-atoms. Images for older processors omit these entries. The shared algorithm
-prefers two staging buffers and uses one when shared-memory limits require it.
-The HIP F32 matrix adapter selects
-native E4M3FN WMMA for gfx1200/gfx1201 wave32 code objects with WMMA enabled.
-CPU and other HIP targets/wave configurations use the software matrix adapter.
-The shared attention algorithm and its memory interface are the same on these
-routes; see the [HIP matrix adapter](../backends/hip.md#fp8-matrix-adapter).
+CUDA uses FP8 matrix instructions. The [HIP matrix adapter](../backends/hip.md#fp8-matrix-adapter)
+uses native E4M3FN WMMA on gfx1200/gfx1201 wave32 and widens in registers otherwise.
 Q/K scales are applied before softmax, each page's V scale
 applies to its weighted contribution, and normalization spans all visible keys.
 
@@ -205,25 +194,14 @@ through backward; retained history can therefore require additional storage.
 The FP8 path likewise retains its forward versions for its first-order rule.
 The fixed-slab inference footprint is not a bound on a retained training graph.
 
-On CPU, CUDA and HIP the build-time [numerical policy](../kernels/build-configuration.md#numerical-algorithm-policy)
-selects a tiled BF16 matrix backward under `Fast` for head dimensions 1–128.
-It keeps F32 gradient accumulators, separate BF16 probability and score-gradient
-rounding, and the caller's per-head BF16 rounding before GQA reduction. Logical
-key panels retain dK/dV across saved query-tile groups and atomically add unscaled
-dQ partials into a permuted F32 scratch buffer. Both matrix reductions and partial accumulation can change F32
-rounding order. A separate FA2-derived preparation computes each row's O·dO
-once and clears the complete padded scratch extent; backward consumes that saved
-delta. A final conversion restores logical dQ rows and applies the attention
-scale once. Saved 64- or 128-row query tiles are processed in 64-row backward
-pieces. The caller still clears dK/dV before their atomic accumulation. Raw tiled
-callers must run preparation, main and conversion before consuming dQ, including
-on every replay. Saved group metadata is immutable through
-backward, and shared physical pages still combine their gradients before BF16
-rounding. Performance depends on the backend and workload. Other policies,
-wider dimensions and raw calls without tile/group metadata use the scalar
-backward, which overwrites dQ.
-Both algorithms consume the saved forward output and LSE; differences in those
-saved values can also change gradients.
+On CPU, CUDA and HIP, BF16 backward uses the saved output and log-sum-exp.
+Preparation computes each row’s O·dO and clears the F32 dQ scratch buffer.
+Backward accumulates requested gradients. Scaling dQ preserves F32 precision
+unless the query requests BF16. References to a shared physical page
+contribute to the same F32 gradient before per-head BF16 rounding and GQA
+reduction. Dense causal self-attention can write per-head dK and dV directly.
+The [backward schedules](../features/clumsy-kernels.md#bf16-flashattention)
+depend on head width, layout, requested gradients and device resources.
 
 `paged::sdpa` provides the dense training interface and its supported VJP;
 `paged::sdpa_fp8` selects the FP8 forward and first-order logical rule described

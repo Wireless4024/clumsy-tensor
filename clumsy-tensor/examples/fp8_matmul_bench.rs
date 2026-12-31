@@ -362,12 +362,11 @@ async fn run_device<B: clumsy_gpu_driver::GpuBackend>(
         PreparedMatmul,
         gemm::{
             Fp8Scales,
+            Fp8Weight,
+            Fp8WeightArgs,
+            Fp8WeightProduct,
             ScaledFp8Args,
             ScaledFp8Image,
-        },
-        quantized::{
-            QuantizedMatmulArgs,
-            QuantizedMatmulKernel,
         },
     };
     let values = (0..m * k)
@@ -416,15 +415,11 @@ async fn run_device<B: clumsy_gpu_driver::GpuBackend>(
             QuantizedFormat::ScaledF8E5M2 => scaled!(F8E5M2),
             _ => unreachable!("selected FP8 format"),
         };
-        let weight_args = QuantizedMatmulArgs::new(
-            prepared.bind(dense_a as *const f32, core::ptr::null(), weight_c as *mut f32),
-            b as *const u8,
-            0,
-        );
-        let weight_kernel = <f32 as QuantizedMatmulKernel>::kernels(format, DType::F32)
-            .expect("registered weight-only kernels")
-            .optimized(&weight_args)
-            .expect("a contiguous contraction of at least 64 has a weight-only entry");
+        let mut gemm = prepared.gemm(dense_a as *const f32, b as *const u8, weight_c as *mut f32)?;
+        gemm.axes = Global::new(core::ptr::null());
+        let weight = Fp8Weight::new(format, DType::F32, 0).expect("selected FP8 format");
+        let weight_args = Fp8WeightArgs { gemm, weight };
+        let weight_kernel = weight_args.select().expect("contiguous contraction of at least 64");
         println!(
             "WEIGHT_ONLY_KERNEL name={} input=dense_f32 output=f32 plan={:?}",
             weight_kernel.name(),

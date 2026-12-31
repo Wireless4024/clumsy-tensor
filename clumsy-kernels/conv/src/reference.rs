@@ -65,8 +65,7 @@ where
 /// fits usize. All addressed offsets fit retained allocations. Y/Z launch axes
 /// are one. Empty output touches nothing; an empty contraction writes +0 without
 /// reading inputs. Padding taps are omitted even if their unused weights are NaN.
-/// Native Fast launches use this entry's planner: its workgroup size selects matrix
-/// or direct ownership and its shared allocation covers the selected worker.
+/// Native Fast launches use this entry's planner.
 #[inline(always)]
 pub unsafe fn conv1d<T: ConvValue>(args: &impl Conv1dArgsView<T>) {
     if args.len() == 0 {

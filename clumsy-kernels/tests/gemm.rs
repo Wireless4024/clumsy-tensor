@@ -49,6 +49,8 @@ mod epilogue;
 mod fixture;
 #[path = "../nn/tests/support/scaled.rs"]
 mod scaled;
+#[path = "../nn/tests/support/weight.rs"]
+mod weight;
 
 fn native<B: NativeLoader>() -> (Modules<B>, Rc<Stream<B>>) {
     let context = Device::<B>::new(0).unwrap();
@@ -310,6 +312,58 @@ fn cuda_scaled_fp8() {
 #[ignore = "requires a HIP device and matching NN image"]
 fn hip_scaled_fp8() {
     scaled_fp8::<clumsy_gpu_driver::Hip>();
+}
+
+fn weight_only_fp8<B: NativeLoader>() {
+    use clumsy_kernels::nn::gemm::{
+        Fp8WeightArgs,
+        Fp8WeightProduct,
+    };
+
+    struct Native<B: NativeLoader>(Modules<B>, Rc<Stream<B>>);
+    impl<B: NativeLoader> weight::Runner for Native<B> {
+        fn run<T: MemoryValue>(&mut self, case: &weight::Case<'_, T>, out: &mut [T])
+        where
+            Fp8WeightArgs<T>: Fp8WeightProduct,
+        {
+            let Self(modules, stream) = self;
+            let a = stream.clone_htod(case.lhs).unwrap();
+            let b = stream.clone_htod(case.rhs).unwrap();
+            let axes = stream.clone_htod(&case.axes).unwrap();
+            let mut output = stream.clone_htod(out).unwrap();
+            {
+                let (a, _a) = a.device_ptr(stream).unwrap();
+                let (b, _b) = b.device_ptr(stream).unwrap();
+                let (x, _x) = axes.device_ptr(stream).unwrap();
+                let (o, _o) = output.device_ptr_mut(stream).unwrap();
+                let args = case.bind(a as *const T, b as *const u8, x as *const u64, o as *mut T);
+                let entry = args.select().unwrap();
+                eprintln!("{}: {}x{}x{}", entry.name(), args.gemm.m, args.gemm.n, args.gemm.k);
+                // SAFETY: these allocations own the entire encoded weight,
+                // both broadcast axes and disjoint guarded output through readback.
+                let decision = unsafe { modules.launch(&NN, stream, &entry, &args, &()) }.unwrap();
+                assert!(matches!(decision, LaunchDecision::Run(_)));
+            }
+            stream.memcpy_dtoh(&output, out).unwrap();
+            stream.context().check_err().unwrap();
+        }
+    }
+    let (modules, stream) = native::<B>();
+    weight::check(&mut Native(modules, stream));
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a CUDA device and matching NN image"]
+fn cuda_weight_only_fp8() {
+    weight_only_fp8::<clumsy_gpu_driver::Cuda>();
+}
+
+#[cfg(feature = "hip")]
+#[test]
+#[ignore = "requires a HIP device and matching NN image"]
+fn hip_weight_only_fp8() {
+    weight_only_fp8::<clumsy_gpu_driver::Hip>();
 }
 
 fn raw_fp8<B: NativeLoader>() {

@@ -31,6 +31,9 @@ use core::marker::PhantomData;
 ))]
 pub mod mma;
 
+#[cfg(not(clumsy_spirv))]
+pub mod projection;
+
 /// Physical order within one shared panel, chosen by its consumer. Map
 /// the complete logical element offset, then add the panel's slot base.
 #[derive(Clone, Copy)]

@@ -23,13 +23,15 @@ use clumsy_compute::memory::{
     Global,
     Memory,
 };
-use clumsy_kernels::nn::paged::{
-    flash,
-    q8::{
-        AppendArgs,
-        Source,
-        clumsy_q8_kv_append,
+use clumsy_kernels::nn::{
+    cache::{
+        Append,
+        q8::{
+            Blocks,
+            clumsy_cache_q8,
+        },
     },
+    flash,
 };
 
 /// Inference-only GGML Q8_0 K/V storage, accepting BF16 model projections.
@@ -257,7 +259,7 @@ impl Q8PagedKv {
             self.block_count,
             self.block_size,
             max_len,
-            flash::tile_rows(self.dim as usize),
+            flash::ROWS,
             &self.device,
         )
         .await
@@ -268,10 +270,7 @@ impl Q8PagedKv {
             layer < self.layers
                 && batch.block_count == self.block_count
                 && batch.block_size == self.block_size
-                && batch
-                    .flash
-                    .as_ref()
-                    .is_some_and(|flash| flash.rows == flash::tile_rows(self.dim as usize)),
+                && batch.flash.as_ref().is_some_and(|flash| flash.rows == flash::ROWS),
             "Q8_0 KV batch/layout mismatch"
         );
         ensure!(
@@ -309,7 +308,7 @@ impl Q8PagedKv {
         // (`BatchMetadata::new`), each part's region covers every slot/head block, and `write_into` rejects slab/input
         // aliasing.
         unsafe {
-            Kernel::new(&self.device, &MODULE, &clumsy_q8_kv_append::TYPED)
+            Kernel::new(&self.device, &MODULE, &clumsy_cache_q8::TYPED)
                 .write_ranges(&writes)
                 .write_into(
                     &[key, value, &batch.slots],
@@ -318,7 +317,7 @@ impl Q8PagedKv {
                     &(),
                     |input, output, _| {
                         let cache = Global::new_mut(output[0].dense::<u8>()?);
-                        Ok(AppendArgs {
+                        Ok(Append {
                             input: [Global::new(input[0].dense()?), Global::new(input[1].dense()?)],
                             cache: offsets.map(|offset| cache.offset_elements(offset)),
                             slots: Global::new(input[2].dense()?),
@@ -370,17 +369,17 @@ impl Q8PagedKv {
         let bytes = self.slab.narrow(0, layer, 1)?.reshape(&[2 * self.region])?;
         let key = bytes.narrow(0, 0, self.region)?;
         let value = bytes.narrow(0, self.region, self.region)?;
-        let (output, _) = flash_attention_from::<BF16, Source>(
+        let (output, _) = flash_attention_from::<BF16, Blocks>(
             &self.device,
             &[&key, &value],
             |input| {
                 Ok((
                     [
-                        Source {
-                            blocks: Global::new(input[0].dense()?),
+                        Blocks {
+                            bytes: Global::new(input[0].dense()?),
                         },
-                        Source {
-                            blocks: Global::new(input[1].dense()?),
+                        Blocks {
+                            bytes: Global::new(input[1].dense()?),
                         },
                     ],
                     [[0; 3]; 2],
@@ -395,7 +394,6 @@ impl Q8PagedKv {
             scale,
             window,
             false,
-            true,
         )
         .await?;
         Ok(output)

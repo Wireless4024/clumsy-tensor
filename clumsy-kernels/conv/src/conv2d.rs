@@ -67,8 +67,7 @@ where
 /// usize and their retained allocations. GPU Y/Z launch axes are one. Empty work
 /// touches no pointer; empty contractions write +0 without reading either input.
 /// Structural padding omits taps, including unused weights with nonfinite values.
-/// Native Fast launches use this entry's planner: its workgroup size selects matrix
-/// or direct ownership and its shared allocation covers the selected worker.
+/// Native Fast launches use this entry's planner.
 #[inline(always)]
 pub unsafe fn map<T: ConvValue>(args: &impl Conv2dArgsView<T>) {
     if args.len() == 0 {

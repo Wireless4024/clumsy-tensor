@@ -7,7 +7,6 @@
 use anyhow::Result;
 use clumsy_compute::{
     BF16,
-    F8E4M3FN,
     F16,
 };
 use clumsy_kernels_data::arguments::*;
@@ -35,8 +34,6 @@ mod index_backward;
 mod indexing;
 #[path = "families/math.rs"]
 mod math;
-#[path = "families/matmul_fp8.rs"]
-mod matmul_fp8;
 #[path = "families/pooling.rs"]
 mod pooling;
 #[path = "families/reduce.rs"]
@@ -231,7 +228,6 @@ fn run(mut runner: Runner) -> Result<()> {
     extremes::index_reductions(&mut runner)?;
     sort::run(&mut runner)?;
     codec::run(&mut runner)?;
-    matmul_fp8::run(&mut runner)?;
     extremes::run(&mut runner)?;
     indexing::run(&mut runner)?;
     index_backward::run(&mut runner)?;

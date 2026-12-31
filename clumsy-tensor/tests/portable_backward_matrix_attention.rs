@@ -3,7 +3,7 @@ use clumsy_compute::{
     BF16,
     memory::Global,
 };
-use clumsy_kernels::nn::paged::flash::finalize::{
+use clumsy_kernels::nn::stream::{
     FinalizeArgs,
     clumsy_attention_backward_finalize,
 };
@@ -261,8 +261,7 @@ async fn requested_bf16_gradients_match_flash_attention() -> Result<()> {
 async fn requested_mixed_precision_tails_preserve_retained_values() -> Result<()> {
     let device = Device::from_env()?;
     let dtype = [DType::F32, DType::BF16, DType::F32];
-    // Fast uses a padded prepared accumulator at D33; D129 stays on the
-    // scalar worker. Pytorch uses the scalar worker for both widths.
+    // Exercise tails on both sides of the native 128-column backward boundary.
     for (dim, masked) in [(33, false), (33, true), (129, false)] {
         let shape = [3, 7, 4, 2, dim];
         let data: [Vec<f32>; 3] = std::array::from_fn(|i| {
@@ -291,6 +290,9 @@ async fn requested_mixed_precision_tails_preserve_retained_values() -> Result<()
                 for (i, input) in inputs.iter().enumerate() {
                     expected[i] = read(gradients.get(input)?.unwrap()).await?;
                 }
+                // The other masks use this result as their reference. A
+                // BF16 round-trip of every dQ would otherwise pass unnoticed.
+                assert!(expected[0].iter().any(|&x| BF16::from_f32(x).to_f32() != x));
             } else {
                 check(&output, &seed, &inputs, mask, dtype, &expected).await?;
             }

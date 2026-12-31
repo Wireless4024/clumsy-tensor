@@ -1,4 +1,4 @@
-//! Raw and scaled pairs of FP8 operands.
+//! Raw and scaled pairs of FP8 operands, or dense activations with FP8 weights.
 use super::{
     GemmArgs,
     LARGE,
@@ -25,6 +25,7 @@ mod direct;
 mod scaled;
 #[cfg(any(clumsy_host, clumsy_gfx12_wave32_wmma))]
 mod short;
+mod weight;
 pub use scaled::{
     Fp8Scales,
     ScaledFp8Args,
@@ -34,6 +35,7 @@ pub use scaled::{
     ScaledFp8,
     ScaledFp8Image,
 };
+pub use weight::*;
 
 struct Layout {
     panels: Panels,

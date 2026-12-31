@@ -25,10 +25,6 @@ For [scaled FP8 GEMM](../kernels/alu-gemm.md#scaled-fp8), two native K16 WMMA
 instructions produce one K32 partial. Widening images use the same K32
 boundary. Register layout and instruction selection belong to the adapter.
 F16/BF16 Tensor outputs still accumulate in F32 and convert in the epilogue.
-
-[Paged FP8 attention](../tensors/paged-attention.md#scaled-fp8-attention)
-uses E4M3FN WMMA on those same wave32 targets, and software matrix
-arithmetic on other HIP images.
 Standard FP8 encodings are not interchangeable with the gfx942 FNUZ formats.
 
 ## Optional hipBLASLt GEMM

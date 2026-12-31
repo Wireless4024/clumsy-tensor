@@ -218,8 +218,7 @@ pub use raw_tensor::{
 };
 pub mod encoding;
 pub mod launch;
-pub mod matrix;
-pub mod mma;
+mod matrix;
 pub mod swar;
 pub use encoding::{
     Block,

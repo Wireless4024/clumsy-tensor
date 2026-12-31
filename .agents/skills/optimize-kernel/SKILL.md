@@ -197,14 +197,12 @@ qualify the approach against the agreed workload rather than hiding the outlier.
 - **Packed encoding or append:** Start from the logical codec block or output
   coordinate, then derive the byte writers. Byte ownership can duplicate expensive
   work when a code crosses bytes. Test computing each code once, then packing
-  byte-aligned groups with one writer per byte; see the
-  [TurboQuant append](../../../clumsy-kernels/nn/src/paged/turboquant.rs).
+  byte-aligned groups with one writer per byte.
   Compare bitwise and whole-code packing only when its cost matters; fewer
   exchanges can still perturb the rotation's schedule or live ranges.
   For cheap scalar codecs, compare small lane fragments or paired projections to
-  amortize indexing and argument selection; compare the
-  [scalar encoder](../../../clumsy-compute/src/encoding/scalar.rs) and
-  [Q8 append](../../../clumsy-kernels/nn/src/paged/q8.rs). Preserve independent
+  amortize indexing and argument selection; see the
+  [scalar encoder](../../../clumsy-compute/src/encoding/scalar.rs). Preserve independent
   strides, exact arithmetic, guards and packed tails. Keep collective loops
   subgroup-uniform and predicate lane-local work; never add shuffles inside callbacks
   with different trip counts. Measure small and bulk appends separately: fewer
@@ -213,14 +211,14 @@ qualify the approach against the agreed workload rather than hiding the outlier.
   For partial page updates, compare the occupied extent with allocation capacity.
   Masked loads and stores can leave expensive empty loop iterations. Check the
   native backedge and try shortening the traversal while preserving lane ownership
-  and active-value order; see the [FP8 append](../../../clumsy-kernels/nn/src/paged/fp8.rs).
+  and active-value order.
   Keep prior-data scans that determine scaling. Restore identical page contents
   before paired measurements so scale growth does not change subsequent work.
 - **Repeated global access in an inner loop:** Hoist loads, conversions and address
   math when both address and value are invariant; keep the guards that make access
   valid. For an exclusively owned reduction, initialize a local accumulator per
   output element, preserve precision, order and empty-loop behavior, and store
-  once after the loop. In the scalar [paged backward](../../../clumsy-kernels/nn/src/paged/backward.rs),
+  once after the loop. In a scalar paged-attention backward,
   reuse a lane's query and grad across KV positions and accumulate `dq[d]` in FP32
   before scaling; keys and values vary by position, and `dk`/`dv` are shared atomics.
   A local variable is not a register guarantee. Check that the repeated accesses

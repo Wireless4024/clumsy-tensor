@@ -30,6 +30,35 @@ mod epilogue;
 mod fixture;
 #[path = "support/scaled.rs"]
 mod scaled;
+#[path = "support/weight.rs"]
+mod weight;
+
+#[test]
+fn weight_only_fp8() {
+    use clumsy_kernels_nn::gemm::{
+        Fp8WeightArgs,
+        Fp8WeightProduct,
+    };
+    struct Cpu;
+    impl weight::Runner for Cpu {
+        fn run<T: MemoryValue>(&mut self, case: &weight::Case<'_, T>, out: &mut [T])
+        where
+            Fp8WeightArgs<T>: Fp8WeightProduct,
+        {
+            let args = case.bind(
+                case.lhs.as_ptr(),
+                case.rhs.as_ptr(),
+                case.axes.as_ptr(),
+                out.as_mut_ptr(),
+            );
+            let kernel = args.select().unwrap();
+            kernel.admission().unwrap()(&args).unwrap();
+            // SAFETY: each batch addresses the backed views and disjoint guarded output.
+            unsafe { kernel.dispatch(args) };
+        }
+    }
+    weight::check(&mut Cpu);
+}
 
 #[test]
 fn scaled_fp8() {

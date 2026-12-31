@@ -89,32 +89,29 @@ changes nonfinite arithmetic. Structurally absent padding taps are omitted and
 do not read their weights. Empty contractions initialize nonempty results to
 zero. Empty output accesses no pointer and requires no numerical launch.
 
-The direct path has no shared memory, atomics, implicit packing, im2col scratch,
-matmul call or bias epilogue.
+The direct path uses no atomics, implicit packing, im2col scratch, matmul call
+or bias epilogue. Fast BF16 entries reserve static shared memory for the matrix
+path even when a particular view selects direct computation.
 Tensor rejects capture and keeps ordinary bias addition separate.
 
-With `clumsy.numerical.policy=Fast`, eligible pointwise Conv1D/Conv2D contractions
-use the shared [pointwise worker](src/pointwise.rs). Compact physical channel
-strides use one complete wave per output. BF16 planes can use a shared matrix
-tile on wave32 images, retaining BF16 inputs and F32 accumulators until the final
-store. The matrix adapter selects its native instruction and register layout;
-CPU executes the same staging and contraction algorithm. Other layouts retain
-the direct path, and wave64 images retain row/direct scheduling.
+### Pointwise convolution
 
-The native planner also requires a minimum matrix grid based on active
-accumulator subgroups and the GPU's compute unit count. Smaller grids use direct
-ownership. For matrix-eligible arguments, the image distinguishes these schedules
-by workgroup size; raw native callers must use the entry's planner, including its
-shared-memory allocation. CPU is a functional arithmetic oracle and does not
-emulate this GPU scheduling decision.
+With `clumsy.numerical.policy=Fast`, eligible pointwise Conv1D/Conv2D contractions
+use the shared [pointwise worker](src/pointwise.rs). A BF16 matrix tile
+requires a single ungrouped plane, unit stride, no padding, at least 64 input
+channels, 16 output channels and 16 positions. The spatial axes must flatten
+to one constant stride and the weight's input channels must be contiguous.
+Otherwise compact physical channel strides can use one complete wave per
+output. Remaining layouts keep the direct path. Use the entry's planner for
+native launches. CPU runs the same arithmetic without needing a GPU grid.
 
 Fast changes floating-point reduction order. Ordinary rounding and intermediate
 overflow can differ from the ordered path, including finite-input cancellation
 that produces NaN after reassociation. The default numerical policies retain
 ordered accumulation. Integer arithmetic still wraps at its storage width.
 All schedules preserve structural omission of padding, the empty-pointer
-contract, and a single final narrowing for F16/BF16. Shared tiles load the
-existing operands directly; there is no packing allocation or im2col buffer.
+contract, and a single final narrowing for F16/BF16. Operands are
+loaded directly; there is no packing allocation or im2col buffer.
 
 ## Conv2D
 

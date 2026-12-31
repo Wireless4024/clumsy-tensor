@@ -40,14 +40,13 @@ mod native {
         gemm::{
             Bf16Args,
             Fp8Scales,
+            Fp8Weight,
+            Fp8WeightArgs,
+            Fp8WeightProduct,
             HalfImage,
             ScaledFp8Args,
             ScaledFp8Image,
             select_bf16,
-        },
-        quantized::{
-            QuantizedMatmulArgs,
-            QuantizedMatmulKernel,
         },
     };
     #[cfg(any(feature = "cublaslt", feature = "hipblaslt"))]
@@ -614,16 +613,11 @@ mod native {
                 let t = event_times(stream, o.repeats, || unsafe { launch(&device, &kernel, &args, &()) })?;
                 (t, kernel.name(), selected, "scaled_fp8")
             } else if o.mode == "mx" {
-                let args = QuantizedMatmulArgs::new(
-                    prepared.bind(a as *const BF16, core::ptr::null(), c as *mut BF16),
-                    eb as *const u8,
-                    0,
-                );
-                let Some(kernel) =
-                    <BF16 as QuantizedMatmulKernel>::kernels(rhs_format.expect("encoded W"), DType::BF16)
-                        .expect("MX entries")
-                        .optimized(&args)
-                else {
+                let mut gemm = prepared.gemm(a as *const BF16, eb as *const u8, c as *mut BF16)?;
+                gemm.axes = Global::new(core::ptr::null());
+                let weight = Fp8Weight::new(rhs_format.expect("encoded W"), DType::BF16, 0).expect("MX weights");
+                let args = Fp8WeightArgs { gemm, weight };
+                let Some(kernel) = args.select() else {
                     let reason = "prepared MX worker requires contiguous K >= 64";
                     anyhow::ensure!(o.dump_directory.is_none(), "cannot dump MX outputs: {reason}");
                     emit(o, "prepared_custom_skip", json!({"reason":reason}));
@@ -637,7 +631,7 @@ mod native {
                 let selected = plan(&device, &kernel, &args, &())?;
                 // Keep the report labels, but identify the worker from the entry actually launched.
                 let algorithm = match kernel.name().rsplit('_').next() {
-                    Some("matrix") => "Mxfp8Bf16Matrix",
+                    Some("mxfp8") => "Mxfp8Bf16Matrix",
                     Some("mmvq") => "Mmvq",
                     Some("mmq") => "Mmq",
                     _ => kernel.name(),

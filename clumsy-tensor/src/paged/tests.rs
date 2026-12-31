@@ -118,92 +118,22 @@ async fn native_cancelled_metadata_update_requires_complete_retry() -> Result<()
     Ok(())
 }
 
-#[test]
-fn dense_selection_preserves_the_original_split_decision() -> Result<()> {
-    let selected = select_flash_limits(64, true, false, 32, 2048, false, false, 32, 65536)?;
-    let dense = selected.dense(64, false, 98304, 65536, 16, 16);
-    assert_eq!(
-        dense,
-        FlashSelection {
-            rows: 128,
-            columns: 128,
-            splits: 1
-        }
-    );
-    assert_eq!(
-        flash::num_splits(16, 32, 16),
-        2,
-        "selecting again after changing rows would change the algorithm"
-    );
-    let inference = select_flash_limits(128, true, false, 8, 129, false, false, 32, 131072)?;
-    let tracked = select_flash_limits(128, true, true, 8, 129, false, false, 32, 131072)?;
-    assert_eq!(inference.splits, 3);
-    assert_eq!(tracked.splits, 2);
-    assert_eq!(tracked.dense(128, false, 98304, 65536, 16, 16), tracked);
-    assert_eq!(selected.dense(64, false, 98304, 32768, 16, 16), selected);
-    let d128 = select_flash_limits(128, true, false, 32, 2048, false, false, 32, 65536)?;
-    assert_eq!(
-        d128.dense(128, true, 98304, 65536, 16, 16),
-        FlashSelection {
-            rows: 64,
-            columns: 64,
-            splits: 1
-        }
-    );
-    assert_eq!(
-        d128.dense(128, false, 98304, 65536, 16, 16),
-        FlashSelection {
-            rows: 128,
-            columns: 32,
-            splits: 1
-        }
-    );
-    for shared_per_processor in [65536, 131072, usize::MAX] {
-        assert_eq!(
-            d128.dense(128, false, shared_per_processor, 65536, 16, 16),
-            FlashSelection {
-                rows: 128,
-                columns: 64,
-                splits: 1
-            }
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn dense_selection_keeps_parallelism_when_keys_cannot_split() -> Result<()> {
-    for (dim, keys) in [(64, 128), (128, 64)] {
-        let selected = select_flash_limits(dim, true, false, 64, keys, false, false, 152, 65536)?;
-        assert_eq!(selected.splits, 1);
-        assert_eq!(selected.dense(dim, false, 98304, 65536, 32, 76), selected);
-        assert_eq!(selected.dense(dim, false, 98304, 65536, 75, 76), selected);
-        let full_wave = selected.dense(dim, false, 98304, 65536, 76, 76);
-        assert_eq!((full_wave.rows, full_wave.splits), (128, 1));
-        assert_eq!(selected.dense(dim, false, usize::MAX, 65536, 1, 0).rows, 128);
-    }
-    // Longer keys can already use split-KV; row selection preserves that choice.
-    let split = select_flash_limits(64, true, false, 64, 512, false, false, 152, 65536)?;
-    assert!(split.splits > 1);
-    assert_eq!(split.dense(64, false, 98304, 65536, 32, 76), split);
-    Ok(())
-}
-
 #[clumsy_compute_macros::test]
-async fn dense_selection_survives_saved_metadata() -> Result<()> {
-    let mut batch = PagedBatch::noncausal(97, 128, 128, &Device::Cpu).await?;
-    let selection = FlashSelection {
-        rows: 128,
-        columns: 32,
-        splits: 1,
-    };
-    batch.flash.as_mut().unwrap().selection = Some(selection);
+async fn saved_dense_tiles_drive_split_selection() -> Result<()> {
+    let batch = PagedBatch::noncausal(97, 2048, flash::ROWS, &Device::Cpu).await?;
     let saved = batch.snapshot().await?;
     let flash = saved.flash.as_ref().unwrap();
-    assert_eq!(flash.selection, Some(selection));
-    assert_eq!(flash.rows, 128);
-    assert_eq!(flash.tiles.as_slice::<u32>()?, &[0, 97, 0, 0, 0, 128]);
-    assert_eq!(flash.groups.as_slice::<u32>()?, &[0, 1]);
+    assert_eq!(
+        flash.tiles.as_slice::<u32>()?,
+        &[0, 64, 0, 0, 0, 2048, 64, 33, 0, 64, 0, 2048]
+    );
+    assert_eq!(flash.groups.as_slice::<u32>()?, &[0, 2]);
+    let mut shape = flash.shape(16, 4, 64, saved.max_len, None)?;
+    assert_eq!(shape.keys(), 128);
+    assert_eq!(shape.splits(32, shape.keys()), 2);
+    shape.padding_mask = true;
+    assert_eq!(shape.keys(), 64);
+    assert_eq!(shape.splits(32, shape.keys()), 1);
     Ok(())
 }
 
@@ -300,14 +230,13 @@ async fn native_compressed_capacity_replay_remaps_pages() -> Result<()> {
     use crate::NativeGraphCapture;
 
     let device = Device::from_env()?;
-    let (split_slots, shared_limit) = flash_device_limits(&device)?;
+    let units = flash_units(&device)?;
     ensure!(
-        split_slots >= 4,
+        units >= 2,
         "qualification requires a native GPU with at least two compute units"
     );
     let (dim, heads, query_heads, block_size) = (128usize, 2usize, 4usize, 7u32);
-    let columns = flash_columns(dim, true, false, shared_limit)?;
-    let boundary = u32::try_from(columns)?;
+    let boundary = flash::ForwardShape::columns(dim as u32, false);
     let length = boundary + 2;
     let pages = length.div_ceil(block_size);
     let block_count = 3 * pages;
@@ -349,7 +278,7 @@ async fn native_compressed_capacity_replay_remaps_pages() -> Result<()> {
             let mut q = TensorMut::full(BF16::from_f32(0.), &[1, query_heads, dim], &device).await?;
             let mut k = TensorMut::full(BF16::from_f32(0.), &[1, heads, dim], &device).await?;
             let mut v = TensorMut::full(BF16::from_f32(0.), &[1, heads, dim], &device).await?;
-            for (group, expected_splits) in [1usize, 2].into_iter().enumerate() {
+            for (group, expected_splits) in [1u32, 2].into_iter().enumerate() {
                 let first_end = boundary - 1 + 2 * group as u32;
                 let capacity = attention_capacity_limit(&device, layout, first_end)?.min(length);
                 let mut batch = captured
@@ -367,7 +296,8 @@ async fn native_compressed_capacity_replay_remaps_pages() -> Result<()> {
                 assert_eq!(flash.tiles.layout().dim(0), 1);
                 // One grouped tile per KV head: this crosses a real 1 -> 2
                 // split transition, including the partial/LSE/combine path.
-                let splits = flash::num_splits(heads, split_slots, (capacity as usize).div_ceil(columns));
+                let shape = flash.shape(query_heads as u32, heads as u32, dim as u32, capacity, None)?;
+                let splits = shape.splits(units, boundary);
                 assert_eq!(splits, expected_splits);
                 q.set_slice(&values(query_heads * dim, first_end as usize)).await?;
                 k.set_slice(&values(heads * dim, first_end as usize + 1)).await?;
@@ -425,10 +355,10 @@ async fn native_compressed_capacity_replay_remaps_pages() -> Result<()> {
                     k.set_slice(&values(heads * dim, end as usize + 1)).await?;
                     v.set_slice(&values(heads * dim, end as usize + 2)).await?;
                     assert_eq!(
-                        flash::num_splits(heads, split_slots, (end as usize).div_ceil(columns)),
+                        flash::ForwardShape { max_len: end, ..shape }.splits(units, boundary),
                         splits
                     );
-                    assert_eq!((end as usize).div_ceil(columns), (capacity as usize).div_ceil(columns));
+                    assert_eq!(end.div_ceil(boundary), capacity.div_ceil(boundary));
                     // SAFETY: current bindings were refreshed on the graph's
                     // owner; its input and cache allocations remain live.
                     unsafe {
@@ -495,19 +425,16 @@ fn capacity_preserves_query_variants_and_short_key_boundary() -> Result<()> {
         EncodedCodec::Q8,
         EncodedCodec::TurboQuant { bits: [4, 3] },
     ] {
-        // The padded dimension, not the unpadded head width, selects this branch.
-        assert_eq!(attention_capacity_limit(&Device::Cpu, layout(codec, 48), 1)?, 64);
-        assert_eq!(attention_capacity_limit(&Device::Cpu, layout(codec, 48), 64)?, 64);
-        assert_eq!(attention_capacity_limit(&Device::Cpu, layout(codec, 48), 65)?, 256);
+        for end in [1, 64, 65, 128] {
+            assert_eq!(attention_capacity_limit(&Device::Cpu, layout(codec, 48), end)?, 128);
+        }
+        assert_eq!(attention_capacity_limit(&Device::Cpu, layout(codec, 48), 129)?, 256);
     }
-    // BF16 histories accept two query types. The smaller inference tile bounds
-    // reuse even when the F32-query path alone could prepare through token256.
+    // BF16 histories use the same key blocks for both query types.
     assert_eq!(
         attention_capacity_limit(&Device::Cpu, layout(EncodedCodec::Bf16, 128), 129)?,
         192
     );
-    assert_eq!(flash_columns(128, true, false, usize::MAX)?, 64);
-    assert_eq!(flash_columns(128, false, false, usize::MAX)?, 128);
     assert_eq!(
         attention_capacity_limit(&Device::Cpu, layout(EncodedCodec::Fp8, 64), 1)?,
         128
@@ -565,25 +492,35 @@ async fn cuda_capacity_preserves_split_attention() -> Result<()> {
         }])
         .await?;
     fp8.append_kv(0, &all, &key, &value).await?;
-    let (split_slots, shared_limit) = flash_device_limits(&device)?;
+    let units = flash_units(&device)?;
     for dtype in [DType::BF16, DType::F32] {
         let values = (0..4 * dim).map(|i| (i % 23) as f32 / 16. - 0.5).collect::<Vec<_>>();
         let query = Tensor::from_slice_on(&values, &[1, 4, dim], &device)
             .await?
             .to_dtype(dtype)
             .await?;
-        let columns = flash_columns(dim, dtype == DType::BF16, false, shared_limit)?;
+        let columns = flash::ForwardShape::columns(dim as u32, false);
+        let split_count = |max_len, columns| {
+            flash::ForwardShape {
+                heads: 4,
+                kv_heads: 1,
+                dim: dim as u32,
+                tile_count: 1,
+                max_len,
+                window: 0,
+                grouped: true,
+                padding_mask: false,
+            }
+            .splits(units, columns)
+        };
         for end in [129, 191, 192, 193] {
             let capacity = attention_capacity_limit(&device, cache.encoded_layout(), end)?;
-            let splits = flash::num_splits(1, split_slots, (end as usize).div_ceil(columns));
+            let splits = split_count(end, columns);
             assert!(splits > 1, "test must exercise a split reduction");
+            assert_eq!(splits, split_count(capacity, columns));
             assert_eq!(
-                splits,
-                flash::num_splits(1, split_slots, (capacity as usize).div_ceil(columns))
-            );
-            assert_eq!(
-                (end as usize).div_ceil(columns).div_ceil(splits),
-                (capacity as usize).div_ceil(columns).div_ceil(splits)
+                end.div_ceil(columns).div_ceil(splits),
+                capacity.div_ceil(columns).div_ceil(splits)
             );
             let sequence = [KvSequence {
                 position: end - 1,
@@ -600,16 +537,13 @@ async fn cuda_capacity_preserves_split_attention() -> Result<()> {
                 "{dtype:?} end={end}"
             );
             let capacity = attention_capacity_limit(&device, fp8.encoded_layout(), end)?;
-            let columns = flash::fp8::columns(dim);
-            let splits = flash::num_splits(1, split_slots, (end as usize).div_ceil(columns));
+            let columns = flash::fp8::Scaled::columns(dim as u32);
+            let splits = split_count(end, columns);
             assert!(splits > 1, "FP8 test must exercise a split reduction");
+            assert_eq!(splits, split_count(capacity, columns));
             assert_eq!(
-                splits,
-                flash::num_splits(1, split_slots, (capacity as usize).div_ceil(columns))
-            );
-            assert_eq!(
-                (end as usize).div_ceil(columns).div_ceil(splits),
-                (capacity as usize).div_ceil(columns).div_ceil(splits)
+                end.div_ceil(columns).div_ceil(splits),
+                capacity.div_ceil(columns).div_ceil(splits)
             );
             let eager = fp8.prepare(&sequence).await?;
             let padded = fp8.prepare_capacity(&sequence, capacity).await?;

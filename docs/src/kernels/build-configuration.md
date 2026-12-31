@@ -455,7 +455,7 @@ the ordinary catalogue. Whole-family selectors include `kernel-unary`,
 `kernel-optim`, `kernel-reduce`, `kernel-indexing`, `kernel-conv` and `kernel-transformer`.
 Dtype selectors cannot create signatures absent from the owning catalogue.
 `kernel-ggml` selects GGML codecs and packed products. With `built-in`, enable
-`ggml` to include them and the nn family's `paged::q8` entries. With supplied-only images,
+`ggml` to include them and the NN family's `cache::q8` entries. With supplied-only images,
 `ggml` enables host dispatch without requesting a CUDA artifact.
 
 Decimal Tensor kernels are CPU-only. No selector, including `built-in` or

@@ -135,7 +135,8 @@ impl Panels {
     }
 }
 
-/// Dense sources are already offset to their logical origins.
+/// Dense sources are already offset to their logical origins. Encoded weight
+/// stages keep the allocation base and carry the view offset separately.
 /// `output` is a dense row-major `[batches, m, n]` of `len` elements. Strides are in
 /// logical elements and express transposes, padding and stepped views. `axes` holds
 /// three `batch_rank`-word planes: batch dimensions, then lhs and rhs batch
@@ -1183,14 +1184,14 @@ macro_rules! half_kernels {
         paste::paste! {
             cfg_if::cfg_if! {
                 if #[cfg(any(clumsy_host, clumsy_cuda_cap = $cuda, clumsy_gfx12_wave32_wmma))] {
-                    type [<$ty Step>] = clumsy_compute::nn::tile::mma::Mma<$ty>;
+                    pub(crate) type [<$ty Step>] = clumsy_compute::nn::tile::mma::Mma<$ty>;
                     // Eight 64×64 units keep 128 accumulators per lane before operands.
                     // Allow a single resident block and omit this tile on widening images.
                     $(tile_kernel!([<clumsy_gemm_ $name _128x256>], $packet, Registers<[<$ty Step>], 4, 4>, f32;
                         TALL, WIDE, 256, full = true, launch = plan_matrix, blocks = 1);)+
                 } else {
                     // Same 16×16 output and 32 lanes, advancing K by one.
-                    type [<$ty Step>] = Fma<f32, 16, 2, 8, $ty>;
+                    pub(crate) type [<$ty Step>] = Fma<f32, 16, 2, 8, $ty>;
                 }
             }
             $(tile_kernel!([<clumsy_gemm_ $name _32x32>], $packet, Registers<[<$ty Step>], 1, 1>, f32;
