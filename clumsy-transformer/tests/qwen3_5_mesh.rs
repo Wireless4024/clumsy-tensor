@@ -50,6 +50,7 @@ use clumsy_tensor::{
         MeshShape,
         MeshValue,
         PieceMap,
+        SemanticPlan,
         ValueId,
         World,
         follow,
@@ -101,6 +102,9 @@ use std::{
 const TOKENS: [[u32; 6]; 3] = [[1, 17, 13, 4, 29, 2], [31, 1, 9, 22, 3, 1], [4, 5, 1, 3, 11, 7]];
 const LENGTH: usize = TOKENS[0].len();
 
+#[path = "qwen3_5_mesh/pipeline.rs"]
+mod pipeline;
+
 fn labels(mut row: [u32; LENGTH]) -> [u32; LENGTH] {
     row[..2].fill(U24::MAX);
     row
@@ -117,11 +121,13 @@ impl Drop for Fixture {
 enum Case {
     Dense,
     Uneven,
+    AllLayers,
     Zero1,
     Zero2,
     Zero3,
     FrozenQ8,
     Bnb8,
+    Pipeline(pipeline::Mode),
 }
 
 // Include nonzero output biases, mixed delta dtypes and a tensor the text
@@ -297,6 +303,79 @@ async fn unchanged(seat: &Seat<f32>, reports: &[Report]) -> Result<()> {
     Ok(())
 }
 
+async fn seat(
+    store: VarStore,
+    coord: MeshCoord,
+    plan: &SemanticPlan,
+    device: &Device,
+    case: Case,
+) -> Result<Seat<f32>> {
+    let state = VarStore::new();
+    // With beta1 zero the first moment exposes the applied gradient,
+    // up to quantization in the BNB8 case.
+    let adam = AdamW::for_mesh(
+        store.parameters(),
+        AdamWConfig {
+            beta1: 0f32,
+            ..Default::default()
+        },
+        Default::default(),
+        AdamWOptions {
+            moments: if case == Case::Bnb8 {
+                MomentPolicy::Bnb8 { min_elements: 0 }
+            } else {
+                MomentPolicy::Dense
+            },
+            ..Default::default()
+        },
+        VarBuilder::from_store(state.clone(), DType::F32, device.clone()).pp("optimizer"),
+        plan,
+        coord,
+    )
+    .await?;
+    Seat::new(coord, store, state, adam)
+}
+
+async fn capture(
+    seat: &Seat<f32>,
+    report: &mut Report,
+    mut updates: BTreeMap<std::rc::Rc<str>, Held>,
+    version: u64,
+    case: Case,
+) -> Result<()> {
+    let adam = seat.optimizer();
+    assert_eq!(adam.step_count()?, version);
+    for p in &seat.model().parameters() {
+        let name = p.name();
+        if !p.options().enabled {
+            assert!(adam.moments(name).is_err());
+            assert_eq!(adam.parameter_update_count(name)?, 0);
+            assert_eq!(values(p.variable().tensor()).await?, report.initial[name].1, "{name}");
+            continue;
+        }
+        assert_eq!(adam.parameter_update_count(name)?, version);
+        assert!(adam.master_weight(name)?.is_none());
+        let (first, second) = if case == Case::Bnb8 {
+            adam.encoded_moments(name)?.decode().await?
+        } else {
+            let (first, second) = adam.moments(name)?;
+            (first.clone(), second.clone())
+        };
+        report.parameters.insert(
+            name.into(),
+            Shard {
+                held: updates.remove(name).unwrap(),
+                storage: p.variable().held().unwrap().clone(),
+                first: values(&first).await?,
+                second: values(&second).await?,
+                updated: values(p.variable().tensor()).await?,
+            },
+        );
+    }
+    assert!(updates.is_empty());
+    Ok(())
+}
+
 async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case, saved: Option<&[Report]>) -> Result<Report> {
     let world = World::enter(mesh, &device).await?;
     let [coord] = *world.coords() else {
@@ -321,7 +400,8 @@ async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case, saved: 
     // ZeRO runs and their single-owner and TP references use three for 1:2 DP.
     let count = match case {
         Case::Dense | Case::Bnb8 | Case::FrozenQ8 => 2,
-        Case::Uneven | Case::Zero1 | Case::Zero2 | Case::Zero3 => TOKENS.len(),
+        Case::Uneven | Case::AllLayers | Case::Zero1 | Case::Zero2 | Case::Zero3 => TOKENS.len(),
+        Case::Pipeline(_) => unreachable!(),
     };
     let samples = cut(MeshAxis::Replica, count, 1)?;
     let width = || PieceMap::from_shares(32, &[3, 1]).map(Into::into);
@@ -338,6 +418,8 @@ async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case, saved: 
                 subtrees: ["model.layers.0.linear_attn".into()].into(),
                 ..Default::default()
             }
+        } else if case == Case::AllLayers {
+            pipeline::all_layers()
         } else {
             selection()
         },
@@ -425,30 +507,7 @@ async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case, saved: 
     assert_eq!(file.stats().requested_bytes, bytes as u64);
     assert_eq!(file.stats().payload_bytes, bytes as u64);
     assert_eq!(resident_bytes < bytes, q8_frozen_rows);
-    let state = VarStore::new();
-    // With beta1 zero the first moment exposes the applied gradient,
-    // up to quantization in the BNB8 case.
-    let adam = AdamW::for_mesh(
-        store.parameters(),
-        AdamWConfig {
-            beta1: 0f32,
-            ..Default::default()
-        },
-        Default::default(),
-        AdamWOptions {
-            moments: if case == Case::Bnb8 {
-                MomentPolicy::Bnb8 { min_elements: 0 }
-            } else {
-                MomentPolicy::Dense
-            },
-            ..Default::default()
-        },
-        VarBuilder::from_store(state.clone(), DType::F32, device.clone()).pp("optimizer"),
-        plan,
-        coord,
-    )
-    .await?;
-    let seat = Seat::new(coord, store, state, adam)?;
+    let seat = seat(store, coord, plan, &device, case).await?;
     // Compare a resident one-card reference with slices that spill part of
     // their gradients. The CPU fixtures must never spend a GPU allowance.
     let budget = if mesh == MeshShape::ONE {
@@ -539,37 +598,7 @@ async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case, saved: 
     let mut report = report.take();
     report.total = loss;
     report.initial = initial;
-    let seat = &trainer.seats()[0];
-    let adam = seat.optimizer();
-    assert_eq!(adam.step_count()?, version);
-    for p in &seat.model().parameters() {
-        let name = p.name();
-        if !p.options().enabled {
-            assert!(adam.moments(name).is_err());
-            assert_eq!(adam.parameter_update_count(name)?, 0);
-            assert_eq!(values(p.variable().tensor()).await?, report.initial[name].1, "{name}");
-            continue;
-        }
-        assert_eq!(adam.parameter_update_count(name)?, version);
-        assert!(adam.master_weight(name)?.is_none());
-        let (first, second) = if case == Case::Bnb8 {
-            adam.encoded_moments(name)?.decode().await?
-        } else {
-            let (first, second) = adam.moments(name)?;
-            (first.clone(), second.clone())
-        };
-        report.parameters.insert(
-            name.into(),
-            Shard {
-                held: updates.remove(name).unwrap(),
-                storage: p.variable().held().unwrap().clone(),
-                first: values(&first).await?,
-                second: values(&second).await?,
-                updated: values(p.variable().tensor()).await?,
-            },
-        );
-    }
-    assert!(updates.is_empty());
+    capture(&trainer.seats()[0], &mut report, updates, version, case).await?;
     if case != Case::Bnb8 {
         let moments = report
             .parameters
@@ -626,14 +655,11 @@ fn member() -> Result<()> {
             .parse::<clumsy_tensor::DeviceSelector>()?
             .open_with_env_images()?;
         eprintln!("gang {} slot {}: {device:?}", b.gang.gang, b.slot);
-        train(
-            path,
-            MeshShape::new(b.gangs, 1, b.gang.slots)?,
-            device,
-            serde_json::from_str(b.job.get("case").unwrap())?,
-            None,
-        )
-        .await
+        let case = serde_json::from_str(b.job.get("case").unwrap())?;
+        if let Case::Pipeline(mode) = case {
+            return pipeline::train(path, b.gang.slots, device, mode).await;
+        }
+        train(path, MeshShape::new(b.gangs, 1, b.gang.slots)?, device, case, None).await
     })?;
     std::fs::write(
         path.join(format!("{}-{}", b.gang.gang, b.slot)),
@@ -673,7 +699,16 @@ fn launch_mesh<const G: usize, const S: usize>(
     };
     let mut command = Command::new(std::env::current_exe()?);
     command.args(["--exact", "member", "--nocapture"]);
-    assert_eq!(launch(&job, &mut command)?, End::Finished);
+    let end = launch(&job, &mut command)?;
+    if case == Case::Pipeline(pipeline::Mode::Interrupt) {
+        assert!(
+            path.join("interrupted").is_file() && matches!(end, End::Failed(_)),
+            "{end:?}"
+        );
+        assert!(!path.join("0-0").exists(), "peer committed");
+        return Ok(Box::default());
+    }
+    assert_eq!(end, End::Finished);
     (0..gangs)
         .flat_map(|g| (0..S).map(move |s| (g, s)))
         .map(|(g, s)| {
@@ -770,22 +805,13 @@ fn compare(name: &str, got: &[f32], expected: &[f32], tolerance: f32) -> Result<
 }
 
 fn check(owner: &Report, reports: Box<[Report]>) -> Result<()> {
-    let mut coverage = BTreeSet::new();
     let mut samples = BTreeMap::new();
-    let mut worst = [0f32; 5];
-    for report in reports {
+    let mut worst = [0f32; 2];
+    for report in &reports {
         for (i, &loss) in report.losses.iter().enumerate() {
             if let Some(other) = samples.insert(report.start + i, loss) {
                 assert_eq!(loss, other, "two slices disagree on loss");
             }
-        }
-        assert!((report.total - owner.total).abs() <= 0.002 * owner.total.abs());
-        // Check columns and packed sections against a whole read by the
-        // owner. A member never opens a second reader for an oracle.
-        for (name, (held, data)) in report.initial {
-            let full = &owner.initial[&name].1;
-            let expected: Box<[_]> = positions(&held).iter().map(|&i| full[i]).collect();
-            assert_eq!(data, expected, "{name}");
         }
         let at = report.start * LENGTH * 32;
         worst[0] = worst[0].max(compare(
@@ -800,6 +826,24 @@ fn check(owner: &Report, reports: Box<[Report]>) -> Result<()> {
             &owner.losses[report.start..report.start + report.losses.len()],
             0.002,
         )?);
+    }
+    assert_eq!(samples.len(), owner.losses.len());
+    eprintln!("worst abs [logits, loss] {worst:?}");
+    check_window(owner, reports)
+}
+
+fn check_window(owner: &Report, reports: Box<[Report]>) -> Result<()> {
+    let mut coverage = BTreeSet::new();
+    let mut worst = [0f32; 3];
+    for report in reports {
+        assert!((report.total - owner.total).abs() <= 0.002 * owner.total.abs());
+        // Check columns and packed sections against a whole read by the
+        // owner. A member never opens a second reader for an oracle.
+        for (name, (held, data)) in report.initial {
+            let full = &owner.initial[&name].1;
+            let expected: Box<[_]> = positions(&held).iter().map(|&i| full[i]).collect();
+            assert_eq!(data, expected, "{name}");
+        }
         for (name, shard) in report.parameters {
             let (name, reference) = owner.parameters.get_key_value(&name).unwrap();
             let owned = positions(&shard.held);
@@ -808,22 +852,21 @@ fn check(owner: &Report, reports: Box<[Report]>) -> Result<()> {
                 assert!(coverage.insert((name, i)), "two updates for {name}[{i}]");
             }
             for (field, got, expected, indices, tolerance) in [
-                (2, shard.first, &reference.first, &owned, 0.08),
-                (3, shard.second, &reference.second, &owned, 0.16),
-                (4, shard.updated, &reference.updated, &stored, 0.02),
+                (0, shard.first, &reference.first, &owned, 0.08),
+                (1, shard.second, &reference.second, &owned, 0.16),
+                (2, shard.updated, &reference.updated, &stored, 0.02),
             ] {
                 let part: Box<[_]> = indices.iter().map(|&i| expected[i]).collect();
                 worst[field] = worst[field].max(compare(&format!("{name} field {field}"), &got, &part, tolerance)?);
             }
         }
     }
-    assert_eq!(samples.len(), owner.losses.len());
     assert_eq!(
         coverage.len(),
         owner.parameters.values().map(|p| p.first.len()).sum::<usize>()
     );
     eprintln!(
-        "{} trained elements; worst abs [logits, loss, first moment, second moment, weight] {worst:?}",
+        "{} trained elements; worst abs [first moment, second moment, weight] {worst:?}",
         coverage.len()
     );
     Ok(())

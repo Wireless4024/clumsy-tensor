@@ -3,7 +3,8 @@
 A [mesh program](../tensors/mesh.md) that trains runs each step in a window:
 every process computes its part, and the step is applied by all of them or by
 none. `clumsy_nn::mesh::Trainer` uses the same window protocol on one owner,
-on the slices of one gang and in a [job of several gangs](../runtime/gangs.md#run-several-gangs-as-one-job).
+on the slices or [stages](#qwen35-text-on-stages) of one gang and in a
+[job of several gangs](../runtime/gangs.md#run-several-gangs-as-one-job).
 In the last case each gang runs one replica. [Where the weights can live](#bind-the-weights)
 depends on which exchanges the processes support.
 
@@ -54,7 +55,7 @@ The driver calls `each` once for every coordinate
 the process runs, all of them together, because a coordinate waits for its
 peers inside the row. Inside it the program follows its row under `at.pass()`
 on the samples of `at.samples()`, and hands the run and its seeds to
-`at.backward`.
+`at.backward`. A pipeline calls `Pipeline::run` instead, once for the window.
 
 Bind parameters when declaring the inputs, not again on the way back.
 `at.inputs` looks them up in this seat's store and calls the closure only
@@ -380,6 +381,90 @@ to 64). Read stdout as JSON lines, with slices in slot order:
 - Trust the run only on successful exit with `verified_updates: 4`. Outside
   the timer the members check finite weights and moment scales, optimizer
   counters and byte preservation of frozen weights, including Q8_0 rows.
+
+## Qwen3.5 text on stages
+
+To put consecutive decoder layers on different devices, launch **one gang**
+with one process per stage. For `R` stages use `MeshShape::new(1, R, 1)`:
+one replica and one tensor slice. Keep `Training` for [one stage](#qwen35-text-on-slices).
+Use dense HF text weights and an **untied** head. `Pipeline::declare` rejects
+a tied table before loading: the embedding belongs to the first stage, but
+the final norm, head and loss belong to the last.
+
+1. Give [`Pipeline::declare`](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/src/qwen/qwen3_5/mesh/pipeline.rs)
+   the same config, `FullRank` selection and `PipelineCuts` in every process.
+   `boundaries` lists the first layer of each stage after stage 0. Use `R-1`
+   strictly increasing indices inside the layer stack. For three layers,
+   `boundaries: &[1]` gives `0..1` to rank 0 and `1..3` to rank 1.
+   `samples` counts full sequences in one optimizer window; `microbatch`
+   limits each forward; `length` includes masked tokens. All three are positive.
+2. Declaration agrees on each partition's row, including a separate row
+   for a shorter last microbatch. `load` reads only local weights. Use `plan()`
+   for `AdamW::for_mesh` and `Trainer::step`, `samples()` with axis 0 for
+   `Trainer::new` or `Trainer::resume`, then start the `World`.
+3. Inside `step`, call `pipeline.run(at, data, gpu_gradient_budget, observe)`.
+   Supply the whole window's `[samples, length]` U24 tokens on the first
+   rank, unshifted U24 labels on the last, and `None` in between. The loss
+   stage seeds each sequence with `1 / samples` **once**. Local gradients
+   accumulate on the compute device; the [budget](#what-the-driver-settles)
+   applies to completed gradients held for the one verdict after drain.
+
+`OneFOneB` fills the pipeline, alternates a forward with the oldest pending
+backward, then drains. With three sequences in batches of two and one:
+
+| Rank = partition | Operations (zero-based microbatches) | Live forward tapes after each |
+| --- | --- | --- |
+| 0 | F0 F1 B0 B1 | 1 2 1 0 |
+| 1 | F0 B0 F1 B1 | 1 0 1 0 |
+
+Rank `r` holds at most `min(M, R-r)` tapes for `M` microbatches, even if
+`M < R`. Backward consumes the tape, including its weight-gradient work.
+The sender retains one outgoing tensor until its transfer finishes. Adjacent
+ranks can send and receive together; no gradient travels back into a fully
+frozen prefix. F1 on rank 0 can run while rank 1 works on F0. The observer
+reports **host** work and hand-off durations, not GPU idle time or proof of
+transfer/compute overlap. There is no deferred weight pass or folded schedule.
+
+Run the [small fixture](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/tests/qwen3_5_mesh/pipeline.rs)
+without downloading weights:
+
+```sh
+CLUMSY_DEVICE=cpu RUST_TEST_THREADS=1 cargo test --locked --no-default-features \
+  -p clumsy-transformer --test qwen3_5_mesh -- pipeline:: --nocapture
+```
+
+The CPU recovery test checkpoints version 1 at cursor 3. A late nonfinite
+loss vetoes the next update on **both** stages. A new epoch deliberately
+exits the loss process before B1: expect a failed child, no decision in
+that epoch and a passing parent test. The next epoch restores the checkpoint
+with `boundaries: &[2]`, moving a trained layer and its moments, and commits
+version 2 at cursor 6. Separate tests cover one microbatch with a frozen
+prefix and two microbatches across three stages with a frozen middle layer.
+
+### Two-stage decoder window
+
+The first window of the CPU recovery test and the
+[CUDA + HIP test](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/manual-tests/qwen/qwen3_5.md#qwen35-on-two-stages)
+train all three layers, final norm and head (28,176 elements). Both match
+their single owner’s summed loss (`10.57031536` for three sequences),
+updated weights and counters exactly. With `beta1 = 0`, the first moment
+gives the applied mean gradient. Summing per-microbatch gradients changes
+F32 rounding. Maximum absolute errors for the gradient and second moment
+were `2.98e-8` and `2.91e-11` on CPU, `5.96e-8` and `3.64e-11` on the cards.
+
+| Devices in rank order | One owner (ms) | 1F1B slower rank (ms) | Hand-offs by rank (ms) | Device allocation peaks (bytes) |
+| --- | ---: | ---: | ---: | ---: |
+| CPU, CPU | 399.319 | 367.104 | 266.305 / 14.947 | Not measured |
+| CUDA:0 sm89, HIP:0 gfx1201 | 504.736 (CUDA) | 705.074 | 235.289 / 415.755 | 1788506 / 312374 |
+
+Both pairs sent 3,456 bytes: 1,152 BF16 activation bytes and 2,304 F32
+gradient bytes. Weights / gradients / moments in bytes were
+`20656 / 37184 / 74368` on rank 0 and `37760 / 75520 / 151040` on rank 1.
+These are tensor sizes, not peaks. Both timers include backward, verdict,
+update and device synchronization. The pipeline starts with data on the
+device and reads losses; the reference also creates inputs and reads logits.
+The two-card window took longer even with less timed work. These are first
+windows in the default test profile, not steady-state throughput.
 
 ## What the driver settles
 
@@ -792,8 +877,8 @@ window, and a launcher ends the job without starting a gang again:
   directory;
 - when keeping a lineage, incompatible optimizer bindings, incomplete coverage
   on restore, or an unsupported cut of an encoded value;
-- a step with a plan for another mesh, or a coordinate that does not call
-  `at.backward` exactly once with a run of that plan;
+- a step with a plan for another mesh, or a coordinate that does not submit
+  gradients exactly once via `at.backward` or `OneFOneB::run`;
 - a binding that disagrees with the store's name, ranges, selection or
   format, a tracked parameter the optimizer does not hold, or two inputs
   named as one parameter. Errors from the program's operand closure keep
@@ -963,7 +1048,8 @@ lists them.
   gang's name. A job that loses the gang that opens the windows starts every
   gang again under the next epoch and a new file, from its last checkpoint or
   else from the start.
-- A window carries one run of one row at each coordinate.
+- A window carries one ordinary run per coordinate or one agreed
+  [1F1B schedule](#qwen35-text-on-stages). Stages do not split the sample count.
 - Version 3 has been tested on CPU, CUDA and HIP. On each device, one process
   restored a trained BF16 matrix with a different cut across two slices,
   moving whole BNB8 blocks including a short final block. The weights, moment

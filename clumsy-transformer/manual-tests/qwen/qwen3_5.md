@@ -40,6 +40,21 @@ CLUMSY_DEVICE_LOCK=wait RUST_TEST_THREADS=1 \
   cuda_and_hip_decoder_replicas --nocapture
 ```
 
+## Qwen3.5 on two stages
+
+Use the [same runtime images](#qwen35-on-two-slices) for the
+[1F1B window](../../../docs/src/training/mesh-training.md#qwen35-text-on-stages).
+The fixture compares a CUDA owner with layer 0 on CUDA and layers 1–2 on
+HIP. Three sequences make an uneven 2+1 split. The log includes each rank's
+forward and backward order, live tapes, hand-off time and device allocation
+peak. A rank counts both sends and receives: halve the sum for total payload.
+
+```sh
+CLUMSY_DEVICE_LOCK=wait CLUMSY_AUTO_TRANSFER=0 RUST_TEST_THREADS=1 \
+  cargo test --locked --no-default-features -p clumsy-transformer \
+  --features cuda,hip,ggml --test qwen3_5_mesh -- --ignored --exact pipeline::cuda_and_hip --nocapture
+```
+
 ## Qwen3.5 image training
 
 The [MNIST recipe](../../../docs/src/training/datasets.md#pull-a-labeled-image-from-the-hub)

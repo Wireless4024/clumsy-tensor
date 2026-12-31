@@ -454,11 +454,13 @@ value would find there, however the value is cut.
   weighs their samples. The rotating reduction has run on the CPU. See
   [replicas on other devices](../training/mesh-training.md#replicas-on-other-devices)
   for the scope of the CUDA and HIP measurements.
-- **A gang carries one run at a time.** A `LocalExchange` keeps several
-  passes in flight apart by their keys. Between two members of a gang one
-  transfer moves each way at a time, so a second run in flight can ask for
-  the first one's payload, and the attempt ends naming both keys. Runs that
-  follow one another are fine.
+- **A gang carries one ordered pass at a time.** A `LocalExchange` keeps
+  several passes in flight apart by their keys. Between two members of a gang
+  one transfer moves each way at a time. Independent runs can ask for each
+  other's payloads and end the attempt naming both keys. The
+  [1F1B schedule](../training/mesh-training.md#qwen35-text-on-stages)
+  orders all the microbatch transfers within one pass; its local rows have
+  no exchanges with other ranks.
 - **A split sum is added in another order.** Two owners agree with one owner
   within rounding, not bit for bit. The forward pass of a World of one,
   `MeshShape::ONE`, is the plain arithmetic bit for bit.

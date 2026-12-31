@@ -72,6 +72,7 @@ pub use handoff::{
     Exchange,
     Landing,
     LocalExchange,
+    Underway,
 };
 pub use identity::{
     MeshAxis,
