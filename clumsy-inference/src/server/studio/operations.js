@@ -41,6 +41,10 @@ const loadPolicy = ({ generation, overrides }) => {
   return JSON.stringify([generation, settings]);
 };
 
+const loadingJob = (status, model) => ({
+  step: 'loading', model, instance: status.instance_id, served: status.model, cancelId: status.load.cancel_id,
+});
+
 // One status owner. A write invalidates in-flight observations, never a user's draft.
 const Operations = () => {
   let poll,
@@ -222,18 +226,20 @@ const Operations = () => {
         // A slow catalog or inventory response must not evict a newer selection.
         if (selected === this.active.id) await this.observeSession(next);
         if (ticket === version) await this.observeTransfer();
-        // Inventory and sensors can share a single transport permit. Sample last.
-        if (ticket === version) this.sampleDevice();
       } catch (error) {
         if (ticket !== version) return;
         if (!next || !this.connected) {
           this.connectedState = 'lost';
           inventoryKey = undefined;
-          this.sampleDevice();
         }
         this.serverError = error.message;
       } finally {
-        if (ticket === version) poll = setTimeout(() => this.reconnect(), 1000);
+        if (ticket === version) {
+          // Inventory and sensors can share a single transport permit. Sample
+          // last, even on inventory failure, so readings don't silently freeze.
+          this.sampleDevice();
+          poll = setTimeout(() => this.reconnect(), 1000);
+        }
       }
     },
     async refreshCatalog() {
@@ -242,11 +248,15 @@ const Operations = () => {
       if (ticket === catalogVersion) this.catalog = catalog;
     },
     observeText(s) {
+      // Instance numbers can repeat after restart. Only the opaque cancel
+      // token can associate a cancellable load with a submitted selection.
+      const job = this.loadJob;
+      const sameLoad = job && job.instance === s.instance_id && job.served === s.model &&
+        (!s.load.cancel_id || job.cancelId === s.load.cancel_id);
+      const selection = sameLoad ? job.model : !s.load.cancel_id && this.loaded;
       const source = s.configuration?.requested?.settings?.source;
       const record = this.library.find(
-        (m) =>
-          m.local_path === source?.id &&
-          ('@' + m.id === s.model || m.id === this.job?.model.id || m.id === this.loaded?.id),
+        (m) => m.local_path === source?.id && ('@' + m.id === s.model || m.id === selection?.id),
       );
       const model = record || {
         source: source?.id,
@@ -259,17 +269,11 @@ const Operations = () => {
         subfolder: source?.subfolder,
       };
       this.loaded = source && (s.ready || ['released', 'releasing', 'reloading'].includes(s.state)) ? model : null;
-      if (this.working)
-        this.loadJob = {
-          step: 'loading',
-          model: this.loadJob?.instance === s.instance_id ? this.loadJob.model : model,
-          instance: s.instance_id,
-          cancelId: s.load.cancel_id,
-        };
-      else if (this.loadJob?.step === 'loading' || this.loadJob?.step === 'cancelled') {
-        if (s.instance_id !== this.loadJob.instance) this.loadJob = null;
-        else if (s.state === 'cancelled') this.loadJob = { model: this.loadJob.model, instance: s.instance_id, step: 'cancelled' };
-        else this.loadJob = s.load.error ? { model: this.loadJob.model, step: 'failed', error: s.load.error } : null;
+      if (this.working) this.loadJob = loadingJob(s, sameLoad ? job.model : model);
+      else if (job?.step === 'loading' || job?.step === 'cancelled') {
+        if (!sameLoad) this.loadJob = null;
+        else if (s.state === 'cancelled') this.loadJob = { ...job, step: 'cancelled', cancelId: null };
+        else this.loadJob = s.load.error ? { model: job.model, step: 'failed', error: s.load.error } : null;
         if (!this.job && this.modal === 'progress') this.close();
       }
     },
@@ -287,7 +291,7 @@ const Operations = () => {
       }
       const s = await api('/api/models/load', post(body));
       if (this.transferJob?.step !== 'download') this.transferJob = null;
-      this.loadJob = { step: 'loading', model, instance: s.instance_id };
+      this.loadJob = loadingJob(s, model);
       this.server = s;
       this.observeText(s);
       this.navigate('Chat');

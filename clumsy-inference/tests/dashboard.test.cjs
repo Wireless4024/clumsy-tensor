@@ -147,7 +147,24 @@ test('load controls follow status through inventory refusal and sampling yields 
   busy = false;
   await app.reconnect();
   assert.equal(app.serverError, '');
-  assert.deepEqual(requests, ['/api/library', '/api/library', '/api/library', '/api/hardware']);
+  assert.deepEqual(requests, Array(3).fill(['/api/library', '/api/hardware']).flat());
+});
+
+test('a restarted server reusing an instance number cannot pair the old model with the new cancel button', async () => {
+  const requests = [];
+  const app = studio((url) => {
+    requests.push(url);
+    return Response.json({});
+  });
+  app.library = ['first', 'second'].map((id) => ({ id, name: id, local_path: '/shared' }));
+  for (const id of ['first', 'second']) {
+    app.server = { state: 'loading', instance_id: 1, model: '@' + id, load: { cancel_id: id + '_1' },
+      configuration: { requested: { settings: { source: { id: '/shared' } } } } };
+    app.observeText(app.server);
+    assert.equal(app.job.model.name, id);
+  }
+  await app.cancelJob();
+  assert.deepEqual(requests, ['/api/models/load/second_1/cancel']);
 });
 
 test('visual routes keep the resolved owner ID and its budget across selector spellings', () => {
