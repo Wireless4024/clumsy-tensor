@@ -48,19 +48,23 @@ readable, with no run controls. These snippets do not use a GPU or a Rayon
 worker pool.
 
 Check cache invalidation and the locked package selection with
-`python3 -B docs/websandbox/test_build.py`. With `--serve` running, check the
-generated site from another terminal:
+`python3 -B docs/websandbox/test_build.py`. After building the interactive
+book, run the publication checks without starting a separate preview:
 
 ```sh
 python3 docs/check_links.py --book target/book-websandbox
-node docs/websandbox/check.cjs
+python3 docs/websandbox/check_pages.py
 ```
 
 The browser check requires Playwright with Chromium. Set `CLUMSY_PLAYWRIGHT`
 to the Playwright package directory if Node cannot resolve `playwright`.
-The check opens a fresh page, verifies that downloading requires consent,
-then runs the printed and edited examples and compares their outputs.
-Pass a book root URL ending in `/` to check a hosted copy instead.
+`check_pages.py` serves the built files on loopback with their generated
+`_headers` for the duration of the test. The browser checks isolation, download
+consent, workers, printed and edited examples, and the distributed notices.
+To check an already running preview or a hosted book, use
+`node docs/websandbox/check.cjs URL` with a book root URL ending in `/`.
+See [publishing the book](https://github.com/Wireless4024/clumsy-tensor/blob/main/docs/README.md#publish-to-cloudflare-pages)
+for the deployment procedure.
 
 ## Keep guidance actionable
 

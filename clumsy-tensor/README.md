@@ -1,8 +1,8 @@
 # Clumsy's Tensor
 
 Clumsy's tensor API, backed by the workspace's compute, kernel and runtime
-packages. To try the published release, start with
-[Your first tensor](https://wireless4024.github.io/clumsy-tensor/getting-started/first-tensor.html).
+packages. To try it in your browser, start with
+[Your first tensor](https://clumsy-tensor.pages.dev/getting-started/first-tensor).
 For the API in this checkout, see the [crate documentation](src/lib.rs).
 
 Building this crate needs nightly Rust; the [installation guide](../docs/src/getting-started/installation.md#rust-toolchain)

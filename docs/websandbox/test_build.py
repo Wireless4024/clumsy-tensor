@@ -20,7 +20,8 @@ class BookBuild(unittest.TestCase):
     def test_book_workspace_keeps_the_locked_units(self):
         preset = tomllib.loads(build.PRESET.read_text())
         original = build.unit_graph(build.ROOT, preset, os.environ)
-        view = build.book_workspace(self.root / 'workspace')
+        files = build.bake_inputs(preset, build.package_roots(original))
+        view = build.book_workspace(self.root / 'workspace', files)
         projected = build.unit_graph(view, preset, os.environ)
         # The manifest roots move; dependency edges, features and targets must not.
         normalized = json.dumps(projected).replace(str(view), str(build.ROOT))
@@ -51,12 +52,11 @@ class BookBuild(unittest.TestCase):
         stage.mkdir()
         config = self.root / '.cargo/config.toml'
         config.parent.mkdir()
-        preset = tomllib.loads(build.PRESET.read_text())
 
         def key(value):
             config.write_text(f'[profile.release]\ndebug-assertions = {value}\n')
             _, settings = build.bake_environment(stage)
-            return build.bake_key(preset, [], settings)
+            return build.bake_key([], settings)
 
         self.assertNotEqual(key('false'), key('true'))
 
@@ -72,7 +72,8 @@ class BookBuild(unittest.TestCase):
         self.enterContext(patch.multiple(build, ROOT=self.root, PRESET=preset))
 
         def key():
-            return build.bake_key(tomllib.loads(preset.read_text()), packages, {})
+            inputs = build.bake_inputs(tomllib.loads(preset.read_text()), packages)
+            return build.bake_key(inputs, {})
 
         original = key()
         (self.root / 'docs/chapter.md').write_text('Revised prose')

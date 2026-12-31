@@ -3,7 +3,7 @@
 Run local chat, image generation, transcription, speech synthesis and embeddings.
 Use Clumsy Studio in your browser or connect an OpenAI-compatible client.
 
-**[Read the online inference guide](https://wireless4024.github.io/clumsy-tensor/inference/index.html)**
+**[Read the online inference guide](https://clumsy-tensor.pages.dev/inference/)**
 to start the released server, add a model and open your first chat.
 For the code in this checkout, see the [local guide](../docs/src/inference/index.md).
 To pull the public image, follow the [Docker instructions](../docs/src/inference/docker.md).

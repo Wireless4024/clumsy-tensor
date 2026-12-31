@@ -23,8 +23,30 @@ async function run(block, expected, approve) {
   assert.equal((await block.locator('.snippet-printed').innerText()).trim(), expected);
 }
 
+async function checkNotices(page) {
+  const link = name => page.getByRole('link', { name, exact: true }).first().evaluate(a => a.href);
+  await page.goto(await link('Third-party licenses'));
+  const crates = await page.request.get(await link('Additional baked crates'));
+  assert.ok(crates.ok(), crates.url());
+  const text = await crates.text();
+  const warning = text.match(/^Review .*: .*no license .*$/m);
+  assert.ok(!warning, warning?.[0]);
+  for (const [name] of examples) {
+    assert.ok(text.includes(`=== ${name.replaceAll('_', '-')} `), `Missing notices for ${name}`);
+  }
+  for (const file of ['clumsy-compute/src/math/LICENSE-juffa.txt', 'clumsy-runtime/THIRD-PARTY-LICENSES']) {
+    assert.ok(text.includes(`--- ${file} ---`), `Missing ${file}`);
+  }
+  await page.goto(await link('WebSandbox compiler, linker and SDK'));
+  const browser = await page.request.get(await link('THIRD-PARTY-NOTICES.txt'));
+  assert.ok(browser.ok() && (await browser.text()).includes('WebSandbox nightly-'), browser.url());
+  console.log(`Notices: ${crates.url()} and ${browser.url()}`);
+}
+
 async function check(page) {
   const downloads = [];
+  const workers = new Set();
+  page.on('worker', worker => workers.add(worker.url()));
   page.on('request', request => {
     if (/\/websandbox\/(sdk|payload)\//.test(request.url())) downloads.push(request.url());
   });
@@ -64,7 +86,12 @@ async function check(page) {
     await run(block, edited);
     console.log(`${name}: ${original} → ${edited}`);
   }
-  assert.ok(downloads.some(url => url.includes('/payload/')));
+  assert.ok(downloads.some(url => url.includes('/payload/blobs/')));
+  for (const name of ['compiler', 'snippet']) {
+    const url = new URL(`../websandbox/sdk/${name}.js`, chapter);
+    assert.ok(workers.has(url.href), `Missing ${name} worker`);
+  }
+  await checkNotices(page);
 }
 
 async function main() {

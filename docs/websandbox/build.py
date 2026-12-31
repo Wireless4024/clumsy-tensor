@@ -84,7 +84,7 @@ def package_roots(graph):
             if unit["pkg_id"].startswith("path+file:")}
 
 
-def bake_key(preset, roots, cargo_config):
+def bake_inputs(preset, roots):
     # A change to the bake recipe (including configuration isolation) must
     # invalidate payloads even when the packages and preset are unchanged.
     files = {PRESET, PRESET.with_name("build.py"), ROOT / "Cargo.toml", ROOT / "Cargo.lock",
@@ -99,12 +99,16 @@ def bake_key(preset, roots, cargo_config):
                            and not (directory / name / "Cargo.toml").is_file()
                            and not (directory == package and name in {"tests", "examples", "benches"})]
             files.update(directory / name for name in names)
-    inputs = [(str(path.relative_to(ROOT)), digest(path)) for path in sorted(files)]
+    return sorted(files)
+
+
+def bake_key(files, cargo_config):
+    inputs = [(str(path.relative_to(ROOT)), digest(path)) for path in files]
     recipe = json.dumps([RELEASE, SHA256, cargo_config, inputs], sort_keys=True)
     return hashlib.sha256(recipe.encode()).hexdigest()
 
 
-def book_workspace(path):
+def book_workspace(path, files):
     # Cargo probes artifact targets of *all* members, even disabled optional
     # edges. The kit has no NVPTX backend. Leave the two CUDA artifact owners
     # out of the member lists, not out of the locked dependency graph.
@@ -116,8 +120,22 @@ def book_workspace(path):
     (path / "Cargo.toml").write_text(manifest)
     (path / "Cargo.lock").write_bytes((ROOT / "Cargo.lock").read_bytes())
     names = {Path(member).parts[0] for member in workspace["members"] + workspace["exclude"]}
-    for name in names | {"NOTICE.md"} | {p.name for p in ROOT.glob("LICENSE*")}:
+    for name in names | {p.name for p in ROOT.glob("LICENSE*")}:
         (path / name).symlink_to(ROOT / name)
+    # The kit collects workspace/NOTICE.md, package-root licenses and licenses/,
+    # but not Clumsy's inventories or license files nested under src/. Include
+    # those from the same locked packages and inputs that invalidate the bake.
+    with (path / "NOTICE.md").open("w", encoding="utf-8") as notices:
+        notices.write((ROOT / "NOTICE.md").read_text())
+        notices.write("\n\n## Interactive book\n\n"
+                      "For libm 0.2.15, see also the Sun, David Schultz and CORE-MATH cbrt.rs "
+                      "notices in websandbox/licenses/browser/rust/file-notices.txt.\n")
+        for file in files:
+            relative = file.relative_to(ROOT)
+            if file.name in {"THIRD_PARTY_NOTICES.md", "THIRD-PARTY-LICENSES"} or (
+                "src" in relative.parts and file.name.startswith("LICENSE")
+            ):
+                notices.write(f"\n--- {relative} ---\n\n{file.read_text()}")
     return path
 
 
@@ -136,7 +154,8 @@ def check_payload(payload, expected):
 def build(stage, serve):
     env, cargo_config = bake_environment(stage)
     preset = tomllib.loads(PRESET.read_text())
-    key = bake_key(preset, package_roots(unit_graph(ROOT, preset, env)), cargo_config)
+    files = bake_inputs(preset, package_roots(unit_graph(ROOT, preset, env)))
+    key = bake_key(files, cargo_config)
     bake = CACHE / "bake"
     stamp = bake / "inputs.json"
     saved = json.loads(stamp.read_text()) if stamp.exists() else {}
@@ -156,7 +175,7 @@ def build(stage, serve):
         print("Reusing WebSandbox payload", flush=True)
     else:
         payload = stage / "bake/payload"
-        workspace = book_workspace(stage / "workspace")
+        workspace = book_workspace(stage / "workspace", files)
         subprocess.run([*python, kit / "bake.py", PRESET, "--workspace", workspace, "-o", payload],
                        env=env, check=True)
         (payload.parent / "inputs.json").write_text(json.dumps({
