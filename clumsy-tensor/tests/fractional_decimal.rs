@@ -70,7 +70,7 @@ async fn order_split_and_complex_memory_keep_the_final_digit() -> Result<()> {
     near_integer::<15>().await
 }
 
-async fn integral<const N: usize>() -> Result<()>
+async fn integral<const N: usize>(imported_tenth: &str) -> Result<()>
 where
     BigDecimal<N>: ScalarValue,
 {
@@ -90,6 +90,13 @@ where
     let direction = Tensor::from_slice(&[one; 3], &[3])?;
     let dy = jvp(&[&y], &[&x], &[&direction], ConstantOutputs::Reject).await?;
     assert_eq!(dy[0].as_slice::<BigDecimal<N>>()?, [zero, h, two * h]);
+    // The first unit sample integrates to the spacing itself. Import the
+    // stored binary value of 0.1, not the shorter decimal spelling.
+    let imported = riemann_liouville(&x, 0, one, 0.1f64).await?;
+    assert_eq!(
+        imported.get::<BigDecimal<N>>(&[1])?,
+        imported_tenth.parse::<BigDecimal<N>>()?
+    );
     assert!(riemann_liouville(&x, 0, zero, h).await.is_err());
     assert!(riemann_liouville(&x, 0, one, f64::INFINITY).await.is_err());
     Ok(())
@@ -97,6 +104,6 @@ where
 
 #[clumsy_tensor::test]
 async fn integral_and_sample_derivatives_keep_exact_spacing() -> Result<()> {
-    integral::<3>().await?;
-    integral::<15>().await
+    integral::<3>("0.1000000000000000055511151231").await?;
+    integral::<15>("0.1000000000000000055511151231257827021181583404541015625").await
 }
