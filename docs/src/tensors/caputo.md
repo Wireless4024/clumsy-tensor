@@ -29,6 +29,24 @@ lower limit `a`; index `n` means `t = a + n h`. Use one positive finite spacing
 `h` and one order `0 < α < 1` for the whole batch. Irregular observations need
 a uniform grid first. Cutting a history short changes the lower limit.
 
+For CPU Decimal histories, pass a parsed order and spacing to start with exact
+decimals. The component dtype selects the precision of the grid, powers, Gamma,
+weights and convolution. A floating literal instead imports the stored binary
+value. F32/F64 histories use F64 grid arithmetic and round the weights to the
+sample dtype. For complex samples both components use the same real weights.
+
+```rust,ignore
+use clumsy_compute::BigDecimal;
+use clumsy_tensor::{Tensor, operation::fractional::caputo_l1};
+
+type D = BigDecimal<15>; // Use BigDecimal<3> for DECIMAL128.
+let h: D = "0.1".parse()?;
+let alpha: D = "0.8".parse()?;
+let rise = Tensor::from_slice(&[D::ZERO, h, h + h], &[3])?;
+let rate = caputo_l1(&rise, 0, alpha, h).await?;
+println!("{}", rate.get::<D>(&[2])?);
+```
+
 For `t > a`, the left-sided Caputo derivative is
 
 ```text
@@ -51,7 +69,7 @@ and 128 intervals. For a smooth history expect error of order `h^(2−α)`, not
 exact agreement on a coarse grid.
 
 Allow for cancellation in adjacent differences, noise amplified by `h^(−α)`
-and rounding in long sums. Prefer F64 for fine grids. Even when the leading
+and rounding in long sums. Higher precision reduces rounding, not grid error. Even when the leading
 weight fits, older weights can underflow. Computing all prefixes takes O(N²)
 work per history for N intervals. One length-N weight vector serves every
 prefix and batch member; there is no dense history matrix. See [Tensor support](../features/clumsy-tensor.md#fractional-calculus)
@@ -65,6 +83,13 @@ for both integrals and higher derivatives:
 ```sh
 CLUMSY_DEVICE=cpu cargo run --locked -p clumsy-tensor --no-default-features --example fractional_calculus
 ```
+
+The first three lines compare a real unit ramp and a constant complex drive
+`3−4i` on the same four intervals at F64, DECIMAL128 and DECIMAL512 component
+precision. For order ½ and `t = 0.4`, the ramp derivative is `2√(t/π)` and the
+drive integral has five times that magnitude. The printed errors compare with
+these references rounded to the working precision. The remaining refinement
+and Taylor examples use F64.
 
 A derivative order `q < 0` denotes the left-sided Riemann–Liouville integral
 of order `β = −q`. For `q = −2.1`, call `riemann_liouville(&samples, axis, 2.1, h)`
@@ -88,15 +113,16 @@ causal sum as L1, which instead integrates the interval slopes with `β = 1−α
 - Integrating a Caputo derivative cannot generally recover the initial data.
   Even a nonzero constant and the zero function have identical half derivatives.
 
-Use a nonempty time axis and finite positive `β` and `h`. The same F32/F64
+Use a nonempty time axis and finite positive `β` and `h`. The same dtype,
 shape, batch and cost rules apply as for L1. Extreme orders or spacings can
-overflow intermediate F64 powers or Gamma. A zero or nonfinite leading weight
-or a nonfinite later weight after conversion is rejected. Tiny contributions
+overflow intermediate powers or Gamma. Weight construction rejects nonfinite
+taps, a zero leading tap and Decimal calculation errors. Tiny contributions
 can round to zero and large sums can overflow.
 
 ## Differentiate above order one
 
-Split `α = m + β`, where `m = floor(α)`. For `0 < β < 1`, apply L1 of order
+For real Taylor rows, split `α = m + β`, where `m = floor(α)`, in the grid precision.
+For `0 < β < 1`, apply L1 of order
 `β` to **the history of the ordinary m-th derivative**. For example, order 2.1
 means the 0.1 derivative of `f″`, not two derivatives of a fractional result.
 At exact integer orders return the ordinary derivative, including its value at

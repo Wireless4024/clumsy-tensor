@@ -1,6 +1,10 @@
 //! Uniform-grid fractional calculus. Run with `cargo run --locked -p clumsy-tensor
 //! --no-default-features --example fractional_calculus`.
 use anyhow::ensure;
+use clumsy_compute::{
+    BigDecimal,
+    BigInteger,
+};
 use clumsy_tensor::autograd::{
     ConstantOutputs,
     TaylorRows,
@@ -8,7 +12,11 @@ use clumsy_tensor::autograd::{
     taylor_with,
 };
 use clumsy_tensor::operation::{
-    creation::ones_like,
+    creation::{
+        ScalarValue,
+        ones_like,
+        scalar_like,
+    },
     fractional::{
         caputo_from_taylor,
         caputo_l1,
@@ -141,8 +149,64 @@ async fn shared_orders() -> Result<()> {
     Ok(())
 }
 
+// The half derivative of a unit ramp equals the half integral of its slope.
+// Both quadratures are exact here apart from rounding. A constant complex
+// drive of 3-4i has five times the response magnitude, with no change of method.
+async fn ramp_response<T: ScalarValue + std::fmt::Display + std::fmt::LowerExp + PartialOrd>(
+    h: T,
+    half: T,
+    tolerance: T,
+) -> Result<()> {
+    let indices = Tensor::from_slice(&[0i64, 1, 2, 3, 4], &[5])?
+        .to_dtype(T::DTYPE)
+        .await?;
+    let time = indices.mul(&scalar_like(&indices, h).await?).await?;
+    let rate = caputo_l1(&time, 0, half, h).await?;
+    let drive = Tensor::from_slice(&[3i64, -4], &[2])?
+        .to_dtype(T::DTYPE)
+        .await?
+        .view_as_complex()?
+        .broadcast_as(&[5])?;
+    let response = riemann_liouville(&drive, 0, half, h).await?;
+
+    // 2 sqrt(0.4 / pi), independently evaluated with Python Decimal and
+    // Machin's formula at 175 digits, rounded to the widest component.
+    let reference: BigDecimal<15> = concat!(
+        "0.713649646461108445815586549026033036157681168228781388743709538338212311812",
+        "172310103939700429242933352877637646833091979515099913967768274396536"
+    )
+    .parse()?;
+    let expected = scalar_like(&rate, reference).await?;
+    let real_error = rate.sub(&expected).await?.abs().await?.get::<T>(&[4])?;
+    let magnitude = response.abs().await?;
+    // Scale before rounding to the working dtype: in F64 the order costs one ulp.
+    let expected = scalar_like(&rate, reference * BigDecimal::from(BigInteger::from(5))).await?;
+    let magnitude_error = magnitude.sub(&expected).await?.abs().await?.get::<T>(&[4])?;
+    println!(
+        "{:?} h={h} order={half} ramp={} |response|={} errors={real_error:e}, {magnitude_error:e}",
+        T::DTYPE,
+        rate.get::<T>(&[4])?,
+        magnitude.get::<T>(&[4])?,
+    );
+    ensure!(real_error < tolerance && magnitude_error < tolerance);
+    Ok(())
+}
+
 #[clumsy_tensor::main]
 async fn main() -> Result<()> {
+    ramp_response(0.1f64, 0.5, 1e-14).await?;
+    ramp_response::<BigDecimal<3>>(
+        "0.1".parse()?,
+        "0.5".parse()?,
+        BigDecimal::from_parts(BigInteger::ONE, 26),
+    )
+    .await?;
+    ramp_response::<BigDecimal<15>>(
+        "0.1".parse()?,
+        "0.5".parse()?,
+        BigDecimal::from_parts(BigInteger::ONE, 142),
+    )
+    .await?;
     integrals().await?;
     derivatives().await?;
     shared_orders().await

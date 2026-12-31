@@ -236,9 +236,12 @@ checks, not convolution autograd support.
 
 ## Arithmetic, layouts, and forward-convolution empty work
 
-Supported values are F32, F64, F16, BF16, U8, U16, U32 and I64. F32/F64 products
+All four operations accept F32, F64, F16, BF16, U8, U16, U32 and I64. F32/F64 products
 and accumulation use their input dtype. F16/BF16 widen to F32 and round once at
 the output. Integer multiplication and accumulation wrap at their stored width.
+On CPU, ordinary Conv1D also accepts matching DECIMAL128 or DECIMAL512 inputs
+and weights. Products and sums round in that dtype on the ordered direct path,
+including under Fast. This is the convolution used by [fractional histories](caputo.md).
 Conv1D sums in increasing tap order, then increasing input-channel order;
 Conv2D uses the spatial order above. Both start at positive zero. This is not Tensor Core execution or quantized-weight
 convolution.
@@ -277,7 +280,8 @@ metadata travel in its argument record. General spatial and transposed
 convolutions still use the direct schedule.
 
 All four convolutions support F32/F64 gradients, graph VJP and both direct JVP
-modes with matching primal/cotangent dtypes. First-order backward also accepts
+modes with matching primal/cotangent dtypes. CPU Conv1D supports these same modes
+for both Decimal widths. First-order backward also accepts
 F16 values with F32 cotangents and BF16 values with BF16 or F32 cotangents.
 The higher-order fixture, `jvp_convolution`, runs
 on the CPU; CUDA/HIP share the rules. Capture and

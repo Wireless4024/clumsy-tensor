@@ -167,6 +167,7 @@ branches are fixed. Max-pool's selected map copies the chosen direction while it
 adjoint preserves ordered overlap sums. Retained detached source values are not
 snapshots and must remain unchanged throughout derivative reuse.
 All four convolutions also support matching F32/F64 graph VJP and both JVP modes.
+Ordinary CPU Conv1D supports the same rules for DECIMAL128 and DECIMAL512.
 Their input/weight adjoints form a closed bilinear family with the original
 configuration. Actual opposite-operand and seed histories preserve mixed Hessian
 terms; target geometry alone introduces no graph edge.

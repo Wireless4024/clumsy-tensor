@@ -1,6 +1,8 @@
 #![cfg(feature = "alloc")]
 use clumsy_compute::{
     BF16,
+    BigDecimal,
+    BigInteger,
     DynLayout,
     F16,
 };
@@ -44,6 +46,29 @@ fn run<T: ConvValue + PartialEq + core::fmt::Debug>(
     assert_eq!(output[want.len() + 1], guard);
     assert_eq!(&output[1..want.len() + 1], want);
 }
+#[test]
+fn decimal_contraction_keeps_the_last_digit_through_cancellation() {
+    fn check<const N: usize>()
+    where
+        Conv1dArgs<BigDecimal<N>>: clumsy_compute::Entry,
+    {
+        let one = BigDecimal::ONE;
+        let unit = BigDecimal::<N>::from_parts(BigInteger::ONE, BigDecimal::<N>::max_precision() as i32 - 1);
+        // Read the least significant digit only after adding the first two products.
+        run(
+            &[one, unit, one],
+            [1, 1, 3],
+            &[one, one, -one],
+            [1, 1, 3],
+            Conv1dConfig::default(),
+            &[unit],
+            -one,
+        );
+    }
+    check::<3>();
+    check::<15>();
+}
+
 #[test]
 fn direct_reference_groups_order_and_accumulation() {
     run(

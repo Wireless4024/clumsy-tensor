@@ -32,7 +32,7 @@ below before extending an application.
 | Identify fractional order and pulse gains | [inverse.rs](../../../clumsy-tensor/examples/two_qubit/inverse.rs) and [calibration shots and held-out sequence](../../../docs/src/getting-started/scientific-examples.md#recover-the-order-and-pulse-gains) |
 | Optimize bounded two-qubit pulses | [control.rs](../../../clumsy-tensor/examples/two_qubit/control.rs) and [gate fidelity and robustness checks](../../../docs/src/getting-started/scientific-examples.md#optimize-an-entangling-gate) |
 | Fractional derivatives of uniform samples and thermal order fitting | [Caputo L1 guide](../../../docs/src/tensors/caputo.md) and [caputo_l1.rs](../../../clumsy-tensor/examples/caputo_l1.rs) |
-| Riemann–Liouville integrals and higher Caputo orders from Taylor rows | [fractional_calculus.rs](../../../clumsy-tensor/examples/fractional_calculus.rs) and [order conventions](../../../docs/src/tensors/caputo.md#integrate-a-history) |
+| Riemann–Liouville integrals, higher Caputo orders from real Taylor rows and CPU real/complex precision checks | [fractional_calculus.rs](../../../clumsy-tensor/examples/fractional_calculus.rs) and [order conventions](../../../docs/src/tensors/caputo.md#integrate-a-history). For Decimal histories pass parsed Decimal orders and spacings, not F64 approximations. |
 | Recover tracer order and diffusivity with a CPU fPINN | [inverse_fpinn.rs](../../../clumsy-tensor/examples/inverse_fpinn.rs) and [data split and training budget](../../../docs/src/tensors/caputo.md#infer-tracer-transport) |
 
 These applications live in `clumsy-tensor` examples. Read

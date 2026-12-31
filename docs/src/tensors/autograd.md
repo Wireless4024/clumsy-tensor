@@ -1032,6 +1032,7 @@ preserving actual seed/direction history. Ordinary and transposed 1D/2D
 convolutions support both operand tangents and closed bilinear input/weight
 adjoints; original geometry and actual opposite-operand/seed histories preserve
 mixed Hessian terms. These families use matching F32/F64 cotangents.
+Ordinary CPU Conv1D also accepts matching DECIMAL128 or DECIMAL512 cotangents.
 Deterministic same-owner checkpoint regions also support graph VJP and both
 JVP modes when tracked ports and differentiable outputs have matching dense
 primal and cotangent domains. Distinct per-port identities preserve nonleaf/repeated inputs, and

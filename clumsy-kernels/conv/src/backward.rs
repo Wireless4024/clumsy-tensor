@@ -332,11 +332,13 @@ where
         },
     );
 }
-macro_rules! exports {($($name:ident=>($ty:ty,$grad:ty,$out:ty)),+) => {paste::paste! {$(
+macro_rules! exports {($($(#[$cfg:meta])? $name:ident=>($ty:ty,$grad:ty,$out:ty)),+) => {paste::paste! {$(
+    $(#[$cfg])?
     #[clumsy_compute::kernel(launch=input_plan, admit=input_admit, entry = Input)]
     /// # Safety
     /// backward::map's input-gradient shape, coordinate, address and lifetime contract.
     pub unsafe fn [<clumsy_conv_input_backward_ $name>](args:ConvBackwardArgs<$ty,$grad,$out>) {map::<$ty,$grad,$out,true>(&args);}
+    $(#[$cfg])?
     #[clumsy_compute::kernel(launch=weight_plan, admit=weight_admit, entry = Weight)]
     /// # Safety
     /// backward::map's weight-gradient shape, coordinate, address and lifetime contract.
@@ -352,6 +354,8 @@ macro_rules! exports {($($name:ident=>($ty:ty,$grad:ty,$out:ty)),+) => {paste::p
     }
 }};}
 exports!(f32=>(f32,f32,f32),f64=>(f64,f64,f64),
+    #[cfg(clumsy_host)] decimal128=>(clumsy_compute::BigDecimal<3>,clumsy_compute::BigDecimal<3>,clumsy_compute::BigDecimal<3>),
+    #[cfg(clumsy_host)] decimal512=>(clumsy_compute::BigDecimal<15>,clumsy_compute::BigDecimal<15>,clumsy_compute::BigDecimal<15>),
     f16_f32=>(clumsy_compute::F16,f32,f32),
     bf16=>(clumsy_compute::BF16,clumsy_compute::BF16,clumsy_compute::BF16),
     bf16_f32=>(clumsy_compute::BF16,f32,f32),

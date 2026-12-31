@@ -80,7 +80,7 @@ pub unsafe fn conv1d<T: ConvValue>(args: &impl Conv1dArgsView<T>) {
         return;
     }
     #[cfg(not(clumsy_spirv))]
-    if crate::pointwise::dispatch(&crate::pointwise::Lifted1d(args)) {
+    if T::pointwise(&crate::pointwise::Lifted1d(args)) {
         return;
     }
     let dense = Dense4::new_unchecked([args.output_channels() as usize, 1, args.output_length() as usize]);

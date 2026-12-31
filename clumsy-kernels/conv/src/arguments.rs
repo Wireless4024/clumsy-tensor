@@ -81,11 +81,18 @@ pub struct ConvTranspose1dArgs<T> {
 pub trait ConvValue: MemoryValue {
     /// Whether this storage type supplies the BF16 pointwise matrix worker.
     const POINTWISE_MATRIX: bool = false;
-    type Accumulator: clumsy_compute::subgroup::ShuffleValue;
+    type Accumulator: Copy;
     fn zero() -> Self::Accumulator;
     fn accumulate(sum: Self::Accumulator, x: Self, w: Self) -> Self::Accumulator;
     fn combine(a: Self::Accumulator, b: Self::Accumulator) -> Self::Accumulator;
     fn finish(sum: Self::Accumulator) -> Self;
+    /// Try the cooperative pointwise path. Wide accumulators cannot be shuffled.
+    /// # Safety
+    /// The view and launch must satisfy the ordinary convolution contract.
+    #[cfg(not(clumsy_spirv))]
+    unsafe fn pointwise(_args: &impl Conv2dArgsView<Self>) -> bool {
+        false
+    }
     /// # Safety
     /// POINTWISE_MATRIX is true, and the view satisfies the selected pointwise
     /// matrix layout, complete-subgroup launch and shared-memory contract.
@@ -94,7 +101,17 @@ pub trait ConvValue: MemoryValue {
         unreachable!("this convolution dtype has no matrix worker");
     }
 }
+macro_rules! cooperative {
+    () => {
+        #[cfg(not(clumsy_spirv))]
+        #[inline(always)]
+        unsafe fn pointwise(args: &impl Conv2dArgsView<Self>) -> bool {
+            crate::pointwise::dispatch(args)
+        }
+    };
+}
 macro_rules! integers {($($ty:ty),+) => {$(impl ConvValue for $ty {
+    cooperative!();
     type Accumulator=Self;
     #[inline(always)] fn zero()->Self {0}
     #[inline(always)] fn accumulate(sum:Self,x:Self,w:Self)->Self {sum.wrapping_add(x.wrapping_mul(w))}
@@ -103,6 +120,7 @@ macro_rules! integers {($($ty:ty),+) => {$(impl ConvValue for $ty {
 })+};}
 integers!(u8, u16, u32, i64);
 macro_rules! floats {($($ty:ty),+) => {$(impl ConvValue for $ty {
+    cooperative!();
     type Accumulator=Self;
     #[inline(always)] fn zero()->Self {0.}
     #[inline(always)] fn accumulate(sum:Self,x:Self,w:Self)->Self {sum+x*w}
@@ -110,7 +128,24 @@ macro_rules! floats {($($ty:ty),+) => {$(impl ConvValue for $ty {
     #[inline(always)] fn finish(sum:Self)->Self {sum}
 })+};}
 floats!(f32, f64);
+#[cfg(clumsy_host)]
+impl<const N: usize> ConvValue for clumsy_compute::BigDecimal<N> {
+    type Accumulator = Self;
+    fn zero() -> Self {
+        Self::ZERO
+    }
+    fn accumulate(sum: Self, x: Self, w: Self) -> Self {
+        sum + x * w
+    }
+    fn combine(a: Self, b: Self) -> Self {
+        a + b
+    }
+    fn finish(sum: Self) -> Self {
+        sum
+    }
+}
 macro_rules! narrow {($($ty:ty),+) => {$(impl ConvValue for $ty {
+    cooperative!();
     type Accumulator=f32;
     #[inline(always)] fn zero()->f32 {0.}
     #[inline(always)] fn accumulate(sum:f32,x:Self,w:Self)->f32 {sum+x.to_f32()*w.to_f32()}
@@ -119,6 +154,7 @@ macro_rules! narrow {($($ty:ty),+) => {$(impl ConvValue for $ty {
 })+};}
 narrow!(clumsy_compute::F16);
 impl ConvValue for clumsy_compute::BF16 {
+    cooperative!();
     const POINTWISE_MATRIX: bool = true;
     type Accumulator = f32;
     #[inline(always)]

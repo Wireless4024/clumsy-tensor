@@ -13,11 +13,24 @@ use crate::{
     transpose1d,
 };
 
+macro_rules! conv1d {
+    ($name:ident => $ty:ty) => {
+        paste::paste! {
+            #[clumsy_compute::kernel(launch=reference::plan, admit=reference::admit, entry = ())]
+            /// # Safety
+            /// Arguments satisfy reference::conv1d's complete shape and memory contract.
+            pub unsafe fn [<clumsy_conv1d_ $name>](args:Conv1dArgs<$ty>) {reference::conv1d(&args);}
+        }
+    };
+}
+
+#[cfg(clumsy_host)]
+conv1d!(decimal128 => clumsy_compute::BigDecimal<3>);
+#[cfg(clumsy_host)]
+conv1d!(decimal512 => clumsy_compute::BigDecimal<15>);
+
 macro_rules! exports {($($name:ident=>$ty:ty),+) => {paste::paste! {$(
-    #[clumsy_compute::kernel(launch=reference::plan, admit=reference::admit, entry = ())]
-    /// # Safety
-    /// Arguments satisfy reference::conv1d's complete shape and memory contract.
-    pub unsafe fn [<clumsy_conv1d_ $name>](args:Conv1dArgs<$ty>) {reference::conv1d(&args);}
+    conv1d!($name => $ty);
 
     #[clumsy_compute::kernel(launch=conv2d::plan, admit=conv2d::admit, entry = ())]
     /// # Safety
@@ -37,6 +50,8 @@ macro_rules! exports {($($name:ident=>$ty:ty),+) => {paste::paste! {$(
 )+
     #[cfg(test)]
     pub(crate) fn capabilities(rows: &mut std::vec::Vec<crate::capabilities::Row>) {
+        rows.push(crate::capabilities::entry(clumsy_conv1d_decimal128::TYPED));
+        rows.push(crate::capabilities::entry(clumsy_conv1d_decimal512::TYPED));
         $(
         rows.push(crate::capabilities::entry([<clumsy_conv1d_ $name>]::TYPED));
         rows.push(crate::capabilities::entry([<clumsy_conv2d_ $name>]::TYPED));

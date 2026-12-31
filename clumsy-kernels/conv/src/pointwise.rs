@@ -194,7 +194,9 @@ pub(crate) fn plan<T: ConvValue>(
 
 #[cfg(not(clumsy_spirv))]
 #[inline(always)]
-pub(crate) unsafe fn dispatch<T: ConvValue>(args: &impl Conv2dArgsView<T>) -> bool {
+pub(crate) unsafe fn dispatch<T: ConvValue<Accumulator: clumsy_compute::subgroup::ShuffleValue>>(
+    args: &impl Conv2dArgsView<T>,
+) -> bool {
     use clumsy_compute::element::{
         Dense4,
         Strides4,
@@ -298,7 +300,7 @@ pub(crate) struct Geometry {
 
 #[cfg(not(clumsy_spirv))]
 #[inline(always)]
-pub(crate) unsafe fn map<T: crate::arguments::ConvValue>(
+pub(crate) unsafe fn map<T: ConvValue<Accumulator: clumsy_compute::subgroup::ShuffleValue>>(
     source: impl clumsy_compute::memory::Memory<T>,
     weight: impl clumsy_compute::memory::Memory<T>,
     output: impl clumsy_compute::memory::Memory<T, Access: clumsy_compute::memory::Writable>,
