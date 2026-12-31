@@ -67,6 +67,13 @@ apt-fast install -y --no-install-recommends \
 test -r /usr/lib/llvm-23/lib/libPolly.a
 test -r /usr/lib/llvm-23/lib/libPollyISL.a
 
+if [[ "$variant" == nvidia ]]; then
+    # NVIDIA's base configures its repository. nvcc brings ptxas and libdevice
+    # without the development image's full set of math libraries.
+    cuda_minor="${CUDA_VERSION%.*}"
+    apt-fast install -y --no-install-recommends "cuda-nvcc-${cuda_minor/./-}"
+fi
+
 if [[ "$variant" == amdgpu || "$variant" == full ]]; then
     curl -fsSL https://repo.radeon.com/rocm/rocm.gpg.key \
         | gpg --batch --yes --dearmor -o /etc/apt/keyrings/rocm.gpg
@@ -76,16 +83,20 @@ if [[ "$variant" == amdgpu || "$variant" == full ]]; then
     printf 'Package: *\nPin: release o=repo.radeon.com\nPin-Priority: 600\n' \
         > /etc/apt/preferences.d/rocm-pin-600
     apt-get update
-    apt-fast install -y --no-install-recommends \
-        rocm-hip-runtime hip-dev hipcc rocm-llvm rocm-device-libs \
-        hipblaslt rocm-smi-lib rocprofiler-sdk hsa-amd-aqlprofile libxml2
+    # Rust uses the host LLVM tools and ROCm bitcode, not hipcc's LLVM stack.
+    packages=(hip-runtime-amd rocm-device-libs)
+    binaries=(/opt/rocm/lib/libamdhip64.so.7)
+    if [[ "$variant" == full ]]; then
+        # hip-dev pulls in hipcc and ROCm LLVM; its lld needs libxml2.
+        packages+=(rocm-hip-runtime hip-dev hipblaslt rocm-smi-lib rocprofiler-sdk hsa-amd-aqlprofile libxml2)
+        binaries+=(/opt/rocm/lib/llvm/bin/clang++ /opt/rocm/lib/llvm/bin/lld /opt/rocm/lib/librocprofiler-sdk.so.1)
+    fi
+    apt-fast install -y --no-install-recommends "${packages[@]}"
     printf '%s\n' /opt/rocm/lib > /etc/ld.so.conf.d/rocm.conf
     ldconfig
     test -r /opt/rocm/amdgcn/bitcode/ocml.bc
     test -r /opt/rocm/amdgcn/bitcode/ockl.bc
-    # ROCm's lld also needs libxml2 on Ubuntu 24.04.
-    for binary in /opt/rocm/lib/llvm/bin/clang++ /opt/rocm/lib/llvm/bin/lld \
-        /opt/rocm/lib/libamdhip64.so /opt/rocm/lib/librocprofiler-sdk.so.1; do
+    for binary in "${binaries[@]}"; do
         libraries="$(ldd "$binary")"
         if [[ "$libraries" == *"not found"* ]]; then
             printf 'Unresolved libraries for %s:\n%s\n' "$binary" "$libraries" >&2

@@ -105,9 +105,8 @@ depends on its target.
   `clumsy-gymnasium` and `clumsy-reinforcement-learning` are not on the
   registry: build them from a checkout, or take the inference executable from a
   [release](https://github.com/Wireless4024/clumsy-tensor/releases). The
-  workspace is developed and tested from a checkout, so a
-  [local checkout](README.md#develop-in-a-local-devcontainer) or a
-  [Codespace](README.md#try-in-github-codespaces) is the well-trodden start.
+  workspace is developed and tested from a [local checkout](README.md#develop-in-a-local-devcontainer).
+  You can also [try small CPU examples in your browser](README.md#try-it-in-your-browser).
 - **Nightly Rust, permanently.** The checked-in `nightly-2026-12-16` is the last
   known working toolchain. Each release updates the pin after validating a
   newer nightly. Newer nightlies are intended to work; the date is a

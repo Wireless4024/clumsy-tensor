@@ -54,11 +54,9 @@ Help us learn, build, and make that promise real.
 - **Explore the math.** Forward, reverse and Taylor-mode autodiff,
   [fractional calculus](docs/src/tensors/caputo.md), quantized weights and
   extended-precision arithmetic share the same tensor stack.
-- **Start small, on CPU.** The [first example](#run-a-small-cpu-example) needs no
-  model download and no GPU. Build in a
-  [local devcontainer](#develop-in-a-local-devcontainer); a small
-  [Codespace](#try-in-github-codespaces) suits reading code, editing and
-  lightweight checks.
+- **Start small, on CPU.** [Try the examples in your browser](#try-it-in-your-browser)
+  or [run `hello_tensor` locally](#run-a-small-cpu-example). Neither needs a GPU
+  or a model download.
 - **Expect an alpha, nightly-Rust workspace.** APIs may change before 1.0, and
   [dependency use is lightly exercised](STATUS.md#ground-rules). CUDA is the main
   optimization target; HIP has less tuning, and CPU is an unoptimized correctness
@@ -98,6 +96,13 @@ For the rest of the workspace, use the [guide's task index](docs/src/index.md),
 [workspace map](#workspace-layers), or [environment-variable reference](docs/src/getting-started/environment.md).
 
 ## First run
+
+### Try it in your browser
+
+Open [Your first tensor](https://clumsy-tensor.pages.dev/getting-started/first-tensor#try-it-in-your-browser).
+In the **Tensor** example, choose **Edit**, change `5.0` to `7.0` and choose
+**Run**. The sum changes from `6` to `8`. The first run asks before downloading
+the Rust compiler and libraries. Your code compiles and runs in the tab.
 
 ### Run a small CPU example
 
@@ -158,38 +163,10 @@ cd clumsy-tensor
 Open the checkout in RustRover or a Dev Containers-compatible editor and start
 the development container. The default prepares Ubuntu 24.04, the pinned Rust
 toolchain and LLVM 23 for source generation and editor support. It runs on CPU;
-CUDA/ROCm development images and GPU access are opt-in. See
+GPU tools, device access and Python test references are opt-in. See
 [container setup](docs/src/getting-started/devcontainers.md) for editor and plain
 Docker workflows, or [installation](docs/src/getting-started/installation.md) to
 install the tools directly on your host.
-
-### Try in GitHub Codespaces
-
-Small GitHub Codespaces are convenient for browsing the source, editing an
-example and running lightweight checks. Cold release builds can take tens of
-minutes on a small machine, and model inference can also be slow. Prefer a local
-devcontainer for regular builds and execution. See the [Codespaces resource limits](docs/src/getting-started/devcontainers.md#small-codespaces)
-before starting a larger workload.
-
-Open [the repository](https://github.com/Wireless4024/clumsy-tensor), select the
-branch you want to explore, then choose **Code → Codespaces → Create codespace**.
-[GitHub's creation guide](https://docs.github.com/en/codespaces/developing-in-a-codespace/creating-a-codespace-for-a-repository)
-covers the available options. Use the CPU default; the small `hello_tensor` example
-above also works in Codespaces, but Cargo must build its dependencies before the first run.
-
-Release builds in the container enable incremental compilation for later edits.
-See [build-cache guidance](docs/src/getting-started/devcontainers.md#release-builds-while-editing)
-for the disk-space tradeoff and how to turn it off, or
-[prebuild setup](docs/src/getting-started/devcontainers.md#codespaces-prebuilds)
-to prepare the environment before opening it.
-
-For edit/build cycles, opt into [faster CPU compilation](docs/src/getting-started/devcontainers.md#faster-cpu-compilation)
-with `--features fast-cpu-compile`. It reduces compiler work on selected CPU
-kernel workers and can substantially slow CPU execution; leave it off for
-normal runtime benchmarks.
-
-The inference dashboard is not yet qualified for Codespaces' HTTPS forwarding;
-see the [dashboard access limitation](docs/src/getting-started/devcontainers.md#codespaces-dashboard-access).
 
 ## Worked examples
 

@@ -20,10 +20,8 @@ For regular development, compilation and larger example runs, use a local
 [devcontainer](devcontainers.md) on a host with enough CPU and memory for the
 workload, with RustRover or a Dev Containers-compatible editor. The default runs
 on CPU and includes the LLVM 23 host SDK for intrinsic generation and editor
-support. NVIDIA-only, AMDGPU-only and combined variants add
-GPU SDKs, with GPU access opt-in. Small [Codespaces](devcontainers.md#small-codespaces)
-are convenient for reading code, editing and lightweight checks; builds and larger
-CPU workloads can be slow on a small machine.
+support. [Choose a GPU variant](devcontainers.md#choose-a-variant-in-the-editor)
+for native kernel builds. Device access is separate and opt-in.
 
 After host setup, [check your first tensor on CPU](first-tensor.md). CPU-only Tensor use
 does not need the LLVM SDK below. Building `clumsy-gpu-intrinsics`, including

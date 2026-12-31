@@ -1,32 +1,26 @@
 # Development containers
 
-Use a local devcontainer on a host with enough CPU and memory for regular
-development, compilation and larger example runs. Small Codespaces are
-convenient for reading code, editing and lightweight checks; their available CPU
-can make builds and larger workloads slow.
-See the [Codespaces resource limits](../docs/src/getting-started/devcontainers.md#small-codespaces).
+Use a local devcontainer to build and run Clumsy from a checkout. To try a few
+examples without installing anything, [run them in the book](https://clumsy-tensor.pages.dev/getting-started/first-tensor#try-it-in-your-browser).
 
 Open [devcontainer.json](devcontainer.json), select one Dockerfile and uncomment
 the GPU flags in `runArgs` only for devices available on your host. The default
 is `Dockerfile`: Ubuntu 24.04, the pinned Rust toolchain and the LLVM 23 host SDK,
 with CPU execution and `ubuntu` as the development user. All device flags are
-commented. NVIDIA-only, AMDGPU-only and combined SDK images remain selectable.
+commented. Choose `Dockerfile.nvidia` or `Dockerfile.amdgpu` for a single
+backend's Rust kernel builds, or `Dockerfile.full` for both backends, vendor
+BLAS and the HIP development tools.
 
 See the [development-container guide](../docs/src/getting-started/devcontainers.md)
 for RustRover, host builds, smoke checks, optional SSH, Codespaces prebuilds and
 later GHCR images. Build from the repository root so the shared setup and
 `rust-toolchain.toml` are in the build context.
 
-For Codespaces, use the CPU default and enable repository prebuilds through
-**Settings → Codespaces → Set up prebuild**. The guide's
-[prebuild setup](../docs/src/getting-started/devcontainers.md#codespaces-prebuilds)
-covers branch/configuration selection and refresh triggers. Selecting a Dockerfile
-does not enable a GitHub-side prebuild by itself.
-
 ## Optional test-reference environment
 
-The editor enables `INSTALL_TEST_REFERENCES`; plain Docker builds default it to
-`false`. When enabled, the image installs `/opt/clumsy-test-references` and selects
+Set `INSTALL_TEST_REFERENCES` to `"true"` in the editor configuration or pass
+`--build-arg INSTALL_TEST_REFERENCES=true` to Docker. Both default to off.
+When enabled, the image installs `/opt/clumsy-test-references` and selects
 it through `CLUMSY_TEST_PYTHON`, without changing Python's `PATH`. NVIDIA/full use
 CUDA PyTorch; CPU/AMDGPU use CPU PyTorch. See the
 [container options](../docs/src/getting-started/devcontainers.md#optional-test-reference-environment)
@@ -67,9 +61,9 @@ slow CPU execution. Omit it for normal runtime benchmarks.
   host generation tools does not activate NVPTX/AMDGPU branches in rust-analyzer.
   See the guide's
   [editor target boundary](../docs/src/getting-started/devcontainers.md#generated-intrinsics-and-editor-targets).
-- **Storage:** native variants carry large vendor SDKs. Check the Docker host's
-  available storage before selecting them. Prebuilds move setup earlier but keep
-  the installed image's storage footprint.
+- **Storage:** the full image includes both vendor stacks. Use a
+  [single-backend image](../docs/src/getting-started/devcontainers.md#choose-a-variant-in-the-editor)
+  if you only need to build kernels for one vendor.
 - **Codespaces browser access:** forwarding port 8000 does not establish dashboard
   compatibility with the remote HTTPS URL. The inference server currently accepts
   localhost or literal-IP Host values and matching HTTP origins. Browser-only

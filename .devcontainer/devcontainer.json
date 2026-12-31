@@ -7,8 +7,8 @@
     // "dockerfile": "Dockerfile.nvidia",
     // "dockerfile": "Dockerfile.amdgpu",
     "context": "..",
-    // Optional Python fixture/reference tools; plain Docker builds default off.
-    "args": { "INSTALL_TEST_REFERENCES": "true" }
+    // Opt in to PyTorch and the Python fixture generators when needed.
+    "args": { "INSTALL_TEST_REFERENCES": "false" }
   },
   "remoteUser": "ubuntu",
   // Startup only uses root to map device groups; development commands use ubuntu.
