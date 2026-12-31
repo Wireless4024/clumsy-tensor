@@ -53,7 +53,7 @@ fn caches<B: NativeLoader>(tf32: bool) {
 
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "requires CUDA sm_89+ and a matching NN image with PTX 8.4+"]
+#[ignore = "requires CUDA sm_89+ and a matching NN image"]
 fn cuda_cache() {
     caches::<clumsy_gpu_driver::Cuda>(true);
 }

@@ -56,17 +56,32 @@ impl ForwardShape {
     pub fn keys(&self) -> u32 {
         Self::columns(self.dim, self.padding_mask)
     }
-    /// Budget two resident blocks per compute unit. Take the fewest
-    /// nonredundant partitions within 85% of the best wave efficiency.
-    pub fn splits(&self, units: u32, keys: u32) -> u32 {
-        let jobs = self.tile_count as u64 * u64::from(work_heads(self.heads, self.kv_heads, self.grouped));
+    fn jobs(&self) -> u64 {
+        self.tile_count as u64 * u64::from(work_heads(self.heads, self.kv_heads, self.grouped))
+    }
+    /// Workspace bound for this query geometry at any length up to `max_len`.
+    /// The most efficient split count at capacity need not bound shorter runs.
+    pub fn split_limit(&self, units: u32, keys: u32) -> u32 {
+        let jobs = self.jobs();
         let slots = u64::from(units) * 2;
         if jobs == 0 || jobs as f32 >= 0.8 * slots as f32 || self.padding_mask {
             return 1;
         }
+        self.max_len
+            .div_ceil(keys)
+            .clamp(1, slots.min(MAX_SPLITS as u64) as u32)
+    }
+    /// Budget two resident blocks per compute unit. Take the fewest
+    /// nonredundant partitions within 85% of the best wave efficiency.
+    pub fn splits(&self, units: u32, keys: u32) -> u32 {
+        let limit = self.split_limit(units, keys);
+        if limit == 1 {
+            return 1;
+        }
+        let jobs = self.jobs();
+        let slots = u64::from(units) * 2;
         let blocks = self.max_len.div_ceil(keys);
-        let mut candidates = (1..=blocks.min(slots.min(MAX_SPLITS as u64) as u32))
-            .filter(|&s| s == 1 || blocks.div_ceil(s) != blocks.div_ceil(s - 1));
+        let mut candidates = (1..=limit).filter(|&s| s == 1 || blocks.div_ceil(s) != blocks.div_ceil(s - 1));
         let efficiency = |s: u32| {
             let work = jobs * u64::from(s);
             work as f32 / work.div_ceil(slots) as f32

@@ -11,7 +11,7 @@
 mod backward;
 mod combine;
 mod forward;
-#[cfg(any(clumsy_host, clumsy_hip, clumsy_cuda_cap = "mma_m16n8k32_fp8_f32"))]
+#[cfg(any(clumsy_host, clumsy_hip, target_feature = "sm_89"))]
 pub mod fp8;
 mod full;
 pub use backward::*;

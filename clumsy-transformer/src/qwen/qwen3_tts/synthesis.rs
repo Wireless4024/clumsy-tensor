@@ -762,7 +762,7 @@ struct GenerationPlan {
     upload: u64,
 }
 
-fn stack_work(c: &generator::StackConfig, rows: usize, capacity: usize, sms: usize) -> Result<u64> {
+fn stack_work(c: &generator::StackConfig, rows: usize, capacity: usize, units: u32) -> Result<u64> {
     // Conservative explicit backing for a layer's hidden/projection/MLP/rotary
     // tensors and FA2 output/split workspace. BF16 storage is charged at F32 width
     // here to cover normalization/cast working values without hidden conversion.
@@ -771,37 +771,25 @@ fn stack_work(c: &generator::StackConfig, rows: usize, capacity: usize, sms: usi
         bytes(4, &[rows, c.backbone.intermediate_size, 3])?,
         bytes(4, &[rows, c.backbone.num_attention_heads, c.backbone.head_dim, 5])?,
         bytes(4, &[rows, c.backbone.num_key_value_heads, c.backbone.head_dim, 4])?,
-        attention_work(&c.backbone, rows, rows, sms)?.max(attention_work(&c.backbone, 1, capacity, sms)?),
+        attention_work(&c.backbone, rows, rows, units)?.max(attention_work(&c.backbone, 1, capacity, units)?),
         bytes(4, &[rows, c.vocab_size])?,
     ])
 }
-fn attention_work(c: &crate::qwen::dense::Config, rows: usize, keys: usize, sms: usize) -> Result<u64> {
-    let tile_rows = if c.head_dim <= 256 { 64 } else { 32 };
-    let tiles = rows.div_ceil(tile_rows);
-    let work_heads = if rows == 1 {
-        let group = c
-            .num_attention_heads
-            .checked_div(c.num_key_value_heads)
-            .context("TTS attention needs KV heads")?;
-        c.num_key_value_heads
-            .checked_mul(group.div_ceil(tile_rows))
-            .context("TTS attention work extent overflow")?
-    } else {
-        c.num_attention_heads
+fn attention_work(c: &crate::qwen::dense::Config, rows: usize, keys: usize, units: u32) -> Result<u64> {
+    use clumsy_kernels::nn::flash;
+    ensure!(c.num_key_value_heads != 0, "TTS attention needs KV heads");
+    let tiles = rows.div_ceil(flash::ROWS);
+    let shape = flash::ForwardShape {
+        heads: c.num_attention_heads.try_into()?,
+        kv_heads: c.num_key_value_heads.try_into()?,
+        tile_count: tiles.try_into()?,
+        dim: c.head_dim.try_into()?,
+        max_len: keys.try_into()?,
+        window: 0,
+        grouped: rows == 1,
+        padding_mask: false,
     };
-    // The owner caps split-KV at 128 and one split per key block, and uses one
-    // split when query tiles already occupy the device. Sixteen is the smallest
-    // exported key tile, so this bounds every successful inference dispatch.
-    let splits = if sms == 0
-        || tiles
-            .checked_mul(work_heads)
-            .context("TTS attention tile extent overflow")? as f32
-            >= 0.8 * sms as f32
-    {
-        1
-    } else {
-        128.min(sms).min(keys.div_ceil(16))
-    };
+    let splits = shape.split_limit(units, shape.keys()) as usize;
     add(&[
         bytes(2, &[rows, c.num_attention_heads, c.head_dim])?,
         if splits > 1 {
@@ -822,17 +810,18 @@ fn attention_work(c: &crate::qwen::dense::Config, rows: usize, keys: usize, sms:
         bytes(4, &[keys.div_ceil(16)])?,
         bytes(4, &[rows, 3])?,
         bytes(4, &[tiles, 6])?,
+        bytes(4, &[2])?, // One sequence's tile range.
     ])
 }
 fn generator_work(c: &generator::Config, rows: usize, capacity: usize, device: &Device) -> Result<u64> {
     let t = &c.talker_config;
     let p = &t.code_predictor_config;
-    let sms = match device {
+    let units = match device {
         Device::Cpu => 0,
         #[cfg(feature = "cuda")]
-        Device::Cuda(native) => native.gpu().compute_unit_count as usize * 2,
+        Device::Cuda(native) => native.gpu().compute_unit_count,
         #[cfg(feature = "hip")]
-        Device::Hip(native) => native.gpu().compute_unit_count as usize * 2,
+        Device::Hip(native) => native.gpu().compute_unit_count,
         _ => anyhow::bail!("TTS workspace planning requires CPU, CUDA or HIP"),
     };
     add(&[
@@ -840,8 +829,8 @@ fn generator_work(c: &generator::Config, rows: usize, capacity: usize, device: &
         p.backbone.cache_bytes(16)?,
         bytes(4, &[rows, t.text_hidden_size, 6])?,
         bytes(4, &[16, t.stack.backbone.hidden_size, 3])?,
-        stack_work(&t.stack, rows, capacity, sms)?,
-        stack_work(p, 2, 16, sms)?,
+        stack_work(&t.stack, rows, capacity, units)?,
+        stack_work(p, 2, 16, units)?,
     ])
 }
 
@@ -870,6 +859,20 @@ mod tests {
             let waveform = Tensor::from_slice_on(&samples, &[1, 1, samples.len()], &Device::Cpu).await?;
             assert!(read_waveform(waveform, 1).await.is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn attention_workspace_covers_wide_head_prefill_splits() -> Result<()> {
+        let c = serde_json::from_value(serde_json::json!({
+            "hidden_act":"silu", "hidden_size":16384, "intermediate_size":32768,
+            "num_hidden_layers":2, "num_attention_heads":32, "num_key_value_heads":4,
+            "head_dim":512, "max_position_embeddings":128, "rms_norm_eps":1e-6
+        }))?;
+        // Two query tiles leave room for both key panels to run in parallel.
+        let output = 2 * 128 * 32 * 512;
+        let partials_and_lse = 4 * 2 * 128 * 32 * (512 + 1);
+        assert!(attention_work(&c, 128, 128, 76)? >= output + partials_and_lse);
         Ok(())
     }
 

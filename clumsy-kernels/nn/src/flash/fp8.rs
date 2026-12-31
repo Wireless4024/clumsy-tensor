@@ -9,9 +9,9 @@ use clumsy_compute::F8E4M3FN as Fp8;
 mod adjoint;
 pub use adjoint::*;
 
-// All three atoms have the same lane-to-cell mapping as the BF16 atom on
-// their respective targets. Wave64 widens in registers, not in the cache.
-#[cfg(any(clumsy_host, clumsy_cuda_cap = "mma_m16n8k32_fp8_f32", clumsy_gfx12_wave32_wmma))]
+// Online softmax shares BF16's lane-to-cell mapping. Keep the packed
+// CUDA layout even when the matrix step widens E4M3FN in registers.
+#[cfg(any(clumsy_host, clumsy_cuda, clumsy_gfx12_wave32_wmma))]
 type Step = clumsy_compute::nn::tile::mma::Mma<Fp8>;
 #[cfg(all(clumsy_hip, not(clumsy_gfx12_wave32_wmma)))]
 type Step = clumsy_compute::nn::tile::Fma<f32, 16, 2, 8, Fp8>;

@@ -304,8 +304,8 @@ release page references for reuse; they do not shrink the allocation. Live lanes
 protected session prefixes and cached descendants can retain shared pages.
 
 On CUDA, the [FP8 cache format](../tensors/paged-attention.md#scaled-fp8-attention)
-requires an image built for SM89 or later with PTX 8.4 or later. Without the
-FP8 matrix instructions, the image omits the attention kernel and `--kv-format fp8`
+requires an image built for SM89 or later. Images for earlier targets
+omit the attention kernel and `--kv-format fp8`
 fails at the first attention. Choose `bf16` or `q8_0` instead.
 
 Resident mode forbids additional lower-tier KV preservation. The server defaults to Host;

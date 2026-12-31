@@ -134,7 +134,8 @@ fn narrowed_query_split_markers_and_admission() {
 #[test]
 fn basis_merge_skips_query_rounding() {
     let partial = [1., 1.0078125];
-    let lse = [0.; 2];
+    // Adding ln(2) to this common LSE rounds back to the original F32.
+    let lse = [16_777_216.; 2];
     let mut value = [0f32];
     let mut c = Combine {
         partial: Global::new(partial.as_ptr()),

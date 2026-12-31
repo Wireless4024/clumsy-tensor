@@ -105,7 +105,7 @@ cargo run --locked --release -p clumsy-transformer \
 Repeat with `fp8`, `q8_0` and `turboquant:6:4`, keeping the other arguments fixed.
 Use the same trained checkpoint and current native images, and reverse the format
 order when confirming a timing difference. Use one CUDA image throughout:
-[FP8 attention requires SM89 or later with PTX 8.4 or later](../docs/src/tensors/paged-attention.md#scaled-fp8-attention).
+[FP8 attention requires SM89 or later](../docs/src/tensors/paged-attention.md#scaled-fp8-attention).
 Qwen and Gemma have different format and generated-token replay eligibility;
 this supplied-token runner does not qualify their native replay performance.
 

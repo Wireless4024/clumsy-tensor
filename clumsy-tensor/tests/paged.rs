@@ -255,9 +255,7 @@ async fn dense_and_read_only_paged_windows_share_attention() -> Result<()> {
     }
     .max(2);
     for dim in [64, 128, 512] {
-        // D64 supplies enough head work to select M128 on native devices and
-        // crosses its second fragment and a later tile's tail. Paged metadata
-        // retains M64, so both traversal geometries share the window oracle.
+        // D64 crosses two full 64-row tiles and a tail in both layouts.
         let length = if dim == 64 { 147 } else { 49 };
         let blocks = if dim == 64 {
             (0..21).map(|i| (i * 8 + 6) % 21).collect::<Vec<u32>>()
@@ -741,7 +739,7 @@ async fn cuda_bf16_paged_gradients() -> Result<()> {
 }
 #[cfg(feature = "cuda")]
 #[clumsy_compute_macros::test]
-#[ignore = "requires SM89+ and current CUDA images built with PTX 8.4+"]
+#[ignore = "requires SM89+ and current CUDA images"]
 async fn cuda_sm89_fp8_empty_row_has_zero_gradients() -> Result<()> {
     let device = if let Ok(directory) = std::env::var("CLUMSY_TEST_KERNEL_IMAGES") {
         Device::cuda_with_images(

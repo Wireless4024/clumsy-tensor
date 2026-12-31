@@ -592,7 +592,7 @@ async fn attention(
     #[cfg(feature = "cuda")]
     let result = result.map_err(|error| match error.downcast_ref::<clumsy_kernels::SymbolError>() {
         Some(clumsy_kernels::SymbolError::Missing { .. }) if matches!(&device, Device::Cuda(_)) => {
-            error.context("the loaded CUDA image has no FP8 attention: build for sm_89 or later with PTX 8.4 or later")
+            error.context("the loaded CUDA image has no FP8 attention: build for sm_89 or later")
         }
         _ => error,
     });

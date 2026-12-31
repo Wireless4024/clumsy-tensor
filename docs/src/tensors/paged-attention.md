@@ -106,7 +106,7 @@ logical BF16/F32 inputs. Queries and K/V append independently accept dense value
 or tensor-scaled E4M3FN/E5M2 storage, including mixtures of those representations.
 See [scaled tensor storage](scaled-fp8.md) for the header and decode convention.
 On CUDA, [FP8 attention](../features/clumsy-kernels.md#kv-cache-and-encoded-attention)
-needs an image built for SM89 or later with PTX 8.4 or later. An older image
+needs an image built for SM89 or later. An image for an earlier target
 does not export it, and the first attention reports that.
 
 `paged::sdpa_fp8(query, key, value, position, scale, window)` explicitly selects
@@ -143,7 +143,9 @@ the scale when values fit and grow it only when needed. Growth requantizes valid
 prefix bytes with the old/new scale ratio; no-growth appends leave them unchanged.
 Repeated growth is not equivalent to quantizing a completed page once.
 
-CUDA uses FP8 matrix instructions. The [HIP matrix adapter](../backends/hip.md#fp8-matrix-adapter)
+CUDA uses FP8 matrix instructions with PTX 8.4 or later. Earlier PTX levels
+widen E4M3FN operands to F16 in registers and keep F32 accumulation.
+The [HIP matrix adapter](../backends/hip.md#fp8-matrix-adapter)
 uses native E4M3FN WMMA on gfx1200/gfx1201 wave32 and widens in registers otherwise.
 Q/K scales are applied before softmax, each page's V scale
 applies to its weighted contribution, and normalization spans all visible keys.

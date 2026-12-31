@@ -18,7 +18,7 @@ placement. Paged attention and KV compression can be used together.
 | Rust value | Parsed spelling | Requirement |
 | --- | --- | --- |
 | `KvFormat::Bf16` | `bf16` | Dense BF16 history |
-| `KvFormat::Fp8` | `fp8` | Scaled E4M3FN pages; CUDA attention needs [SM89 or later and PTX 8.4 or later](paged-attention.md#scaled-fp8-attention) |
+| `KvFormat::Fp8` | `fp8` | Scaled E4M3FN pages; CUDA attention needs [SM89 or later](paged-attention.md#scaled-fp8-attention) |
 | `KvFormat::Q8_0` | `q8_0` | `ggml` feature |
 | `KvFormat::TurboQuant { k: 6, v: 4 }` | `turboquant:6:4` | Independent K/V widths from 1 through 8 |
 

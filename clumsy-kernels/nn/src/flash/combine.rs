@@ -75,8 +75,9 @@ where
             lanes.phase_linear(
                 #[inline(always)]
                 |_, (values, max, sum)| {
-                    for &x in values.iter() {
-                        *sum += weight(x, *max);
+                    for x in values {
+                        *x = weight(*x, *max);
+                        *sum += *x;
                     }
                 },
             );
@@ -88,14 +89,17 @@ where
             lanes.phase_linear(
                 #[inline(always)]
                 |i, (values, max, sum)| {
-                    let lse = if *sum == 0. { f32::INFINITY } else { *max + log(*sum) };
                     if i.is_multiple_of(32) && row(i) < rows && !a.final_lse.as_ptr().is_null() {
+                        let lse = if *sum == 0. { f32::INFINITY } else { *max + log(*sum) };
                         a.final_lse.set(row(i), lse);
                     }
+                    // At large scores, adding log(sum) to max can round away
+                    // the entire correction. Normalize in the shifted frame.
+                    let inv = if *sum == 0. { 0. } else { 1. / *sum };
                     for (j, &x) in values.iter().enumerate() {
                         let split = j * 32 + i as usize % 32;
                         if split < a.splits as usize {
-                            weights.set(split * BATCH + i as usize / 32, weight(x, lse));
+                            weights.set(split * BATCH + i as usize / 32, x * inv);
                         }
                     }
                 },

@@ -512,8 +512,9 @@ Widening GEMM images stage F16 instead and use the ordinary F16 step:
 `mma::Mma<F16, A>` on CUDA and HIP with matching half matrix instructions,
 `Fma` otherwise. This includes F16 WMMA for raw FP8 with F16 sums on
 gfx12 wave32.
-Scaled FP8 attention on HIP keeps the bytes in shared memory and widens
-in registers when the FP8 matrix step is unavailable.
+Scaled E4M3FN attention keeps the bytes in shared memory. On CUDA `sm_89+`
+below PTX 8.4 the K32 step widens in registers for two F16 K16 steps with
+F32 accumulation. HIP without FP8 WMMA widens in registers for F32 FMA.
 
 ## Instruction gates
 

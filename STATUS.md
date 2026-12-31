@@ -140,7 +140,7 @@ one CPU fallback, for a dynamic-provider device such as WGPU, is off until you
   accumulate in F32. They decline F16 accumulation and use full F32 inputs even
   when TF32 is permitted. Scaled and weight-only FP8 kernels have no shader entry.
 - **FP8 paged attention on CUDA.** [FP8 attention](docs/src/tensors/paged-attention.md#scaled-fp8-attention)
-  requires an SM89+ image with PTX 8.4 or later. With an older image,
+  requires an image built for SM89 or later. With an older target,
   `Fp8PagedKv`, `sdpa_fp8` and `--kv-format fp8` fail at the first attention.
   Use the BF16 or Q8_0 cache format instead.
 - **FP8 `AbsMax` on small workgroups.** The [grid encoders](docs/src/features/clumsy-kernels.md#data-shader-entries)

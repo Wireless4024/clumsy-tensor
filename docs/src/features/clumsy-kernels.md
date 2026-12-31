@@ -581,8 +581,9 @@ use these entries on native backends. Only F32 and BF16 slabs have shader writer
 
 The encoded FlashAttention entries support head widths 1–512. Q8_0 and
 TurboQuant decode the current panel to BF16, not the whole history. Both are
-forward only. Scaled FP8 attention requires CUDA `sm_89+` with PTX 8.4 or
-later, or a CPU or HIP build. HIP uses native FP8 matrix instructions on
+forward only. Scaled FP8 attention runs on CPU, CUDA `sm_89+` and HIP. CUDA
+uses native FP8 matrix instructions from PTX 8.4 and widens to F16 below
+that level. HIP uses native FP8 matrix instructions on
 `gfx1200`/`gfx1201` wave32 and widens in registers otherwise. For first-order
 straight-through gradients, save the **unsplit** output and natural-log LSE.
 Prepare delta with F32 dO and supply its E4M3FN encoding to backward. dQ, dK

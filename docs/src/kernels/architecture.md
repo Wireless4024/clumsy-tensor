@@ -58,10 +58,10 @@ without a processor do. Use the combined instruction predicates emitted by
 with the actual compiler processor feature. A crate has these predicates only
 when its build script prints them with `TargetProfile::emit_cfgs`; anywhere else
 the name is an undeclared `cfg`. The processor sets the lowest level that
-compiles, 7.8 for `sm_89`. Where a specific export needs an instruction,
-check the loaded image before dispatch. For example, [dense FP8](alu-gemm.md#raw-fp8)
-can widen inputs to F16, but [paged FP8 attention](../tensors/paged-attention.md#scaled-fp8-attention)
-requires both `sm_89` or later and PTX 8.4 or later.
+compiles, 7.8 for `sm_89`. Distinguish an export's target from its arithmetic:
+[paged FP8 attention](../tensors/paged-attention.md#scaled-fp8-attention)
+requires an `sm_89+` image, but below PTX 8.4 it widens the FP8 operands
+in registers rather than issuing FP8 matrix instructions.
 
 Report compilation, native correctness, and measured performance separately.
 For example, a compatible target whose image builds but has not run on hardware

@@ -177,6 +177,34 @@ mod cuda {
     operand!(F16, F16, mma_m16n8k16_row_col_f16_f16);
     #[cfg(clumsy_cuda_cap = "mma_m16n8k32_fp8_f32")]
     operand!(crate::F8E4M3FN, f32, mma_m16n8k32_row_col_f32_e4m3_e4m3_f32);
+    // Older PTX on SM89+ can load the same K32 fragments but cannot issue
+    // FP8 MMA. Widen each K16 half in registers. Each lane's four adjacent
+    // K terms become two pairs in the same permutation for A and B, so the
+    // F16 instructions keep the FP8 output layout without a lane exchange.
+    #[cfg(all(target_feature = "sm_89", not(clumsy_cuda_cap = "mma_m16n8k32_fp8_f32")))]
+    impl Operand<f32> for crate::F8E4M3FN {
+        type Acc = [f32; 8];
+        const ZERO: Self::Acc = [0.; 8];
+
+        #[inline(always)]
+        unsafe fn mac(a: [u32; 4], b: [u32; 4], acc: &mut Self::Acc) {
+            use crate::{
+                Cast,
+                F8E4M3FNx2,
+            };
+            let widen = |word: u32| {
+                [word as u16, (word >> 16) as u16].map(|pair| F8E4M3FNx2::from_bits(pair).conv::<F16x2>().to_bits())
+            };
+            #[rustc_unroll(full)]
+            for k in 0..2 {
+                let [x0, x1] = widen(a[2 * k]);
+                let [y0, y1] = widen(a[2 * k + 1]);
+                let [u0, u1] = widen(b[k]);
+                let [v0, v1] = widen(b[k + 2]);
+                unsafe { <F16 as Operand<f32>>::mac([x0, y0, x1, y1], [u0, u1, v0, v1], acc) };
+            }
+        }
+    }
     #[cfg(clumsy_cuda_cap = "mma_m16n8k32_fp8_f32")]
     operand!(crate::F8E5M2, f32, mma_m16n8k32_row_col_f32_e5m2_e5m2_f32);
     #[cfg(clumsy_cuda_cap = "mma_m16n8k32_fp8_f16")]

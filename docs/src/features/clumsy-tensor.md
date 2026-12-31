@@ -824,7 +824,7 @@ be accepted. See [model loading](../models/loading.md) and
 | --- | --- | --- | --- | --- |
 | `Bf16PagedKv` | BF16 or F32 projections and queries | Yes | BF16 or F32 append to BF16 storage; streaming with optional window | First order for BF16 projections, including Vulkan SPIR-V |
 | `F32PagedKv` | F32 | Yes | F32 append and QK → softmax → AV forward, no sliding window | No |
-| `Fp8PagedKv`, `sdpa_fp8` | BF16 or F32 projections, scaled FP8 storage | Yes; CUDA needs [SM89 or later and PTX 8.4 or later](../tensors/paged-attention.md#scaled-fp8-attention) | No | First order, straight-through |
+| `Fp8PagedKv`, `sdpa_fp8` | BF16 or F32 projections, scaled FP8 storage | Yes; CUDA needs [SM89 or later](../tensors/paged-attention.md#scaled-fp8-attention) | No | First order, straight-through |
 | `TurboQuantPagedKv` | BF16 projections, 1 to 8 bits each for keys and values | Yes | No | No |
 | `Q8PagedKv`, with `ggml` | BF16 projections | Yes | No | No |
 | `sdpa`, `sdpa_masked_window`, `sdpa_noncausal` | BF16 keys and values, BF16 or F32 queries | Yes | Vulkan SPIR-V | First order with BF16 Q/K/V |
