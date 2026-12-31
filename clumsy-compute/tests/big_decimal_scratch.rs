@@ -7,7 +7,9 @@ use clumsy_compute::{
     DType,
     DecimalError,
     DecimalScratch,
+    FusedMulAdd,
     MathContext,
+    RegisteredDecimal,
     RoundingMode,
     memory::{
         Access,
@@ -22,9 +24,15 @@ use clumsy_compute::{
     },
     ops::{
         Add,
+        Affine,
         BinaryOp,
+        Fma,
         Mul,
+        Policy,
         Sub,
+        TernaryBackward,
+        TernaryOp,
+        UnaryOp,
     },
 };
 use core::{
@@ -147,7 +155,10 @@ fn parts<const N: usize>(memory: &Opaque<BigDecimal<N>>, value: BigDecimal<N>) {
         assert_eq!(unsafe { words.get(at) }, word, "word {at}");
     }
 }
-fn default_entries<const N: usize>() {
+fn default_entries<const N: usize>()
+where
+    BigDecimal<N>: RegisteredDecimal,
+{
     let mut a_owner = Buffer::<_, 3>::new();
     let a = guarded(&mut a_owner);
     let mut b_owner = Buffer::<_, 3>::new();
@@ -183,6 +194,24 @@ fn default_entries<const N: usize>() {
         parts(&a, case.a);
         parts(&b, case.b);
     }
+    // Reuse the dirty banks with an aliased read: (1+u)*(1-u)-1 = -u².
+    let p = BigDecimal::<N>::max_precision() as i32;
+    let ten_p = (0..p).fold(BigInteger::<N>::ONE, |n, _| n * BigInteger::TEN);
+    let x = BigDecimal::from_parts(ten_p + BigInteger::ONE, p);
+    let y = BigDecimal::from_parts(ten_p - BigInteger::ONE, p);
+    let z = BigDecimal::NEG_ONE;
+    let expected = BigDecimal::from_parts(-BigInteger::ONE, 2 * p);
+    write(&a, x);
+    write(&b, y);
+    let op = Fma(Policy::Approx);
+    unsafe {
+        op.scalar_into(a.read_only(), b.read_only(), &raw const z, out, scratch);
+        parts(&out, expected);
+        Affine { mul: y, add: z }.scalar_into(a.read_only(), out, scratch);
+        parts(&out, expected);
+        op.scalar_into(a.read_only(), b.read_only(), b.read_only(), out, scratch);
+        parts(&out, BigDecimal::TWO); // 2 - u - u² rounds to two.
+    }
     guards(&mut a_owner);
     guards(&mut b_owner);
     guards(&mut out_owner);
@@ -192,6 +221,51 @@ fn default_entries<const N: usize>() {
 fn decimal_markers_use_only_limb_io_and_reuse_uninitialized_then_dirty_workspace() {
     default_entries::<3>();
     default_entries::<15>();
+}
+
+#[test]
+fn decimal_fma_aligns_before_checking_scale_and_rounding_ties() {
+    fn check<const N: usize>()
+    where
+        BigDecimal<N>: RegisteredDecimal,
+        Fma: TernaryBackward<
+                BigDecimal<N>,
+                Output = BigDecimal<N>,
+                InputGrad = BigDecimal<N>,
+                OutputGrad = BigDecimal<N>,
+            >,
+    {
+        let p = BigDecimal::<N>::max_precision() as i32;
+        let ten_p = (0..p).fold(BigInteger::<N>::ONE, |n, _| n * BigInteger::TEN);
+        let one = BigDecimal::<N>::ONE;
+        let zero = BigDecimal::<N>::ZERO;
+        let tiny = BigDecimal::from_parts(BigInteger::ONE, i32::MAX);
+        let tie = BigDecimal::from_parts(ten_p + BigInteger::from(5), p);
+        let next = BigDecimal::from_parts(ten_p + BigInteger::TEN, p);
+        let below = BigDecimal::from_parts(ten_p - BigInteger::ONE, p);
+        // A remote nonzero tail breaks an exact half-even tie in either
+        // operand, even when the product scale exceeds the stored range.
+        assert_eq!(tie.mul_add_full(one, zero), one);
+        assert_eq!(tie.mul_add_full(one, tiny), next);
+        assert_eq!(tie.mul_add_full(one, -tiny), one);
+        assert_eq!(tiny.mul_add_approx(tiny, tie), next);
+        assert_eq!((-tiny).mul_add_full(tiny, tie), one);
+        assert_eq!(zero.mul_add_full(tiny, tie), one);
+        // The low term has twice the stored digit count. Despite the large
+        // scale gap it contributes one full ulp just below the decade.
+        let unit = BigDecimal::from_parts(ten_p, p);
+        assert_eq!(unit.mul_add_full(BigDecimal::from_parts(-ten_p, 2 * p), one), below);
+        // At the scale floor the product alone would require p+1 digits.
+        // The exact cancellation leaves a single unit at that scale.
+        let high = BigDecimal::from_parts(ten_p / BigInteger::TEN, i32::MIN);
+        let decade = BigDecimal::from_parts(BigInteger::ONE, -1);
+        let offset = BigDecimal::from_parts(BigInteger::ONE - ten_p, i32::MIN);
+        let result = high.mul_add_full(decade, offset);
+        assert_eq!(result, BigDecimal::from_parts(BigInteger::ONE, i32::MIN));
+        assert_eq!(Fma::default().backward(one, below, zero, below, one), (below, one, one));
+    }
+    check::<3>();
+    check::<15>();
 }
 
 fn cooperative_references<const N: usize, const LANES: usize>()

@@ -124,6 +124,11 @@ decimal_rule!(crate::ops::UDiv<crate::BigDecimal<N>>, |op, _x, g| g / op.0);
 
 macro_rules! basic_rules {
     ($n:literal, $($_rest:tt)*) => {
+        rule!(
+            crate::BigDecimal<$n>,
+            crate::ops::Affine<crate::BigDecimal<$n>>,
+            |op, _x, _y, g| g * op.mul
+        );
         rule!(crate::BigDecimal<$n>, Sign, |_op, _x, _y, _g| {
             crate::BigDecimal::ZERO
         });

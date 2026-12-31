@@ -212,7 +212,7 @@ hold: its column says what runs on the device, not what the last resort adds.
 | `BitAnd`, `BitOr` | Same-type integer pairs | U8 | U8 |
 | Mixed operands | `Add` of BF16 and F32, giving BF16. `Add`, `Sub`, `Mul`, `Div` of C64 with F32 or C128 with F64 in either order, giving the complex type | Same as CPU | `Add` of BF16 and F32, giving BF16 |
 | `where_cond` | Masks U8, U16, U32, I64. Values F32, F64, DECIMAL128, DECIMAL512, F16, BF16, U8, U16, U32, I64 | The same without the decimals | The same without the decimals |
-| `Fma` | F32, F64, F8E4M3FN, F8E5M2 | F32, F64 | F32, F64, F8E4M3FN, F8E5M2 |
+| `Fma` | F32, F64, DECIMAL128, DECIMAL512, F8E4M3FN, F8E5M2 | F32, F64 | F32, F64, F8E4M3FN, F8E5M2 |
 | `clamp` with tensor bounds | BF16, F16, F32, F64, DECIMAL128, DECIMAL512 | The same without the decimals | The same without the decimals |
 
 On WGPU an entry runs where the device grants one of its [records](../backends/spirv.md#entry-records); one that computes in F64 needs 64-bit floats.
@@ -357,7 +357,8 @@ backward and accumulation.
 | `exp2`, `cbrt`, `expm1`, `log2`, `log10` | D | D | D | Yes | Records |
 | `relu`, `sign`, `ceil`, `floor`, `round`, `round_with`, `powi` | R, D, Narrow, BF16 | R, D | No | Through `apply` | Records |
 | `gelu`, `gelu_erf`, `sigmoid`, `silu`, `powf` | R, Narrow, BF16 | R | No | Through `apply` | Records |
-| `erf`, `normcdf`, `elu`, `affine` | R, F16, BF16 | R | No | Through `apply` | Records |
+| `affine` | R, D, F16, BF16 | R, D | No | Through `apply` | Records except for D |
+| `erf`, `normcdf`, `elu` | R, F16, BF16 | R | No | Through `apply` | Records |
 | `gamma`, `log_gamma`, `log_gamma_coefficient`, `digamma`, `polygamma` | D. R on the CPU only | The same | The same | Yes | Records |
 | `zeta`, `deflated_zeta`, `zeta_coefficient` | D | D | D | Yes | Records |
 | `operation::special::log_gamma_coefficients` | D. R on the CPU only | The same | The same | No | Rejects |
@@ -366,7 +367,7 @@ backward and accumulation.
 | `where_cond` | R, D, BF16. The mask is a constant | R, D | R, D | Yes | Rejects |
 | `clamp` with tensor bounds | R, D, BF16 | No | No | No | Rejects |
 | `apply(Clamp::new(min, max)?)` | R, D, F16, BF16 | R, D | No | Through `apply` | Records except for D |
-| `Fma` | R. F8E4M3FN and F8E5M2 with F32 cotangents on CPU and WGPU | R | R | No | Records |
+| `Fma` | R, D. F8E4M3FN and F8E5M2 with F32 cotangents on CPU and WGPU | R, D | R, D | No | Records |
 
 The piecewise operations use a zero gradient where they are flat, not a
 straight-through estimate. `maximum`, `minimum` and the `min` and `max`
@@ -549,7 +550,7 @@ caught by the aliased-mutation guard.
 | BF16 unary | Yes | Yes, where a BF16 backward entry exists | 30 operations with BF16 or F32 gradients |
 | F16 and raw FP8 unary | Yes, with F32 cotangents | F32 cotangents for all 30 F16 and four raw FP8 operations per format | Same as CUDA and HIP |
 | Arithmetic, `maximum`, `minimum`, `where_cond`, tensor-bound `clamp` | R, D, BF16 | R, BF16 | First order for F32, F64 and BF16, including BF16 + F32. Broadcast adjoints use F32 or F64 reductions |
-| `Fma` | R, raw FP8 | R | First order for F32, F64 and raw FP8. FP8 gradients use F32 |
+| `Fma` | R, D, raw FP8 | R | First order for F32, F64 and raw FP8. FP8 gradients use F32 |
 | Decimals | Yes | No | No |
 | Tracked `matmul` | Yes | Yes | [Dense products with F32 or BF16 gradients](#matmul-routes) |
 | Ordinary and transposed 1D and 2D convolution | R, F16 and BF16 | The same | [First order for the same types](#convolution-family) |

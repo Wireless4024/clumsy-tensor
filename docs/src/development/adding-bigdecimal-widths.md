@@ -80,8 +80,9 @@ or fractional powers on every large scalar.
 | Owner | Registration |
 | --- | --- |
 | `clumsy-kernels/binary/src/exports.rs` | Binary arithmetic and comparisons/min/max |
-| `clumsy-kernels/unary/src/unary_exports.rs` | Unary entries, including full-width scalar bounds and the U32 power exponent, with explicit host backward gradient storage and mapper |
+| `clumsy-kernels/unary/src/unary_exports.rs` | Unary entries, including full-width affine parameters, scalar bounds and the U32 power exponent, with explicit host backward gradient storage and mapper |
 | `clumsy-kernels/ternary/src/ternary.rs`, `ternary/src/clamp.rs` | Scalar `map` selection for U8/U16/U32/I64 masks and broadcast tensor clamp |
+| `clumsy-kernels/ternary/src/fma.rs` | Fused multiply-add with three tensor operands |
 | `clumsy-kernels/data/src/exports.rs` | Fill and copy |
 | `data/src/cast.rs`, `data/src/checked_cast.rs` | Binary conversion pairs |
 | `clumsy-kernels/reduce/src/exports.rs` | Sum entry with explicit input/accumulator widths |
@@ -234,6 +235,7 @@ kernels that are not compiled.
 | `execution.rs`, `execution/unary.rs` | Typed scalar traversal and operation admission |
 | `data.rs` | Typed constants, exact ones, copy |
 | `cast.rs`, `reduce.rs`, `selection.rs`, `selection/clamp.rs` | Family dispatch |
+| `operation/fma.rs` | Fused ternary signature, execution and derivative admission |
 | `nn.rs`, `nn/backward.rs` | Portable matmul dispatch and same-width graph-capable matrix derivatives |
 | `execution/family.rs`, `autograd/leaf.rs` | Gradient services and same-width decimal cotangents |
 | `tensor_mut.rs` | Gradient accumulation |

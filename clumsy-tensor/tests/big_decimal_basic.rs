@@ -1,7 +1,11 @@
 use clumsy_compute::{
     BigDecimal,
     BigInteger,
-    ops::RoundMode,
+    ops::{
+        Fma,
+        Policy,
+        RoundMode,
+    },
 };
 use clumsy_tensor::{
     Clamp,
@@ -14,8 +18,11 @@ use clumsy_tensor::{
         backward,
         grad,
         jvp_graph,
+        taylor_graph,
         vjp_graph,
     },
+    capture,
+    operation::invoke,
 };
 
 macro_rules! width {
@@ -156,6 +163,96 @@ macro_rules! width {
                 values(grads.get(&hi)?.unwrap(), &[a, point(2, 2), point(5, 5)]).await?;
                 let empty = Tensor::from_slice::<D>(&[], &[0, 1])?;
                 assert_eq!(empty.clamp(&lo, &hi).await?.numel(), 0);
+                Ok(())
+            }
+
+            #[clumsy_compute_macros::test]
+            async fn fused_cancellation_and_affine() -> Result<()> {
+                // With u = 10^-places, (1+u)(1-u)-1 = -u². Neither rounding
+                // the product nor staging the factors in F64 retains this term.
+                let a = point(1, 1);
+                let b = point(1, -1);
+                let residual = D::from_parts(-BigInteger::ONE, 2 * $places);
+                let x = Tensor::from_slice(&[a, ONE], &[2])?.with_grad()?;
+                let w = Tensor::from_slice(&[b; 2], &[2])?;
+                let c = Tensor::from_slice(&[-ONE; 2], &[2])?;
+                let expected = [residual, point(0, -1)];
+                let captured = capture::with_capture(async {
+                    capture::input("x", &x)?;
+                    capture::input("w", &w)?;
+                    capture::input("c", &c)?;
+                    invoke(Fma(Policy::Approx), &[x.clone(), w, c]).await
+                })
+                .await?;
+                assert_eq!(captured.trace.nodes.len(), 1);
+                assert_eq!(captured.trace.nodes[0].operation.kind, "clumsy.math.fma");
+                values(&captured.output, &expected).await?;
+
+                let y = x.affine(b, -ONE).await?;
+                values(&y, &expected).await?;
+                let seed = Tensor::from_slice(&[ONE; 2], &[2])?.with_grad()?;
+                for d in derivatives(&x, &y, &seed, &[b; 2]).await? {
+                    values(&grad(&d.sum(.., false).await?, &[&seed]).await?[0], &[b; 2]).await?;
+                }
+                assert!(
+                    capture::with_capture(async {
+                        capture::input("x", &x)?;
+                        x.affine(b, -ONE).await
+                    })
+                    .await
+                    .is_err()
+                );
+                Ok(())
+            }
+
+            #[clumsy_compute_macros::test]
+            async fn fused_broadcast_and_derivatives() -> Result<()> {
+                let a = point(1, 1);
+                let b = point(1, -1);
+                let u = point(0, 1);
+                let x = Tensor::from_slice(&[ZERO, a, ZERO, ONE], &[2, 2])?
+                    .narrow(1, 1, 1)?
+                    .with_grad()?;
+                let w = Tensor::from_slice(&[b, ONE], &[2])?.with_grad()?;
+                let c = Tensor::from_slice(&[-ONE], &[])?.with_grad()?;
+                let y = invoke(Fma(Policy::Full), &[x.clone(), w.clone(), c.clone()]).await?;
+                values(&y, &[D::from_parts(-BigInteger::ONE, 2 * $places), u, -u, ZERO]).await?;
+                let seed = Tensor::from_slice(&[ONE, TWO, point(3, 0), point(4, 0)], &[2, 2])?;
+                let inputs = [&x, &w, &c];
+                let vjp = vjp_graph(&[(&y, &seed)], &inputs, Reject).await?;
+                let detached = backward(&y, Some(&seed), BackwardMode::Detached).await?;
+                for (i, expected) in [
+                    &[point(3, -1), point(7, -3)][..],
+                    &[point(4, 1), point(6, 2)],
+                    &[point(10, 0)],
+                ]
+                .iter()
+                .enumerate()
+                {
+                    values(&vjp[i], expected).await?;
+                    values(detached.get(inputs[i])?.unwrap(), expected).await?;
+                }
+                values(
+                    &grad(&vjp[0].sum(.., false).await?, &[&w]).await?[0],
+                    &[point(4, 0), point(6, 0)],
+                )
+                .await?;
+
+                let dx = Tensor::from_slice(&[ONE; 2], &[2, 1])?;
+                let dw = Tensor::from_slice(&[ONE; 2], &[2])?;
+                let dc = Tensor::from_slice(&[ONE], &[])?;
+                let first = [point(3, 0), point(3, 1), point(3, -1), point(3, 0)];
+                let jvp = jvp_graph(&[&y], &inputs, &[&dx, &dw, &dc], Reject).await?;
+                values(&jvp[0], &first).await?;
+                values(&grad(&jvp[0].sum(.., false).await?, &[&x]).await?[0], &[TWO; 2]).await?;
+                let zx = Tensor::from_slice(&[ZERO; 2], &[2, 1])?;
+                let zw = Tensor::from_slice(&[ZERO; 2], &[2])?;
+                let zc = Tensor::from_slice(&[ZERO], &[])?;
+                let series = taylor_graph(&[&y], &inputs, &[&[&dx, &zx], &[&dw, &zw], &[&dc, &zc]], Reject).await?;
+                values(&series[1][0], &first).await?;
+                values(&series[2][0], &[ONE; 4]).await?;
+                let empty = Tensor::from_slice::<D>(&[], &[0, 1])?;
+                assert_eq!(invoke(Fma::default(), &[empty, w, c]).await?.numel(), 0);
                 Ok(())
             }
 

@@ -127,7 +127,8 @@ macro_rules! narrow_elu {
 }
 narrow_elu!(F16, BF16);
 
-/// One fused floating multiply-add, or wrapping integer multiply then add.
+/// One fused multiply-add for binary floats and registered decimals, or
+/// wrapping integer multiply then add.
 /// Constants retain their dtype and do not become Tensor operands.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, crate::ShaderArg)]

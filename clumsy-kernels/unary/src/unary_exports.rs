@@ -418,6 +418,7 @@ macro_rules! decimal_basic {
     ($n:literal, $_guard:literal, $_root:literal, $_special:literal, $tag:ident) => {
         paste::paste! {
             unary_table! {
+                [<clumsy_affine_ $tag>]: (Affine<clumsy_compute::BigDecimal<$n>>, clumsy_compute::BigDecimal<$n>, Affine<clumsy_compute::BigDecimal<$n>>), value => value, self => *self; unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
                 [<clumsy_sign_ $tag>]: (Sign, clumsy_compute::BigDecimal<$n>, ()), () => Sign, self => (); unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
                 [<clumsy_floor_ $tag>]: (Floor, clumsy_compute::BigDecimal<$n>, ()), () => Floor, self => (); unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
                 [<clumsy_ceil_ $tag>]: (Ceil, clumsy_compute::BigDecimal<$n>, ()), () => Ceil, self => (); unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];

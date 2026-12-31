@@ -194,6 +194,7 @@ fn decimal_entries_carry_the_operation_and_its_full_parameter() {
             check(Round(RoundMode::NearestAway), x);
             check(Relu, x);
             check(Clamp::new(lo, hi).unwrap(), x);
+            check(clumsy_compute::ops::Affine { mul: lo, add: hi }, x);
             check(UPowi(5), x);
         }};
     }

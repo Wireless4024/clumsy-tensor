@@ -152,6 +152,9 @@ where the target has no native one.
 
 Integers have no `Fma`. The F32 and F64 rows call the core `mul_add`, which
 always rounds once; LLVM picks an instruction or a library call for it.
+For DECIMAL128 and DECIMAL512, `Full` and `Approx` both keep the exact
+product through addition. `Fma` and `Affine` round only the final sum,
+half-even, to 28 or 144 significant digits respectively.
 
 Which row applies is a build setting as well as an argument:
 
@@ -183,7 +186,7 @@ prototype with their own
 | `FloatExpansion32<N>`, `FloatExpansion64<N>` | `Identity`, `Neg`, `Abs`, `Sign`, `Ceil`, `Floor`, `Round`, `Trunc`, `Sqr`, `Cube`, `Sqrt`, `Rsqrt`, `Recip`, `Cbrt`, `Exp`, `Exp2`, `Expm1`, `Log`, `Log1p`, `Log2`, `Log10`, `Sin`, `Cos`, `Tan`, `Asin`, `Acos`, `Atan`, `Sinh`, `Cosh`, `Asinh`, `Acosh`, `Atanh`, `Tanh` | `Add`, `Sub`, `Mul`, `Div`, `Powf`, `Powi`, `Atan2`, `Hypot`, `Ldexp`, `Nroot`, `Pown` and the comparisons; also `Fma` |
 | `BigInteger<N>` | `Identity`, `Neg`, `Not`, `Sqr`, `Cube` | `Add`, `Sub`, `Mul`, `Div`, `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr` and the comparisons |
 | `UBigInteger<N>` | `Identity`, `Not`, `Sqr`, `Cube`, `Sqrt` | The same as `BigInteger<N>` |
-| `BigDecimal<N>` | `Identity`, `Neg`, `Abs`, `Sign`, `Ceil`, `Floor`, `Round`, `Relu`, `Clamp`, `Sqr`, `Cube`, `Sqrt`, `Rsqrt`, `Recip`, `Cbrt`, `Exp`, `Exp2`, `Expm1`, `Log`, `Log1p`, `Log2`, `Log10`, `Sin`, `Cos`, `Tanh`, `Gamma`, `LogGammaCoefficient`, `Polygamma`, `ZetaCoefficient`, `TanhSlope` | `Add`, `Sub`, `Mul`, `Div`, `Powi` (U32 exponent), `Maximum`, `Minimum` and the comparisons |
+| `BigDecimal<N>` | `Identity`, `Neg`, `Abs`, `Sign`, `Ceil`, `Floor`, `Round`, `Relu`, `Clamp`, `Affine`, `Sqr`, `Cube`, `Sqrt`, `Rsqrt`, `Recip`, `Cbrt`, `Exp`, `Exp2`, `Expm1`, `Log`, `Log1p`, `Log2`, `Log10`, `Sin`, `Cos`, `Tanh`, `Gamma`, `LogGammaCoefficient`, `Polygamma`, `ZetaCoefficient`, `TanhSlope` | `Add`, `Sub`, `Mul`, `Div`, `Powi` (U32 exponent), `Maximum`, `Minimum` and the comparisons; also `Fma` |
 
 `Trunc`, `Cbrt`, `Exp2`, `Expm1`, `Log2`, `Tan`, `Acos`, `Atan`, `Sinh`,
 `Cosh`, the inverse hyperbolic functions, `Atan2`, `Hypot`, `Ldexp`, `Nroot`

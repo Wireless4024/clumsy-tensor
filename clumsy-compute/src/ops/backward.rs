@@ -12,7 +12,7 @@
 //! estimator for an encoder. Integer, bitwise and packed tuples remain unsupported.
 //! Rules differentiate the mathematical operation, not floating-point rounding.
 //! Fma's forward follows [FusedMulAdd](crate::FusedMulAdd); backward products use
-//! the built-in algebraic Mul.
+//! the built-in Mul, including same-width multiplication for registered decimals.
 //! No rule skips arithmetic just because an incoming gradient is numerically zero.
 //! <https://docs.jax.dev/en/latest/_autosummary/jax.custom_vjp.defvjp.html>
 //!
@@ -137,6 +137,11 @@ macro_rules! real_rules {
                 recipe::scalar(&Neg, grad, grad, grad)
             }
         }
+        fma_rule!($ty, $grad, $decode);
+    };
+}
+macro_rules! fma_rule {
+    ($ty:ty, $grad:ty, $decode:expr) => {
         impl TernaryBackward<$ty> for Fma {
             type InputGrad = $grad;
             type OutputGrad = $grad;
@@ -167,6 +172,16 @@ real_rules!(crate::F16, f32, crate::F16::to_f32);
 real_rules!(crate::BF16, f32, crate::BF16::to_f32);
 real_rules!(crate::F8E4M3FN, f32, crate::F8E4M3FN::to_f32);
 real_rules!(crate::F8E5M2, f32, crate::F8E5M2::to_f32);
+macro_rules! decimal_fma {
+    ($n:literal, $($_rest:tt)*) => {
+        fma_rule!(
+            crate::BigDecimal<$n>,
+            crate::BigDecimal<$n>,
+            core::convert::identity
+        );
+    };
+}
+crate::registered_decimal_widths!(decimal_fma);
 
 /// The donor's F32 Exp adjoint uses the actual output, never a recomputed Exp.
 /// FMA with negative zero preserves product semantics, without a zero-seed shortcut.

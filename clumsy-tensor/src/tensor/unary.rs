@@ -120,8 +120,9 @@ impl Tensor {
     pub async fn elu<P: TensorElement>(&self, alpha: P) -> Result<Self> {
         self.apply(clumsy_compute::ops::Elu(alpha)).await
     }
-    /// Fused floating multiply-add or wrapping integer affine map, in one traversal.
-    /// Both constants match the input dtype; F32/F64 input gradients multiply by mul.
+    /// Fused multiply-add or wrapping integer affine map, in one traversal.
+    /// Both constants match the input dtype. CPU decimals round the sum once,
+    /// half-even, and differentiate only the input, multiplying its seed by `mul`.
     pub async fn affine<T: TensorElement>(&self, mul: T, add: T) -> Result<Self> {
         self.apply(clumsy_compute::ops::Affine { mul, add }).await
     }

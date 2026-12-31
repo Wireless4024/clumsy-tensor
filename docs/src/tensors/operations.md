@@ -113,6 +113,11 @@ Tensor operations. All four additions have F32/F64 first-order gradients on
 CPU/CUDA/HIP. ELU chooses derivative one at zero; affine differentiates only the
 input, not its scalar constants. See [backward coverage](backward-coverage.md).
 
+On CPU, DECIMAL128 and DECIMAL512 support `x.affine(mul, add).await?` and
+`operation::invoke(Fma(policy), &[x, w, b]).await?` for broadcast tensors.
+Both round once after addition. Use `Fma` for trainable parameters, automatic
+Taylor coefficients or capture; see [Decimal arithmetic](../development/bigdecimal-scientific.md#execution-and-operation-surface).
+
 `gelu_erf()` selects the existing `GeluVariant::Full` forward and backward paths.
 It neither changes the default `gelu()` variant nor adds a duplicate kernel.
 Floating special-value behavior follows the selected operation; arithmetic does

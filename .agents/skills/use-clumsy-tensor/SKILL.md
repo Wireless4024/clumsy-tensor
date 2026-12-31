@@ -110,6 +110,9 @@ assert_eq!(z.as_slice::<f32>()?, &[3.0, 6.0]);
   use `x.powi(n)` with a `u32`, and `x.apply(Clamp::new(lo, hi)?)` for fixed
   same-width bounds. `x.clamp(&lo, &hi)` broadcasts tensor bounds and can
   differentiate them, but only at first order. Neither form captures decimals.
+- For a once-rounded Decimal multiply-add, use `x.affine(w, b).await?` with
+  same-width constants or `operation::invoke(Fma(policy), &[x, w, b]).await?`
+  with tensors. Only the tensor form can record Decimal capture.
 - Operators `&a + &b`, `&a * 2.0f32` and `-&a` return a `Pending` future that
   runs the named method when awaited; see
   [operator syntax](../../../docs/src/tensors/operations.md#operator-syntax-and-scalars).

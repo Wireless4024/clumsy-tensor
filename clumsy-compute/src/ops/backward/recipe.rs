@@ -285,6 +285,9 @@ macro_rules! recipe {
 }
 macro_rules! basic_recipes {
     ($ty:ty, $zero:expr) => {
+        recipe!($ty, Affine<$ty>, |op, a, _x, _y, g| a
+            .mul(g, &a.constant(op.mul).await?)
+            .await);
         // ReLU selects +0 on x <= 0, even for a nonfinite seed. NaN fails that
         // comparison and selects the actual seed. Multiplying by a numeric mask
         // would change both this isolation and the seed's continuation.
@@ -363,9 +366,6 @@ macro_rules! recipes {
             .await);
         recipe!($ty, UDiv<$ty>, |op, a, _x, _y, g| a
             .div_full(g, &a.constant(op.0).await?)
-            .await);
-        recipe!($ty, Affine<$ty>, |op, a, _x, _y, g| a
-            .mul(g, &a.constant(op.mul).await?)
             .await);
         recipe!($ty, Sqrt, |_op, a, _x, y, g| a
             .div(g, &a.mul(&a.constant(2.).await?, y).await?)

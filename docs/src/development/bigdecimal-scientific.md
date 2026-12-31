@@ -578,6 +578,8 @@ an exported CUDA/HIP decimal kernel.
 | Family | Forward | Derivative surface for registered decimals |
 | --- | --- | --- |
 | Add/Sub/Mul/Div | Scalar arithmetic with broadcasting | Terminal/graph VJP, JVP, Taylor |
+| `Fma` | Three broadcast operands, one rounding of the exact sum under either policy | Terminal/graph VJP, JVP and automatic Taylor |
+| `affine(mul, add)` | Same fused arithmetic with two same-width constants | Terminal/graph VJP and JVP for the input only |
 | Identity/Neg/Sqr/Cube | Scalar arithmetic | Terminal/graph VJP, JVP, Taylor/jet |
 | Sign/Floor/Ceil/Round | Ordered sign; all five `RoundMode` choices applied directly to the stored coefficient | Constant-zero VJP and JVP |
 | ReLU, fixed `Clamp` | Select a stored value or zero; scalar bounds must be ordered | Terminal/graph VJP and JVP; freeze the branch and retain the selected seed |
@@ -608,6 +610,15 @@ and output specification shares one exact owner.
 The same-width gradient policy is explicit: decimal leaves keep decimal
 cotangents. An F32 cotangent override rejects. Autograd differentiates the named
 real operation at the stored values, ignoring representation rounding.
+
+Use `operation::invoke(Fma(policy), &[x, w, b]).await?` for tensor operands,
+or `x.affine(w, b).await?` for constants. Both retain the exact product until
+addition so cancellation can expose digits that `x.mul(&w).await?` would lose.
+The final sum rounds half-even at 28 or 144 significant digits. Only the final
+scale must fit; failure follows the ordinary arithmetic panic contract. The
+single rounding applies to the forward value, not to a sequence of derivative
+products and reductions. `Fma` records its policy in capture. Decimal affine
+constants have no literal codec, so `affine` rejects capture.
 
 Abs and ReLU use derivative zero at the origin. Clamp passes the input seed
 at both endpoints. Neither clamp form supports decimal capture: scalar bounds
