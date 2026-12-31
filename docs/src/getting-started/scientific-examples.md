@@ -78,6 +78,125 @@ For both orbits, maximum relative energy drift fell from `1.446e-6` to
 not exactly unitary. The state is never renormalized, so the measured drift
 shows the timestep error, not physical loss of probability.
 
+## Prepare a Bell pair
+
+```sh
+CLUMSY_DEVICE=cpu cargo run --locked -j 6 -p clumsy-tensor \
+  --no-default-features --example two_qubit
+```
+
+A fair coin can reproduce a 50:50 split between `|00⟩` and `|11⟩`. It can't
+reproduce their quantum coherence. That's why [two_qubit.rs](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/two_qubit.rs)
+checks the relative phase. In the basis `|00⟩, |01⟩, |10⟩, |11⟩`, set `ℏ = 1`
+and apply two constant pulses, each with Hamiltonian `P/2` for a duration of `π/2`:
+
+1. `P = X ⊗ X` takes `|00⟩` to `(|00⟩ − i|11⟩)/√2`. The density matrix
+   entry `ρ[00,11]` is `i/2`.
+2. `P = Z ⊗ I` rotates the first qubit, giving the Bell state
+   `Φ+ = (|00⟩ + |11⟩)/√2` up to a global phase. Now `ρ[00,11] = 1/2`.
+
+The F64 model evolves the 15 real expectations `r_AB = Tr(ρ (A ⊗ B))` in
+`I, X, Y, Z` order on each qubit, omitting `II` because the trace is one.
+An independent [C128](../tensors/datatypes.md#complex-numbers) calculation
+evolves `ρ` directly as `U ρ U†`. Both use exact rotations for each constant
+pulse, not a timestep approximation.
+
+The example compares all 15 components and checks the trace initially and
+after each of eight equal steps per pulse. It uses all 16 pairs drawn from
+`|0⟩, |1⟩, |+x⟩, |+y⟩`, so even components that stay zero for `|00⟩` get
+tested. For `|00⟩` it also checks both coherences, the final state fidelity
+`(1 + r_XX − r_YY + r_ZZ)/4` against one and the six local expectations
+against zero. All absolute errors must be below `1e-12`.
+
+On CPU the largest component error was `1.888e-15`, and the Bell fidelity
+rounded to `1.000000000000000`. This measures state preparation in a closed
+system, not the fidelity of the entire gate.
+
+### Give the pulses a memory
+
+The same command runs [an implicit history solver](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/two_qubit/memory.rs).
+Let `s = t/τ` for a fixed reference time `τ`. Each pulse lasts one unit of
+`s`. From the same initial product states, solve
+`D_s^α ρ = −i g [P, ρ]/2` in Pauli coordinates. Here `g = π/2` is
+dimensionless; in physical time the coefficient would be `g/τ^α`.
+The [Caputo history](../tensors/caputo.md#differentiate-a-history) starts at
+zero and **does not reset** when `XX` switches to `ZI` after `s = 1`.
+
+The solver uses implicit L1 for `0 < α < 1` and its backward Euler limit at
+`α = 1`. Compare 16, 32 and 64 steps per pulse at matching times:
+
+| Order | Largest change, 16 → 32 | 32 → 64 | Bell fidelity at 64 |
+| --- | ---: | ---: | ---: |
+| 1 | 0.06817 | 0.03632 | 0.981096 |
+| 0.9 | 0.03969 | 0.02004 | 0.840561 |
+
+Even the ordinary solver loses fidelity at finite spacing. Don't count that
+loss as memory. Both final overlaps exceed `1/2`, the maximum for a separable
+state. At every sample, the example reconstructs the density matrix and checks
+unit trace, Hermiticity and positive semidefiniteness to `1e-12` without
+repairing the state. These are numerical checks on a synthetic model, not
+evidence for memory in a device.
+
+### Recover the order and pulse gains
+
+[The calibration experiment](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/two_qubit/inverse.rs)
+uses two separate shots at unit drive. For `XX` on `|00⟩`, measure
+`(ZI, −XY)`; for `ZI` on `|+x,0⟩`, measure `(XI, YI)`. Sample at `1/8`,
+`1/4`, `1/2`, `3/4` and `1` of the active pulse. The L1 simulator uses 256
+steps per pulse and adds fixed readout errors of at most `0.002` to the
+20 scalar observations.
+
+The fitter sees only those readings and the known experiment design. For each
+pair, it evaluates the first 32 terms of `Σ (i g s^α)^k / Γ(1 + α k)` rather
+than fitting the simulator's own grid. [Gauss–Newton](../training/optimizers.md)
+differentiates the series and minimizes half the sum of squared residuals.
+The search starts at `(0.85, 1.25, 1.25)` with order restricted to `0.7–1`
+and positive gains to `0.5–2`. On CPU it recovered `(0.9090, 1.3767, 0.9367)`
+for hidden `(α, g_XX, g_ZI) = (0.91, 1.38, 0.94)`.
+
+The held-out experiment applies **both** pulses to `|+y,0⟩`. Over all 15
+components in the second pulse, the 128-step prediction had RMSE `0.00212`
+against the clean 256-step simulation at matching times. This tests prediction,
+not uniqueness. Unknown drive scaling would be indistinguishable from a gain;
+the order is shared across the two calibrated drives, not a recovered general
+memory kernel.
+
+### Optimize an entangling gate
+
+A pulse can prepare the right Bell state and still get other inputs wrong.
+[The controller](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/two_qubit/control.rs)
+targets the entire ideal `XX` then `ZI` gate above. It scores the map from
+`s = 0` to `s = 2` with one unbroken history. Each command `u` is in
+`[0, 2.5]` and multiplies the fitted gain of its pulse. Starting at
+`π/(2 × fitted gain)` capped at `2.5`, the search tests eight neighboring
+command pairs within bounds. It halves the spacing from `0.25` over six
+rounds, using 32 steps per pulse. Only the fitted model guides the search.
+
+For four levels, [average gate fidelity](https://arxiv.org/abs/quant-ph/0205035)
+is `(4 + T)/20`, where `T` is the trace of the simulated map followed by the
+inverse ideal gate, acting on operators. The search computes `T` from the
+identity and all 15 Pauli directions. A separate C128 simulation evolves the
+16 product states by direct commutators and sums past density differences
+for L1. It uses the dual basis to compute `T` because the inputs aren't
+orthogonal. The two gate scores agreed within `1e-12` on the same grid.
+
+Freeze the commands and run C128 at **64 steps per pulse** with the hidden
+parameters, checking trace, Hermiticity and positivity at each step:
+
+| Commands | Average gate fidelity |
+| --- | ---: |
+| `π/2` on each drive, assuming unit gains | 0.795683 |
+| Correct only for the fitted gains | 0.875081 |
+| Optimize with memory: `(1.015962, 1.442531)` | 0.888531 |
+
+The optimized gate also gives Bell-state fidelity `0.870128` from `|00⟩`.
+Vary the hidden order by `±0.02` and each gain independently by `±5%`.
+Across all eight corners the optimized gate scored at least `0.866238`
+and beat the uncalibrated commands by at least `0.060380`. It did **not**
+always beat gain correction alone: the smallest paired difference was
+`−0.002534`. These are finite-grid checks of one pulse pair, not a global
+optimum or a robustness guarantee.
+
 ## Native build prerequisites
 
 Complete the [LLVM 23 host setup](installation.md#llvm-23-build-host): LLVM
