@@ -159,6 +159,21 @@ allows a parallel reduction across K for vectors and short stacks of rows.
 shared one-pass Welford algorithm, independently of this setting. Use independent
 accuracy checks as well as any operation-specific reference comparisons.
 
+## Odd column pitches in BF16 split K
+
+For `Fast` [BF16 split K](alu-gemm.md#split-k-for-bf16) with B contiguous
+along K and an odd column pitch in elements, rebuild the host and the CUDA
+or HIP NN image with:
+
+```sh
+export CLUMSY_CONFIG_SET='clumsy.numerical.policy=Fast,clumsy.gemm.bf16.odd_bt=On'
+```
+
+`clumsy.gemm.bf16.odd_bt` defaults to `Off`: the general worker handles odd
+pitches and the BT worker contains no odd-pitch loop. `On` extends that
+worker rather than adding an entry. It can make even-pitch products slightly
+slower. The host checks for the matching export before selecting the worker.
+
 ## Scalar S8 encoding
 
 `clumsy.quantization.strategy` selects the scale fit for the private

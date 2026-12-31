@@ -300,7 +300,7 @@ mod tests {
             split_bf16: false,
             split_bf16_f32: false,
             split_packed_bf16_f32: false,
-            split_bt_words: false,
+            split_bt: false,
             split_edges: false,
             split_wave: false,
         };

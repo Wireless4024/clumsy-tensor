@@ -15,6 +15,10 @@ use clumsy_kernels_nn::gemm::{
     HalfImage,
     select_bf16,
     select_f16,
+    split::{
+        BT_PARTS,
+        ODD_BT,
+    },
 };
 
 fn f32_image(gpu: Gpu) -> F32Image {
@@ -32,7 +36,7 @@ fn compact(gpu: Gpu) -> HalfImage {
         split_bf16: false,
         split_bf16_f32: false,
         split_packed_bf16_f32: false,
-        split_bt_words: false,
+        split_bt: false,
         split_edges: false,
         split_wave: false,
         wide_f16_f32: false,
@@ -452,7 +456,7 @@ fn gemm_menu_rechecks_bound_panels_precision_and_split_limits() {
         split_bf16: true,
         split_bf16_f32: true,
         split_packed_bf16_f32: true,
-        split_bt_words: true,
+        split_bt: true,
         split_edges: true,
         split_wave: true,
         ..compact(gpu())
@@ -501,6 +505,13 @@ fn gemm_menu_rechecks_bound_panels_precision_and_split_limits() {
         }
         assert_eq!(widths.contains(&64), fast && backend == Backend::Hip);
         assert_eq!(widths.contains(&16), fast && backend == Backend::Hip);
+
+        // An odd pitch can be tuned on the small tile, never the paired one.
+        let mut odd = fp;
+        odd.rhs_strides[1] += 1;
+        let mut bt = split::splits_bf16_f32(&odd, &image, 4).filter(|s| s.partial.name() == BT_PARTS.name());
+        assert_eq!(bt.next().map(|s| s.geometry()), (fast && ODD_BT).then_some((32, 4)));
+        assert!(bt.next().is_none());
     }
 }
 
@@ -883,7 +894,7 @@ fn gemm_bf16_f32_bt_ranks_whole_packets_against_long_masked_copies() {
         split_bf16_f32: true,
         split_packed_bf16_f32: true,
         split_edges: true,
-        split_bt_words: true,
+        split_bt: true,
         ..compact(gpu())
     };
     let fast = matches!(NumericalPolicy::default(), NumericalPolicy::Fast);
@@ -904,7 +915,7 @@ fn gemm_bf16_f32_bt_ranks_whole_packets_against_long_masked_copies() {
     let staggered = select_bf16_f32(&args, Some(&image));
     assert_eq!(
         staggered.split.map(|s| s.partial.name()),
-        fast.then_some("clumsy_gemm_bf16_f32_bt_word_parts")
+        fast.then_some(BT_PARTS.name())
     );
 
     // The third round of 32² tiles has only six jobs. Halves can
@@ -974,7 +985,7 @@ fn gemm_bf16_vectors_rank_complete_plans_with_the_bound_pitches() {
             split_bf16: true,
             split_bf16_f32: true,
             split_packed_bf16_f32: true,
-            split_bt_words: true,
+            split_bt: true,
             split_edges: true,
             ..compact(Gpu {
                 backend,
@@ -1139,7 +1150,7 @@ fn gemm_bf16_vectors_rank_complete_plans_with_the_bound_pitches() {
         assert_eq!(fp.direct.name(), "clumsy_gemm_bf16_f32_packed_32x32");
         assert_eq!(bf.split.is_some(), backend == Backend::Hip);
         if let Some(split) = bf.split {
-            assert_eq!(split.partial.name(), "clumsy_gemm_bf16_f32_bt_word_parts");
+            assert_eq!(split.partial.name(), BT_PARTS.name());
             assert_eq!(split.scratch_len(), 2 * 7232);
         }
 
@@ -1302,7 +1313,7 @@ fn gemm_bf16_split_k_ranks_staging_against_vectors_and_direct_tiles() {
             split_bf16: true,
             split_bf16_f32: true,
             split_packed_bf16_f32: true,
-            split_bt_words: true,
+            split_bt: true,
             split_edges: true,
             split_wave: backend == Backend::Hip,
             ..compact(Gpu {
@@ -1333,12 +1344,28 @@ fn gemm_bf16_split_k_ranks_staging_against_vectors_and_direct_tiles() {
             assert_eq!(bf.scratch_len(), 8 * 5 * 608);
             assert_eq!(fp.scratch_len(), 4 * 5 * 608);
 
+            // Odd BT columns can use the masked copy but not word loads.
+            // Keep the gather's plane count, even where aligned BT would use fewer.
+            let mut odd = dense_args(513, 47, 5120, true);
+            odd.rhs_strides[1] += 1;
+            let odd = Bf16Args { gemm: odd, ..args };
+            let prior = HalfImage {
+                split_bt: false,
+                ..image
+            };
+            let general = select_bf16(&odd, Some(&prior)).split.unwrap();
+            let masked = select_bf16(&odd, Some(&image)).split.unwrap();
+            assert_eq!(general.partial.name(), "clumsy_gemm_bf16_f32_parts");
+            let expected = if ODD_BT { BT_PARTS } else { general.partial };
+            assert_eq!(masked.partial.name(), expected.name());
+            assert_eq!(masked.geometry(), general.geometry());
+
             // 90 square tiles. HIP has 48 paired jobs per plane, including
             // the short pair. CUDA can keep K64 copies only with halves.
             let mut staggered = dense_args(192, 480, 3200, true);
             staggered.rhs_strides[1] += 6;
             let plan = select_bf16_f32(&staggered, Some(&image)).split.unwrap();
-            assert_eq!(plan.partial.name(), "clumsy_gemm_bf16_f32_bt_word_parts");
+            assert_eq!(plan.partial.name(), BT_PARTS.name());
             let (parts, jobs) = if backend == Backend::Hip { (4, 192) } else { (2, 180) };
             assert_eq!(plan.scratch_len(), parts * 192 * 480);
             let (first, _) = plan.bind(core::ptr::null_mut());
@@ -1663,9 +1690,8 @@ fn gemm_bf16_split_k_checks_both_packet_orders_and_whole_partitions() {
             function: &resources(),
         };
         let worker = clumsy_gemm_bf16_f32_packed_parts::TYPED;
-        let words = clumsy_kernels_nn::gemm::split::clumsy_gemm_bf16_f32_bt_word_parts::TYPED;
-        let with_words = HalfImage {
-            split_bt_words: true,
+        let with_bt = HalfImage {
+            split_bt: true,
             ..image
         };
         // Origins stand in for device addresses. Both workers admit the
@@ -1696,9 +1722,9 @@ fn gemm_bf16_split_k_checks_both_packet_orders_and_whole_partitions() {
             (pitched(928, 64), cuda),  // 116 groups on CUDA after switching to halves.
         ] {
             let base = select_bf16_f32(&view, Some(&image)).split.unwrap();
-            let selected = select_bf16_f32(&view, Some(&with_words)).split.unwrap();
+            let selected = select_bf16_f32(&view, Some(&with_bt)).split.unwrap();
             assert_eq!(base.partial.name(), worker.name());
-            let expected = if prefer { words } else { worker };
+            let expected = if prefer { BT_PARTS } else { worker };
             assert_eq!(selected.partial.name(), expected.name());
             assert_eq!(selected.scratch_len(), base.scratch_len());
         }
@@ -1759,12 +1785,12 @@ fn gemm_bf16_split_k_checks_both_packet_orders_and_whole_partitions() {
             let (packet, _) = split.bind(core::ptr::null_mut());
             assert_eq!(split.partial.name() == worker.name(), packed);
             assert_eq!(worker.plan(&packet, &(), &context).is_ok(), packed);
-            let selected = select_bf16_f32(&view, Some(&with_words)).split.unwrap();
-            let needs_words = view.rhs_strides == padded.rhs_strides;
-            assert_eq!(selected.partial.name() == words.name(), needs_words);
+            let selected = select_bf16_f32(&view, Some(&with_bt)).split.unwrap();
+            let needs_bt = view.rhs_strides == padded.rhs_strides || (ODD_BT && view.rhs_strides == [1, 5121]);
+            assert_eq!(selected.partial.name() == BT_PARTS.name(), needs_bt);
             assert_eq!(selected.scratch_len(), split.scratch_len());
-            let supports_words = needs_words || (packed && view.rhs_strides[0] == 1);
-            assert_eq!(words.plan(&packet, &(), &context).is_ok(), supports_words);
+            let supports_bt = needs_bt || (packed && view.rhs_strides[0] == 1);
+            assert_eq!(BT_PARTS.plan(&packet, &(), &context).is_ok(), supports_bt);
             let LaunchDecision::Run(plan) = split.partial.plan(&packet, &(), &context).unwrap() else {
                 panic!()
             };
@@ -1941,7 +1967,7 @@ fn gemm_bf16_split_k_packed_keeps_the_same_planes_through_both_output_tails() {
         let image = HalfImage {
             split_bf16_f32: true,
             split_packed_bf16_f32: true,
-            split_bt_words: true,
+            split_bt: true,
             split_wave: true,
             ..compact(Gpu {
                 backend: Backend::Hip,
@@ -1971,7 +1997,7 @@ fn gemm_bf16_split_k_packed_keeps_the_same_planes_through_both_output_tails() {
             return;
         };
         let expected = if ns == K + 2 {
-            clumsy_kernels_nn::gemm::split::clumsy_gemm_bf16_f32_bt_word_parts::TYPED
+            BT_PARTS
         } else if m == 16 {
             clumsy_kernels_nn::gemm::split::clumsy_gemm_bf16_f32_wave_parts::TYPED
         } else {
@@ -2011,14 +2037,15 @@ fn gemm_bf16_split_edges_keep_the_general_k16_boundaries() {
     }
     let image = HalfImage {
         split_bf16_f32: true,
+        split_bt: true,
         split_edges: true,
         ..compact(gpu())
     };
     let old = HalfImage {
+        split_bt: false,
         split_edges: false,
         ..image
     };
-    let worker = clumsy_gemm_bf16_f32_edge_parts::TYPED;
     let (m, n, k) = (17, 35, 4097);
     let (a_pitch, len) = (4104, m * n);
     let padded = |size: usize| vec![BF16::from_f32(f32::NAN); size + 7];
@@ -2028,7 +2055,15 @@ fn gemm_bf16_split_edges_keep_the_general_k16_boundaries() {
     for row in a.chunks_exact_mut(a_pitch) {
         row[..k].fill(BF16::from_f32(1.0));
     }
-    for [ks, ns] in [[36, 1], [1, 4098]] {
+    for [ks, ns] in [[36, 1], [1, 4098], [1, 4097]] {
+        if ns == 4097 && !ODD_BT {
+            continue;
+        }
+        let worker = if ns == 4097 {
+            BT_PARTS
+        } else {
+            clumsy_gemm_bf16_f32_edge_parts::TYPED
+        };
         let mut b = padded((k - 1) * ks + (n - 1) * ns + 2);
         let start = b.as_ptr().align_offset(16);
         let b = &mut b[start..];

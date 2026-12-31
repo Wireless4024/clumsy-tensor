@@ -496,6 +496,7 @@ columns. `Identity` normally copies 16 bytes at a time. With a 4-byte
 aligned pitch, `Identity::words` can stage pairs along K, padding missing
 columns, or along N for row-major B, padding whole missing pairs.
 `Identity::masked_words` can also zero the missing half of a final pair.
+`Identity::masked_bt` stages K-contiguous columns even at odd element pitches.
 HIP can load four K pairs together and interleaves row-major B rows for WMMA.
 On gfx12 wave32, `Mma<BF16>::column_words` forms a B fragment from
 word-aligned row-major pairs directly in registers, without staging.

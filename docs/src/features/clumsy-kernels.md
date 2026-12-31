@@ -675,9 +675,13 @@ F32 or BF16 output. The first pass writes two or four F32 planes, or up to
 eight for BF16 output on either backend. `clumsy_gemm_bf16_f32_parts` uses
 masked 32×32 tiles. `clumsy_gemm_bf16_f32_packed_parts` supports aligned
 inputs in either B order.
-`clumsy_gemm_bf16_f32_bt_word_parts` accepts K-contiguous B with a column
-pitch divisible by 4 bytes. `clumsy_gemm_bf16_f32_edge_parts` handles
-incomplete K panels and odd N with a 4-byte aligned pitch in either B order.
+`clumsy_gemm_bf16_f32_bt_word_parts` accepts K-contiguous B with an even
+column pitch in elements and whole K panels per partition. The
+[odd-pitch option](../kernels/build-configuration.md#odd-column-pitches-in-bf16-split-k)
+replaces it with `clumsy_gemm_bf16_f32_bt_parts`, which also accepts odd
+pitches on 32×32 tiles, including a short final panel.
+`clumsy_gemm_bf16_f32_edge_parts` handles incomplete K panels and odd N
+with a 4-byte aligned pitch in either B order.
 All three packet workers use 24 KiB per group on CUDA.
 On HIP, 32×32 tiles use 2 KiB for K-contiguous B and 4 KiB for row-major B.
 Pairing column tiles (32×64) uses 6 KiB in either B order.
