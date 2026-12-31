@@ -939,7 +939,8 @@ The runner checks the server schema and CSP, local completion and first chat,
 model-bound context and sampling controls, temporary and saved options, placement,
 workspace drafts, keyboard navigation, English and Thai desktop, tablet and phone
 layout, interrupted streams before and after commit, reconnection, stopping,
-session selection/deletion, media setup and disabled Fine-tune actions in the
+session selection/deletion, saved-reply regeneration with an unsent draft and
+stale revision, media setup and disabled Fine-tune actions in the
 sidebar and library. It does not qualify trained checkpoints or GPUs. Set
 `CLUMSY_IMAGE_MODEL` to a compatible vision checkpoint with chat assets for
 image-only input, preview, removal and retained history. Include `ggml` for

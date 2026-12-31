@@ -404,6 +404,9 @@ or `--stdin-json --no-http`. Records use stdout; diagnostics use
 stderr. Unavailable stdin must not prevent HTTP startup. Compaction is
 capability/context-dependent, accepts plain text histories without tool call or
 result items, and commits only a useful successful handover.
+For **Regenerate reply**, check `regeneration` on the saved session. Post its
+`revision` as `regenerate_revision` instead of `input` to the session's `responses`
+route. A stale revision requires reviewing the current reply, not blindly retrying.
 Shared-prefix page references remain valid; releasing a session does not promise
 a smaller fixed KV allocation.
 

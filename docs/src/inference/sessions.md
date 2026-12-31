@@ -74,8 +74,13 @@ chat** for instructions and automatic compaction; **Conversation settings** show
 the handover and **Compact now** when supported. **Chat history** selects and
 deletes sessions, including ones created through stdin. Stop requests cannot undo
 a committed turn. After an interrupted stream, Studio checks the saved revision
-before restoring an uncommitted message. Regeneration is unavailable; send a new
-message instead of replacing the saved reply.
+before restoring an uncommitted message.
+
+**Regenerate reply** uses the last saved user message and current reply settings.
+Your draft stays in the composer. The original answer remains visible until a
+replacement is saved. Stopping or failing before that point keeps the original.
+Regeneration requires a saved answer in a text conversation without images or
+tool calls. Turn off artifact tools first. The same settings can give the same answer.
 
 Press `?` for shortcuts and licenses, `/` to focus the composer and `Esc` to
 close a dialog or stop a reply. **Settings** switches between English and Thai;
@@ -216,13 +221,21 @@ remain on stderr. This is a local control protocol, not an HTTP proxy.
 | `GET /api/sessions` | Session IDs, titles, revisions and busy state |
 | `POST /api/sessions` | Optional `instructions`, `max_output_tokens`, `auto_compact`; returns the session |
 | `GET /api/sessions/{id}` | Committed messages, settings, handover summary, tool-history flag and independently published artifact metadata |
-| `POST /api/sessions/{id}/responses` | Text or ordered image/text `input`, optional `max_output_tokens`, `stream`, `reasoning`/`reasoning_effort`, `thinking_budget`, `answer_reserve_tokens`, and text-only `tools`/`max_tool_calls` |
+| `POST /api/sessions/{id}/responses` | Text or ordered image/text `input` **or** `regenerate_revision`, optional `max_output_tokens`, `stream`, `reasoning`/`reasoning_effort`, `thinking_budget`, `answer_reserve_tokens`, and text-only `tools`/`max_tool_calls` for new turns |
 | `POST /api/sessions/{id}/compact` | Empty body or `{}`; returns a validated handover and token/cache counts |
 | `POST /api/sessions/{id}/cancel` | Cancel the active operation, if any |
 | `DELETE /api/sessions/{id}` | Delete an idle session; release source media, retained image contexts and unused cached prefixes |
 | `GET /api/artifacts` | Metadata for the bounded process artifact store |
 | `GET /api/artifacts/{id}` | Published artifact descriptor and exact text, including after model unload |
 | `DELETE /api/artifacts/{id}` | Remove that process-store entry; existing transcript copies remain |
+
+To replace the last answer, read `regeneration.supported` and `regeneration.reason`
+from `GET /api/sessions/{id}`. Send `{"regenerate_revision":3}` to the session's
+`responses` route, substituting its current `revision`. Omit input and tools.
+The server reuses the preceding conversation without a new handover. It replaces
+the answer and its reasoning together, advancing the revision once. A stale revision
+returns `409 session_changed`, an unsafe replay `409 regeneration_unavailable`,
+and a result without answer text `422 empty_reply` (or a stream error).
 
 Session streaming uses Responses SSE plus local `clumsy.phase` and
 `clumsy.metrics` events. Non-streaming local responses include a `clumsy` metrics

@@ -524,6 +524,76 @@ async fn cancelled_operations_retain_admission_until_owner_cleanup() -> Result<(
 }
 
 #[clumsy_compute_macros::test]
+async fn regeneration_replaces_only_the_saved_reply_after_success() -> Result<()> {
+    let (service, mut receiver) = service(128, 1, TEMPLATE)?;
+    let id = service.create_session(SessionSettings {
+        auto_compact: false,
+        max_output_tokens: 16,
+        ..Default::default()
+    })?;
+    let start = |turn| service.start_session(&id, turn, false, service.admit()?);
+    let saved = || service.sessions.borrow().get(&id).unwrap().value();
+    let regenerate = || {
+        start(Turn {
+            regenerate_revision: Some(2),
+            ..Default::default()
+        })
+    };
+    assert_eq!(saved()["regeneration"]["supported"], false);
+    let mut previous = Vec::new();
+    for text in ["t3", "t5"] {
+        let mut output = start(Turn {
+            input: text.into(),
+            ..Default::default()
+        })?;
+        let Command::Generate(job) = next(&mut receiver).await else {
+            panic!("expected answer")
+        };
+        previous = job.prompt.clone();
+        answer(job, &[4, 2]);
+        finish(&mut output).await?;
+    }
+    let original = saved();
+    assert_eq!(original["regeneration"]["supported"], true);
+    let mut cancelled = regenerate()?;
+    let Command::Generate(job) = next(&mut receiver).await else {
+        panic!("expected replay")
+    };
+    assert_eq!(job.prompt, previous);
+    assert_eq!(saved()["messages"], original["messages"]);
+    service.cancel_session(&id)?;
+    assert_eq!(finish(&mut cancelled).await.err().unwrap().code, "request_cancelled");
+    drop(job);
+    assert_eq!(saved(), original);
+    let mut failed = regenerate()?;
+    {
+        let Command::Generate(job) = next(&mut receiver).await else {
+            panic!("expected replay")
+        };
+        let _ = job.reply.send(Err(ApiError::internal("failed decode")));
+    }
+    assert_eq!(finish(&mut failed).await.err().unwrap().code, "generation_error");
+    assert_eq!(saved(), original);
+    let mut replacement = regenerate()?;
+    let Command::Generate(job) = next(&mut receiver).await else {
+        panic!("expected replay")
+    };
+    answer(job, &[6, 2]);
+    let Command::Evict { paths, keep, reply, .. } = next(&mut receiver).await else {
+        panic!("expected cleanup")
+    };
+    assert_eq!((paths.len(), keep.len()), (1, 2));
+    let _ = reply.send(0);
+    finish(&mut replacement).await?;
+    let mut expected = original;
+    expected["revision"] = 3.into();
+    expected["messages"][3]["content"] = "t6".into();
+    assert_eq!(saved(), expected);
+    assert_eq!(regenerate().err().unwrap().code, "session_changed");
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn terminal_handover_is_transactional_and_uses_one_admission() -> Result<()> {
     let (service, mut receiver) = service(512, 1, TEMPLATE)?;
     let id = service

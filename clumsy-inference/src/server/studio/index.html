@@ -267,8 +267,8 @@
 
                 <div class="tools" x-show="item.role === 'assistant' && !item.typing">
                   <button class="icon-btn" @click="copy(item)" :aria-label="tr('Copy answer')" :title="tr('Copy answer')"><svg class="icon" aria-hidden="true"><use href="#i-Copy"></use></svg></button>
-                  <button class="icon-btn" x-show="lastAnswer(idx)" disabled :aria-label="tr('Regenerate reply')" :title="tr('Regeneration is unavailable. Send a new message instead.')"><svg class="icon" aria-hidden="true"><use href="#i-RotateCcw"></use></svg></button>
-                  <small x-show="lastAnswer(idx)" x-text="tr('Regeneration is unavailable. Send a new message instead.')"></small>
+                  <button class="icon-btn" x-show="lastAnswer(idx)" @click="regenerate" :disabled="!!regenerateReason" :aria-label="tr('Regenerate reply')" :title="tr(regenerateReason || 'Regenerate reply')"><svg class="icon" aria-hidden="true"><use href="#i-RotateCcw"></use></svg></button>
+                  <small x-show="lastAnswer(idx) && regenerateReason" x-text="tr(regenerateReason)"></small>
                   <small x-show="metrics && item.metrics" x-text="item.metrics"></small>
                 </div>
               </article>

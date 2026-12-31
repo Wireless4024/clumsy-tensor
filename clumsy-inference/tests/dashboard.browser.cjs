@@ -389,6 +389,28 @@ async function main() {
     await dialog.locator('.thread-item').filter({ hasText: first }).locator('.list-item').click();
     await wait(() => Alpine.$data(document.body).active.revision === 2);
     assert.equal(await composer.inputValue(), 't5');
+    // Regeneration uses the saved user message, not the unsent draft.
+    const beforeReplay = await snapshot();
+    assert.equal(beforeReplay.regeneration.supported, true);
+    await button('Reply settings').click();
+    await input('options.tokens').fill('16');
+    await button('Apply', dialog).click();
+    const replay = page.waitForResponse(r => r.url() === target);
+    await button('Regenerate reply').click();
+    const result = await replay;
+    assert.equal(result.status(), 200, await result.text());
+    const submitted = result.request().postDataJSON();
+    assert.equal(submitted.regenerate_revision, 2);
+    assert(!('input' in submitted));
+    await wait(() => Alpine.$data(document.body).active.revision === 3 && !Alpine.$data(document.body).historyBusy);
+    const afterReplay = await snapshot();
+    assert.deepEqual(afterReplay.messages.slice(0, -1), beforeReplay.messages.slice(0, -1));
+    assert.equal(afterReplay.messages.at(-1).content, await page.locator('.thread .assistant .bubble').last().innerText());
+    assert.equal(await composer.inputValue(), 't5');
+    const stale = await page.request.post(target, { data: submitted });
+    assert.equal(stale.status(), 409);
+    assert.equal((await stale.json()).error.code, 'session_changed');
+    assert.deepEqual((await snapshot()).messages, afterReplay.messages);
     // The saved root and its loaded subfolder are distinct direct selections.
     await page.locator('.model-button').click();
     await button('Use a local model Open a model file or folder.', dialog).click();
@@ -613,7 +635,11 @@ async function main() {
     assert(await unavailable.isVisible(), 'tapping the disabled workspace must not close the drawer');
     await screenshot('thai-sidebar');
     await page.keyboard.press('Escape');
-    await page.getByText('ยังสร้างคำตอบใหม่แทนคำตอบเดิมไม่ได้ โปรดส่งข้อความใหม่', { exact: true }).filter({visible:true}).waitFor();
+    await button('สร้างคำตอบใหม่').waitFor();
+    if (process.env.CLUMSY_IMAGE_MODEL) {
+      assert(await button('สร้างคำตอบใหม่').isDisabled());
+      await page.getByText('สร้างคำตอบใหม่ไม่ได้ในบทสนทนาที่มีรูปภาพ', { exact: true }).filter({visible:true}).waitFor();
+    }
     await screenshot('thai-mobile');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     await page.reload();

@@ -134,6 +134,13 @@ const Conversations = () => {
       if (this.historyBusy || this.active.externalBusy) return 'Wait for a committed response.';
       return this.active.messages.length ? '' : 'Complete a turn before compacting.';
     },
+    get regenerateReason() {
+      if (!this.active.regeneration?.supported) return this.active.regeneration?.reason || 'Unavailable';
+      if (!this.connected || !(this.server.ready || this.residence === 'released')) return 'Load a model to regenerate a reply.';
+      if (this.historyBusy || this.active.externalBusy || this.refreshing || this.recovery) return 'Wait for a committed response.';
+      if (this.toolPrefs.artifacts) return 'Turn off artifact tools to regenerate a reply.';
+      return '';
+    },
     get chatLock() {
       if (!this.connected) return 'Reconnect to continue. Your draft is here.';
       if (this.generating) return this.replyPhase;
@@ -490,32 +497,33 @@ const Conversations = () => {
       return this.chatLock || (this.canChat ? 'Send message' : 'Choose a model to send');
     },
     async stop() {
-      controller?.abort();
-      if (!this.active.id) return;
+      // Disconnect only our own request. An unqualified session cancel could
+      // hit a different writer after a stale revision or a just-finished turn.
+      if (controller) return controller.abort();
+      if (!this.active.id || !this.active.externalBusy) return;
       try {
         await api(sessionPath(this.active.id) + '/cancel', post());
       } catch (error) {
         this.report(error);
       }
     },
-    async send() {
+    regenerate() {
+      if (!this.regenerateReason) return this.submitReply(true);
+    },
+    send() {
       if (!this.hasDraft || this.chatLock) return;
       if (!this.canChat) {
         this.modelMenu();
         return;
       }
-      const draft = keep(this.active),
+      return this.submitReply(false);
+    },
+    async submitReply(regenerate) {
+      const draft = regenerate ? null : keep(this.active),
         options = this.reply,
         tools = this.toolPrefs;
-      const input = draft.image
-        ? [
-            ...(draft.draft ? [{ type: 'input_text', text: draft.draft }] : []),
-            { type: 'input_image', image_url: draft.image },
-          ]
-        : draft.draft;
       const body = {
-        input,
-        stream: true,
+        stream: !regenerate,
         max_output_tokens: Number(options.tokens || this.active.settings?.max_output_tokens || studioReplyLimit),
         tools: [],
       };
@@ -550,13 +558,29 @@ const Conversations = () => {
           persist(session.id);
         }
         const c = this.active;
+        const url = sessionPath(c.id) + '/responses';
+        if (regenerate) {
+          // Keep the saved reply visible until the server publishes its replacement.
+          body.regenerate_revision = c.revision;
+          const result = await api(url, post(body, controller.signal));
+          complete = true;
+          finish = result.incomplete_details?.reason;
+          metrics = result.clumsy.metrics;
+          return;
+        }
+        body.input = draft.image
+          ? [
+              ...(draft.draft ? [{ type: 'input_text', text: draft.draft }] : []),
+              { type: 'input_image', image_url: draft.image },
+            ]
+          : draft.draft;
         this.recovery = { draft, revision: c.revision };
         c.draft = '';
         this.clearImage();
         this.grow();
-        c.messages.push(chatItem({ role: 'user', content: input }, 'outgoing'));
+        c.messages.push(chatItem({ role: 'user', content: body.input }, 'outgoing'));
         this.scroll();
-        const response = await checked(sessionPath(c.id) + '/responses', post(body, controller.signal));
+        const response = await checked(url, post(body, controller.signal));
         const items = new Map();
         await readEvents(response, (event) => {
           const put = (id, value) => {
@@ -602,7 +626,7 @@ const Conversations = () => {
           await this.reconcile();
         }
         const last = this.active.messages.at(-1);
-        if (complete && last) {
+        if (complete && last && (!regenerate || this.active.revision === body.regenerate_revision + 1)) {
           last.name = this.server.model;
           last.finish = finish;
           last.metrics = metrics

@@ -72,7 +72,7 @@ function studio(page, base) {
     });
     const reply = page.locator('.thread .assistant .bubble').last();
     assert.match(await reply.innerText(), /t\d+/);
-    assert(await button('Regenerate reply').isDisabled());
+    assert(await button('Regenerate reply').isEnabled());
     assert.deepEqual(errors, []);
     return reply.innerText();
   }
