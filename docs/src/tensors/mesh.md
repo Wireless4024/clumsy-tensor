@@ -210,9 +210,11 @@ of steps is the same.
 On the way back, the ordinary adjoints combine the contributions of the
 uses, assemble the specified gradient view and return only the stored
 ranges. A broadcast does not sum copies of an already complete gradient.
-For [ZeRO-3](#replicas-in-gangs), the last gather is deferred until each
-use. Backward replays that use and reduces its contribution directly to
-the holders, rather than accumulating a whole gradient for tied weights.
+Sharding along a replica axis of length one leaves the local weight intact.
+For [ZeRO-3](#replicas-in-gangs) across multiple replicas, the last gather
+is deferred until each use. Backward replays that use and reduces its
+contribution directly to the holders, rather than accumulating a whole
+gradient for tied weights.
 
 `Declared::tracked` says which inputs get a cotangent, and the dry run derives
 the rest under the recording mode around it: a row derived under `no_grad`

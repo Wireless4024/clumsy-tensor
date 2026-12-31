@@ -680,7 +680,9 @@ impl PlanBuilder {
     // by anything we cannot replay from its row and local ports alone.
     fn borrowed(&self, step: &Step, contributions: &[(Use, MeshLayout)]) -> Option<ValueId> {
         let axis = MeshAxis::Replica;
-        if step.class != OpClass::Transition(Transition::AllGather { axis }) {
+        // A sole replica already holds the whole weight. Keep its local leaf
+        // for both halves of a split backward instead of gathering per use.
+        if self.mesh.extent(axis) == 1 || step.class != OpClass::Transition(Transition::AllGather { axis }) {
             return None;
         }
         let shard = step.operands[0];
