@@ -229,6 +229,12 @@ macro_rules! adjoint_types {
             (DType::F16, DType::F32, DType::F32) => $run!(crate::F16, f32, f32),
             (DType::F32, DType::F32, DType::F32) => $run!(f32, f32, f32),
             (DType::F64, DType::F64, DType::F64) => $run!(f64, f64, f64),
+            (DType::DECIMAL128, DType::DECIMAL128, DType::DECIMAL128) => {
+                $run!(BigDecimal<3>, BigDecimal<3>, BigDecimal<3>)
+            }
+            (DType::DECIMAL512, DType::DECIMAL512, DType::DECIMAL512) => {
+                $run!(BigDecimal<15>, BigDecimal<15>, BigDecimal<15>)
+            }
             (DType::BF16, DType::BF16, DType::BF16) => $run!(crate::BF16, crate::BF16, crate::BF16),
             (DType::BF16, DType::F32, DType::F32) => $run!(crate::BF16, f32, f32),
             (DType::BF16, DType::F32, DType::BF16) => $run!(crate::BF16, f32, crate::BF16),

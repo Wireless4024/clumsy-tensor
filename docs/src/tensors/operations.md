@@ -36,6 +36,10 @@ tensor so the arithmetic order is preserved. Scalar left operands exist for
 admits, and must match the tensor dtype. A `Pending` is itself an operand, so
 `2.0f32 * &x - 1.0f32` awaits the product and then subtracts.
 
+For Decimal arithmetic inside forward capture, supply a rank-zero Tensor as an
+input (`x.add(&c)`), not a bound Decimal literal (`x.add_scalar(c)`). See the
+[capture limits](../development/bigdecimal-scientific.md#differentiation-and-capture).
+
 ```rust
 use clumsy_tensor::{Result, Tensor};
 
@@ -61,7 +65,10 @@ Use `x.clamp(&lo, &hi).await?` for broadcast tensor bounds of the input dtype,
 including bounds that need gradients. It propagates NaNs and passes the full
 input gradient at either endpoint rather than splitting a tie. For fixed scalar
 bounds, use `x.apply(Clamp::new(lo, hi)?).await?` with `clumsy_tensor::Clamp`;
-this avoids allocating scalar tensors and supports unary capture.
+this avoids allocating scalar tensors. Both forms work on CPU with DECIMAL128
+and DECIMAL512. Fixed bounds must be ordered and allow retained derivatives;
+tensor bounds select the upper bound on a reversed interval and support only
+first-order backward. Only non-decimal scalar bounds support capture.
 
 `mask.where_cond(&on_true, &on_false)` broadcasts all three shapes. U8/U16/U32/I64
 masks select false for zero and true for every other value, including negative
@@ -83,8 +90,9 @@ async fn run() -> Result<()> {
 ```
 
 CUDA/HIP exports cover F16, BF16, F32, F64, U8, U16, U32 and I64 values.
-BF16, F32 and F64 extrema and selected values support first-order gradients (see
-[backward coverage](backward-coverage.md)). For ordered operands, extrema route
+BF16, F32, F64 and both CPU Decimal widths support first-order gradients for
+extrema and selection. F32, F64 and CPU Decimal also support retained gradients
+and JVPs (see [backward coverage](backward-coverage.md)). For ordered operands, extrema route
 the cotangent to the winner and split it equally on a tie. If either operand is
 NaN, each tracked operand receives the full cotangent. Comparisons produce
 untracked integer masks, including when their operands are tracked. Conditional
@@ -92,17 +100,40 @@ capture is not implemented.
 
 ## Elementwise functions
 
-`erf()`, `normcdf()`, and `elu(alpha)` support F32/F64 and narrow F16/BF16 values.
-F16/BF16 use F32 working arithmetic and an F32 ELU parameter; F64 uses F64.
-Normal CDF uses `0.5 * erfc(-x / sqrt(2))`, avoiding cancellation in its negative
-tail. ELU returns x for x >= 0 and `alpha * expm1(x)` otherwise.
+For F64 and both CPU Decimal widths, use `sign()`, `relu()`, `floor()`,
+`ceil()` and `round()` on the same Tensor. `round()` breaks ties to even;
+`round_with(mode)` accepts any `clumsy_compute::ops::RoundMode`. For a
+nonnegative integer power use `x.powi(n).await?` with a scalar `u32`.
+Decimal products round half-even at each multiplication.
+
+For a real power, use `x.powf(p).await?` with a same-width scalar, or
+`x.map_binary(&p, &Powf).await?` for broadcast tensor exponents. The Decimal
+result rounds only once. For arcsine in radians, use `x.apply(Asin).await?`.
+Import both operations from `clumsy_compute::ops`. Only the fixed-exponent
+form supports gradients. See [domains and capture](../development/bigdecimal-scientific.md#real-powers-and-arcsine).
+
+`erf()`, `normcdf()` and `elu(alpha)` support F32/F64, F16/BF16 and both CPU
+Decimal widths. F16/BF16 use F32 working arithmetic and an F32 ELU parameter;
+F64 and Decimal take an alpha of the input dtype. ELU is x for x >= 0 and
+`alpha * expm1(x)` otherwise. For small probabilities use `normcdf()` directly
+instead of adding one to a rounded `erf` result.
+
+On CPU, Decimal `sigmoid()`, `silu()` and all three GELU variants keep the gate
+in Decimal. See [activations and statistics](../development/bigdecimal-scientific.md#activations-and-statistics)
+for rounding, gradients and capture.
 
 `affine(mul, add)` takes constants matching the input dtype. Floating values use
 one full fused multiply-add; integers wrap, and CUDA and HIP export the integer
 form for U8, U16, U32 and I64 only. It is not two separately rounded
-Tensor operations. All four additions have F32/F64 first-order gradients on
-CPU/CUDA/HIP. ELU chooses derivative one at zero; affine differentiates only the
-input, not its scalar constants. See [backward coverage](backward-coverage.md).
+Tensor operations. `affine`, `erf`, `normcdf` and `elu` have F32/F64 first-order
+gradients on CPU/CUDA/HIP and Decimal gradients on CPU. ELU chooses derivative
+one at zero; affine differentiates only the input, not its scalar constants.
+See [backward coverage](backward-coverage.md).
+
+On CPU, DECIMAL128 and DECIMAL512 support `x.affine(mul, add).await?` and
+`operation::invoke(Fma(policy), &[x, w, b]).await?` for broadcast tensors.
+Both round once after addition. Use `Fma` for trainable parameters, automatic
+Taylor coefficients or capture; see [Decimal arithmetic](../development/bigdecimal-scientific.md#execution-and-operation-surface).
 
 `gelu_erf()` selects the existing `GeluVariant::Full` forward and backward paths.
 It neither changes the default `gelu()` variant nor adds a duplicate kernel.
@@ -209,17 +240,36 @@ division preserves NaNs, and an error for finite-only decimals.
 Three more reductions in the same module return what a later combination needs.
 `sum_squares_to_shape(&x, &[3])` is the sum of the squared input, with one
 derivative rule of its own in place of a square followed by a sum.
+Use this form to keep Decimal precision. `sum_squares_f64` explicitly converts
+to F64 **before** squaring.
 `weighted_sum_to_shape(&x, &w, &[3])` returns the pair `(Σ w·x, Σ w)` for weights
 of the input's shape, and `weighted_mean_to_shape` divides it. Pairs taken over
 separate parts add up before the division, which gives the mean over all of
-them. `max_with_index(&x, axis)` returns the maximum and its U32 index and keeps
-the axis with extent one. It selects the lowest index on a tie whatever the
-strict-math setting, and its gradient goes to that element alone.
+them.
 
-Empty minima and maxima give positive and negative infinity respectively. A
-NaN makes its output bucket NaN. `argmin(axis)` and `argmax(axis)` return the
-U32 position of an extreme and keep the axis with extent one. Tie selection
-depends on [strict math](../kernels/arithmetic-policy.md#strict-math-is-opt-in).
+`max_with_index(&x, axis)` returns the maximum and its U32 index and keeps
+the axis with extent one. It selects the lowest index on a tie whatever the
+strict-math setting, and its gradient goes to that element alone. It needs
+`gather`, so it does not support Decimal. Use `max` for the value or `argmax`
+for the index.
+
+For F32/F64, empty minima and maxima give positive and negative infinity
+respectively. A NaN makes its output bucket NaN. On CPU, DECIMAL128 and
+DECIMAL512 select a stored value without rounding. An empty bucket returns
+`DecimalError::Domain`; a result with no buckets is a valid empty tensor.
+Both value reductions share gradients equally among tied winners.
+
+`argmin(axis)` and `argmax(axis)` return an untracked U32 position and keep
+the axis with extent one. An empty axis gives zero. CPU decimals choose the
+first logical tie. For floating-point inputs under
+[strict math](../kernels/arithmetic-policy.md#strict-math-is-opt-in), the
+first NaN wins over other values and, without NaNs, ties select the first
+extreme's logical position, including identity infinities. The default relaxed
+build may return any tied extreme and leaves NaN selection unspecified;
+`reduction::extreme_index(&x, axis, reduction::Extremum::Max, true)` explicitly
+requests a strict maximum index on CPU, CUDA or HIP. Use
+`reduction::extreme_index_on_owner(&x, axis, reduction::Extremum::Max, true).await?`
+to request the same policy on those devices or WGPU without a CPU fallback.
 
 `x.softmax(-1)`,
 `normalization::layer_norm(&x, &weight, &bias, eps)` and
@@ -231,17 +281,8 @@ BF16 softmax computes probabilities in F32 and stores them in BF16. Its
 first-order backward uses those stored probabilities and accepts BF16 or F32
 gradients; casting the logits to F32 before calling softmax is not equivalent
 when differentiating.
-Extreme-value reductions also support backward, sharing gradients among equal
-winners; argmin and argmax produce untracked indices. Under strict math the
-first NaN wins over other values and, without NaNs, ties select the first
-extreme's logical position, including identity infinities. The default relaxed
-build may return any tied extreme and leaves NaN selection unspecified;
-`reduction::extreme_index(&x, axis, reduction::Extremum::Max, true)` explicitly
-requests a strict maximum index on CPU, CUDA or HIP. Use
-`reduction::extreme_index_on_owner(&x, axis, reduction::Extremum::Max, true).await?`
-to request the same policy on those devices or WGPU without a CPU fallback.
-Empty blocks return zero. See
-[normalization and loss](../training/normalization-and-loss.md) for class-index
+
+See [normalization and loss](../training/normalization-and-loss.md) for class-index
 cross-entropy, replayable dropout, gradient limits and examples, and
 `clumsy-kernels/reduce/README.md` for the numerical contracts.
 
@@ -270,8 +311,10 @@ Import `clumsy_tensor::operation::spatial` for convolution, pooling, resizing
 and [patch extraction and folding](image-columns.md).
 For grouped/dilated `spatial::conv1d`, `spatial::conv2d` and their transposed forms, including asymmetric
 padding/cropping, see [convolution](convolution.md). These read strided input/weights directly
-through the CPU/CUDA/HIP reference family. F32/F64 first-order input/weight
-gradients are available, and BF16 with BF16 or F32 cotangents.
+through the CPU/CUDA/HIP reference family. F32/F64 support input and weight
+gradients, including [higher derivatives](convolution.md#direct-tangents-and-higher-derivatives).
+Ordinary CPU `conv1d` supports the same rules for both Decimal widths.
+BF16 supports first-order gradients with BF16 or F32 cotangents.
 
 ## Pooling
 
@@ -293,6 +336,11 @@ floating inputs, return gradients in the input's declared cotangent dtype, not
 necessarily its forward storage dtype. [Tracked F32 to BF16](precision-contracts.md)
 also supports first-order gradients. Other conversions to a different integer
 or narrow dtype reject tracked inputs.
+
+On CPU, casts between F32/F64 and either Decimal width, and between the two
+Decimal widths, support VJP, JVP and coefficientwise Taylor. They reject
+forward capture. Decimal imports of nonfinite floats and inexact integer
+exports return an [indexed conversion error](../development/bigdecimal-scientific.md#conversion-contract).
 
 ## Configured arithmetic
 

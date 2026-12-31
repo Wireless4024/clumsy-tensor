@@ -414,6 +414,34 @@ pub unsafe fn clumsy_tanh_f32_contiguous_grouped(args: UnaryArgs<f32, Tanh>) {
 // Decimal declarations retain their existing feature predicate. The kernel
 // attribute keeps these host-only even when ordinary device selectors are on.
 #[cfg(feature = "bigdecimal")]
+macro_rules! decimal_basic {
+    ($n:literal, $_guard:literal, $_root:literal, $_special:literal, $tag:ident) => {
+        paste::paste! {
+            unary_table! {
+                [<clumsy_affine_ $tag>]: (Affine<clumsy_compute::BigDecimal<$n>>, clumsy_compute::BigDecimal<$n>, Affine<clumsy_compute::BigDecimal<$n>>), value => value, self => *self; unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
+                [<clumsy_sign_ $tag>]: (Sign, clumsy_compute::BigDecimal<$n>, ()), () => Sign, self => (); unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
+                [<clumsy_floor_ $tag>]: (Floor, clumsy_compute::BigDecimal<$n>, ()), () => Floor, self => (); unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
+                [<clumsy_ceil_ $tag>]: (Ceil, clumsy_compute::BigDecimal<$n>, ()), () => Ceil, self => (); unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
+                [<clumsy_round_ $tag>]: (Round, clumsy_compute::BigDecimal<$n>, Round), value => value, self => *self; unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
+                [<clumsy_relu_ $tag>]: (Relu, clumsy_compute::BigDecimal<$n>, ()), () => Relu, self => (); unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
+                [<clumsy_sigmoid_ $tag>]: (Sigmoid, clumsy_compute::BigDecimal<$n>, Sigmoid), value => value, self => *self; unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
+                [<clumsy_silu_ $tag>]: (Silu, clumsy_compute::BigDecimal<$n>, Silu), value => value, self => *self; unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
+                [<clumsy_gelu_ $tag>]: (Gelu, clumsy_compute::BigDecimal<$n>, Gelu), value => value, self => *self; unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
+                [<clumsy_elu_ $tag>]: (Elu<clumsy_compute::BigDecimal<$n>>, clumsy_compute::BigDecimal<$n>, clumsy_compute::BigDecimal<$n>), value => Elu(value), self => self.0; unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
+                [<clumsy_erf_ $tag>]: (Erf, clumsy_compute::BigDecimal<$n>, ()), () => Erf, self => (); unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
+                [<clumsy_normcdf_ $tag>]: (NormCdf, clumsy_compute::BigDecimal<$n>, ()), () => NormCdf, self => (); unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
+                [<clumsy_clamp_ $tag>]: (Clamp<clumsy_compute::BigDecimal<$n>>, clumsy_compute::BigDecimal<$n>, Clamp<clumsy_compute::BigDecimal<$n>>), value => value, self => *self; unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
+                [<clumsy_asin_ $tag>]: (clumsy_compute::ops::Asin, clumsy_compute::BigDecimal<$n>, ()), () => clumsy_compute::ops::Asin, self => (); unswitch, none, forward_only;
+                [<clumsy_powf_ $tag>]: (UPowf<clumsy_compute::BigDecimal<$n>>, clumsy_compute::BigDecimal<$n>, clumsy_compute::BigDecimal<$n>), value => UPowf(value), self => self.0; unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
+                [<clumsy_powi_ $tag>]: (UPowi, clumsy_compute::BigDecimal<$n>, u32), value => UPowi(value), self => self.0; unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
+            }
+        }
+    };
+}
+#[cfg(feature = "bigdecimal")]
+clumsy_compute::registered_decimal_widths!(decimal_basic);
+
+#[cfg(feature = "bigdecimal")]
 unary_table! {
     clumsy_identity_decimal128: (Identity, clumsy_compute::BigDecimal<3>, ()), () => Identity, self => (); unswitch, none, backward ["" => clumsy_compute::BigDecimal<3> => map];
     clumsy_identity_decimal512: (Identity, clumsy_compute::BigDecimal<15>, ()), () => Identity, self => (); unswitch, none, backward ["" => clumsy_compute::BigDecimal<15> => map];

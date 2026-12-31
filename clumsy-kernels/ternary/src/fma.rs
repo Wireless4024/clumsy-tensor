@@ -1,4 +1,4 @@
-//! Floating FMA reference entries. Compute owns working precision, conversion and policy.
+//! FMA reference entries. Compute owns working precision, conversion and policy.
 //! Native and descriptor-backed entries share the same memory-view/body contract.
 #[cfg(clumsy_host)]
 use clumsy_compute::launch::{
@@ -11,7 +11,6 @@ use clumsy_compute::work::LazyWork;
 use clumsy_compute::{
     Contiguous,
     FusedMulAdd,
-    PacketElement,
     RawTensor,
     element::{
         MemoryAxes,
@@ -86,7 +85,7 @@ impl<T> FmaArgs<T> {
     }
 }
 pub trait FmaKernel: MemoryValue + FusedMulAdd {
-    /// Any packet: flat, prepared inline or external. Dense work runs in packets.
+    /// Any packet: flat, prepared inline or external. Dense work uses packets where supported.
     const KERNEL: clumsy_compute::TypedKernel<FmaArgs<Self>>;
     /// Flat packets only: one scalar job per output element.
     const CONTIGUOUS: clumsy_compute::TypedKernel<FmaArgs<Self>>;
@@ -254,9 +253,9 @@ unsafe fn map_inline<T: MemoryValue>(
     )
     .execute();
 }
-// Named vector-capable exports share run/packet traversal; map remains generic.
+// map3 and map3_work select the same scalar or packet traversal by dtype.
 #[inline(always)]
-unsafe fn map_packets<T: PacketElement + FusedMulAdd>(op: &Fma, args: &impl FmaArgsView<T>) {
+unsafe fn map_typed<T: MemoryValue + FusedMulAdd>(op: &Fma, args: &impl FmaArgsView<T>) {
     let len = args.len() as usize;
     let rank = args.axes().rank();
     if len == 0 {
@@ -291,7 +290,7 @@ macro_rules! entries {($($tag:ident=>$ty:ty),+) => {$(paste::paste! {
     /// # Safety
     /// The packet satisfies fma::map's layout, initialization and lifetime contract.
     pub unsafe fn [<clumsy_fma_ $tag>](args:FmaArgs<$ty>) {
-        map_packets(&args.parameter,&args);
+        map_typed(&args.parameter,&args);
     }
     #[clumsy_compute::kernel(launch=plan_contiguous,admit=admit_contiguous,selection=[<clumsy_fma_ $tag>])]
     /// # Safety
@@ -315,6 +314,8 @@ macro_rules! entries {($($tag:ident=>$ty:ty),+) => {$(paste::paste! {
     }
 })+};}
 entries!(f32=>f32,f64=>f64);
+#[cfg(feature = "bigdecimal")]
+entries!(decimal128=>clumsy_compute::BigDecimal<3>,decimal512=>clumsy_compute::BigDecimal<15>);
 // FP8 FMA has CPU and SPIR-V entries; CUDA and HIP have no FP8 exports here.
 #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
 entries!(f8e4m3fn=>clumsy_compute::F8E4M3FN,f8e5m2=>clumsy_compute::F8E5M2);

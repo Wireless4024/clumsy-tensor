@@ -69,10 +69,10 @@ that every operation is nonblocking.
 | Require a specific CPU allocation alignment | `operation::creation::from_slice_aligned` |
 | Adopt CPU values | `Tensor::from_vec`; exact capacity is adopted, spare capacity takes a copy |
 | Construct on an explicit owner | `Tensor::from_slice_on(..., &device).await` |
-| Allocate constants, identity or ranges | `operation::creation::{full, eye, arange}`; `full(0f32, &dims, &device)` is dense, `full_like(&x, 0.)` and `ones_like(&x)` broadcast one independent scalar |
+| Allocate constants, identity or ranges | `operation::creation::{full, eye, arange}` allocate dense values. `scalar_like(&x, value)` matches dtype and device; `full_like` and `ones_like` broadcast one independent scalar. Use [parsed decimals](../../../docs/src/tensors/composition.md#constants-and-grids) for exact inputs. |
 | Draw random values | `Rng::new(seed)` or `Rng::thread_default()`, then `uniform` or `normal`; use `into_tensor()` for read-only values |
 | Share a logical view | `clone`, `reshape`, `permute`, `transpose(-2, -1)`, `unsqueeze`/`squeeze`, `flatten(0, -1)`, `broadcast_as`, `narrow` |
-| Use [complex values](../../../docs/src/tensors/datatypes.md#complex-numbers) | Construct `Complex<f32>` or `Complex<f64>` elements. For interleaved pairs, use `view_as_complex()`; `view_as_real()`, `real()` and `imag()` share storage. |
+| Use [complex values](../../../docs/src/tensors/datatypes.md#complex-numbers) | Construct `Complex<f32>`, `Complex<f64>` or, on CPU, `Complex<BigDecimal<3>>` or `Complex<BigDecimal<15>>`. For interleaved pairs, use `view_as_complex()`; `view_as_real()`, `real()` and `imag()` share storage. |
 | Join or split along an axis | In `operation::shape`, `stack`/`cat` and `gather_rows` pack fresh storage; `split`/`chunk` return `narrow` views |
 | Keep a shape dependency for capture | `operation::shape::{reshape_like, broadcast_like, unflatten_like}` use the reference's shape, not its values |
 | Pack logical order | `contiguous().await`; may reuse storage when already contiguous |
@@ -110,6 +110,25 @@ assert_eq!(z.as_slice::<f32>()?, &[3.0, 6.0]);
 
 - `apply(op)` owns one `UnaryOp`; `map_binary(&rhs, &op)` borrows a
   `BinaryOp`. Named methods such as `add` and `div` use the same boundary.
+- For [CPU decimals](../../../docs/src/development/bigdecimal-scientific.md#execution-and-operation-surface),
+  use `x.powi(n)` with a `u32`, and `x.apply(Clamp::new(lo, hi)?)` for fixed
+  same-width bounds. `x.clamp(&lo, &hi)` broadcasts tensor bounds and can
+  differentiate them, but only at first order. Neither form captures decimals.
+- CPU Decimal `min` and `max` split gradients among tied winners and reject
+  empty buckets with `DecimalError::Domain`. `argmin` and `argmax` retain the
+  axis and return untracked U32 indices, choosing the first tie or zero for
+  an empty axis. See [reductions](../../../docs/src/tensors/operations.md#reductions-and-row-access).
+- For CPU Decimal real powers, `x.powf(p)` takes a same-width constant and
+  differentiates the base. `x.map_binary(&p, &Powf)` and `x.apply(Asin)`
+  support capture but are forward-only. Negative bases need integral powers;
+  arcsine takes values in `[-1, 1]` and returns radians.
+- CPU Decimal `sigmoid`, `silu`, `gelu`, `gelu_erf`, `erf` and `normcdf`
+  support gradients and capture. `elu(alpha)` takes a same-width Decimal
+  constant and supports gradients but not capture. Use `normcdf()` directly
+  for the negative tail; adding one to rounded `erf` can lose it.
+- For a once-rounded Decimal multiply-add, use `x.affine(w, b).await?` with
+  same-width constants or `operation::invoke(Fma(policy), &[x, w, b]).await?`
+  with tensors. Only the tensor form can record Decimal capture.
 - Operators `&a + &b`, `&a * 2.0f32` and `-&a` return a `Pending` future that
   runs the named method when awaited; see
   [operator syntax](../../../docs/src/tensors/operations.md#operator-syntax-and-scalars).

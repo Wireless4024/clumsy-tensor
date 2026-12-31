@@ -63,6 +63,21 @@ async fn scalar(dtype: DType, value: f64) -> Result<Tensor> {
 }
 
 #[clumsy_compute_macros::test]
+async fn abs_uses_fixed_positive_zero_at_signed_zero_and_nan() -> Result<()> {
+    for dtype in [DType::F32, DType::F64] {
+        let x = make(dtype, &[-1., -0., 0., f64::NAN, 1.], &[5]).await?.with_grad()?;
+        let dx = make(dtype, &[-2.; 5], &[5]).await?;
+        let rows = taylor(&[&x.abs().await?], &[&x], &[&[&dx]], REJECT).await?;
+        let first = rows[1][0].to_dtype(DType::F64).await?;
+        // The factor is +0, but multiplication by a negative coefficient gives -0.
+        for (&got, expected) in first.as_slice::<f64>()?.iter().zip([2f64, -0., -0., -0., -2.]) {
+            assert_eq!(got.to_bits(), expected.to_bits());
+        }
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn composed_arithmetic_shapes_and_retained_gradients() -> Result<()> {
     for dtype in [DType::F32, DType::F64] {
         let x = make(dtype, &[1., 2., 3., 4.], &[2, 2]).await?.with_grad()?;

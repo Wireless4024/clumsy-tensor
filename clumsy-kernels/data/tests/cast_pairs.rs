@@ -68,6 +68,44 @@ fn every_pair_dispatches_its_typed_cpu_entry() {
     clumsy_kernels_data::cast_pairs!(run);
 }
 
+#[cfg(feature = "bigdecimal")]
+#[test]
+fn checked_decimal_export_initializes_output_and_status_even_after_a_failure() {
+    use clumsy_compute::{
+        BigDecimal,
+        DecimalCastError,
+    };
+    use clumsy_kernels_data::checked_cast::{
+        CheckedCastArgs,
+        CheckedCastKernel,
+    };
+
+    type Decimal = BigDecimal<3>;
+    let source = [Decimal::ONE, "1.5".parse().unwrap(), 256u16.conv(), 255u8.conv()];
+    let mut output = [7u8; 4];
+    let mut status = [u8::MAX; 4];
+    let args = CheckedCastArgs::new(
+        source.as_ptr(),
+        output.as_mut_ptr(),
+        status.as_mut_ptr(),
+        source.len(),
+        core::ptr::null(),
+        0,
+    );
+    // SAFETY: three disjoint four-element arrays, with a contiguous source.
+    unsafe { <Decimal as CheckedCastKernel<u8>>::KERNEL.dispatch(args) };
+    assert_eq!(output, [1, 0, 0, 255]);
+    assert_eq!(
+        status,
+        [
+            0,
+            DecimalCastError::Fractional.into(),
+            DecimalCastError::Overflow.into(),
+            0
+        ]
+    );
+}
+
 /// A contiguous source's packet is flat whichever constructor built it, so a
 /// device that reads no host metadata takes it. Every packet admits one job
 /// per element without reading its axes.

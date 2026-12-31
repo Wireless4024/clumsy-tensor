@@ -1,6 +1,13 @@
+use clumsy_compute::{
+    BigDecimal,
+    BigInteger,
+};
 use clumsy_tensor::autograd::{
     BackwardMode,
+    ConstantOutputs,
     backward,
+    grad_graph,
+    jvp,
 };
 use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
@@ -14,6 +21,7 @@ use clumsy_tensor::{
     GradStore,
     Result,
     Tensor,
+    TensorElement,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -314,6 +322,32 @@ async fn contract(device: &Device) -> Result<()> {
     assert_eq!(values(z.get(&w).unwrap().unwrap()).await?, [0.; 4]);
     device.synchronize().await
 }
+#[clumsy_tensor::test]
+async fn decimal_conv1d_preserves_both_adjoint_histories() -> Result<()> {
+    async fn check<const N: usize>() -> Result<()>
+    where
+        BigDecimal<N>: TensorElement,
+    {
+        let zero = BigDecimal::<N>::ZERO;
+        let r =
+            BigDecimal::ONE + BigDecimal::<N>::from_parts(BigInteger::ONE, BigDecimal::<N>::max_precision() as i32 - 1);
+        let input = Tensor::from_slice(&[r, zero, r + r], &[1, 1, 3])?.with_grad()?;
+        let weight = Tensor::from_slice(&[r, -r], &[1, 1, 2])?.with_grad()?;
+        let y = spatial::conv1d(&input, &weight, Conv1dConfig::default()).await?;
+        let gradients = grad_graph(&y.sum(.., false).await?, &[&input, &weight]).await?;
+        let (dx, dw) = (&gradients[0], &gradients[1]);
+        assert_eq!(dx.as_slice::<BigDecimal<N>>()?, [r, zero, -r]);
+        assert_eq!(dw.as_slice::<BigDecimal<N>>()?, [r, r + r]);
+        // The gradient of either operand still depends on the other one.
+        let mixed = jvp(&[dx, dw], &[&input, &weight], &[dx, dw], ConstantOutputs::Reject).await?;
+        assert_eq!(mixed[0].as_slice::<BigDecimal<N>>()?, [r, r + r + r, r + r]);
+        assert_eq!(mixed[1].as_slice::<BigDecimal<N>>()?, [r, -r]);
+        Ok(())
+    }
+    check::<3>().await?;
+    check::<15>().await
+}
+
 #[clumsy_compute_macros::test]
 async fn cpu_convolution_gradients() -> Result<()> {
     contract(&Device::Cpu).await

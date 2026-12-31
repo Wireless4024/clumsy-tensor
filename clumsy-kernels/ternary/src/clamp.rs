@@ -57,7 +57,7 @@ pub(crate) fn admit<T: Copy>(args: &ClampArgs<T>) -> Result<u64, LaunchError> {
     feature = "kernel-clamp-tensor"
 ))]
 #[inline(always)]
-unsafe fn map<T: MemoryValue + clumsy_compute::FloatBits + PartialOrd>(args: &impl ClampArgsView<T>) {
+unsafe fn map<T: MemoryValue + PartialOrd>(args: &impl ClampArgsView<T>, is_nan: impl Fn(T) -> bool) {
     use clumsy_compute::{
         Contiguous,
         RawTensor,
@@ -72,10 +72,10 @@ unsafe fn map<T: MemoryValue + clumsy_compute::FloatBits + PartialOrd>(args: &im
         let x = args.input().get(i);
         let lo = args.min().get(j);
         let hi = args.max().get(k);
-        if lo.is_nan() {
+        if is_nan(lo) {
             return lo;
         }
-        if hi.is_nan() {
+        if is_nan(hi) {
             return hi;
         }
         let lower = if x < lo { lo } else { x };
@@ -109,7 +109,7 @@ unsafe fn map<T: MemoryValue + clumsy_compute::FloatBits + PartialOrd>(args: &im
         crate::ternary::generate(args.output(), axes, len, value);
     }
 }
-macro_rules! entries {($($tag:ident => $ty:ty),+) => {$(paste::paste! {
+macro_rules! entries {($is_nan:expr; $($tag:ident => $ty:ty),+) => {$(paste::paste! {
     #[clumsy_compute::kernel(launch=plan,admit=admit,selection=[<clumsy_clamp_tensor_ $tag>])]
     /// # Safety
     /// The three inputs and axes cover all projected offsets. The disjoint output
@@ -117,7 +117,9 @@ macro_rules! entries {($($tag:ident => $ty:ty),+) => {$(paste::paste! {
     /// Non-flat inline axes describe exactly `len` elements with prepared count
     /// and input-span proofs; otherwise non-flat axes are external. Count and
     /// storage offsets fit usize; nonempty dimensions are nonzero.
-    pub unsafe fn [<clumsy_clamp_tensor_ $tag>](args:ClampArgs<$ty>) { map(&args); }
+    pub unsafe fn [<clumsy_clamp_tensor_ $tag>](args:ClampArgs<$ty>) { map(&args, $is_nan); }
     impl ClampKernel for $ty { const KERNEL: TypedKernel<ClampArgs<Self>> = [<clumsy_clamp_tensor_ $tag>]::TYPED; }
 })+};}
-entries!(bf16 => clumsy_compute::BF16, f16 => clumsy_compute::F16, f32 => f32, f64 => f64);
+entries!(clumsy_compute::FloatBits::is_nan; bf16 => clumsy_compute::BF16, f16 => clumsy_compute::F16, f32 => f32, f64 => f64);
+#[cfg(feature = "bigdecimal")]
+entries!(|_| false; decimal128 => clumsy_compute::BigDecimal<3>, decimal512 => clumsy_compute::BigDecimal<15>);

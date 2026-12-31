@@ -16,9 +16,11 @@ State includes canonical names, roles, logical shapes/dtypes, aliases, supported
 encodings, parameter policies, application metadata, and what a tensor holds of a
 [value held in parts](../training/optimizers.md#values-held-in-parts). Values use little-endian
 logical order. For [complex values](../tensors/datatypes.md#complex-numbers),
-the manifest records `c64` or `c128` and the logical shape. The file stores
-F32 or F64 pairs on an extra final axis, real first. Without the manifest,
-that axis describes ordinary real values.
+the manifest records the logical shape and dtype. C64 and C128 store F32 or
+F64 pairs on an extra final axis, real first. `complex_decimal` stores two
+sets of U32 words per element: each component's coefficient limbs followed
+by its signed scale bits, with trailing shape `[2, limbs + 1]`. Without the
+manifest these are ordinary primitive tensors.
 Padded one-byte Tensor FP4 is not mislabeled as packed safetensors F4.
 Runtime groups, selected owners, and placement budgets are not saved in headers.
 Native model and state loaders reject older manifests containing `groups`,

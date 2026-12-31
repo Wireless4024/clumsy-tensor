@@ -200,9 +200,8 @@ explicitly when the operation has the required graph-producing JVP support.
 The [custom identity rule in the checkpoint test](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/tests/checkpoint_taylor.rs)
 shows the operation, forward and VJP traits together with a Taylor callback. The
 [FMA implementation](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/src/operation/fma.rs) shows a three-input
-coefficient rule with configuration admission; its current domain is F32/F64.
-Use it as an authoring example; a decimal FMA rule would also need its own fused
-rounding contract and numerical checks.
+coefficient rule for F32/F64 and CPU DECIMAL128/DECIMAL512. The primal
+is fused; higher coefficients use the product series plus the addend series.
 For a new scientific rule, first check a small analytically known series, then
 check later gradients with respect to original inputs and trainable seeds.
 Choose tolerances for the dtype and application; a high-order demonstration does

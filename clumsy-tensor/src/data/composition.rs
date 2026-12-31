@@ -359,7 +359,7 @@ impl crate::operation::record::SingleRule<1> for Slice {
         #[cfg(feature = "dynamic")]
         let pad = pad || (grad.dtype() == crate::DType::F32 && matches!(grad.device(), crate::DeviceRef::Dynamic(_)));
         if pad {
-            let zero = super::scalar_like(grad, 0.).await?;
+            let zero = super::scalar_like(grad, 0u8).await?;
             let mut shape = input.layout().dims().collect::<crate::ShapeVec>();
             let length = shape[self.dim];
             let mut parts = Vec::with_capacity(3);
@@ -453,9 +453,7 @@ impl crate::operation::record::Recorded for Concat {
             for (tangent, input) in tangents.iter().zip(&self.inputs) {
                 values.push(match tangent {
                     Some(value) => (*value).clone(),
-                    None => super::scalar_like(input, 0.)
-                        .await?
-                        .broadcast_as(&input.layout().dims().collect::<crate::ShapeVec>())?,
+                    None => crate::operation::creation::zeros_like(input).await?,
                 });
             }
             Ok(vec![Some(cat(&values, self.dim).await?)])

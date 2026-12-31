@@ -1016,8 +1016,9 @@ and DECIMAL512 with matching input cotangents, and binary/reduction min/max,
 also support both JVP modes and graph VJP. Casts convert the actual direction or seed using the existing real-cast
 convention; floating-point rounding is not differentiated. Extrema keep fixed
 equality masks from their recorded output and split ties equally, including
-frozen operands. Their JVP sums the selected, individually divided directions.
-Zero-winner and empty buckets remain zero maps through later forward and reverse
+frozen operands. Reduction JVPs sum the selected directions before dividing
+by the number of winners. CPU Decimal min/max reject empty buckets.
+Zero-winner and empty IEEE buckets remain zero maps through later forward and reverse
 derivatives; a numerical zero direction still retains its history. These are
 chosen nonsmooth conventions, so finite differences at ties need not agree.
 Narrow/mixed cast signatures retain their first-order policy and do not gain
@@ -1031,6 +1032,7 @@ preserving actual seed/direction history. Ordinary and transposed 1D/2D
 convolutions support both operand tangents and closed bilinear input/weight
 adjoints; original geometry and actual opposite-operand/seed histories preserve
 mixed Hessian terms. These families use matching F32/F64 cotangents.
+Ordinary CPU Conv1D also accepts matching DECIMAL128 or DECIMAL512 cotangents.
 Deterministic same-owner checkpoint regions also support graph VJP and both
 JVP modes when tracked ports and differentiable outputs have matching dense
 primal and cotangent domains. Distinct per-port identities preserve nonleaf/repeated inputs, and
@@ -1144,6 +1146,7 @@ Follow the owner for the precise arithmetic and its rationale:
 | --- | --- |
 | Elementary and piecewise recipes; scalar/graph vocabulary | [`AsyncUnaryVjpRecipe` and `recipes!`](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/ops/backward/recipe.rs) |
 | Stable activation tails and guarded inactive branches | [activation recipes](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/ops/backward/recipe/activation.rs) |
+| [Decimal activations and statistics](../development/bigdecimal-scientific.md#activations-and-statistics) | [Decimal activation recipes](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/ops/backward/recipe/decimal_activation.rs) |
 | Erf, ELU and power domain/parity choices | [smooth recipes](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/ops/backward/recipe/smooth.rs) |
 | Exponential and other derivative leaves | [recipe leaves](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/ops/backward/recipe/leaves.rs) |
 | Recorded Tensor interpretation | [unary graph adapter](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/src/autograd/unary/graph.rs) |

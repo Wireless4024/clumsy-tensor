@@ -58,11 +58,14 @@
 //! assert!(Add.vector128(a, b).iter().all(|v| v.to_f32() == 5.0));
 //! ```
 //!
+//! `Add` also accepts a complex scalar on the right of an `f32`. Select the
+//! homogeneous `BinaryOp<f32>` explicitly for real packets.
+//!
 //! ```
 //! use clumsy_compute::{Simd128, ops::{Add, BinaryOp, Fma, TernaryOp}};
 //! let a = Simd128::splat(2.0f32);
 //! let b = Simd128::splat(3.0f32);
-//! assert_eq!(Add.vector128(a, b), [5.0; 4]);
+//! assert_eq!(BinaryOp::<f32>::vector128(&Add, a, b), [5.0; 4]);
 //! assert_eq!(Fma::default().vector128(a, b, a), [8.0; 4]);
 //! ```
 //! ```

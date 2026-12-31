@@ -30,9 +30,10 @@ impl Tensor {
     /// Clamp between two same-dtype tensor bounds, broadcasting all three operands.
     /// For fixed scalar bounds use `x.apply(Clamp::new(lo, hi)?)` with [`crate::Clamp`].
     ///
-    /// Forward (BF16/F16/F32/F64) applies the lower bound then the upper; any NaN
-    /// propagates. A reversed finite interval therefore selects its upper bound.
-    /// First-order VJP (BF16/F32/F64) routes the seed to `x` on `lo <= x <= hi`,
+    /// Forward (BF16/F16/F32/F64 and CPU DECIMAL128/512) applies the lower bound
+    /// then the upper; any NaN propagates. A reversed finite interval therefore
+    /// selects its upper bound. First-order VJP (all except F16) routes the seed
+    /// to `x` on `lo <= x <= hi`,
     /// to `lo` on `x < lo && lo < hi`, and to `hi` on `x > hi || hi < lo`.
     /// Each gradient sums its broadcast axes. BF16 comparisons and broadcast
     /// sums use F32; each contribution converts to its BF16 or F32 gradient
@@ -139,6 +140,8 @@ async fn clamp_on_owner(value: &Tensor, min: &Tensor, max: &Tensor) -> Result<Te
         DType::F16 => run!(crate::F16),
         DType::F32 => run!(f32),
         DType::F64 => run!(f64),
+        DType::DECIMAL128 => run!(clumsy_compute::BigDecimal<3>),
+        DType::DECIMAL512 => run!(clumsy_compute::BigDecimal<15>),
         dtype => {
             return Err(TensorError::UnsupportedOperation {
                 operation: "clamp",
@@ -177,7 +180,7 @@ impl SingleRule<3> for TensorClamp {
         } else {
             grad.clone()
         };
-        let zero = crate::data::scalar_like(&grad, 0.).await?;
+        let zero = crate::data::scalar_like(&grad, 0).await?;
         for (i, needed) in sink.needed::<3>()?.into_iter().enumerate() {
             if !needed {
                 sink.contribute(i, Contribution::Unrequested).await?;

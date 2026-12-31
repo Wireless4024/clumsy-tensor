@@ -527,6 +527,40 @@ macro_rules! width {
                 piecewise_separation(&Device::Cpu).await
             }
             #[clumsy_compute_macros::test]
+            async fn cpu_sum_squares_derivatives() -> Result<()> {
+                let a = near(1, 1);
+                let x = Tensor::from_slice(&[a, integer(2)], &[2])?.with_grad()?;
+                let v = Tensor::from_slice(&[Decimal::ONE, a], &[2])?;
+                let loss = clumsy_tensor::operation::reduction::sum_squares_to_shape(&x, &[]).await?;
+                values(&loss, &[near(5, 2)]).await?;
+                let gradient = autograd::grad_graph(&loss, &[&x]).await?;
+                values(&gradient[0], &[near(2, 2), integer(4)]).await?;
+                let tangent = autograd::jvp(&[&loss, &gradient[0]], &[&x], &[&v], REJECT).await?;
+                values(&tangent[0], &[near(6, 6)]).await?;
+                values(&tangent[1], &[integer(2), near(2, 2)]).await
+            }
+            #[clumsy_compute_macros::test]
+            async fn cpu_extrema_curvature() -> Result<()> {
+                // min(row maxima) = a = 1 + δ. The fixed tie rule gives each
+                // copy of a half the gradient; the direction moves a by one.
+                let a = near(1, 1);
+                let x = Tensor::from_slice(&[a, a, near(1, 2), Decimal::ONE], &[2, 2])?.with_grad()?;
+                let v = Tensor::from_slice(&[0, 2, 3, 4].map(integer), &[2, 2])?;
+                let loss = x.max(-1, false).await?.min(.., false).await?.powi(4).await?;
+                let gradient = autograd::grad_graph(&loss, &[&x]).await?;
+                let forward = autograd::jvp_graph(&[&gradient[0]], &[&x], &[&v], REJECT).await?;
+                let reverse = autograd::hvp_graph(&loss, &[&x], &[&v]).await?;
+                // Each winning component of H v is 6a²; δ² rounds away.
+                let winners = |d| [d, d, Decimal::ZERO, Decimal::ZERO];
+                for h in [&forward[0], &reverse[0]] {
+                    values(h, &winners(near(6, 12))).await?;
+                }
+                let third = autograd::jvp_graph(&[&reverse[0]], &[&x], &[&v], REJECT).await?;
+                values(&third[0], &winners(near(12, 12))).await?;
+                let fourth = autograd::jvp(&[&third[0]], &[&x], &[&v], REJECT).await?;
+                values(&fourth[0], &winners(integer(12))).await
+            }
+            #[clumsy_compute_macros::test]
             async fn cpu_composition() -> Result<()> {
                 composition(&Device::Cpu).await?;
                 jacobians(&Device::Cpu).await

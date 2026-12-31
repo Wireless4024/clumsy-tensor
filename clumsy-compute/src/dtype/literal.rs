@@ -53,6 +53,7 @@ impl Literal {
                 | DType::BigInteger { .. }
                 | DType::UBigInteger { .. }
                 | DType::BigDecimal { .. }
+                | DType::ComplexDecimal { .. }
         ) {
             return Err(LiteralError::DType);
         }

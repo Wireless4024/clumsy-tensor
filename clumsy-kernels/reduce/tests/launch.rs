@@ -67,7 +67,7 @@ fn resources() -> KernelResources {
 fn shader_row_admission_counts_invocations_without_reading_pointers() {
     let mut sum = PreparedReduce::new(&DynLayout::contiguous(&[9, 5, 8]).unwrap(), &[1, 5, 1])
         .unwrap()
-        .bind::<f32>(core::ptr::null(), core::ptr::null_mut())
+        .bind(core::ptr::null(), core::ptr::null_mut())
         .with_metadata(core::ptr::null());
     let admit = f32::KERNEL.admission().unwrap();
     assert_eq!(admit(&sum), Ok(5 * 32));

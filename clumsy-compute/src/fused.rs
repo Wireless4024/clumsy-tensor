@@ -23,6 +23,11 @@ mod narrow;
 /// FMA when FP16_NATIVE is true, otherwise F32. Both retain finite-saturating conversion.
 /// Pair/quad implementations act lane-wise and packets preserve that contract.
 ///
+/// DECIMAL128 and DECIMAL512 align the exact product and addend, then round
+/// once, half-even, to 28 or 144 significant digits respectively. Both
+/// policies use the same leaf. As for decimal `Mul`, an unrepresentable
+/// final scale panics.
+///
 /// <https://doc.rust-lang.org/nightly/core/f32/math/fn.mul_add.html>
 ///
 /// ```

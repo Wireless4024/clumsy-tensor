@@ -28,9 +28,9 @@ mod backward;
     serde(rename_all = "snake_case")
 )]
 pub enum GeluVariant {
-    /// x * Phi(x), evaluated with erfc. This is not a correctly-rounded promise.
+    /// x * Phi(x). Binary floats use erfc without a correct-rounding guarantee.
     Full = 0,
-    /// Conventional cubic/tanh formula, evaluated with efficient native leaves.
+    /// Conventional cubic/tanh formula with coefficient 0.044715.
     #[default]
     Tanh = 1,
     /// x * sigmoid(1.702*x), the CLIP QuickGELU formula, not the cubic formula.
@@ -101,6 +101,7 @@ macro_rules! operation {
 }
 operation!(
     /// GELU, defaulting to GeluVariant::default() on the general domain. Full is erf-based.
+    /// DECIMAL128/512 round the complete selected formula once, half-even.
     /// For a tighter tanh-GELU, evaluate Tanh on F64 and narrow the result.
     /// F16/BF16 native calls compute in F32 and round once to storage.
     /// Native F32 evaluation target: |error| <= 2^-10 * max(1,abs(x)).
@@ -126,6 +127,7 @@ operation!(
     /// Accurate has a two-F32-ULP target on CPU/CUDA/HIP. Narrow native calls have the
     /// output-step/tail budget documented on Gelu. Output lies in `[0,1]`, NaNs
     /// stay NaN, and infinities map to 0/1. No NaN-payload guarantee.
+    /// DECIMAL128/512 use certified half-even rounding for both variants.
     Sigmoid,
     SigmoidVariant,
     "clumsy.math.sigmoid",
@@ -137,6 +139,7 @@ operation!(
     /// and tiny tails on CPU/CUDA/HIP. Shaders follow native math and underflow.
     /// Signed zeros are preserved. Native maps -inf to NaN;
     /// Accurate retains its -0 limit. Both retain +inf.
+    /// DECIMAL128/512 round the whole product once, half-even, for both variants.
     Silu,
     SiluVariant,
     "clumsy.math.silu",

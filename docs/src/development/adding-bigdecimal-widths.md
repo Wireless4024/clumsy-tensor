@@ -80,11 +80,12 @@ or fractional powers on every large scalar.
 | Owner | Registration |
 | --- | --- |
 | `clumsy-kernels/binary/src/exports.rs` | Binary arithmetic and comparisons/min/max |
-| `clumsy-kernels/unary/src/unary_exports.rs` | Unary and full-value UAdd/USub/UMul/UDiv rows, including their explicit host backward gradient storage and mapper |
-| `clumsy-kernels/ternary/src/ternary.rs` | Scalar `map` selection for U8/U16/U32/I64 masks |
+| `clumsy-kernels/unary/src/unary_exports.rs` | Unary entries, including full-width affine parameters, scalar bounds and real exponents, and U32 integer exponents. Register gradient storage and mapper where supported; `Asin` is forward-only. |
+| `clumsy-kernels/ternary/src/ternary.rs`, `ternary/src/clamp.rs` | Scalar `map` selection for U8/U16/U32/I64 masks and broadcast tensor clamp |
+| `clumsy-kernels/ternary/src/fma.rs` | Fused multiply-add with three tensor operands |
 | `clumsy-kernels/data/src/exports.rs` | Fill and copy |
 | `data/src/cast.rs`, `data/src/checked_cast.rs` | Binary conversion pairs |
-| `clumsy-kernels/reduce/src/exports.rs` | Sum entry with explicit input/accumulator widths |
+| `clumsy-kernels/reduce/src/exports.rs` | `decimal_entries!` registers explicit input and sum accumulator widths, row maxima, min/max and U32 index reductions |
 | `clumsy-compute/src/nn/tile.rs`, `clumsy-kernels/nn/src/gemm/decimal.rs` | `Decimal` tile and epilogue, host GEMM entries for registered widths |
 
 Kernel names identify complete stored width, for example
@@ -100,6 +101,11 @@ suffix. Generic callers use `DecimalElementary` for the elementary methods and
 For `(N,A,C)=(3,9,10)` and `(15,33,46)`, `A` is the interval/Sqrt/Rsqrt
 working coefficient width, and `C` is the separate Cbrt width. Both use I64
 working scales. These local work types do not become Tensor dtypes.
+The `Asin` half-angle square root and Gaussian reciprocal square roots retain
+`A`-limb precision with `2*A+1` radicand limbs. Gaussian evaluation needs
+`A` to hold a squared raw coefficient times two and one extra decimal digit
+for exact halving. For `Powf`, the guard must hold all
+stored coefficients plus four extra bits for exact fifth-power comparisons.
 
 Cbrt's integer radicand needs at most `3*p+3` decimal digits and its floor root
 has exactly `p+1` digits. The current `C=3*N+1` bound provides room for that
@@ -161,9 +167,15 @@ the backing. Revisit the proof before enlarging it. Keep binary rounding
 decisions in integer arithmetic and preserve the divisor separately from
 division's normalization scratch.
 
-Direct numerical conversion between decimal widths is not registered. If adding
-it, widen coefficient and scale exactly; narrow with one destination-context
-rounding and checked coefficient/scale handling. F64 staging loses decimal data.
+Register width pairs directly in `conversion.rs` and `decimal_cast_pairs!`:
+widen the stored coefficient and scale exactly, and narrow with destination
+half-even rounding and checked coefficient/scale handling. Integer imports
+must fit the coefficient exactly; integer exports check the entire coefficient
+after exact rescaling. Never stage these conversions through F64.
+
+Include the width in `operation::creation` for scalar constants and `eye`.
+For `arange`, check that the guard can hold the raw step coefficient times
+any addressable index. The count depends on exact comparisons with those products.
 
 ## Generic constants and cache capacity
 
@@ -227,7 +239,8 @@ kernels that are not compiled.
 | `capabilities.rs::runtime_scalars!` | Shared unary/binary scalar registration and training precision |
 | `execution.rs`, `execution/unary.rs` | Typed scalar traversal and operation admission |
 | `data.rs` | Typed constants, exact ones, copy |
-| `cast.rs`, `reduce.rs`, `selection.rs` | Family dispatch |
+| `cast.rs`, `reduce.rs`, `selection.rs`, `selection/clamp.rs` | Family dispatch |
+| `operation/fma.rs` | Fused ternary signature, execution and derivative admission |
 | `nn.rs`, `nn/backward.rs` | Portable matmul dispatch and same-width graph-capable matrix derivatives |
 | `execution/family.rs`, `autograd/leaf.rs` | Gradient services and same-width decimal cotangents |
 | `tensor_mut.rs` | Gradient accumulation |

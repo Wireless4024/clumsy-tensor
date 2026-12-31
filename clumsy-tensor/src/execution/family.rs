@@ -85,7 +85,7 @@ pub(crate) fn track_values(inputs: &[&Tensor], operation: &'static str) -> Resul
     }
     Ok(tracked)
 }
-/// Opt-in signature adapter for existing same-dtype F32/F64/Decimal512 numerical rules.
+/// Opt-in signature adapter for same-dtype F32, F64 and registered Decimal rules.
 /// Frozen value operands still need readable supported values, not gradient slots.
 pub(crate) fn check_same_dtype(tensor: &Tensor, operation: &'static str) -> Result<()> {
     tensor.storage().require_dense(operation)?;
@@ -102,7 +102,7 @@ pub(crate) fn check_same_dtype(tensor: &Tensor, operation: &'static str) -> Resu
     }
     Ok(())
 }
-/// Explicit F32/F64/Decimal512 cotangent policy for the dense reference operations,
+/// Explicit F32, F64 and registered Decimal cotangent policy for dense reference operations,
 /// not an autograd admission rule. Other operation signatures use their own services.
 pub(crate) fn float_gradient(
     dtype: crate::DType,

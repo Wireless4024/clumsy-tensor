@@ -206,9 +206,7 @@ async fn evaluate(outputs: &[&Tensor], inputs: &[&Tensor], directions: &[&Tensor
             let value = if let Some(value) = value {
                 value
             } else {
-                crate::data::scalar_like(output, 0.)
-                    .await?
-                    .broadcast_as(&output.layout().dims().collect::<crate::ShapeVec>())?
+                crate::operation::creation::zeros_like(output).await?
             };
             results.push(if graph { value } else { value.detach() });
         }

@@ -1,5 +1,5 @@
 //! Rounding direction is independent of arithmetic accuracy policy. Native LLVM
-//! intrinsics implement each requested mode.
+//! intrinsics implement each requested mode for binary floats.
 //! <https://doc.rust-lang.org/core/f32/math/fn.round.html>
 use super::{
     Operation,
@@ -30,10 +30,12 @@ pub enum RoundMode {
     Up = 3,
     Down = 4,
 }
+/// Round to an integer in the requested direction. Binary floats use native
+/// compiler operations without changing the requested tie rule.
 /// FP8 uses half working precision only with native half support; otherwise it
 /// rounds the F32 result directly to FP8.
-/// Mode-selectable rounding using native compiler operations, not libm's generic
-/// bit algorithm. Native does not change the requested tie rule.
+/// Decimal rounding discards fractional places directly, without first rounding
+/// the coefficient to the arithmetic context's significant-digit precision.
 ///
 /// ```
 /// use clumsy_compute::ops::{Round,RoundMode,Recip,Policy,UnaryOp};
@@ -89,6 +91,29 @@ macro_rules! real {($($ty:ident),+)=>{$(
     }
 )+};}
 real!(f32, f64);
+impl<const N: usize> UnaryOp<crate::BigDecimal<N>> for Round
+where
+    crate::BigDecimal<N>: crate::RegisteredDecimal,
+{
+    type Output = crate::BigDecimal<N>;
+    #[inline(always)]
+    fn scalar(&self, x: Self::Output) -> Self::Output {
+        use crate::RoundingMode;
+        // An integral value need not fit at scale zero. Keep its compact form.
+        if x.scale() <= 0 {
+            return x;
+        }
+        let mode = match self.0 {
+            RoundMode::NearestEven => RoundingMode::HalfEven,
+            RoundMode::NearestAway => RoundingMode::HalfUp,
+            RoundMode::TowardZero => RoundingMode::TowardZero,
+            RoundMode::Up => RoundingMode::TowardPositive,
+            RoundMode::Down => RoundingMode::TowardNegative,
+        };
+        x.rescale(0, mode)
+            .expect("discarding fractional places fits the coefficient")
+    }
+}
 macro_rules! integers {($($ty:ty),+)=>{$(
     impl UnaryOp<$ty> for Round {
         type Output=$ty;

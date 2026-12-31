@@ -57,6 +57,16 @@ macro_rules! cases {
                     assert_eq!(actual.to_bits(), expected.to_bits(), "{actual} != {expected}");
                 }
             };
+            // Strict math multiplies the seed first. Algebraic products may
+            // instead group the saved output with the other factor first.
+            let same_product = |actual: $ty, seed_first: $ty, output_first: $ty| {
+                if !clumsy_compute::math::STRICT_MATH
+                    && (actual.to_bits() == output_first.to_bits() || (actual.is_nan() && output_first.is_nan()))
+                {
+                    return;
+                }
+                same(actual, seed_first);
+            };
             for x in points {
                 for g in seeds {
                     same(Log.backward(x, 99., g), if x < 0. { <$ty>::NAN } else { g / x });
@@ -74,20 +84,13 @@ macro_rules! cases {
                     ] {
                         for policy in [Policy::Full, Policy::Approx] {
                             same(Sqrt(policy).backward(x, y, g), g / (2. * y));
-                        }
-                        // Strict math halves the seed first. Default arithmetic is written output first and
-                        // an optimized build may regroup it, so it may round either way.
-                        for policy in [Policy::Full, Policy::Approx] {
-                            let actual = Rsqrt(policy).backward(x, y, g);
-                            let seed_first = ((-0.5 * g) * y) / x;
-                            let output_first = ((y * -0.5) * g) / x;
-                            let default_order = !clumsy_compute::math::STRICT_MATH
-                                && (actual.to_bits() == output_first.to_bits()
-                                    || (actual.is_nan() && output_first.is_nan()));
-                            same(actual, if default_order { output_first } else { seed_first });
-                        }
-                        for policy in [Policy::Full, Policy::Approx] {
-                            same(Recip(policy).backward(x, y, g), -(g * y) * y);
+                            same_product(
+                                Rsqrt(policy).backward(x, y, g),
+                                ((-0.5 * g) * y) / x,
+                                ((y * -0.5) * g) / x,
+                            );
+                            // Squaring MAX first overflows even when the seed is zero.
+                            same_product(Recip(policy).backward(x, y, g), -(g * y) * y, -g * (y * y));
                         }
                     }
                 }

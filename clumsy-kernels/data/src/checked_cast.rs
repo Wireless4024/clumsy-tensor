@@ -1,5 +1,5 @@
 //! One-pass fallible conversion into fully initialized values and status bytes.
-//! Status 0 succeeds; 1 is nonfinite input; 2 is leading-component overflow.
+//! Status 0 succeeds; the conversion's error type defines the nonzero codes.
 use crate::arguments::Kernel;
 #[cfg(clumsy_host)]
 use clumsy_compute::launch::LaunchContext;
@@ -90,37 +90,36 @@ where
     }
 }
 #[cfg(not(clumsy_spirv))]
-macro_rules! entries {
-    ($($s:ident : $S:ty => [$($d:ident : $D:ty),+ $(,)?]);+ $(;)?) => { paste::paste! { $($(
-        #[clumsy_compute::kernel(launch = crate::checked_cast::plan)]
-        /// # Safety
-        /// checked_cast::map's disjoint source, output, status and layout contract.
-        pub unsafe fn [<clumsy_checked_cast_ $s _ $d>](args: CheckedCastArgs<$S, $D>) { map(&args, <$D>::from(0.0)); }
-        impl CheckedCastKernel<$D> for $S {
-            const KERNEL: Kernel<CheckedCastArgs<Self, $D>> = [<clumsy_checked_cast_ $s _ $d>]::TYPED;
+macro_rules! entry {
+    ($s:ident, $S:ty, $d:ident, $D:ty, $zero:expr) => {
+        paste::paste! {
+            #[clumsy_compute::kernel(launch = crate::checked_cast::plan)]
+            /// # Safety
+            /// checked_cast::map's disjoint source, output, status and layout contract.
+            pub unsafe fn [<clumsy_checked_cast_ $s _ $d>](args: CheckedCastArgs<$S, $D>) { map(&args, $zero); }
+            impl CheckedCastKernel<$D> for $S {
+                const KERNEL: Kernel<CheckedCastArgs<Self, $D>> = [<clumsy_checked_cast_ $s _ $d>]::TYPED;
+            }
         }
-    )+)+ } };
+    };
+}
+#[cfg(not(clumsy_spirv))]
+macro_rules! entries {
+    ($($s:ident : $S:ty => [$($d:ident : $D:ty),+ $(,)?]);+ $(;)?) => {
+        $($(entry!($s, $S, $d, $D, <$D>::from(0.0));)+)+
+    };
 }
 #[cfg(not(clumsy_spirv))]
 crate::checked_cast_pairs!(entries);
 
-#[cfg(feature = "bigdecimal")]
+#[cfg(all(feature = "bigdecimal", clumsy_host))]
 macro_rules! decimal_entries {
-    ($tag:ident,$limbs:literal;$($symbol:ident=>$source:ty),+) => {$(paste::paste! {
-        #[clumsy_compute::kernel(launch = crate::checked_cast::plan)]
-        /// # Safety
-        /// checked_cast::map's initialized, disjoint storage and metadata contract.
-        pub unsafe fn [<clumsy_checked_cast_ $symbol _ $tag>](args:CheckedCastArgs<$source,clumsy_compute::BigDecimal<$limbs>>) {
-            map(&args,clumsy_compute::BigDecimal::<$limbs>::ZERO);
-        }
-        impl CheckedCastKernel<clumsy_compute::BigDecimal<$limbs>> for $source {
-            const KERNEL:Kernel<CheckedCastArgs<Self,clumsy_compute::BigDecimal<$limbs>>>=[<clumsy_checked_cast_ $symbol _ $tag>]::TYPED;
-        }
-    })+};
+    (@zero cdecimal128, $ty:ty) => { <$ty as clumsy_compute::ArithmeticIdentity>::ZERO };
+    (@zero cdecimal512, $ty:ty) => { <$ty as clumsy_compute::ArithmeticIdentity>::ZERO };
+    (@zero $name:ident, $ty:ty) => { 0u8.conv::<$ty>() };
+    (direct { $($direct:tt)* } checked { $($s:ident : $S:ty => [$($d:ident : $D:ty),+];)+ }) => {
+        $($(entry!($s, $S, $d, $D, decimal_entries!(@zero $d, $D));)+)+
+    };
 }
-#[cfg(feature = "bigdecimal")]
-#[cfg(clumsy_host)]
-decimal_entries!(decimal128,3;f32=>f32,f64=>f64);
-#[cfg(feature = "bigdecimal")]
-#[cfg(clumsy_host)]
-decimal_entries!(decimal512,15;f32=>f32,f64=>f64);
+#[cfg(all(feature = "bigdecimal", clumsy_host))]
+crate::decimal_cast_pairs!(decimal_entries);

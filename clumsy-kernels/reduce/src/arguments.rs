@@ -14,25 +14,26 @@ pub(crate) mod sealed {
 
 /// Metadata contains rank dimensions followed by rank source strides. Retained
 /// axes come first, then reduced axes; each group keeps its original axis order.
-/// Source points at its logical origin; output is dense and disjoint.
+/// Source points at its logical origin; output is dense and disjoint. Index
+/// reductions write U32 rather than the source element type.
 #[repr(C)]
 #[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
-pub struct ReduceArgs<T> {
+pub struct ReduceArgs<T, O = T> {
     pub source: Global<T>,
-    pub output: Global<T, ReadWrite>,
+    pub output: Global<O, ReadWrite>,
     pub len: u64,
     pub reduced_len: u64,
     pub axes: Global<u64>,
     pub rank: u64,
     pub kept_rank: u64,
 }
-impl<T> Copy for ReduceArgs<T> {}
-impl<T> Clone for ReduceArgs<T> {
+impl<T, O> Copy for ReduceArgs<T, O> {}
+impl<T, O> Clone for ReduceArgs<T, O> {
     fn clone(&self) -> Self {
         *self
     }
 }
-impl<T> ReduceArgs<T> {
+impl<T, O> ReduceArgs<T, O> {
     pub fn with_metadata(mut self, axes: *const u64) -> Self {
         self.axes = Global::new(axes);
         self

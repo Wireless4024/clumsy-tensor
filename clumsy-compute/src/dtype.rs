@@ -82,7 +82,8 @@ mod sealed {
 ///         DType::F32 | DType::F64 | DType::C64 | DType::C128 | DType::F16 | DType::BF16 |
 ///         DType::F8E4M3FN | DType::F8E5M2 | DType::F8E8M0FNU |
 ///         DType::F4E2M1FN | DType::FloatExpansion32 { .. } | DType::FloatExpansion64 { .. } |
-///         DType::BigInteger { .. } | DType::UBigInteger { .. } | DType::BigDecimal { .. } => (),
+///         DType::BigInteger { .. } | DType::UBigInteger { .. } | DType::BigDecimal { .. } |
+///         DType::ComplexDecimal { .. } => (),
 ///     }
 /// }
 /// ```
@@ -138,6 +139,11 @@ pub enum DType {
     /// Signed U32-limb coefficient followed by one I32 decimal scale.
     /// The coefficient limb count must be nonzero; kernel support is separate.
     BigDecimal {
+        limbs: NonZeroU32,
+    },
+    /// Real then imaginary BigDecimal, each with its own I32 scale.
+    ComplexDecimal {
+        /// Coefficient words **per component**, not per complex scalar.
         limbs: NonZeroU32,
     },
 }
@@ -219,7 +225,7 @@ macro_rules! native_scalars {
                 match self.dtype {
                     $(DType::$variant => Ok(visitor.visit(<$ty as LiteralValue>::from_literal_bits(self.bits))),)+
                     DType::FloatExpansion32 { .. } | DType::FloatExpansion64 { .. } | DType::BigInteger { .. } | DType::UBigInteger { .. } |
-                    DType::BigDecimal { .. } | DType::C64 | DType::C128 => Err(LiteralError::DType),
+                    DType::BigDecimal { .. } | DType::ComplexDecimal { .. } | DType::C64 | DType::C128 => Err(LiteralError::DType),
                 }
             }
         }
@@ -243,6 +249,25 @@ impl DType {
     pub const DECIMAL512: Self = Self::BigDecimal {
         limbs: NonZeroU32::new(15).unwrap(),
     };
+
+    /// Two Decimal128 components (32 bytes total).
+    pub const CDECIMAL128: Self = Self::ComplexDecimal {
+        limbs: NonZeroU32::new(3).unwrap(),
+    };
+    /// Two Decimal512 components (128 bytes total).
+    pub const CDECIMAL512: Self = Self::ComplexDecimal {
+        limbs: NonZeroU32::new(15).unwrap(),
+    };
+
+    /// Storage type of each part of an interleaved complex value.
+    pub const fn complex_component(self) -> Option<Self> {
+        match self {
+            Self::C64 => Some(Self::F32),
+            Self::C128 => Some(Self::F64),
+            Self::ComplexDecimal { limbs } => Some(Self::BigDecimal { limbs }),
+            _ => None,
+        }
+    }
 
     /// Number of format families (enum variants), not parameter combinations.
     /// <https://doc.rust-lang.org/core/mem/fn.variant_count.html>
@@ -275,6 +300,7 @@ impl DType {
         Self::BigInteger { limbs: NonZeroU32::MIN },
         Self::UBigInteger { limbs: NonZeroU32::MIN },
         Self::BigDecimal { limbs: NonZeroU32::MIN },
+        Self::ComplexDecimal { limbs: NonZeroU32::MIN },
     ];
 
     /// Meaningful encoding bits, distinct from the byte-sized scalar container.
@@ -293,6 +319,7 @@ impl DType {
             Self::FloatExpansion64 { limbs } => 64 * limbs.get() as u64,
             Self::BigInteger { limbs } | Self::UBigInteger { limbs } => 32 * limbs.get() as u64,
             Self::BigDecimal { limbs } => 32 * (limbs.get() as u64 + 1),
+            Self::ComplexDecimal { limbs } => 64 * (limbs.get() as u64 + 1),
         }
     }
     /// Physical bytes occupied by ONE scalar. FP4 is padded to one byte.

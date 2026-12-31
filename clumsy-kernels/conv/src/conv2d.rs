@@ -81,7 +81,7 @@ pub unsafe fn map<T: ConvValue>(args: &impl Conv2dArgsView<T>) {
         return;
     }
     #[cfg(not(clumsy_spirv))]
-    if crate::pointwise::dispatch(args) {
+    if T::pointwise(args) {
         return;
     }
     let size = args.output_size();
