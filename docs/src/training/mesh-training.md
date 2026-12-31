@@ -306,10 +306,10 @@ eight-element weight, above the two-sequence test's 2% bound.
 ### Two-card decoder window
 
 The [native fixture](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/manual-tests/qwen/qwen3_5.md#qwen35-on-two-slices)
-uses the same three sequences and tied table. Each slot is a separate process.
-TP uses slots 0 and 1 in gang 0. DP uses slot 0 in gangs 0 and 1. In each
-pair the first is CUDA:0 (sm89), the second HIP:0 (gfx1201). **Only CPU ran
-DP × TP together.**
+uses the same three sequences and tied table. It tests TP and DP separately,
+with one process per slot. TP uses slots 0 and 1 in gang 0. DP uses slot 0
+in gangs 0 and 1. In each pair the first process uses CUDA:0 (sm89) and
+the second uses HIP:0 (gfx1201).
 
 | Run | CUDA bytes: weights / gradients / moments | HIP bytes: weights / gradients / moments | Payload sent, both ways (bytes) | Window (ms) |
 | --- | ---: | ---: | ---: | ---: |
@@ -325,6 +325,12 @@ synchronized window in the default test profile, including logit and loss
 readback, not a throughput benchmark. All three DP runs matched the CUDA
 owner's updated weights exactly. The largest absolute mean-gradient
 difference was below `4.48e-8` for DP and `0.00313` for TP.
+
+The CPU fixture combines two replicas with two tensor slices. A separate
+correctness check with a temporary launcher also passed that layout on
+ZeRO stages 1–3 with four processes sharing the two cards. Gang 0 ran
+slices 0 and 1 on CUDA and HIP respectively; gang 1 reversed the order.
+This checks joint DP × TP, not four-card scaling.
 
 This path does not run cached generation, vision or draft heads. It materializes
 all-row logits. Budget for the boundary activations, live gradient contributions,
