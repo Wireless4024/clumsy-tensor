@@ -23,45 +23,40 @@ clumsy-inference serve
 ```
 
 Open [http://127.0.0.1:8000/](http://127.0.0.1:8000/) on the same machine.
-The dashboard starts empty; you choose which model to use next. Starting this way
+Clumsy Studio opens in **Chat**; you choose which model to use next. Starting this way
 does not download a model or open a numerical execution device.
 
 If you are building the executable yourself, see
 [source installation](../getting-started/installation.md#inference-cli).
 The executable needs the backend and media features for the tasks you choose;
-**Models → Supported families** shows what this server build offers.
+**Model library → Build support** shows what this server build offers.
 
 ## 2. Add a model
 
-For a small first chat model:
+Choose a source in **Chat**:
 
-1. Open **Models → Library → Add model**.
-2. Choose **Hugging Face**, enter `Qwen/Qwen3.5-0.8B`, and give it the alias `my-chat`.
-3. Keep **Download now** checked. Choose **Review files**, review the suggested
-   checkpoint files, then **Add and download**.
-4. Wait for the download to finish. Progress and errors appear in the notification
-   and **Downloads** page.
+- **Use a local model**: enter the full path to a file or folder on the server
+  and choose **Review model**. Type `/` to start browsing server directories.
+  In Docker use the path *inside* the container.
+- **Download a model**: enter `Qwen/Qwen3.5-0.8B` for a small first model, or
+  paste a Hugging Face repository or file URL. Choose **Review source**. If
+  offered several GGUF versions, pick one. Studio keeps split parts together.
 
-You can paste a Hugging Face repository or file URL instead of typing an ID.
-For a repository with multiple GGUF variants, choose the files for the variant
-you want. See [file selection](model-library.md#select-repository-files) for split
-files and component collections.
-
-Already have the files? Choose **Server path** and register their path. This means
-the server's filesystem; inside Docker it means a path mounted into the container.
-It does not mean a file on the computer running your browser.
-
-The alias is now available as `@my-chat` in source fields. **Downloading makes
-files available; it does not load the model.**
+Check the source and library name. For example, `my-chat` can be used as
+`@my-chat` in other settings. For more control over files and revisions, see
+[Model library](model-library.md#select-repository-files).
 
 ## 3. Load it and chat
 
-1. On the Library item, choose **Use for text**. This opens **Text models**.
-2. Check the selected device. New profiles prefer an available CUDA device,
-   then HIP, then CPU; saved settings take precedence. Device suggestions show
-   the hardware this build can use.
-3. Leave settings inherited for a first run, then choose **Load model**.
-4. Wait for the model to become ready, choose **Open chat**, and send a short message.
+1. Keep the inherited settings for a first run. Choose **Load for chat** for
+   local files or **Download & load** for a new download.
+2. Watch the activity in Chat. **Downloaded** means the files are on disk;
+   loading checks compatibility and available memory. **Downloads** shows
+   individual files, cancellation and retry. If the downloaded alias has different
+   defaults, Studio shows its settings for review before loading. If you unchecked
+   **Load for chat after download**, select the model in **Model library** to load it later.
+3. Once the model is ready, send a short message. The answer appears as it is
+   generated. You can switch workspaces without losing the draft.
 
 **First run on NVIDIA:** If the terminal says `loading kernel modules from PTX`,
 your first reply may take a few minutes while the NVIDIA driver
@@ -72,10 +67,13 @@ CPU inference can be slow. If loading fails, read the error on the model page;
 check the source, supported family and device before retrying. A GPU appearing
 in the list does not guarantee that the model fits its memory.
 
-Open **Load settings → Customize** to edit settings. **Use inherited value** keeps
+Open **Advanced configuration** in the review dialog to edit settings. **Use inherited value** keeps
 the saved or default value shown in a field; uncheck it to edit that value.
 **Save defaults** changes future loads; apply a load/reload to change the running
-text model. Reply controls are under **Advanced settings** beside Send.
+text model. Reply controls are under **Reply settings** beside Send.
+When you select a local subfolder, the first load uses the parent folder’s
+profile you reviewed. Opening the registered `@alias` later selects the child
+path directly, which can have its own defaults.
 
 ## 4. Choose another task
 
@@ -90,22 +88,21 @@ text model. Reply controls are under **Advanced settings** beside Send.
 | Change memory, profiles, adapters or API behavior | [Reference](reference.md) |
 
 Each task recipe says which model sources it needs and where to use them.
-**Models → Supported families** is the searchable catalog for this build;
+**Model library → Build support** is the searchable catalog for this build;
 a repository found on Hugging Face is not automatically a supported model.
 
 ### Example: chat on NVIDIA, generate a picture on AMD
 
-1. In **Models → Text models**, paste the full path of a local Qwen3.5-9B
-   Q4_K_M GGUF into **Model source**. Choose **Use source**, check that
-   **Device** shows your NVIDIA card, then choose **Load model**.
-2. Once the model is ready, open **Models → Image models**. Choose
-   **Qwen Image 2.1 Turbo · Q4_K_M GGUF**. If needed, choose **Download model
-   files** (about 19 GB). Under **Edit configuration**, uncheck **Use inherited
-   value** for **Device** and select the AMD card. Choose **Use this model**.
+1. In Chat, choose **Use a local model**, enter the full path of a local
+   Qwen3.5-9B Q4_K_M GGUF and choose **Review model**. Select your NVIDIA card
+   in **Load settings → Device**, then choose **Load for chat**.
+2. Open **Images → Configure** and choose the **Qwen Image 2.1 Turbo · Q4_K_M GGUF**
+   recipe. Choose **Download missing files** if needed (about 19 GB). Select the
+   AMD card and choose **Activate profile**.
 3. In **Chat**, ask: “Remember the project code MAPLE-732. Give me four tips
    for organizing a small shop.”
 4. In **Images**, enter “An orange ceramic mug on a blue table in morning
-   sunlight” and choose **Generate PNG**. Return to the same chat and ask:
+   sunlight” and choose **Generate image**. Return to the same chat and ask:
    “What was the project code?”
 
 On different GPUs you can keep chatting while the picture is being made.

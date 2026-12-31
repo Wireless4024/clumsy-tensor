@@ -4,9 +4,10 @@ The server exposes a bounded subset of the
 [OpenAI Images API](https://developers.openai.com/api/reference/resources/images)
 using the existing [Qwen-Image 2.1 pipeline](../models/image-pipeline.md).
 It produces one RGBA PNG from a prompt and a seed, optionally conditioned on
-ordered uploaded references. The dashboard's **Images**
-view provides prompt-only generation, phase/step progress, cancellation,
-preview and download. It works without a chat session. Submit reference edits
+ordered uploaded references. In Clumsy Studio, **Images → Generate** and
+**Images → Edit** show job progress, cancellation, preview and PNG download.
+You can reuse generated images, reorder references and compare the result with
+the first input. Neither workflow needs a chat session. Reference edits also work
 through the multipart endpoint below or
 [Open WebUI's Images playground](openwebui.md#edit-reference-images).
 For generated-file editing inside a saved conversation, stock
@@ -40,23 +41,22 @@ An executable without `image-io` reports execution unavailable and returns
 HTTP 501 from image execution routes. Profile resolution and saved preferences
 remain available. Recipe acquisition requires `hf-hub`.
 
-For a first setup, open **Models → Image models** and choose a built-in
+For a first setup, open **Images → Configure** and choose a built-in
 Qwen-Image-2.1 recipe: the Q8 generation recipe, the separate Q8 editing recipe,
 or the Q4_K_M Turbo recipe. Its pinned download plan supplies matching
 processor/tokenizer, component configuration, scheduler and weight files.
-Download the recipe's assets, then **Use this model**. The recipe's readiness
+Download the recipe's assets, then **Activate profile**. The recipe's readiness
 state distinguishes missing downloads from a build that lacks a required loader.
 
-For existing files, choose a local profile. Its common fields show
-the device and five component paths; **Advanced settings** contains the model alias
-and workload limits. For a built-in recipe, the common fields instead show device,
-maximum pixels and maximum steps. Clear a field's **Use inherited value** checkbox to
-set an explicit value in the configuration form. **Save defaults** persists those
-preferences; **Use this model**
-validates and activates them, then opens **Images** to enter a prompt
-and generate an image. The selected device appears beside that action, and the
-Images view shows the active profile and device separately from
-the draft being edited in Models. The original flat local configuration API remains
+For existing files, choose **Local components**. You can also keep a recipe and
+override individual components. Clear **Use inherited value** for each field to
+change, including configuration and weight paths, served alias, cache directory,
+text encoder PEFT or denoiser LoRA. Use **Advanced settings** for workload limits.
+**Save profile** persists preferences. **Activate profile** validates the draft
+and switches the active image configuration. Choose a custom size within its
+pixel and alignment limits or use one of the size presets.
+
+The original flat local configuration API remains
 available for scripts:
 
 ```sh
@@ -163,7 +163,7 @@ physical block scales can change results from per-weight BF16 reconstruction.
 
 ### Enable editing
 
-Choose **Qwen Image 2.1 · Q8 GGUF · Editing** in Models to acquire and
+Choose **Qwen Image 2.1 · Q8 GGUF · Editing** in **Images → Configure** to acquire and
 configure all editing components. Its preset ID is
 `qwen-image-2.1-q8-gguf-edit`; it also supports prompt-only generation.
 The original `qwen-image-2.1-q8-gguf` preset keeps its generation-only downloads
@@ -303,7 +303,7 @@ shards are not loaded. Language conditioning still uses the separate Q8 GGUF.
 The visual parameter payload is 1,152,776,672 bytes, distinct from download size
 and total runtime memory.
 
-Choose the recipe in **Models → Image models**, then **Download model files**.
+Choose the recipe in **Images → Configure**, then **Download missing files**.
 **Downloads** supplies per-file progress, cancel and retry. The API equivalent
 is:
 
@@ -331,10 +331,10 @@ files, and retry uses the attempt's frozen recipe. A failed attempt cannot
 replace a previously saved profile.
 
 With `image-io`, `ggml` and `hf-hub`, the recipe can be configured directly from
-the cache. Selecting a recipe checks its files automatically. **Check files again**
+the cache. Selecting a recipe checks its files automatically. **Check files**
 shows checking progress and a completion result; it does not activate a model.
-When the files are available, choose **Use this model** to activate the selected
-profile and open **Images**. Missing files show a download action
+When the files are available, choose **Activate profile** to activate the selected
+profile. Missing files show a download action
 beside the result. The displayed device is the selected configuration's device;
 new profiles prefer discovered CUDA, then HIP, then CPU. Saved and explicit
 device choices take precedence. The form's device suggestions show hardware

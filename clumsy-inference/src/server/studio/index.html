@@ -1,0 +1,2162 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>Clumsy Studio · Inference</title>
+  <link rel="icon" href="assets/Clumsy-logo.svg">
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="theme.css">
+  <link rel="stylesheet" href="media.css">
+  <link rel="stylesheet" href="training.css">
+  <link rel="stylesheet" href="placement.css">
+  <link rel="stylesheet" href="studio.css">
+  <link rel="stylesheet" href="library.css">
+  <link rel="stylesheet" href="engineering.css">
+  <link rel="stylesheet" href="core.css">
+  <script defer src="mark.js"></script>
+  <script defer src="theme.js"></script>
+  <script defer src="source-picker.js"></script>
+  <script defer src="schema-form.js"></script>
+  <script defer src="base-th.js"></script>
+  <script defer src="training-th.js"></script>
+  <script defer src="media-th.js"></script>
+  <script defer src="placement-th.js"></script>
+  <script defer src="library-th.js"></script>
+  <script defer src="engineering-th.js"></script>
+  <script defer src="core-th.js"></script>
+  <script defer src="catalog.js"></script>
+  <script defer src="training.js"></script>
+  <script defer src="media.js"></script>
+  <script defer src="placement.js"></script>
+  <script defer src="library.js"></script>
+  <script defer src="engineering.js"></script>
+  <script defer src="operations.js"></script>
+  <script defer src="conversations.js"></script>
+  <script defer src="diagnostics.js"></script>
+  <script defer src="studio.js"></script>
+  <script defer src="app.js"></script>
+  <script defer src="vendor/alpine-csp-3.17.5.min.js"></script>
+</head>
+<body x-data="clumsy" @keydown.window="keys" @resize.window.debounce="resize">
+  <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true"><defs>
+    <symbol id="i-X" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+    <symbol id="i-MessageSquare" viewBox="0 0 24 24"><path d="M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z"/></symbol>
+    <symbol id="i-Image" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></symbol>
+    <symbol id="i-AudioLines" viewBox="0 0 24 24"><path d="M2 10v3"/><path d="M6 6v11"/><path d="M10 3v18"/><path d="M14 8v7"/><path d="M18 5v13"/><path d="M22 10v3"/></symbol>
+    <symbol id="i-SlidersHorizontal" viewBox="0 0 24 24"><path d="M10 5H3"/><path d="M12 19H3"/><path d="M14 3v4"/><path d="M16 17v4"/><path d="M21 12h-9"/><path d="M21 19h-5"/><path d="M21 5h-7"/><path d="M8 10v4"/><path d="M8 12H3"/></symbol>
+    <symbol id="i-Box" viewBox="0 0 24 24"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></symbol>
+    <symbol id="i-Download" viewBox="0 0 24 24"><path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/></symbol>
+    <symbol id="i-Activity" viewBox="0 0 24 24"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></symbol>
+    <symbol id="i-Palette" viewBox="0 0 24 24"><path d="M12 22a1 1 0 0 1 0-20 10 9 0 0 1 10 9 5 5 0 0 1-5 5h-2.25a1.75 1.75 0 0 0-1.4 2.8l.3.4a1.75 1.75 0 0 1-1.4 2.8z"/><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/></symbol>
+    <symbol id="i-Settings" viewBox="0 0 24 24"><path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-CircleHelp" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></symbol>
+    <symbol id="i-ChevronRight" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+    <symbol id="i-PanelLeft" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></symbol>
+    <symbol id="i-ChevronDown" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-Ellipsis" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></symbol>
+    <symbol id="i-History" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></symbol>
+    <symbol id="i-SquarePen" viewBox="0 0 24 24"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z"/></symbol>
+    <symbol id="i-Plus" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></symbol>
+    <symbol id="i-FolderOpen" viewBox="0 0 24 24"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></symbol>
+    <symbol id="i-ArrowRight" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></symbol>
+    <symbol id="i-CloudDownload" viewBox="0 0 24 24"><path d="M12 13v8l-4-4"/><path d="m12 21 4-4"/><path d="M4.393 15.269A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.436 8.284"/></symbol>
+    <symbol id="i-CircleAlert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></symbol>
+    <symbol id="i-CircleCheck" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></symbol>
+    <symbol id="i-Mail" viewBox="0 0 24 24"><path d="m22 7-8.991 5.727a2 2 0 0 1-2.009 0L2 7"/><rect x="2" y="4" width="20" height="16" rx="2"/></symbol>
+    <symbol id="i-Sheet" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><line x1="3" x2="21" y1="9" y2="9"/><line x1="3" x2="21" y1="15" y2="15"/><line x1="9" x2="9" y1="9" y2="21"/><line x1="15" x2="15" y1="9" y2="21"/></symbol>
+    <symbol id="i-ListChecks" viewBox="0 0 24 24"><path d="M13 5h8"/><path d="M13 12h8"/><path d="M13 19h8"/><path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/></symbol>
+    <symbol id="i-FileText" viewBox="0 0 24 24"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></symbol>
+    <symbol id="i-Copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></symbol>
+    <symbol id="i-RotateCcw" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></symbol>
+    <symbol id="i-Paperclip" viewBox="0 0 24 24"><path d="m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 8.551a6 6 0 1 0 8.485 8.485l8.379-8.551"/></symbol>
+    <symbol id="i-ArrowUp" viewBox="0 0 24 24"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></symbol>
+    <symbol id="i-Square" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/></symbol>
+    <symbol id="i-LockKeyhole" viewBox="0 0 24 24"><circle cx="12" cy="16" r="1"/><rect x="3" y="10" width="18" height="12" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3"/></symbol>
+    <symbol id="i-FolderTree" viewBox="0 0 24 24"><path d="M20 10a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-2.5a1 1 0 0 1-.8-.4l-.9-1.2A1 1 0 0 0 15 3h-2a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1Z"/><path d="M20 21a1 1 0 0 0 1-1v-3a1 1 0 0 0-1-1h-2.9a1 1 0 0 1-.88-.55l-.42-.85a1 1 0 0 0-.92-.6H13a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1Z"/><path d="M3 5a2 2 0 0 0 2 2h3"/><path d="M3 3v13a2 2 0 0 0 2 2h3"/></symbol>
+    <symbol id="i-ArrowUpRight" viewBox="0 0 24 24"><path d="M7 7h10v10"/><path d="M7 17 17 7"/></symbol>
+    <symbol id="i-Layers" viewBox="0 0 24 24"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z"/><path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12"/><path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17"/></symbol>
+    <symbol id="i-ChartNoAxesCombined" viewBox="0 0 24 24"><path d="M12 16v5"/><path d="M16 14v7"/><path d="M20 10v11"/><path d="m22 3-8.646 8.646a.5.5 0 0 1-.708 0L9.354 8.354a.5.5 0 0 0-.707 0L2 15"/><path d="M4 18v3"/><path d="M8 14v7"/></symbol>
+    <symbol id="i-TableProperties" viewBox="0 0 24 24"><path d="M15 3v18"/><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M21 9H3"/><path d="M21 15H3"/></symbol>
+    <symbol id="i-PackagePlus" viewBox="0 0 24 24"><path d="M12 22V12"/><path d="M16 17h6"/><path d="M19 14v6"/><path d="M21 10.535V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.729l7 4a2 2 0 0 0 2 .001l1.675-.955"/><path d="M3.29 7 12 12l8.71-5"/><path d="m7.5 4.27 8.997 5.148"/></symbol>
+    <symbol id="i-Package" viewBox="0 0 24 24"><path d="M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z"/><path d="M12 22V12"/><polyline points="3.29 7 12 12 20.71 7"/><path d="m7.5 4.27 9 5.15"/></symbol>
+    <symbol id="i-ArrowLeft" viewBox="0 0 24 24"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></symbol>
+    <symbol id="i-Search" viewBox="0 0 24 24"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></symbol>
+    <symbol id="i-ChevronsLeft" viewBox="0 0 24 24"><path d="m11 17-5-5 5-5"/><path d="m18 17-5-5 5-5"/></symbol>
+    <symbol id="i-ChevronLeft" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+    <symbol id="i-ChevronsRight" viewBox="0 0 24 24"><path d="m6 17 5-5-5-5"/><path d="m13 17 5-5-5-5"/></symbol>
+    <symbol id="i-Boxes" viewBox="0 0 24 24"><path d="M2.97 12.92A2 2 0 0 0 2 14.63v3.24a2 2 0 0 0 .97 1.71l3 1.8a2 2 0 0 0 2.06 0L12 19v-5.5l-5-3-4.03 2.42Z"/><path d="m7 16.5-4.74-2.85"/><path d="m7 16.5 5-3"/><path d="M7 16.5v5.17"/><path d="M12 13.5V19l3.97 2.38a2 2 0 0 0 2.06 0l3-1.8a2 2 0 0 0 .97-1.71v-3.24a2 2 0 0 0-.97-1.71L17 10.5l-5 3Z"/><path d="m17 16.5-5-3"/><path d="m17 16.5 4.74-2.85"/><path d="M17 16.5v5.17"/><path d="M7.97 4.42A2 2 0 0 0 7 6.13v4.37l5 3 5-3V6.13a2 2 0 0 0-.97-1.71l-3-1.8a2 2 0 0 0-2.06 0l-3 1.8Z"/><path d="M12 8 7.26 5.15"/><path d="m12 8 4.74-2.85"/><path d="M12 13.5V8"/></symbol>
+    <symbol id="i-Zap" viewBox="0 0 24 24"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></symbol>
+    <symbol id="i-Cable" viewBox="0 0 24 24"><path d="M17 19a1 1 0 0 1-1-1v-2a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2a1 1 0 0 1-1 1z"/><path d="M17 21v-2"/><path d="M19 14V6.5a1 1 0 0 0-7 0v11a1 1 0 0 1-7 0V10"/><path d="M21 21v-2"/><path d="M3 5V3"/><path d="M4 10a2 2 0 0 1-2-2V6a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2a2 2 0 0 1-2 2z"/><path d="M7 5V3"/></symbol>
+    <symbol id="i-File" viewBox="0 0 24 24"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/></symbol>
+    <symbol id="i-HardDrive" viewBox="0 0 24 24"><path d="M10 16h.01"/><path d="M2.212 11.577a2 2 0 0 0-.212.896V18a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-5.527a2 2 0 0 0-.212-.896L18.55 5.11A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><path d="M21.946 12.013H2.054"/><path d="M6 16h.01"/></symbol>
+    <symbol id="i-Pause" viewBox="0 0 24 24"><rect x="14" y="3" width="5" height="18" rx="1"/><rect x="5" y="3" width="5" height="18" rx="1"/></symbol>
+    <symbol id="i-Play" viewBox="0 0 24 24"><path d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"/></symbol>
+    <symbol id="i-Server" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></symbol>
+    <symbol id="i-Settings2" viewBox="0 0 24 24"><path d="M14 17H5"/><path d="M19 7h-9"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></symbol>
+    <symbol id="i-Sparkles" viewBox="0 0 24 24"><path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z"/><path d="M20 2v4"/><path d="M22 4h-4"/><circle cx="4" cy="20" r="2"/></symbol>
+    <symbol id="i-Pencil" viewBox="0 0 24 24"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/></symbol>
+    <symbol id="i-Check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+    <symbol id="i-ImagePlus" viewBox="0 0 24 24"><path d="M16 5h6"/><path d="M19 2v6"/><path d="M21 11.5V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h7.5"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/><circle cx="9" cy="9" r="2"/></symbol>
+    <symbol id="i-WandSparkles" viewBox="0 0 24 24"><path d="m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72"/><path d="m14 7 3 3"/><path d="M5 6v4"/><path d="M19 14v4"/><path d="M10 2v2"/><path d="M7 8H3"/><path d="M21 16h-4"/><path d="M11 3H9"/></symbol>
+    <symbol id="i-Columns2" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M12 3v18"/></symbol>
+    <symbol id="i-Save" viewBox="0 0 24 24"><path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7"/><path d="M7 3v4a1 1 0 0 0 1 1h7"/></symbol>
+    <symbol id="i-RefreshCw" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></symbol>
+    <symbol id="i-AudioWaveform" viewBox="0 0 24 24"><path d="M2 13a2 2 0 0 0 2-2V7a2 2 0 0 1 4 0v13a2 2 0 0 0 4 0V4a2 2 0 0 1 4 0v13a2 2 0 0 0 4 0v-4a2 2 0 0 1 2-2"/></symbol>
+    <symbol id="i-Database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19A9 3 0 0 0 21 19V5"/><path d="M3 12A9 3 0 0 0 21 12"/></symbol>
+    <symbol id="i-FileUp" viewBox="0 0 24 24"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="M12 12v6"/><path d="m15 15-3-3-3 3"/></symbol>
+    <symbol id="i-FileCheck2" viewBox="0 0 24 24"><path d="M10.5 22H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.706.706l3.588 3.588A2.4 2.4 0 0 1 20 8v6"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="m14 20 2 2 4-4"/></symbol>
+    <symbol id="i-ClipboardCheck" viewBox="0 0 24 24"><rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="m9 14 2 2 4-4"/></symbol>
+    <symbol id="i-RotateCw" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></symbol>
+    <symbol id="i-Cpu" viewBox="0 0 24 24"><path d="M12 20v2"/><path d="M12 2v2"/><path d="M17 20v2"/><path d="M17 2v2"/><path d="M2 12h2"/><path d="M2 17h2"/><path d="M2 7h2"/><path d="M20 12h2"/><path d="M20 17h2"/><path d="M20 7h2"/><path d="M7 20v2"/><path d="M7 2v2"/><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="8" y="8" width="8" height="8" rx="1"/></symbol>
+    <symbol id="i-Network" viewBox="0 0 24 24"><rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/></symbol>
+    <symbol id="i-Minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+    <symbol id="i-Folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></symbol>
+    <symbol id="i-Link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></symbol>
+    <symbol id="i-PackageOpen" viewBox="0 0 24 24"><path d="M12 22v-9"/><path d="M15.17 2.21a1.67 1.67 0 0 1 1.63 0L21 4.57a1.93 1.93 0 0 1 0 3.36L8.82 14.79a1.655 1.655 0 0 1-1.64 0L3 12.43a1.93 1.93 0 0 1 0-3.36z"/><path d="M20 13v3.87a2.06 2.06 0 0 1-1.11 1.83l-6 3.08a1.93 1.93 0 0 1-1.78 0l-6-3.08A2.06 2.06 0 0 1 4 16.87V13"/><path d="M21 12.43a1.93 1.93 0 0 0 0-3.36L8.83 2.2a1.64 1.64 0 0 0-1.63 0L3 4.57a1.93 1.93 0 0 0 0 3.36l12.18 6.86a1.636 1.636 0 0 0 1.63 0z"/></symbol>
+    <symbol id="i-Power" viewBox="0 0 24 24"><path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/></symbol>
+    <symbol id="i-Trash2" viewBox="0 0 24 24"><path d="M10 11v6"/><path d="M14 11v6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></symbol>
+    <symbol id="i-Undo2" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"/></symbol>
+    <symbol id="i-Minimize2" viewBox="0 0 24 24"><path d="m14 10 7-7"/><path d="M20 10h-6V4"/><path d="m3 21 7-7"/><path d="M4 14h6v6"/></symbol>
+    <symbol id="i-Mic" viewBox="0 0 24 24"><path d="M12 19v3"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><rect x="9" y="2" width="6" height="13" rx="3"/></symbol>
+    <symbol id="i-Radio" viewBox="0 0 24 24"><path d="M16.247 7.761a6 6 0 0 1 0 8.478"/><path d="M19.075 4.933a10 10 0 0 1 0 14.134"/><path d="M4.925 19.067a10 10 0 0 1 0-14.134"/><path d="M7.753 16.239a6 6 0 0 1 0-8.478"/><circle cx="12" cy="12" r="2"/></symbol>
+  </defs></svg>
+  <noscript>Enable JavaScript to open Clumsy Studio.</noscript>
+  <a href="#main" class="skip" x-text="tr('Skip to workspace')"></a>
+  <div class="shell" x-cloak :class="shellClass">
+    <div class="shade" x-show="drawer" @click="toggleNav"></div>
+    <aside id="sidebar" :inert="navHidden" :aria-label="tr('Main navigation')">
+      <div class="brand"><img :src="brandURL" alt=""><strong>Clumsy</strong><span>Studio</span>
+        <button class="icon-btn only-mobile" @click="toggleNav" :aria-label="tr('Close menu')" x-ref="closeNav"><svg class="icon" aria-hidden="true"><use href="#i-X"></use></svg></button>
+      </div>
+      <nav :aria-label="tr('Main')">
+        <div class="eyebrow" x-text="tr('Workspace')"></div>
+        <button @click="navigate('Chat')" :aria-current="current('Chat')"><svg class="icon" aria-hidden="true"><use href="#i-MessageSquare"></use></svg><span x-text="tr('Chat')"></span></button>
+        <button @click="navigate('Images')" :aria-current="current('Images')"><svg class="icon" aria-hidden="true"><use href="#i-Image"></use></svg><span x-text="tr('Images')"></span></button>
+        <button @click="navigate('Speech')" :aria-current="current('Speech')"><svg class="icon" aria-hidden="true"><use href="#i-AudioLines"></use></svg><span x-text="tr('Speech')"></span></button>
+        <button :disabled="!trainingAvailable" @click="navigate('Fine-tune')" :aria-current="current('Fine-tune')">
+          <svg class="icon" aria-hidden="true"><use href="#i-SlidersHorizontal"></use></svg>
+          <span class="nav-label"><span x-text="tr('Fine-tune')"></span><span class="soon" x-show="!trainingAvailable" x-text="tr('Coming soon')"></span></span>
+          <span class="counter" x-show="trainingBusy" x-text="trainPercent"></span>
+        </button>
+        <div class="eyebrow" x-text="tr('Manage')"></div>
+        <button @click="navigate('Model library')" :aria-current="current('Model library')"><svg class="icon" aria-hidden="true"><use href="#i-Box"></use></svg><span x-text="tr('Model library')"></span></button>
+        <button @click="navigate('Downloads')" :aria-current="current('Downloads')"><svg class="icon" aria-hidden="true"><use href="#i-Download"></use></svg><span x-text="tr('Downloads')"></span><span x-show="transferCount" class="counter" x-text="downloadBadge"></span></button>
+        <button @click="navigate('Runtime')" :aria-current="current('Runtime')"><svg class="icon" aria-hidden="true"><use href="#i-Activity"></use></svg><span x-text="tr('Runtime')"></span></button>
+      </nav>
+      <div class="bottom-nav">
+        <button @click="appearance"><svg class="icon" aria-hidden="true"><use href="#i-Palette"></use></svg><span x-text="tr('Appearance')"></span><span aria-hidden="true" class="dots side-palette" :style="swatches(palette)"><i></i><i></i><i></i></span></button>
+        <button @click="open('settings')"><svg class="icon" aria-hidden="true"><use href="#i-Settings"></use></svg><span x-text="tr('Settings')"></span><span class="nav-lang" x-text="lang === 'en' ? 'EN' : 'ไทย'"></span></button>
+        <button @click="open('help')"><svg class="icon" aria-hidden="true"><use href="#i-CircleHelp"></use></svg><span x-text="tr('Help &amp; shortcuts')"></span></button>
+      </div>
+      <button class="server" @click="open('connection')" :aria-label="tr('Server connection')">
+        <span :class="connected?'led':'led amber'"></span><span><b x-text="serverLabel"></b><small x-text="endpoint"></small></span><svg class="icon" aria-hidden="true"><use href="#i-ChevronRight"></use></svg>
+      </button>
+    </aside>
+
+    <main id="main" tabindex="-1" :inert="drawer">
+      <header>
+        <button class="icon-btn" x-ref="nav" @click="toggleNav" :aria-label="tr('Toggle sidebar')" aria-controls="sidebar" :aria-expanded="!navHidden" :title="tr('Toggle sidebar')"><svg class="icon" aria-hidden="true"><use href="#i-PanelLeft"></use></svg></button>
+        <i class="divider"></i>
+        <h1 x-text="tr(page)"></h1>
+        <div class="header-tools" x-show="page === 'Chat'">
+          <button class="model-button" @click="modelMenu" :title="tr(modelLabel)" :aria-label="tr(modelLabel)" aria-haspopup="dialog">
+            <i :class="stateDot"></i><span class="ell" x-text="tr(compactModelLabel)"></span><svg class="icon" aria-hidden="true"><use href="#i-ChevronDown"></use></svg>
+          </button>
+          <i class="divider"></i>
+          <button class="icon-btn" @click="open('context')" :aria-label="tr('Conversation settings')" :title="tr('Conversation settings')"><svg class="icon" aria-hidden="true"><use href="#i-Ellipsis"></use></svg></button>
+          <button class="icon-btn" @click="open('history')" :aria-label="tr('Chat history')" :title="tr('Chat history')"><svg class="icon" aria-hidden="true"><use href="#i-History"></use></svg></button>
+          <button class="icon-btn" @click="newChat" :aria-label="tr('New chat')" :title="tr('New chat  Ctrl Shift O')"><svg class="icon" aria-hidden="true"><use href="#i-SquarePen"></use></svg></button>
+        </div>
+        <button class="btn primary compact push" x-show="page === 'Model library' && group === 'models' && collection.length" @click="open('sources')"><svg class="icon" aria-hidden="true"><use href="#i-Plus"></use></svg><span x-text="tr('Add model')"></span></button>
+      </header>
+      <div class="connection-alert" role="status" x-show="!connected || serverError">
+        <span x-text="connected ? serverError : serverLabel"></span>
+        <button class="text-btn" @click="reconnect" :disabled="connectedState==='retry'" x-text="tr('Reconnect')"></button>
+      </div>
+      <button class="activity" x-show="job && (page !== 'Chat' || showMessages) && (page !== 'Downloads' || !isDownload)" @click="open('progress')">
+        <span class="spinner" x-show="working || isDownload"></span><span class="ell" x-text="activity"></span><svg class="icon" aria-hidden="true"><use href="#i-ChevronRight"></use></svg>
+      </button>
+
+      <!-- Chat owns setup, with an editable draft throughout the process. -->
+      <section x-show="page === 'Chat'" class="chat" :aria-label="tr('Chat')">
+        <div class="chat-scroll" x-ref="log" @scroll="trackScroll">
+          <div class="center-stage" x-show="!showMessages">
+            <div class="welcome" x-show="!job && !loaded && !chatModels.length">
+              <img :src="welcomeURL" class="art" alt="">
+              <h2 x-text="tr('Hi, I’m Clumsy.')"></h2>
+              <p x-text="tr('Choose a model to start chatting locally.')"></p>
+              <div class="choices">
+                <button class="source" @click="chooseSource('local')">
+                  <span class="source-icon"><svg class="icon" aria-hidden="true"><use href="#i-FolderOpen"></use></svg></span>
+                  <span><strong x-text="tr('Use a local model')"></strong><small x-text="tr('Open a model file or folder.')"></small></span>
+                  <svg class="icon" aria-hidden="true"><use href="#i-ArrowRight"></use></svg>
+                </button>
+                <button class="source" @click="chooseSource('hub')">
+                  <span class="source-icon sky"><svg class="icon" aria-hidden="true"><use href="#i-CloudDownload"></use></svg></span>
+                  <span><strong x-text="tr('Download a model')"></strong><small x-text="tr('Browse Hugging Face.')"></small></span>
+                  <svg class="icon" aria-hidden="true"><use href="#i-ArrowRight"></use></svg>
+                </button>
+              </div>
+              <button class="guide" @click="open('guide')"><svg class="icon" aria-hidden="true"><use href="#i-CircleHelp"></use></svg><span x-text="tr('Which should I choose?')"></span></button>
+            </div>
+
+            <div class="welcome" x-show="!job && !loaded && chatModels.length">
+              <img :src="welcomeURL" class="art small-art" alt="">
+              <h2 x-text="tr('Choose a chat model')"></h2>
+              <p x-text="tr(chatSelectionHint)"></p>
+              <div class="actions centered">
+                <button class="btn primary" @click="modelMenu"><svg class="icon" aria-hidden="true"><use href="#i-Box"></use></svg><span x-text="tr('Choose from library')"></span></button>
+                <button class="btn" @click="open('sources')"><svg class="icon" aria-hidden="true"><use href="#i-Plus"></use></svg><span x-text="tr('Add model')"></span></button>
+              </div>
+            </div>
+
+            <div class="progress-card panel" x-show="job" x-ref="taskCard">
+              <div class="task">
+                <div class="task-icon" :class="jobClass">
+                  <span class="spinner" x-show="working || isDownload"></span><span x-show="failed"><svg class="icon" aria-hidden="true"><use href="#i-CircleAlert"></use></svg></span><span x-show="onDisk"><svg class="icon" aria-hidden="true"><use href="#i-CircleCheck"></use></svg></span>
+                </div>
+                <h3 x-text="tr(jobTitle)" tabindex="-1"></h3><p class="wrap" x-text="jobName"></p>
+                <progress x-show="isDownload || working" :value="progress" max="100" :aria-label="tr(jobTitle)"></progress>
+                <p class="hint" x-text="jobDetail"></p>
+                <p class="hint" x-show="imageBusy" x-text="tr('Wait for the image to finish, or cancel it in Images.')"></p>
+                <div class="actions centered">
+                  <button class="btn" x-show="working || isDownload" @click="cancelJob" :disabled="!connected || working || pending" x-text="tr('Cancel')"></button>
+                  <button class="btn" x-show="failed || onDisk" @click="dismissJob" x-text="tr(dismissLabel)"></button>
+                  <button class="btn primary" x-show="failed || onDisk" @click="recover" :disabled="busy" x-text="tr(recoveryLabel)"></button>
+                  <button class="btn primary" x-show="(working || isDownload) && modal === 'progress'" @click="close" x-text="tr('Run in background')"></button>
+                </div>
+              </div>
+            </div>
+
+            <div class="welcome" x-show="loaded && !job">
+              <img :src="chatArt" class="art small-art" alt="">
+              <h2 x-text="tr('At your service.')"></h2>
+              <p class="ready-caption"><i class="led"></i><span x-text="readyText"></span></p>
+              <div class="prompts">
+                <button @click="prefill(0)"><svg class="icon" aria-hidden="true"><use href="#i-Mail"></use></svg><span x-text="tr('Draft an email')"></span></button>
+                <button @click="prefill(1)"><svg class="icon" aria-hidden="true"><use href="#i-Sheet"></use></svg><span x-text="tr('Check a formula')"></span></button>
+                <button @click="prefill(2)"><svg class="icon" aria-hidden="true"><use href="#i-ListChecks"></use></svg><span x-text="tr('Make a checklist')"></span></button>
+              </div>
+            </div>
+          </div>
+          <div class="thread" x-show="showMessages" role="log" :aria-label="tr('Conversation')">
+            <template x-for="(item,idx) in active.messages" :key="item.id">
+              <article :class="item.role">
+                <div x-show="item.role === 'assistant'" class="byline">
+                  <img :src="brandURL" alt=""><strong x-text="item.name || tr('Assistant')"></strong>
+                </div>
+                <template x-if="item.image"><img :src="item.image" class="sent-image" :alt="tr('Attached by you')" ></template>
+<p x-show="item.hadImage && !item.image" class="hint" x-text="tr('Attachment unavailable after refresh')"></p>
+<details x-show="item.reasoning || item.incomplete" class="message-details">
+  <summary x-text="tr(item.incomplete?'Incomplete reasoning':'Reasoning')"></summary>
+  <p class="hint wrap" x-text="item.reasoning || tr('Unavailable')"></p>
+</details>
+<template x-for="(tool,i) in item.tools || []" :key="i">
+  <details class="message-details">
+    <summary :class="tool.error?'danger':''"><span x-text="tr(tool.call?'Tool call':tool.error?'Tool failure':'Tool completed')"></span> · <code x-text="tool.name"></code></summary>
+    <pre x-text="tool.args"></pre><p class="hint" x-text="tool.error || tool.result"></p>
+  </details>
+</template>
+<div x-show="item.text" class="bubble" x-text="item.text"></div>
+<small class="hint caution" x-show="item.finish" x-text="tr(item.finish)"></small>
+<template x-for="a in messageArtifacts(item)" :key="a.id">
+  <button class="artifact-row list-item" @click="artifact(a)"><svg class="icon" aria-hidden="true"><use href="#i-FileText"></use></svg><span x-text="a.name"></span><small x-text="tr(a.failed?'Failed':'View')"></small><svg class="icon" aria-hidden="true"><use href="#i-ChevronRight"></use></svg></button>
+</template>
+
+                <div class="tools" x-show="item.role === 'assistant' && !item.typing">
+                  <button class="icon-btn" @click="copy(item)" :aria-label="tr('Copy answer')" :title="tr('Copy answer')"><svg class="icon" aria-hidden="true"><use href="#i-Copy"></use></svg></button>
+                  <button class="icon-btn" x-show="lastAnswer(idx)" disabled :aria-label="tr('Regenerate reply')" :title="tr('Regeneration is unavailable. Send a new message instead.')"><svg class="icon" aria-hidden="true"><use href="#i-RotateCcw"></use></svg></button>
+                  <small x-show="lastAnswer(idx)" x-text="tr('Regeneration is unavailable. Send a new message instead.')"></small>
+                  <small x-show="metrics && item.metrics" x-text="item.metrics"></small>
+                </div>
+              </article>
+            </template>
+          </div>
+        </div>
+        <div class="composer-wrap">
+          <div class="chat-notice" role="status" x-show="chatLock || active.reconciled || chatNote">
+            <span class="spinner" x-show="generating || refreshing || compacting"></span>
+            <span x-text="tr(chatLock || chatNote || 'Saved conversation checked. Review before resending.')"></span>
+            <button class="text-btn" x-show="active.interrupted && connected" :disabled="refreshing" @click="reconcile" x-text="tr('Check conversation')"></button>
+            <button class="text-btn" x-show="active.reconciled && !chatLock" @click="restoreRequest" :disabled="hasDraft" x-text="tr('Restore to composer')"></button>
+            <button class="text-btn" x-show="active.externalBusy" @click="refreshClients" :disabled="refreshing || !connected" x-text="tr('Refresh')"></button>
+            <button class="text-btn" x-show="residence==='released' && !generating" disabled x-text="tr('Send a message to resume.')"></button>
+          </div>
+          <div class="composer">
+            <div class="attachment" x-show="active.image">
+              <template x-if="active.image"><img :src="active.image" :alt="tr('Attached image')" ></template>
+              <span class="ell" x-text="active.filename"></span>
+              <button class="icon-btn" :aria-label="tr('Remove attachment')" @click="clearImage"><svg class="icon" aria-hidden="true"><use href="#i-X"></use></svg></button>
+            </div>
+            <textarea rows="1" x-ref="draft" x-model="active.draft" @input="grow" @keydown.enter="enter" :placeholder="tr('Message Clumsy…')" :aria-label="tr('Message Clumsy')"></textarea>
+            <div class="composer-tools">
+              <input x-ref="file" hidden type="file" accept="image/png,image/jpeg,image/webp" @change="attach">
+              <button class="icon-btn" @click="pickImage" :title="tr('Attach image')" :aria-label="tr('Attach image')"><svg class="icon" aria-hidden="true"><use href="#i-Paperclip"></use></svg></button>
+              <button class="plain-btn" @click="replyOptions" :aria-label="tr('Reply settings')"><svg class="icon" aria-hidden="true"><use href="#i-SlidersHorizontal"></use></svg><span x-text="tr(replyLabel)"></span></button>
+              <button class="send" x-show="!canStop" @click="send" :disabled="!hasDraft || !!chatLock" :aria-label="tr(sendLabel)" :title="tr(sendLabel)"><svg class="icon" aria-hidden="true"><use href="#i-ArrowUp"></use></svg></button>
+              <button class="send" x-show="canStop" @click="stop" :title="tr('Stop generating')" :aria-label="tr('Stop generating')"><svg class="icon" aria-hidden="true"><use href="#i-Square"></use></svg></button>
+            </div>
+          </div>
+          <div class="privacy"><svg class="icon" aria-hidden="true"><use href="#i-LockKeyhole"></use></svg><span x-text="tr(footnote)"></span></div>
+        </div>
+      </section>
+
+      <div class="work" x-show="page !== 'Chat'">
+        <div class="content">
+<section x-show="page === 'Model library'" class="library">
+  <div class="lib-head">
+    <div><h2 x-text="tr('Your models')"></h2><p x-text="tr('Keep files here and load a model when you need it.')"></p></div>
+    <button class="btn compact" @click="sourcePicker()"><svg class="icon" aria-hidden="true"><use href="#i-FolderTree"></use></svg><span x-text="tr('Advanced source')"></span></button>
+  </div>
+  <div class="lib-switch" role="group" :aria-label="tr('Model library')">
+    <button :aria-pressed="group === 'models'" @click="showGroup('models')" x-text="tr('Models')"></button>
+    <button :aria-pressed="isDraftTab" @click="showGroup('drafters')" x-text="tr('Drafters')"></button>
+    <button :aria-pressed="group === 'tuned'" @click="showGroup('tuned')" x-text="tr('Fine-tuned')"></button>
+    <button :aria-pressed="group === 'supported'" @click="showGroup('supported')" x-text="tr('Build support')"></button>
+    <button :aria-pressed="group === 'exports'" @click="showGroup('exports')" x-text="tr('Export / Quantize')"></button>
+    <button :aria-pressed="group === 'retained'" @click="showGroup('retained')" x-text="tr('Retained files')"></button>
+  </div>
+  <section class="eng-export ft" x-show="group === 'exports'" :aria-label="tr('Export / Quantize')">
+  <div class="line">
+    <h3 x-text="tr('Export / Quantize')"></h3>
+    <div class="ft-segment" role="group" :aria-label="tr('Export views')">
+      <button type="button" :aria-pressed="exTab === 'setup'" @click="exShowTab('setup')" x-text="tr('Configure')"></button>
+      <button type="button" :aria-pressed="exTab === 'jobs'" @click="exShowTab('jobs')"><span x-text="tr('Export jobs')"></span><span class="counter" x-show="exRunning" x-text="exRunning"></span></button>
+    </div>
+  </div>
+  <p class="hint" x-text="tr('Export creates a new text-only Safetensors bundle. Original files stay unchanged.')"></p>
+  <div class="block" x-show="exTab === 'setup'">
+    <div class="panel">
+      <div class="line"><h3><svg class="icon" aria-hidden="true"><use href="#i-Box"></use></svg><span x-text="tr('Source checkpoint')"></span></h3>
+        <button type="button" class="text-btn" @click="showGroup('models')"><span x-text="tr('Models')"></span><svg class="icon" aria-hidden="true"><use href="#i-ArrowUpRight"></use></svg></button>
+      </div>
+      <p class="hint caution" x-show="exNote" x-text="tr(exNote)"></p>
+      <label class="field"><span x-text="tr('Model or collection')"></span>
+        <select :value="exModelId" @change="exChangeSource($event.target.value)">
+          <option disabled value="" x-show="!exModel" :selected="!exModel" x-text="tr('Select an available checkpoint.')"></option>
+          <template x-for="item in exSources" :key="item.id">
+            <option :value="item.id" :selected="item.id === exModelId" x-text="exLabel(item)"></option>
+          </template>
+        </select>
+      </label>
+      <label class="field" x-show="exCollection"><span x-text="tr('Checkpoint in collection')"></span>
+        <input type="text" id="export-checkpoint" spellcheck="false" :value="exSourceText" @input="exChangePoint($event.target.value)" :disabled="exMissing">
+      </label>
+      <small class="ft-meta" x-show="exModel"><svg class="icon" aria-hidden="true"><use href="#i-Layers"></use></svg><span x-text="exSourceText"></span></small>
+      <button class="btn compact" type="button" x-show="exMissing" :disabled="!connected || exTransferring" @click="exAcquire" x-text="exTransferring ? tr('Downloading') : tr('Download missing files')"></button>
+      <label class="field"><span x-text="tr('New output alias')"></span>
+        <input type="text" spellcheck="false" placeholder="my-chat-q4" autocomplete="off" maxlength="80" :value="exAlias" @input="exSetAlias($event)">
+      </label>
+    </div>
+    <div class="panel">
+      <div class="line">
+        <h3><svg class="icon" aria-hidden="true"><use href="#i-SlidersHorizontal"></use></svg><span x-text="tr('Encoding')"></span></h3>
+        <span class="tag">Safetensors</span>
+      </div>
+      <div class="eng-grid">
+        <label class="field"><span x-text="tr('Base encoding')"></span>
+          <select :value="exCodec" @change="exSetCodec($event.target.value)">
+            <option value="copy" :selected="exCopy" x-text="tr('Copy unchanged')"></option>
+            <template x-for="codec in exCodecs" :key="codec.id">
+              <option :value="codec.id" :selected="codec.id === exCodec" :disabled="!!codec.disabled" x-text="codec.id"></option>
+            </template>
+          </select>
+        </label>
+        <label class="field"><span x-text="tr('Tensor policy')"></span>
+          <select :value="exPolicy" :disabled="exCopy" @change="exChoosePolicy($event.target.value)">
+            <option value="uniform" x-text="tr('Uniform')"></option>
+            <option value="balanced" :disabled="!exCanBalance" x-text="tr('Balanced')"></option>
+          </select>
+        </label>
+      </div>
+      <p class="hint" x-text="exDescription"></p>
+      <p class="hint" x-show="!exCopy && !exCanBalance" x-text="tr('Balanced requires a base codec with higher precision tiers.')"></p>
+      <div class="eng-tier" x-show="!exCopy && exPolicy === 'balanced'">
+        <p class="hint" x-text="tr('Tiers follow the original model depth. The first tier sets the base encoding.')"></p>
+        <div class="eng-grid eng-three">
+          <template x-for="tier in exTiers" :key="tier.id">
+            <label class="field">
+              <span x-text="exTierName(tier)"></span>
+              <select :value="tier.code" @change="exChangeTier(tier.id,$event.target.value)">
+                <template x-for="opt in exCodecs" :key="opt.id">
+                  <option :value="opt.id" :selected="tier.code === opt.id" :disabled="!!opt.disabled || (tier.id === 'early' && !opt.tiers)" x-text="opt.id"></option>
+                </template>
+              </select>
+            </label>
+          </template>
+        </div>
+      </div>
+      <details>
+        <summary x-text="tr('Compatibility and protected tensors')"></summary>
+        <p class="hint" x-text="tr('Eligible BF16 projections can be encoded. Embeddings, output heads, norms, biases and unselected layers retain their source encoding. Vision components are excluded.')"></p>
+        <p class="hint" x-text="tr('A supported encoding still needs compatible matrix dimensions and a supported architecture.')"></p>
+        <template x-for="code in exCodecs" :key="code.id"><div class="eng-codec"><strong x-text="code.id"></strong><span x-text="tr(code.disabled || code.label)"></span></div></template>
+      </details>
+      <details x-show="!exCopy">
+        <summary><span x-text="tr('Advanced layer selection')"></span><small class="pl-summary" x-text="exSelected.length+' / '+(exDepth || '—')"></small></summary>
+        <p class="hint" x-show="!exDepth" x-text="tr('Enter layer numbers or ranges, or load the model to populate the grid.')"></p>
+        <div class="ft-bulk">
+          <button type="button" @click="exBulk('all')" :aria-pressed="exAll" x-text="tr('All eligible layers')"></button>
+          <button type="button" :disabled="!exDepth" @click="exBulk('even')" x-text="tr('Even layers')"></button>
+          <button type="button" :disabled="!exDepth" @click="exBulk('last')" x-text="tr('Last four')"></button>
+          <button type="button" @click="exBulk('none')" x-text="tr('Clear')"></button>
+        </div>
+        <div class="ft-layers" role="group" :aria-label="tr('Layer selection')">
+          <template x-for="layerNo in exLayerList" :key="layerNo">
+            <button type="button" :aria-pressed="exSelected.includes(layerNo)" @click="exToggle(layerNo)" :aria-label="tr('Layer')+' '+layerNo" x-text="layerNo"></button>
+          </template>
+        </div>
+        <label class="field"><span x-text="tr('Layer numbers or ranges')"></span>
+          <input type="text" spellcheck="false" placeholder="0-7, 12, 16-23" :value="exRangeText" @input="exSetRanges($event)">
+        </label>
+      </details>
+    </div>
+    <div class="panel">
+      <div class="line">
+        <h3><svg class="icon" aria-hidden="true"><use href="#i-ChartNoAxesCombined"></use></svg><span x-text="tr('Resource estimate')"></span></h3>
+        <button type="button" class="text-btn" @click="exInspect('')" disabled><svg class="icon" aria-hidden="true"><use href="#i-TableProperties"></use></svg><span x-text="tr('Inspect tensor plan')"></span></button>
+      </div>
+      <div class="eng-grid eng-three eng-estimate">
+        <div><small x-text="tr('Source weights')"></small><strong x-text="exBytes(exSourceBytes)"></strong></div>
+        <div><small x-text="tr('Host RAM')"></small><strong x-text="exRAM"></strong></div>
+        <div><small x-text="tr('Output size')"></small><strong x-text="exOutput"></strong></div>
+      </div>
+      <p class="hint" x-text="tr('The server checks eligibility and reports tensor decisions after starting an export.')"></p>
+      <p class="hint" x-text="exSummary"></p>
+      <p class="eng-alert" role="alert" x-show="exError" x-text="exError"></p>
+      <div class="eng-actions">
+        <button type="button" class="btn primary" :disabled="!!exError" @click="exStart"><svg class="icon" aria-hidden="true"><use href="#i-PackagePlus"></use></svg><span x-text="tr('Start export')"></span></button>
+      </div>
+    </div>
+  </div>
+  <div class="block" x-show="exTab === 'jobs'">
+    <div class="panel empty" x-show="!exportJobs.length">
+      <svg class="icon" aria-hidden="true"><use href="#i-Package"></use></svg><h3 x-text="tr('No export jobs yet')"></h3>
+      <p x-text="tr('Configure a checkpoint to create a separate library entry.')"></p>
+      <button type="button" class="btn primary" @click="exShowTab('setup')" x-text="tr('Configure export')"></button>
+    </div>
+    <p class="hint" x-show="!connected && exportJobs.length" x-text="tr('Reconnect to update progress and control jobs.')"></p>
+    <template x-for="task in exportJobs" :key="task.id">
+      <article class="panel eng-task">
+        <div class="line">
+          <h3 class="wrap" x-text="exJobTitle(task)"></h3>
+          <span class="tag" :class="task.status" x-text="tr(task.stage)"></span>
+        </div>
+        <small x-text="exJobWhen(task)"></small>
+        <p x-text="exRecipe(task.plan)"></p>
+        <small class="wrap" x-text="tr('Layers')+' · '+task.plan.layers"></small>
+        <progress :value="task.progress" max="100" :aria-label="tr('Export progress')"></progress>
+        <small x-text="exJobProgress(task)"></small>
+        <p class="eng-alert" x-show="task.error" x-text="tr(task.error)"></p>
+        <p class="hint" x-show="task.status === 'completed' && !exHasResult(task)" x-text="tr('This result has been removed from the library.')"></p>
+        <div class="eng-actions">
+          <button type="button" class="text-btn" @click="exInspect(task.id)"><svg class="icon" aria-hidden="true"><use href="#i-TableProperties"></use></svg><span x-text="tr('Inspect tensor plan')"></span></button>
+          <button type="button" class="btn compact" x-show="task.status === 'running'" :disabled="!connected" @click="exCancel(task)" x-text="tr('Cancel export')"></button>
+          <button type="button" class="btn compact" x-show="task.status === 'failed' || task.status === 'cancelled'" :disabled="!connected || exBusy" @click="exRetry(task)" x-text="tr('Retry')"></button>
+          <button type="button" class="btn compact primary" x-show="exHasResult(task)" @click="openResult(task.modelId)" x-text="tr('View in library')"></button>
+        </div>
+      </article>
+    </template>
+  </div>
+  <template x-if="exTab === 'plan'">
+    <div class="panel eng-plan">
+      <div class="line"><h3 x-text="tr('Tensor plan')"></h3>
+        <button type="button" class="text-btn" @click="exShowTab(exInspectId ? 'jobs' : 'setup')"><svg class="icon" aria-hidden="true"><use href="#i-ArrowLeft"></use></svg><span x-text="tr('Back')"></span></button>
+      </div>
+      <p class="hint wrap" x-text="exPlanTitle"></p>
+      <p class="hint" x-text="tr('The server checks eligibility and reports tensor decisions after starting an export.')"></p>
+      <div class="eng-tools">
+        <label class="search"><svg class="icon" aria-hidden="true"><use href="#i-Search"></use></svg><input type="search" :aria-label="tr('Search tensors')" :placeholder="tr('Search tensors')" :value="exFind" @input="exSearch($event)"></label>
+        <select :aria-label="tr('Filter by decision')" :value="exDecision" @change="exFilter($event)">
+          <option value="all" x-text="tr('All decisions')"></option>
+          <option value="Encode" x-text="tr('Encode')"></option><option value="Preserve" x-text="tr('Preserve')"></option><option value="Skip" x-text="tr('Skip')"></option>
+        </select>
+      </div>
+      <div class="eng-actions">
+        <small x-text="exTableText"></small>
+        <button class="btn compact" @click="fetchPlan" x-text="tr('Refresh')"></button>
+        <div class="eng-pager">
+          <button type="button" class="icon-btn" :disabled="exTable.page === 0" @click="exPage = 0" :aria-label="tr('First page')"><svg class="icon" aria-hidden="true"><use href="#i-ChevronsLeft"></use></svg></button>
+          <button type="button" class="icon-btn" :disabled="exTable.page === 0" @click="exPrevious" :aria-label="tr('Previous page')"><svg class="icon" aria-hidden="true"><use href="#i-ChevronLeft"></use></svg></button>
+          <button type="button" class="icon-btn" :disabled="exTable.page + 1 >= exTable.pages" @click="exNext" :aria-label="tr('Next page')"><svg class="icon" aria-hidden="true"><use href="#i-ChevronRight"></use></svg></button>
+          <button type="button" class="icon-btn" :disabled="exTable.page + 1 >= exTable.pages" @click="exLast" :aria-label="tr('Last page')"><svg class="icon" aria-hidden="true"><use href="#i-ChevronsRight"></use></svg></button>
+        </div>
+      </div>
+      <div class="eng-scroll" tabindex="0" role="region" :aria-label="tr('Tensor plan')">
+        <table>
+          <thead><tr><th x-text="tr('Tensor name')"></th><th x-text="tr('Role')"></th><th x-text="tr('Layer')"></th><th x-text="tr('Source')"></th><th x-text="tr('Target')"></th><th x-text="tr('Decision')"></th><th x-text="tr('Reason')"></th></tr></thead>
+          <tbody>
+            <template x-for="row in exTable.rows" :key="row.name"><tr>
+              <td x-text="row.name"></td><td x-text="tr(row.role)"></td><td x-text="row.layer"></td><td x-text="row.source"></td>
+              <td x-text="row.target"></td><td><b :class="row.decision" x-text="tr(row.decision)"></b></td><td x-text="tr(row.reason)"></td>
+            </tr></template>
+          </tbody>
+        </table>
+      </div>
+      <p class="hint" x-show="!exTable.count" x-text="tr('No matching tensors. Change the search or filter.')"></p>
+    </div>
+  </template>
+</section>
+
+  <div x-show="libInventory">
+            <div x-show="isDraftTab" class="panel draft-entry"><div class="draft-add">
+  <div x-show="!draftTransfer">
+    <div class="line">
+      <strong x-text="tr('Add a drafter')"></strong>
+      <button type="button" class="text-btn"  @click="draftExample" x-text="tr('Use example')"></button>
+    </div>
+    <p class="hint" x-text="tr('Architecture and target choices stay on this page until reload. The loader checks compatibility.')"></p>
+    <div class="draft-grid">
+      <label class="field"><span x-text="tr('Architecture')"></span>
+        <select x-model="draftType"><option value="draft-dspark">DSpark</option><option value="draft-mtp" x-text="tr('MTP donor')"></option></select>
+      </label>
+      <label class="field"><span x-text="tr('Target model')"></span>
+        <select x-show="modal !== 'review'" :value="draftTarget" @change="draftTarget = $event.target.value">
+          <template x-for="family in draftTargets" :key="family"><option :value="family" :selected="family === draftTarget" x-text="family"></option></template>
+        </select>
+        <span x-show="modal === 'review'" class="frozen-target wrap" x-text="candidate.family"></span>
+      </label>
+    </div>
+    <label class="field"><span x-text="tr('Hugging Face repository, URL or local path')"></span>
+      <input type="text" spellcheck="false" x-model="draftSource" @input="draftIssue = ''" @keydown.enter.prevent="getDrafter" placeholder="org/repo">
+    </label>
+    <p class="hint" x-text="tr('Compatibility is checked by the loader. Use a resident KV cache.')"></p>
+    <p class="inline-error" role="alert" x-show="draftIssue" x-text="tr(draftIssue)"></p>
+    <div class="actions"><button type="button" class="btn primary compact" :disabled="!connected || !draftSource.trim()" @click="getDrafter"><svg class="icon" aria-hidden="true"><use href="#i-Download"></use></svg><span x-text="draftAction"></span></button></div>
+  </div>
+  <div x-show="draftTransfer" class="draft-progress">
+    <div class="line"><strong class="wrap" x-text="draftStatus"></strong><button type="button" class="btn compact" @click="cancelDraft" x-text="tr('Cancel')"></button></div>
+    <progress :value="draftProgress" max="100" :aria-label="tr('Drafter download')"></progress>
+</div>
+
+</div>
+</div>
+
+    <div class="empty panel" x-show="!collection.length && group === 'models'">
+      <svg class="icon" aria-hidden="true"><use href="#i-Boxes"></use></svg><h3 x-text="tr('Your library is empty')"></h3>
+      <p x-text="tr('Add a model from a local path or Hugging Face.')"></p>
+      <button class="btn primary" @click="open('sources')"><svg class="icon" aria-hidden="true"><use href="#i-Plus"></use></svg><span x-text="tr('Add a model')"></span></button>
+      <button class="text-btn" @click="showGroup('supported')"><span x-text="tr('Browse supported families and formats')"></span><svg class="icon" aria-hidden="true"><use href="#i-ArrowRight"></use></svg></button>
+    </div>
+    <div class="empty panel" x-show="!collection.length && group === 'tuned'">
+      <svg class="icon" aria-hidden="true"><use href="#i-SlidersHorizontal"></use></svg><h3 x-text="tr('No adapters yet')"></h3>
+      <p x-text="tr('Use Advanced source to add an existing LoRA adapter.')"></p>
+      <button class="btn" :disabled="!trainingAvailable" @click="navigate('Fine-tune')">
+        <span x-text="tr('Fine-tune a model')"></span><span class="soon" x-show="!trainingAvailable" x-text="tr('Coming soon')"></span>
+      </button>
+    </div>
+    <div x-show="collection.length" class="block">
+      <label class="search"><svg class="icon" aria-hidden="true"><use href="#i-Search"></use></svg><input :placeholder="tr('Search by model or alias')" :aria-label="tr('Search models')" x-model="filter" type="search"></label>
+      <p x-show="!filtered.length" x-text="tr('No matches. Try another model name.')"></p>
+      <template x-for="m in filtered" :key="m.id">
+        <div class="library-row panel">
+          <span class="source-icon"><span x-show="m.kind === 'model'"><svg class="icon" aria-hidden="true"><use href="#i-Box"></use></svg></span><span x-show="m.kind === 'drafter'"><svg class="icon" aria-hidden="true"><use href="#i-Zap"></use></svg></span><span x-show="m.kind === 'adapter'"><svg class="icon" aria-hidden="true"><use href="#i-Cable"></use></svg></span><span x-show="m.kind === 'collection'"><svg class="icon" aria-hidden="true"><use href="#i-FolderOpen"></use></svg></span><span x-show="m.kind === 'asset'"><svg class="icon" aria-hidden="true"><use href="#i-File"></use></svg></span></span>
+          <div class="grow">
+            <button class="lib-open" @click="inspect(m)"><strong x-text="m.name"></strong></button>
+            <small x-text="libDetails(m)"></small>
+            <div class="status"><i :class="dotFor(m)"></i><span x-text="libState(m)"></span>
+              <span x-show="m.trained" class="tag" x-text="tr('Fine-tuned')"></span>
+            </div>
+          </div>
+          <div class="row-actions">
+            <button class="btn compact" x-show="m.saved && (m.kind === 'model' || m.kind === 'drafter')" :disabled="!trainingAvailable || trainingBusy" :title="trainingAvailable ? null : tr('Coming soon')" @click="beginFineTune(m.id)" x-text="tr('Fine-tune')"></button>
+            <button class="btn compact" @click="libQuick(m)" :disabled="!connected && !m.saved && !acquiring(m)" x-text="libQuickLabel(m)"></button>
+            <button class="icon-btn" @click="inspect(m)" :aria-label="tr('Model details and settings')" :title="tr('Model details and settings')"><svg class="icon" aria-hidden="true"><use href="#i-Ellipsis"></use></svg></button>
+          </div>
+        </div>
+      </template>
+    </div>
+  </div>
+  <div x-show="group === 'supported'">
+    <div class="lib-head">
+      <h3 x-text="tr('Build capabilities')"></h3>
+      <div class="lib-picker" role="group" :aria-label="tr('Build support')">
+        <button :aria-pressed="libView === 'families'" @click="libCatalog('families')" x-text="tr('Families')"></button>
+        <button :aria-pressed="libView === 'formats'" @click="libCatalog('formats')" x-text="tr('Weight formats')"></button>
+      </div>
+    </div>
+    <p class="hint" x-text="tr('Local discovery only. A codec can be available even if a model cannot use it.')"></p>
+    <div class="lib-filter">
+      <label class="search"><svg class="icon" aria-hidden="true"><use href="#i-Search"></use></svg><input type="search" x-model="libQuery" :aria-label="tr('Search capabilities')" :placeholder="libView === 'families' ? tr('Architecture, family or task') : tr('Format, grid or feature')"></label>
+      <select x-show="libView === 'families'" x-model="libTask" :aria-label="tr('Filter by task')">
+        <option value="" x-text="tr('All tasks')"></option>
+        <template x-for="t in libTasks" :key="t.value"><option :value="t.value" x-text="tr(t.label)"></option></template>
+      </select>
+      <select x-show="libView === 'formats'" x-model="libFormatFilter" :aria-label="tr('Filter by capability')">
+        <option value="" x-text="tr('All formats')"></option>
+        <option value="codec_encode" x-text="tr('Encoding')"></option>
+        <option value="decoder_available" x-text="tr('BF16 decode')"></option>
+        <option value="gguf_import" x-text="tr('GGUF import')"></option>
+      </select>
+    </div>
+    <div x-show="libView === 'families'">
+      <p class="panel" x-show="!libFamilyMatches.length" x-text="tr('No matches. Clear the search or change the filter.')"></p>
+      <template x-for="f in libFamilyMatches" :key="f.label">
+        <details class="panel lib-cap">
+          <summary>
+            <span class="lib-summary"><strong x-text="f.label"></strong><small x-text="libTaskName(f.task)"></small><span class="lib-available" :class="f.available ? 'ok' : 'off'" x-text="libCapability(f.available)"></span></span>
+          </summary>
+          <p class="hint caution" x-show="!f.available" x-text="tr(f.reason)"></p>
+          <dl class="lib-meta">
+            <dt x-text="tr('Architecture')"></dt><dd x-text="f.architecture"></dd>
+            <dt x-text="tr('Components')"></dt><dd x-text="tr(f.requirements)"></dd>
+            <dt x-text="tr('Checkpoint')"></dt><dd x-text="f.formats"></dd>
+            <dt x-text="tr('Build feature')"></dt><dd x-text="f.feature"></dd>
+            <dt x-text="tr('Compatibility')"></dt><dd x-text="tr(f.notes)"></dd>
+          </dl>
+          <template x-for="example in f.examples" :key="example"><div class="lib-example"><small class="wrap" x-text="example"></small><button class="btn compact" @click="sourcePicker(example)" x-text="tr('Add')"></button></div></template>
+        </details>
+      </template>
+    </div>
+    <div x-show="libView === 'formats'">
+      <p class="panel" x-show="!libFormatMatches.length" x-text="tr('No matches. Clear the search or change the filter.')"></p>
+      <template x-for="f in libFormatMatches" :key="f.id">
+        <details class="panel lib-cap">
+          <summary><span class="lib-summary"><strong x-text="f.label"></strong><small x-text="libType(f)"></small><span class="tag" x-text="f.codec_encode ? tr('Encode + decode') : tr('Decode only')"></span></span></summary>
+          <dl class="lib-meta">
+            <dt x-text="tr('Format ID')"></dt><dd x-text="f.id"></dd>
+            <dt x-text="tr('BF16 decode')"></dt><dd x-text="libCapability(f.decoder_available)"></dd>
+            <dt x-text="tr('GGUF import')"></dt><dd x-text="libCapability(f.gguf_import)"></dd>
+            <dt x-text="tr('Block size')"></dt><dd x-text="libGeometry(f)"></dd>
+            <dt x-text="tr('Scale policy')"></dt><dd x-text="libGrid(f)"></dd>
+            <dt x-text="tr('Build feature')"></dt><dd x-text="libFeature(f)"></dd>
+            <dt x-text="tr('Compatibility')"></dt><dd x-text="libNotes(f)"></dd>
+          </dl>
+        </details>
+      </template>
+    </div>
+  </div>
+  <div x-show="group === 'retained'">
+    <h3 x-text="tr('Retained files')"></h3>
+    <p class="hint" x-text="tr('Managed files kept after removing an alias. Restore the alias or review unused files for cleanup.')"></p>
+    <div class="block">
+      <div class="empty panel" x-show="!retained.length"><svg class="icon" aria-hidden="true"><use href="#i-HardDrive"></use></svg><h3 x-text="tr('No retained files')"></h3><p x-text="tr('External server files always stay in their original location.')"></p></div>
+      <template x-for="r in retained" :key="r.id">
+        <div class="panel library-row">
+          <span class="source-icon"><svg class="icon" aria-hidden="true"><use href="#i-FolderOpen"></use></svg></span>
+          <div class="grow"><strong x-text="r.record.alias"></strong><small x-text="r.record.source"></small><small x-text="libRetainCaption(r)"></small></div>
+          <button class="btn compact" @click="libReviewRetained(r)" x-text="tr('Review retained files')"></button>
+        </div>
+      </template>
+    </div>
+  </div>
+</section>
+
+<section class="transfer-view" x-show="page === 'Downloads'">
+  <div class="line"><h2 x-text="tr('Download history')"></h2><button class="btn compact" @click="chooseSource('hub')"><svg class="icon" aria-hidden="true"><use href="#i-CloudDownload"></use></svg><span x-text="tr('Download a model')"></span></button></div>
+  <p class="hint" x-text="tr('Downloads continue while you chat.')"></p>
+  <div class="line op-links">
+    <button class="text-btn" @click="navigate('Runtime')"><svg class="icon" aria-hidden="true"><use href="#i-Activity"></use></svg><span x-text="tr('Model loading')"></span></button>
+    <button class="text-btn" @click="showExports"><svg class="icon" aria-hidden="true"><use href="#i-Layers"></use></svg><span x-text="tr('Export jobs')"></span></button>
+  </div>
+  <div class="panel empty-dl" x-show="!attempts.length"><svg class="icon" aria-hidden="true"><use href="#i-Download"></use></svg><h3 x-text="tr('No downloads yet')"></h3>
+    <p class="hint" x-text="tr('Start a download from the library or a media profile.')"></p>
+    <button class="btn primary compact" @click="navigate('Model library')" x-text="tr('Model library')"></button>
+  </div>
+  <div x-show="attempts.length">
+    <div class="op-filter">
+      <label class="search"><svg class="icon" aria-hidden="true"><use href="#i-Search"></use></svg><input x-model="attemptSearch" type="search" :placeholder="tr('Find a download or file')" :aria-label="tr('Find a download or file')"></label>
+      <select x-model="attemptFilter" :aria-label="tr('Status')"><template x-for="s in transferStatus" :key="s"><option :value="s" x-text="tr(s)"></option></template></select>
+    </div>
+    <p class="hint" x-show="!visibleAttempts.length" x-text="tr('No matching downloads')"></p>
+    <template x-for="t in visibleAttempts" :key="t.id">
+      <article class="panel transfer">
+        <div class="line">
+          <strong class="wrap" x-text="t.name"></strong>
+          <span class="status"><i :class="t.status==='completed'?'led':t.status==='cancelled'?'led muted':'led amber'"></i><span x-text="attemptStage(t)"></span></span>
+        </div>
+        <small x-text="attemptTime(t)+' · '+attemptMeter(t)"></small>
+        <progress x-show="t.status==='running'" :value="t.percent" max="100" :aria-label="t.name"></progress>
+        <p class="hint caution" x-show="t.error" x-text="tr(t.error)"></p>
+        <details>
+          <summary x-text="tr('Attempt details')+' · '+t.files.length+' '+tr(t.files.length===1?'file':'files')"></summary>
+          <p class="hint wrap" x-text="t.id+' · '+t.source+' '+t.revision"></p>
+          <div class="diag-list">
+            <template x-for="f in t.files" :key="f.path"><div class="line">
+              <span x-text="f.path"></span><small x-text="attemptMeter(f)"></small>
+            </div></template>
+          </div>
+        </details>
+        <div class="actions">
+          <button class="btn compact" x-show="t.status==='running'" :disabled="!connected" @click="cancelAttempt(t)" x-text="tr('Cancel download')"></button>
+          <button class="btn compact" x-show="t.status==='failed' || t.status==='cancelled'" :disabled="retryBlocked(t)" @click="retryAttempt(t)"><svg class="icon" aria-hidden="true"><use href="#i-RotateCcw"></use></svg><span x-text="tr('Retry')"></span></button>
+          <span class="hint" x-show="(t.status==='failed' || t.status==='cancelled') && retryBlocked(t)" x-text="tr('Reconnect or check for a later attempt or removed source.')"></span>
+          <button class="btn compact" x-show="t.status==='completed' && t.type!=='package'" :disabled="!attemptRecord(t)" @click="openResult(t.modelId)" x-text="tr('Open in library')"></button>
+          <span class="hint" x-show="t.status==='completed' && t.type!=='package' && !attemptRecord(t)" x-text="tr('The library entry has been removed.')"></span>
+          <span class="hint" x-show="t.status==='completed' && t.type==='package'" x-text="tr('Files cached. Activate the profile in Images or Speech.')"></span>
+          <button class="btn primary compact" x-show="t.status==='completed' && canLoadAttempt(t)" :disabled="busy" @click="attemptLoad(t)" x-text="tr('Load for chat')"></button>
+        </div>
+      </article>
+    </template>
+  </div>
+</section>
+
+<section class="rt-view" x-show="page === 'Runtime'">
+  <div class="rt-heading">
+    <h2 x-text="tr('Device activity')"></h2>
+    <button class="btn compact" @click="rtToggle">
+      <span x-show="!rtPaused"><svg class="icon" aria-hidden="true"><use href="#i-Pause"></use></svg></span><span x-show="rtPaused"><svg class="icon" aria-hidden="true"><use href="#i-Play"></use></svg></span><span x-text="rtRate"></span>
+    </button>
+  </div>
+  <p class="hint" x-text="tr('Memory history · up to 30 samples. A dash means unavailable, not zero.')"></p>
+  <div class="rt-devices">
+    <template x-for="d in rtDevices" :key="d.id">
+      <article class="rt-device panel" :class="d.color">
+        <div class="rt-device-head">
+          <strong><i></i><span x-text="d.title"></span></strong>
+          <small x-text="d.selector"></small>
+        </div>
+        <span class="rt-hardware" x-text="d.name"></span>
+        <div class="rt-usage">
+          <div><small x-text="tr('Memory')"></small><strong x-text="d.utilization"></strong></div>
+          <svg class="rt-chart" x-show="!d.missing" viewBox="0 0 232 48" preserveAspectRatio="none" aria-hidden="true">
+            <path d="M0 4H232 M0 24H232 M0 44H232" fill="none" stroke="currentColor" opacity=".18" vector-effect="non-scaling-stroke"/>
+            <path :d="d.trace" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
+          </svg>
+        </div>
+        <div class="rt-readout">
+          <span x-text="d.memoryTitle"></span><b x-text="d.memory"></b>
+        </div>
+        <div class="rt-bar" x-show="!d.missing"><i :style="styleMap(d.memoryBar)"></i></div>
+        <div class="rt-readout rt-foot"><small x-text="d.free"></small><small x-show="d.active" x-text="d.layerText"></small></div>
+        <p class="hint caution" x-show="d.shortage" x-text="d.shortage"></p>
+        <details>
+          <summary x-text="tr('Memory breakdown')"></summary>
+          <div class="rt-readout"><span x-text="tr('Model weights')"></span><span x-text="d.weight"></span></div>
+          <div class="rt-readout"><span x-text="tr('KV cache')"></span><span x-text="d.kv"></span></div>
+          <div class="rt-readout"><span x-text="tr('Other usage')"></span><span x-text="d.other"></span></div>
+        </details>
+      </article>
+    </template>
+  </div>
+  <p class="hint" x-text="tr('Memory totals include system services, drivers and other processes.')"></p>
+  <div class="panel rt-running">
+    <div class="line">
+      <h3><svg class="icon" aria-hidden="true"><use href="#i-Server"></use></svg><span x-text="tr('Local server')"></span></h3>
+      <span class="status"><i :class="connected && !failed && !runtimeLocked?'led':'led amber'"></i><span x-text="rtLabel" ></span></span>
+    </div>
+    <dl>
+      <dt x-text="tr('Address')"></dt><dd x-text="endpoint"></dd>
+      <dt x-text="tr('Chat model')"></dt><dd x-text="rtModel"></dd>
+      <dt x-show="rtDrafter" x-text="tr('Drafter')"></dt><dd x-show="rtDrafter" x-text="rtDrafter"></dd>
+      <dt x-show="rtAdapter" x-text="tr('Adapter')"></dt><dd x-show="rtAdapter" x-text="rtAdapter"></dd>
+    </dl>
+    <div class="diag-grid"><template x-for="v in execution" :key="v.label"><div><small x-text="v.label"></small><b x-text="v.value"></b></div></template></div>
+    <div class="actions">
+      <button class="btn compact" @click="modelMenu"><svg class="icon" aria-hidden="true"><use href="#i-Box"></use></svg><span x-text="tr('Choose model')"></span></button>
+      <button class="btn compact" x-show="loaded" disabled x-text="tr(residence==='released'?'Resume':'Release temporarily')"></button>
+      <small x-show="loaded" x-text="tr('Release is automatic during supported tools. Send a message to resume.')"></small>
+      <button class="btn compact" x-show="loaded" @click="unload" :disabled="busy" x-text="tr('Unload model')"></button>
+    </div>
+  </div>
+  <div class="panel rt-map" x-show="loaded">
+    <div class="line">
+      <h3><svg class="icon" aria-hidden="true"><use href="#i-Layers"></use></svg><span x-text="tr('Active placement')"></span></h3>
+      <button class="text-btn" :disabled="busy" @click="rtConfigure"><svg class="icon" aria-hidden="true"><use href="#i-Settings2"></use></svg><span x-text="tr('Edit placement')"></span></button>
+    </div>
+    <div class="pl-strip" aria-hidden="true">
+      <template x-for="segment in rtSegments" :key="segment.id">
+        <i :class="segment.css" :style="styleMap(segment.width)"></i>
+      </template>
+    </div>
+    <template x-for="segment in rtSegments" :key="segment.id">
+      <div class="rt-route" :class="segment.css"><span x-text="tr('Layers') + ' ' + segment.label"></span><strong><i></i><span x-text="segment.device"></span></strong></div>
+    </template>
+    <div class="rt-rule"></div>
+    <template x-for="g in rtGroups" :key="g.id">
+      <div class="rt-route"><span><span x-text="tr(g.title)"></span><small x-show="g.linked" x-text="tr('Tied to embedding')"></small></span><strong x-text="g.device"></strong></div>
+    </template>
+  </div>
+<h3 class="diag-title"><svg class="icon" aria-hidden="true"><use href="#i-Activity"></use></svg><span x-text="tr('Diagnostics')"></span></h3>
+<p class="hint" x-show="unreported" x-text="tr('Telemetry unavailable. Check the connection and server counters.')"></p>
+<div class="diag">
+  <details class="panel">
+    <summary x-text="tr('Latest generation')"></summary>
+    <p class="hint" x-show="!latest" x-text="tr('Send a chat message to collect metrics.')"></p>
+    <div class="diag-grid"><template x-for="v in generationStats" :key="v.label"><div><small x-text="v.label"></small><b x-text="v.value"></b></div></template></div>
+    <p class="hint caution" x-show="latest && latest.error" x-text="latest && tr(latest.error)"></p>
+  </details>
+  <details class="panel">
+    <summary x-text="tr('Memory and cache')"></summary>
+    <p class="hint" x-show="!loaded" x-text="tr('Load a chat model to inspect cache settings.')"></p>
+    <div class="diag-grid" x-show="loaded"><template x-for="v in cacheStats" :key="v.label"><div><small x-text="v.label"></small><b x-text="v.value"></b></div></template></div>
+  </details>
+  <details class="panel">
+    <summary x-text="tr('Model loading')"></summary>
+    <p class="hint" x-show="!lastLoad" x-text="tr('Load a model to see its report.')"></p>
+    <template x-if="lastLoad && !unreported"><div>
+      <div class="line"><b x-text="loadReport.name"></b><span x-text="loadReport.stage"></span></div>
+      <progress :value="loadReport.percent" max="100" :aria-label="tr('Model loading')"></progress>
+      <p class="caution hint" x-show="loadReport.error" x-text="loadReport.error"></p>
+      <h4 x-text="tr('Assets')"></h4>
+      <div class="diag-list"><template x-for="f in loadReport.assets" :key="f.path"><div class="line"><span x-text="f.path"></span><small x-text="f.size"></small><small x-text="f.state"></small></div></template></div>
+      <h4 x-text="tr('Weight groups')+' · '+loadReport.count"></h4>
+      <label class="search"><svg class="icon" aria-hidden="true"><use href="#i-Search"></use></svg><input type="search" x-model="groupSearch" @input="groupPage=0" :placeholder="tr('Find group or device')" :aria-label="tr('Find group or device')"></label>
+      <p class="hint" x-show="!loadReport.rows.length" x-text="tr('No matching groups')"></p>
+      <div class="diag-list"><template x-for="g in loadReport.rows" :key="g.path"><div class="line">
+        <code x-text="g.path"></code><b x-text="g.device"></b><small x-text="g.size"></small><small x-text="g.state"></small>
+      </div></template></div>
+      <div class="line" x-show="loadReport.pages>1"><button class="btn compact" :disabled="loadReport.page===0" @click="groupPage=loadReport.page-1" x-text="tr('Previous')"></button>
+        <small x-text="loadReport.page+1+' / '+loadReport.pages"></small><button class="btn compact" :disabled="loadReport.page+1>=loadReport.pages" @click="groupPage=loadReport.page+1" x-text="tr('Next')"></button></div>
+    </div></template>
+    <p class="hint" x-show="unreported" x-text="na"></p>
+  </details>
+  <details class="panel">
+    <summary x-text="tr('Memory admission')+' · '+admissionLabel"></summary>
+    <p class="hint" x-show="!lastLoad" x-text="tr('Load a model to see its report.')"></p>
+    <template x-if="lastLoad && !unreported"><div>
+      <p class="hint" x-text="lastLoad.name"></p>
+      <p class="hint" x-text="tr('Estimates include weights, KV and workspace. Capacity excludes system use and reserved headroom. Host limits apply separately.')"></p>
+      <div class="diag-grid">
+        <template x-for="r in admissionRows" :key="r.title"><div>
+          <b x-text="r.title"></b>
+          <small x-text="tr('Requested')+' · '+r.required"></small>
+          <small x-text="tr('Available')+' · '+r.available"></small>
+          <small :class="r.rejected?'caution':''" x-text="tr('Shortfall')+' · '+r.short"></small>
+        </div></template>
+      </div>
+      <p class="hint caution" x-show="lastLoad.error" x-text="lastLoad.error"></p>
+      <button x-show="failed" class="text-btn" @click="open('progress')" x-text="tr('Resolve')"></button>
+    </div></template>
+  </details>
+  <details class="panel">
+    <summary x-text="tr('Effective configuration')"></summary>
+    <p class="hint" x-show="!loaded" x-text="tr('No model loaded')"></p>
+    <div x-show="loaded">
+      <p class="hint" x-text="tr('Last confirmed settings for the active model, including its placement.')"></p>
+      <pre tabindex="0" x-text="rtConfig"></pre>
+      <button class="btn compact" :disabled="busy" @click="openAdvanced" x-text="tr('Advanced model settings')"></button>
+    </div>
+  </details>
+  <details class="panel"><summary x-text="tr('Server counters')"></summary><pre tabindex="0" x-text="runtimeDetail"></pre></details>
+</div>
+
+</section>
+          <section x-show="page === 'Images'" class="media-workspace">
+            <div class="media-title">
+              <h2 x-text="editingImage ? tr('Edit an image') : tr('Create an image')"></h2>
+              <div class="media-tabs" role="group" :aria-label="tr('Image mode')">
+                <button @click="imageMode = 'generate'" :aria-pressed="!editingImage" :disabled="rendering"><svg class="icon" aria-hidden="true"><use href="#i-Sparkles"></use></svg><span x-text="tr('Generate')"></span></button>
+                <button @click="imageMode = 'edit'" :aria-pressed="editingImage" :disabled="rendering"><svg class="icon" aria-hidden="true"><use href="#i-Pencil"></use></svg><span x-text="tr('Edit')"></span></button>
+              </div>
+            </div>
+            <div class="block">
+              <details class="panel mp-setup" x-ref="imageSetup">
+                <summary>
+                  <span class="mp-badge"><svg class="icon" aria-hidden="true"><use href="#i-Image"></use></svg></span>
+                  <span class="mp-head"><b x-text="tr('Image model')"></b><small class="ell" x-text="mediaName('image')"></small></span>
+                  <span class="mp-action"><svg class="icon" aria-hidden="true"><use href="#i-Settings2"></use></svg><span x-text="tr('Configure')"></span><svg class="icon" aria-hidden="true"><use href="#i-ChevronDown"></use></svg></span>
+                </summary>
+                <div class="mp-body">
+                  <div class="mp-source" x-show="mediaAssigning('image')">
+                    <div class="mp-row">
+                      <label class="field"><span x-text="tr('Use library source') + ' · ' + mediaRef"></span>
+                        <select x-model="mediaTarget">
+                          <template x-for="c in imageFields" :key="c.key"><option :value="c.key" x-text="tr(c.label)"></option></template>
+                        </select>
+                      </label>
+                      <button type="button" class="btn" @click="assignMedia" x-text="tr('Use source')"></button>
+                    </div>
+                  </div>
+                  <div class="mp-row">
+                    <label class="field"><span x-text="tr('Saved profile')"></span>
+                      <select :value="mediaEditing.image" @change="selectMedia('image',$event.target.value)">
+                        <option value="" x-text="tr('New profile')"></option>
+                        <template x-for="p in mediaProfiles.image" :key="p.name">
+                          <option :value="p.name" :selected="mediaEditing.image === p.name" x-text="p.name"></option>
+                        </template>
+                      </select>
+                    </label>
+                    <button type="button" class="btn" @click="selectMedia('image','')"><svg class="icon" aria-hidden="true"><use href="#i-Plus"></use></svg><span x-text="tr('New profile')"></span></button>
+                  </div>
+                  <div class="two-fields">
+                    <label class="field"><span x-text="tr('Profile name')"></span><input x-model="imgForm.name" @change="renameMedia('image')" maxlength="64" :placeholder="tr('Name this profile')"></label>
+                    <label class="field"><span x-text="tr('Execution device')"></span>
+                      <select x-model="imgForm.device" @change="mediaDeviceChanged('image',$event)">
+                        <option value="auto" x-text="tr('Auto')"></option>
+                        <template x-for="deviceItem in mediaDeviceOptions" :key="deviceItem.id">
+                          <option :value="deviceItem.id" x-text="deviceItem.title + ' · ' + deviceItem.name"></option>
+                        </template>
+                      </select>
+                    </label>
+                  </div>
+                  <label class="field"><span x-text="tr('Built-in recipe')"></span>
+                    <select :value="imgForm.recipe" @change="setImageRecipe">
+                      <template x-for="r in mediaRecipes" :key="r.id"><option :value="r.id" :selected="imgForm.recipe === r.id" x-text="r.name"></option></template>
+                    </select>
+                  </label>
+                  <p class="hint" x-text="imgRecipe.description"></p>
+                  <div class="media-chips" role="group" :aria-label="tr('Component source')">
+                    <button :aria-pressed="imgForm.mode === 'recipe'" @click="switchRecipe(true)" x-text="tr('Recipe files')"></button>
+                    <button :aria-pressed="imgForm.mode === 'local'" @click="switchRecipe(false)" x-text="tr('Local components')"></button>
+                  </div>
+                  <details x-show="imgForm.mode === 'recipe'">
+                    <summary x-text="tr('Repositories, files and licenses') + ' · ' + imageFiles.length"></summary>
+                    <p class="hint" x-text="tr('Review all model licenses before using these files.')"></p>
+                    <p class="hint" x-text="imgRecipe.license"></p>
+                    <template x-for="repo in imgRecipe.repositories" :key="repo.repository">
+                      <details class="mp-repo">
+                        <summary x-text="repo.repository + ' · ' + repo.files.length"></summary>
+                        <small class="wrap" x-text="tr('Revision') + ' · ' + repo.revision"></small>
+                        <template x-for="fileInfo in repo.files" :key="fileInfo.path">
+                          <div class="mp-file"><div><span class="wrap" x-text="fileInfo.path"></span><small x-text="fileInfo.role"></small></div><small x-text="mediaBytes(fileInfo.bytes)"></small><small :class="cachedMedia(repo,fileInfo) ? 'mp-ok' : 'mp-missing'" x-text="cachedMedia(repo,fileInfo) ? tr('Cached') : '—'"></small></div>
+                        </template>
+                      </details>
+                    </template>
+                  </details>
+                  <div >
+                    <p class="hint" x-text="tr('Use full server paths, @alias or @collection/path. Choose a recipe that matches your files.')"></p>
+                    <details>
+                      <summary x-text="tr('Importing from ComfyUI')"></summary>
+                      <dl class="mp-guide">
+                        <dt>models/diffusion_models/</dt><dd x-text="tr('Denoiser weights')"></dd>
+                        <dt>models/text_encoders/</dt><dd x-text="tr('Text encoder weights')"></dd>
+                        <dt>models/vae/</dt><dd x-text="tr('VAE weights')"></dd>
+                        <dt>models/loras/</dt><dd x-text="tr('Denoiser LoRA')"></dd>
+                      </dl>
+                      <p class="hint" x-text="tr('Use matching model configs, processor and scheduler. Editing also needs vision weights. ConvRot INT8 and renamed VAE tensors may need conversion.')"></p>
+                      <button class="text-btn" @click="fillComponents" x-text="tr('Fill empty fields with examples')"></button>
+                    </details>
+                  </div>
+                  <div class="mp-inventory">
+                    <small :class="imageFilesReady ? 'mp-ok' : 'mp-missing'" x-text="imageFileLabel"></small>
+                    <button class="btn compact" :disabled="!mediaPreview.image || mediaLoading.image || !connected || imageAcquisition === 'running'" @click="checkImageFiles" x-text="tr('Check files')"></button>
+                    <button class="btn compact" x-show="imgForm.mode === 'recipe'" :disabled="!mediaPreview.image || mediaLoading.image || !connected || imageFilesReady || imageAcquisition === 'running'" @click="downloadImageFiles"><svg class="icon" aria-hidden="true"><use href="#i-Download"></use></svg><span x-text="tr('Download missing files')"></span></button>
+                    <button class="text-btn" x-show="imageJob && imgForm.mode === 'recipe'" @click="showDownloads" x-text="tr('View downloads')"></button>
+                  </div>
+                  <div x-ref="imageFields" class="schema-fields"></div>
+                  <p class="media-error" role="alert" x-show="mediaIssue('image')" x-text="mediaIssue('image')"></p>
+                  <p class="hint" x-show="!connected" x-text="tr('Reconnect to run this operation.')"></p>
+                  <p class="hint" x-show="mediaRunning('image')" x-text="tr('Wait for the current job to finish.')"></p>
+                  <div class="mp-controls">
+                    <small x-show="mediaPreview.image && !mediaPreview.image.profile_directory" x-text="tr('Profile saving is disabled on this server.')"></small>
+                    <button type="button" class="btn compact" :disabled="!canStoreMedia('image')" @click="storeMedia('image')" x-text="tr('Save profile')"></button>
+                    <button type="button" class="btn compact" :disabled="!canStoreMedia('image')" @click="storeMedia('image',true)" x-text="tr('Save as default')"></button>
+                    <button type="button" class="btn compact" :disabled="busy || !mediaActive.image || mediaRunning('image')" @click="clearMedia('image')" x-text="tr('Clear active')"></button>
+                    <button type="button" class="btn primary compact" :disabled="!canActivateMedia('image')" @click="activateMedia('image')"><svg class="icon" aria-hidden="true"><use href="#i-Check"></use></svg><span x-text="tr('Activate profile')"></span></button>
+                  </div>
+                  <p role="status" class="hint mp-note" x-show="mediaNote.image" x-text="tr(mediaNote.image)"></p>
+                  <small class="mp-default" x-text="tr('Default') + ' · ' + mediaDefaults.image"></small>
+                  <p class="hint" x-text="tr('Profiles are saved on the server. The preferred profile name is stored in this browser.')"></p>
+                </div>
+              </details>
+              <datalist id="media-aliases"><template x-for="ref in mediaAliases" :key="ref"><option :value="ref"></option></template></datalist>
+              <form class="panel" @submit.prevent="renderScene">
+                <div class="line">
+                  <h3 class="wrap"><svg class="icon" aria-hidden="true"><use href="#i-Image"></use></svg><span x-text="imageTitle"></span></h3>
+                  <span class="tag" x-text="editingImage ? tr('Edit') : tr('Generate')"></span>
+                </div>
+                <fieldset class="media-fields" :disabled="rendering">
+                  <div x-show="editingImage" class="reference-input">
+                    <div class="line"><strong x-text="tr('Reference images')"></strong><small x-text="referenceCount"></small></div>
+                    <input hidden multiple type="file" x-ref="imageFiles" accept="image/png,image/jpeg,image/webp" @change="readReferences">
+                    <div class="reference-list" x-show="references.length">
+                      <template x-for="(ref,i) in references" :key="ref.id">
+                        <div class="reference">
+                          <img :src="ref.url" :alt="ref.name">
+                          <span class="ell" x-text="referenceLabel(ref,i)"></span>
+                          <button type="button" class="icon-btn" x-show="i > 0" :aria-label="tr('Move image earlier') + ' ' + ref.name" :title="tr('Move image earlier')" @click="moveReference(i)"><svg class="icon" aria-hidden="true"><use href="#i-ArrowUp"></use></svg></button>
+                          <button type="button" class="icon-btn" :aria-label="tr('Remove image') + ' ' + ref.name" :title="tr('Remove image')" @click="removeReference(i)"><svg class="icon" aria-hidden="true"><use href="#i-X"></use></svg></button>
+                        </div>
+                      </template>
+                    </div>
+                    <div class="reference-actions" x-show="references.length < referenceLimit">
+                      <button type="button" class="reference-upload" @click="browseReferences" @dragover.prevent @drop.prevent="dropReferences" :disabled="readingImage">
+                        <svg class="icon" aria-hidden="true"><use href="#i-ImagePlus"></use></svg><span x-text="readingImage ? tr('Reading images…') : tr('Choose or drop images')"></span>
+                      </button>
+                      <button type="button" class="media-example" @click="sampleReference" :disabled="readingImage">
+                        <img x-ref="lakeSample" src="assets/lake.webp" alt=""><span x-text="tr('Use sample')"></span>
+                      </button>
+                    </div>
+                    <p class="hint" x-text="referenceHint"></p>
+                  </div>
+                  <div x-show="!editingImage">
+                    <label class="field"><span x-text="tr('Prompt')"></span>
+                      <textarea x-model="imagePrompt" :placeholder="tr('Describe your image…')" rows="3" x-ref="imageDraft"></textarea>
+                    </label>
+                    <button type="button" class="text-btn" @click="samplePrompt"><svg class="icon" aria-hidden="true"><use href="#i-WandSparkles"></use></svg><span x-text="tr('Try a mountain scene')"></span></button>
+                  </div>
+                  <div x-show="editingImage">
+                    <label class="field"><span x-text="tr('Edit instructions')"></span>
+                      <textarea x-model="editPrompt" :placeholder="tr('What should change? What should stay the same?')" rows="3" x-ref="editDraft"></textarea>
+                    </label>
+                    <div class="media-chips" role="group" :aria-label="tr('Preview effect')">
+                      <template x-for="style in looks" :key="style.id">
+                        <button type="button" @click="applyLook(style)" :aria-pressed="look === style.id" x-text="tr(style.name)"></button>
+                      </template>
+                    </div>
+                  </div>
+                  <div class="media-grid">
+                    <label class="field"><span x-text="tr('Output size')"></span>
+                      <select x-model="imageSize">
+                        <template x-for="preset in imageSizes" :key="preset.value"><option :value="preset.value" :selected="imageSize === preset.value" x-text="preset.title"></option></template>
+                        <option value="custom" x-text="tr('Custom size')"></option>
+                      </select>
+                    </label>
+                    <label class="field"><span x-text="tr('Steps')"></span><input type="number" :min="imageCaps.minSteps" :max="imageCaps.steps" :disabled="!!imageCaps.fixed" x-model="imageSteps" required></label>
+                    <label class="field"><span x-text="tr('Seed')"></span><input type="number" min="0" max="9007199254740991" x-model="imageSeed" :placeholder="tr('Random')"></label>
+                  </div>
+                  <div class="two-fields" x-show="imageSize === 'custom'">
+                    <label class="field"><span x-text="tr('Width')"></span><input x-model="customWidth" :disabled="imageSize !== 'custom'" type="number" :step="imageCaps.align" :min="imageCaps.align" :max="imageCaps.side"></label>
+                    <label class="field"><span x-text="tr('Height')"></span><input x-model="customHeight" :disabled="imageSize !== 'custom'" type="number" :step="imageCaps.align" :min="imageCaps.align" :max="imageCaps.side"></label>
+                  </div>
+                  <p class="hint" x-text="imageLimitsLabel"></p>
+                </fieldset>
+                <p class="media-error" x-show="imageRequestIssue" x-text="imageRequestIssue"></p>
+                <p class="media-error" x-show="imageError" role="alert" x-text="mediaErrorText(imageError)"></p>
+                <div class="media-submit">
+                  <small x-text="imageHelp"></small>
+                  <button class="btn primary" type="submit" x-show="!imageBusy" :disabled="!imageCanRun"><svg class="icon" aria-hidden="true"><use href="#i-Sparkles"></use></svg><span x-text="editingImage ? tr('Apply edit') : tr('Generate image')"></span></button>
+                  <button class="btn" type="button" x-show="imageBusy" :disabled="!canCancelMedia('image')" @click="cancelScene" x-text="tr('Cancel')"></button>
+                </div>
+              </form>
+              <div class="panel media-progress" role="status" x-show="imageBusy">
+                <span class="spinner"></span><div><span x-text="imageProgressLabel"></span><progress :value="imageProgress" :max="imageTotal" :aria-label="tr('Denoising')"></progress></div>
+              </div>
+              <div class="panel" x-show="mediaResult && !rendering" x-ref="pictureResult">
+                <div class="line media-result-title">
+                  <h3 x-text="tr('Preview')"></h3>
+                  <button class="text-btn" type="button" x-show="editingImage" @click="showBefore = !showBefore"><svg class="icon" aria-hidden="true"><use href="#i-Columns2"></use></svg><span x-text="showBefore ? tr('Show edit') : tr('Show original')"></span></button>
+                </div>
+                <template x-if="mediaResult">
+                  <img class="media-result" :src="pictureSource" :alt="mediaResult.prompt" >
+                </template>
+                <p class="wrap" x-text="resultTitle"></p><p class="hint wrap" x-text="resultDetails"></p>
+                <div class="line media-foot">
+                  <small x-text="resultInfo"></small>
+                  <div class="row-actions">
+                    <button class="btn compact" x-show="!editingImage" :disabled="!referenceLimit || !mediaActive.image" @click="editGenerated"><svg class="icon" aria-hidden="true"><use href="#i-Pencil"></use></svg><span x-text="tr('Edit this image')"></span></button>
+                    <a class="btn compact" x-show="pngAvailable" :href="pictureDownload" download="clumsy-preview.png"><svg class="icon" aria-hidden="true"><use href="#i-Download"></use></svg><span x-text="tr('Save PNG')"></span></a>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section x-show="page === 'Speech'" class="media-workspace">
+            <div class="media-title">
+              <h2 x-text="designing ? tr('Design a voice') : tr('Text to speech')"></h2>
+              <div class="media-tabs" role="group" :aria-label="tr('Speech mode')">
+                <button @click="speechMode('speak')" :aria-pressed="!designing" :disabled="speaking"><svg class="icon" aria-hidden="true"><use href="#i-AudioLines"></use></svg><span x-text="tr('Speak')"></span></button>
+                <button @click="speechMode('design')" :aria-pressed="designing" :disabled="speaking"><svg class="icon" aria-hidden="true"><use href="#i-WandSparkles"></use></svg><span x-text="tr('Voice design')"></span></button>
+              </div>
+            </div>
+            <div class="block">
+              <details class="panel mp-setup" x-ref="speechSetup">
+                <summary>
+                  <span class="mp-badge"><svg class="icon" aria-hidden="true"><use href="#i-AudioLines"></use></svg></span>
+                  <span class="mp-head"><b x-text="tr('Speech model')"></b><small class="ell" x-text="mediaName('speech')"></small></span>
+                  <span class="mp-action"><svg class="icon" aria-hidden="true"><use href="#i-Settings2"></use></svg><span x-text="tr('Configure')"></span><svg class="icon" aria-hidden="true"><use href="#i-ChevronDown"></use></svg></span>
+                </summary>
+                <div class="mp-body">
+                  <div class="mp-source" x-show="mediaAssigning('speech')">
+                    <div class="mp-row">
+                      <label class="field"><span x-text="tr('Use library source') + ' · ' + mediaRef"></span>
+                        <select x-model="mediaTarget">
+                          <option value="stock">CustomVoice</option><option value="base">Base</option><option value="designer">VoiceDesign</option>
+                        </select>
+                      </label>
+                      <button type="button" class="btn" @click="assignMedia" x-text="tr('Use source')"></button>
+                    </div>
+                  </div>
+                  <div class="mp-row">
+                    <label class="field"><span x-text="tr('Saved profile')"></span>
+                      <select :value="mediaEditing.speech" @change="selectMedia('speech',$event.target.value)">
+                        <option value="" x-text="tr('New profile')"></option>
+                        <template x-for="p in mediaProfiles.speech" :key="p.name">
+                          <option :value="p.name" :selected="mediaEditing.speech === p.name" x-text="p.name"></option>
+                        </template>
+                      </select>
+                    </label>
+                    <button type="button" class="btn" @click="selectMedia('speech','')"><svg class="icon" aria-hidden="true"><use href="#i-Plus"></use></svg><span x-text="tr('New profile')"></span></button>
+                  </div>
+                  <div class="two-fields">
+                    <label class="field"><span x-text="tr('Profile name')"></span><input x-model="voiceForm.name" @change="renameMedia('speech')" maxlength="64" :placeholder="tr('Name this profile')"></label>
+                    <label class="field"><span x-text="tr('Execution device')"></span>
+                      <select x-model="voiceForm.device" @change="mediaDeviceChanged('speech',$event)">
+                        <option value="auto" x-text="tr('Auto')"></option>
+                        <template x-for="deviceItem in mediaDeviceOptions" :key="deviceItem.id">
+                          <option :value="deviceItem.id" x-text="deviceItem.title + ' · ' + deviceItem.name"></option>
+                        </template>
+                      </select>
+                    </label>
+                  </div>
+                  <label class="field"><span x-text="tr('Checkpoint roles')"></span>
+                    <select :value="voiceForm.role" @change="changeRole($event.target.value)">
+                      <option disabled value="auto" x-text="tr('Switch by voice')"></option>
+                      <option value="stock">CustomVoice</option><option value="base">Base</option>
+                    </select>
+                  </label>
+                  <p class="hint" x-text="tr('Activate one role at a time. A Base adapter produces CustomVoice, not a voice designer. Use Base without an adapter plus VoiceDesign to design voices.')"></p>
+                  <template x-for="role in speechRoles" :key="role.id"><details>
+                    <summary x-text="tr(role.label)"></summary><p class="hint" x-text="tr(role.description)"></p>
+                    <template x-for="source in role.examples" :key="source"><button class="text-btn wrap" @click="useRole(role,source)" x-text="source"></button></template>
+                  </details></template>
+                  <div x-ref="speechFields" class="schema-fields"></div>
+                  <p class="media-error" role="alert" x-show="mediaIssue('speech')" x-text="mediaIssue('speech')"></p>
+                  <p class="hint" x-show="!connected" x-text="tr('Reconnect to run this operation.')"></p>
+                  <p class="hint" x-show="mediaRunning('speech')" x-text="tr('Wait for the current job to finish.')"></p>
+                  <div class="mp-controls">
+                    <small x-show="mediaPreview.speech && !mediaPreview.speech.profile_directory" x-text="tr('Profile saving is disabled on this server.')"></small>
+                    <button type="button" class="btn compact" :disabled="!canStoreMedia('speech')" @click="storeMedia('speech')" x-text="tr('Save profile')"></button>
+                    <button type="button" class="btn compact" :disabled="!canStoreMedia('speech')" @click="storeMedia('speech',true)" x-text="tr('Save as default')"></button>
+                    <button type="button" class="btn compact" :disabled="busy || !mediaActive.speech || mediaRunning('speech')" @click="clearMedia('speech')" x-text="tr('Clear active')"></button>
+                    <button type="button" class="btn primary compact" :disabled="!canActivateMedia('speech')" @click="activateMedia('speech')"><svg class="icon" aria-hidden="true"><use href="#i-Check"></use></svg><span x-text="tr('Activate profile')"></span></button>
+                  </div>
+                  <p role="status" class="hint mp-note" x-show="mediaNote.speech" x-text="tr(mediaNote.speech)"></p>
+                  <small class="mp-default" x-text="tr('Default') + ' · ' + mediaDefaults.speech"></small>
+                  <p class="hint" x-text="tr('Profiles are saved on the server. The preferred profile name is stored in this browser.')"></p>
+                </div>
+              </details>
+              <form class="panel" @submit.prevent="runSpeech">
+                <div class="line">
+                  <h3><svg class="icon" aria-hidden="true"><use href="#i-AudioLines"></use></svg><span x-text="speechFamily"></span></h3>
+                  <span class="tag" x-text="profileLabel"></span>
+                </div>
+                <fieldset class="media-fields" :disabled="speaking">
+                  <div x-show="designing">
+                    <p class="hint" x-text="tr('VoiceDesign creates the preview. Saved voices need the same Base model to speak.')"></p>
+                    <label class="field"><span x-text="tr('Voice description')"></span>
+                      <textarea x-model="voiceInstructions" rows="3" :maxlength="speechLimits.instructionBytes" :placeholder="tr('Describe the tone, pace and delivery…')"></textarea>
+                    </label>
+                    <div class="media-chips" role="group" :aria-label="tr('Description ideas')">
+                      <template x-for="idea in voiceIdeas" :key="idea.title">
+                        <button type="button" x-text="tr(idea.title)" @click="voiceInstructions = tr(idea.description)"></button>
+                      </template>
+                    </div>
+                    <label class="field"><span x-text="tr('Preview sentence')"></span>
+                      <textarea rows="2" :maxlength="speechLimits.characters" x-model="voiceLine" :placeholder="tr('Write a short sentence to audition the voice.')"></textarea>
+                    </label>
+                  </div>
+                  <div x-show="!designing">
+                    <label class="field"><span x-text="tr('Voice')"></span>
+                      <select x-model="voice" @change="resetPlayback">
+                        <optgroup :label="tr('Stock voices')">
+                          <template x-for="stockName in stockVoices" :key="stockName">
+                            <option :value="stockName" :disabled="!stockAvailable" :selected="stockName === voice" x-text="stockName"></option>
+                          </template>
+                        </optgroup>
+                        <optgroup x-show="savedSpeakers.length" :label="tr('My voices')">
+                          <template x-for="v in savedSpeakers" :key="v.id">
+                            <option :value="v.id" :disabled="!speakerCompatible(v)" :selected="v.id === voice" x-text="speakerLabel(v)"></option>
+                          </template>
+                        </optgroup>
+                      </select>
+                    </label>
+                    <p class="hint wrap" x-show="speakerDescription" x-text="speakerDescription"></p>
+                    <label class="field"><span x-text="tr('Script')"></span>
+                      <textarea x-ref="speechInput" x-model="script" rows="4" :placeholder="tr('What should the voice say?')" :maxlength="speechLimits.characters"></textarea>
+                    </label>
+                  </div>
+                  <div class="two-fields">
+                    <label class="field"><span x-text="tr('Spoken language')"></span>
+                      <select x-model="speechLang">
+                        <template x-for="spokenLang in speechLanguages" :key="spokenLang"><option :value="spokenLang" x-text="tr(spokenLang)"></option></template>
+                      </select>
+                    </label>
+                    <label class="field"><span x-text="tr('Seed')"></span>
+                      <input type="number" x-model="speechSeed" min="0" max="9007199254740991" :placeholder="tr('Random')">
+                    </label>
+                  </div>
+                </fieldset>
+                <p class="media-error" x-show="speechRequestIssue" x-text="speechRequestIssue"></p>
+                <p class="media-error" role="alert" x-show="speechError" x-text="mediaErrorText(speechError)"></p>
+                <div class="media-submit">
+                  <small x-text="speechHelp"></small>
+                  <button type="submit" class="btn primary" x-show="!speechBusy" :disabled="!speechCanRun"><svg class="icon" aria-hidden="true"><use href="#i-AudioLines"></use></svg><span x-text="designing ? tr('Generate preview') : tr('Generate speech')"></span></button>
+                  <button type="button" class="btn" x-show="speechBusy" :disabled="!canCancelMedia('speech')" @click="cancelVoice" x-text="tr('Cancel')"></button>
+                </div>
+              </form>
+              <div x-show="speechBusy" class="panel media-progress" role="status">
+                <span class="spinner"></span><div><span x-text="voiceProgressLabel"></span><progress  :aria-label="tr('Synthesizing speech')"></progress></div>
+              </div>
+              <div class="panel" x-show="hasPlayback && !speaking" x-ref="voiceResult">
+                <div class="line"><h3 class="wrap" x-text="clipLabel"></h3><small x-text="clipMetadata"></small></div>
+                <div class="player">
+                  <button class="icon-btn" :disabled="mediaAudioError" @click="play" :aria-label="playLabel"><span x-show="!playing"><svg class="icon" aria-hidden="true"><use href="#i-Play"></use></svg></span><span x-show="playing"><svg class="icon" aria-hidden="true"><use href="#i-Pause"></use></svg></span></button>
+                  <div class="wave"><template x-for="bar in bars" :key="bar.i"><i :style="styleMap(bar.height)" :class="lit(bar)"></i></template></div>
+                  <small x-text="playTime"></small>
+                </div>
+                <template x-if="hasPlayback">
+                  <audio class="mp-player" controls preload="metadata" :src="playbackSource" x-ref="mediaAudio" @timeupdate="syncPlayer" @play="syncPlayer" @pause="syncPlayer" @loadedmetadata="syncPlayer" @error="mediaAudioError = true"></audio>
+                </template>
+                <p class="hint wrap" x-text="playbackLine"></p>
+                <p class="media-error" role="alert" x-show="mediaAudioError" x-text="tr('Audio unavailable. Generate another preview.')"></p>
+                <div class="mp-controls">
+                  <small class="wrap" x-text="clipMetadata"></small>
+                  <a class="btn compact" :href="playbackSource" :download="designing ? 'voice-preview.wav' : 'speech.wav'"><svg class="icon" aria-hidden="true"><use href="#i-Download"></use></svg><span x-text="tr('Download WAV')"></span></a>
+                </div>
+                <form @submit.prevent="saveDesignedVoice" x-show="designing">
+                  <p class="media-error" x-show="staleVoice" x-text="tr('Your design changed. Generate a new preview before saving.')"></p>
+                  <div class="two-fields">
+                    <label class="field"><span x-text="tr('Voice name')"></span><input type="text" :value="speakerName" @input="renameVoice" :maxlength="speechLimits.nameBytes" :placeholder="tr('Warm narrator')" required></label>
+                    <label class="field"><span x-text="tr('Voice ID')"></span><input type="text" :value="speakerId" @input="changeVoiceId" :maxlength="speechLimits.idLength" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="warm-narrator" required></label>
+                  </div>
+                  <p class="media-error" x-show="saveVoiceError" role="alert" x-text="mediaErrorText(saveVoiceError)"></p>
+                  <p class="media-error" x-show="!voiceStorage" x-text="tr('Voice storage is unavailable. Enable a writable server profile to save voices.')"></p>
+                  <div class="media-submit">
+                    <small x-text="tr('The server saves the voice under this ID.')"></small>
+                    <button type="submit" class="btn primary" :disabled="!canSaveVoice || !canNameVoice"><svg class="icon" aria-hidden="true"><use href="#i-Save"></use></svg><span x-text="tr('Save and use voice')"></span></button>
+                  </div>
+                </form>
+              </div>
+              <details class="panel mp-panel">
+                <summary><span x-text="tr('Saved voices')"></span> · <span x-text="savedSpeakers.length"></span></summary>
+                <div class="mp-inventory">
+                  <small x-text="tr('Voices saved on this server')"></small>
+                  <button type="button" class="btn compact" :disabled="!connected || refreshingVoices || speaking" @click="refreshVoices"><svg class="icon" aria-hidden="true"><use href="#i-RefreshCw"></use></svg><span x-text="refreshingVoices ? tr('Refreshing…') : tr('Refresh voices')"></span></button>
+                </div>
+                <p class="hint" role="status" x-show="voiceRefreshed" x-text="tr('Voice list refreshed.')"></p>
+                <p class="hint" x-show="!savedSpeakers.length" x-text="tr('Design your first voice to see it here.')"></p>
+                <template x-for="v in savedSpeakers" :key="v.id">
+                  <div class="mp-voice">
+                    <span class="mp-badge"><svg class="icon" aria-hidden="true"><use href="#i-AudioWaveform"></use></svg></span>
+                    <div><b x-text="v.name"></b><small x-text="v.id"></small>
+                      <small :class="speakerCompatible(v) ? 'mp-ok' : 'mp-missing'" x-text="voiceCompatibility(v)"></small>
+                    </div>
+                    <button type="button" class="btn compact" :disabled="!speakerCompatible(v) || speaking" @click="selectSpeaker(v)" x-text="tr('Use voice')"></button>
+                  </div>
+                </template>
+              </details>
+              <details class="panel mp-panel">
+                <summary x-text="tr('Use this voice in another application')"></summary>
+                <p class="hint" x-text="tr('Open WebUI → Admin Panel → Settings → Audio. Choose the OpenAI speech engine, WAV and punctuation splitting. Use a URL the client can reach and the server key if required.')"></p>
+                <dl class="mp-guide">
+                  <dt x-text="tr('Base URL')"></dt><dd x-text="speechAPI"></dd>
+                  <dt x-text="tr('Served model alias')"></dt><dd x-text="speechModel || tr('Unavailable')"></dd>
+                  <dt x-text="tr('Voice ID')"></dt><dd x-text="voiceClientID || tr('Unavailable')"></dd>
+                </dl>
+                <p class="hint" x-text="tr('Example request for the selected speaking voice. A designed voice needs a server-side ID before use.')"></p>
+                <pre class="mp-code" x-text="speechPayload"></pre>
+              </details>
+            </div>
+          </section>
+
+
+        <template x-if="trainingAvailable">
+          <section x-show="page === 'Fine-tune'" class="ft">
+            <div class="line">
+              <h2 tabindex="-1" x-ref="trainingTitle" x-text="tr('Fine-tune a model')"></h2>
+              <span class="tag" x-text="tr('Local plan')"></span>
+            </div>
+            <p class="hint" x-text="tr('Plan locally. This server cannot train, cancel runs or register results. Download a plan for review.')"></p>
+            <div class="ft-steps" role="group" :aria-label="tr('Training steps')" x-show="trainStep !== 3">
+              <template x-for="(stage,i) in trainStages" :key="stage">
+                <button :disabled="!trainStageAllowed(i)" :aria-current="trainStep === i ? 'step' : null" @click="trainGo(i)">
+                  <span class="ft-step-num" x-text="i + 1"></span><span x-text="tr(stage)"></span>
+                </button>
+              </template>
+            </div>
+
+            <div class="ft-stack" x-show="trainStep === 0">
+              <div class="panel">
+                <div class="line">
+                  <h3><svg class="icon" aria-hidden="true"><use href="#i-Box"></use></svg><span x-text="tr('Starting model')"></span></h3>
+                  <button class="text-btn" @click="navigate('Model library')"><span x-text="tr('Model library')"></span><svg class="icon" aria-hidden="true"><use href="#i-ArrowUpRight"></use></svg></button>
+                </div>
+                <label class="field">
+                  <span class="sr" x-text="tr('Model or drafter')"></span>
+                  <select @change="trainChange" :aria-label="tr('Model or drafter')">
+                    <option x-show="!trainBase" :selected="!trainBase" disabled value="" x-text="tr('Choose a model or drafter')"></option>
+                    <template x-for="m in trainingSources" :key="m.id">
+                      <option :value="m.id" :selected="trainIsSelected(m)" x-text="trainLabel(m)"></option>
+                    </template>
+                  </select>
+                </label>
+                <small class="ft-meta" x-show="trainBase" :title="tr('Load this model to discover layer groups. You can also edit placement JSON.')"><svg class="icon" aria-hidden="true"><use href="#i-Layers"></use></svg><span x-text="trainBaseLine"></span></small>
+                <label class="field" x-show="trainBase && !trainBase.layers"><span x-text="tr('Layer count for planning · check the model configuration')"></span><input type="number" min="1" max="4096" x-model.number="trainLayerCount"></label>
+                <div x-show="trainIsDrafter" class="ft-notice"><b x-text="trainTargetText"></b><p x-text="tr('DSpark uses text Parquet with a frozen target. Other draft configurations are design previews.')"></p></div>
+                <p x-show="!trainBase" class="hint" x-text="tr('Add a base model or drafter to your library first.')"></p>
+              </div>
+              <div class="panel">
+                <div class="line">
+                  <h3><svg class="icon" aria-hidden="true"><use href="#i-Database"></use></svg><span x-text="tr('Training data')"></span></h3>
+                  <div class="ft-segment" role="group" :aria-label="tr('File format')">
+                    <button value="jsonl" :aria-pressed="trainFormat === 'jsonl'" @click="trainDatasetType">JSONL</button>
+                    <button value="parquet" :aria-pressed="trainFormat === 'parquet'" @click="trainDatasetType">Parquet</button>
+                  </div>
+                </div>
+                <p class="hint" x-show="trainFormat === 'jsonl'" x-text="tr('OpenAI chat JSONL. Use one messages array per line, with a user prompt and an assistant response.')"></p>
+                <p class="hint" x-show="trainFormat === 'parquet'" x-text="tr('Map columns manually. Only file metadata is read.')"></p>
+                <input type="file" hidden x-ref="trainingFile" :accept="trainAccept" @change="onTrainingFile">
+                <div x-show="!trainDataset" class="ft-drop" :class="trainDragging ? 'dragging' : ''"
+                  @dragover.prevent="trainDragging = true" @dragleave="trainDragging = false" @drop.prevent="dropTrainingFile">
+                  <svg class="icon" aria-hidden="true"><use href="#i-FileUp"></use></svg>
+                  <strong x-text="trainReading ? tr('Checking sample…') : tr('Drop a file here')"></strong>
+                  <div class="ft-actions">
+                    <button class="btn compact" @click="pickTrainingFile" x-text="tr('Choose file')"></button>
+                    <button class="text-btn" x-show="trainFormat === 'jsonl'" @click="useTrainingSample" x-text="tr('Use sample data')"></button>
+                  </div>
+                </div>
+                <p role="alert" class="hint danger" x-show="trainError" x-text="trainError"></p>
+                <template x-if="trainDataset">
+                  <div class="ft-file">
+                    <div class="line">
+                      <svg class="icon" aria-hidden="true"><use href="#i-FileCheck2"></use></svg>
+                      <div class="grow"><strong x-text="trainDataset.name"></strong><small x-text="trainFileCaption"></small></div>
+                      <button class="icon-btn" @click="clearTrainingFile" :aria-label="tr('Remove dataset')"><svg class="icon" aria-hidden="true"><use href="#i-X"></use></svg></button>
+                    </div>
+                    <div class="ft-preview" x-show="trainFormat === 'jsonl'">
+                      <b x-text="tr('User')"></b><span x-text="trainDataset.user"></span>
+                      <b x-text="tr('Assistant')"></b><span x-text="trainDataset.assistant"></span>
+                    </div>
+                  </div>
+                </template>
+                <div class="ft-data-help" x-show="trainFormat === 'jsonl'">
+                  <small x-text="tr('Checks up to 50 lines within the first MiB.')"></small>
+                  <button class="text-btn" @click="downloadTrainingExample"><svg class="icon" aria-hidden="true"><use href="#i-Download"></use></svg><span x-text="tr('JSONL example')"></span></button>
+                </div>
+                <div class="ft-fields" x-show="trainFormat === 'parquet'">
+                  <label class="field"><span x-text="tr('Data type')"></span>
+                    <select :value="trainMedia" @change="trainMediaChange">
+                      <option value="text" x-text="tr('Text')"></option>
+                      <option value="image" x-text="tr('Image + text')"></option>
+                      <option value="audio" x-text="tr('Audio + text')"></option>
+                    </select>
+                  </label>
+                  <label class="field"><span x-text="trainMedia === 'text' ? tr('Text column') : tr('Prompt column')"></span><input type="text" x-model="trainPromptKey"></label>
+                  <label class="field" x-show="trainMedia !== 'text'"><span x-text="tr('Response column')"></span><input type="text" x-model="trainAnswerKey"></label>
+                  <label class="field" x-show="trainMedia !== 'text'"><span x-text="tr('Media column')"></span><input type="text" x-model="trainAssetKey"></label>
+                </div>
+                <p role="alert" class="hint danger" x-show="!trainMappingsValid" x-text="tr('Give each column a distinct name.')"></p>
+              </div>
+              <div class="ft-nav">
+                <button class="btn primary push" :disabled="!trainDataReady" @click="trainGo(1)"><span x-text="tr('Configure training')"></span><svg class="icon" aria-hidden="true"><use href="#i-ArrowRight"></use></svg></button>
+              </div>
+            </div>
+
+            <div class="ft-stack" x-show="trainStep === 1">
+              <div class="panel">
+                <h3><svg class="icon" aria-hidden="true"><use href="#i-SlidersHorizontal"></use></svg><span x-text="tr('Training method')"></span></h3>
+                <div class="ft-methods" role="group" :aria-label="tr('Training method')">
+                  <template x-for="method in trainMethods" :key="method.id">
+                    <button @click="trainSelectMethod(method.id)" :aria-pressed="trainMethod === method.id">
+                      <strong><span x-text="tr(method.id)"></span><i></i></strong>
+                      <small x-text="tr(method.detail)"></small>
+                    </button>
+                  </template>
+                </div>
+                <div class="ft-fields" x-show="trainMethod === 'LoRA'">
+                  <label class="field"><span x-text="tr('Rank')"></span><input type="number" step="1" min="1" x-model="trainRank"></label>
+                  <label class="field"><span x-text="tr('Alpha')"></span><input type="number" step="any" min="0" x-model="trainAlpha"></label>
+                </div>
+                <label class="field" x-show="trainMethod === 'Full rank'"><span x-text="tr('Weight selection')"></span>
+                  <select x-model="trainScope">
+                    <option value="Matrices" x-text="tr('Matrices only')"></option>
+                    <option value="All" x-text="tr('All weights')"></option>
+                  </select>
+                </label>
+                <p class="hint" x-text="tr('A connected runtime must check which weights can change. Encoded base weights may stay frozen.')"></p>
+              </div>
+              <div class="panel" x-show="trainMethod !== 'SFT'">
+                <div class="line">
+                  <h3><svg class="icon" aria-hidden="true"><use href="#i-Layers"></use></svg><span x-text="trainMethod === 'LoRA' ? tr('Adapter layers') : tr('Layers to update')"></span></h3>
+                  <span class="tag" x-text="trainCount"></span>
+                </div>
+                <div class="ft-bulk">
+                  <button @click="trainBulk('all')" x-text="tr('All')"></button>
+                  <button @click="trainBulk('even')" x-text="tr('Even layers')"></button>
+                  <button @click="trainBulk('last')" x-text="tr('Last four')"></button>
+                  <button @click="trainBulk('none')" x-text="tr('Clear')"></button>
+                </div>
+                <div class="ft-layers" role="group" :aria-label="tr('Layer selection')">
+                  <template x-for="n in trainLayerList" :key="n">
+                    <button :aria-label="trainLayerLabel(n)" :aria-pressed="trainLayerActive(n)" @click="toggleTrainLayer(n)" x-text="n"></button>
+                  </template>
+                </div>
+                <label class="field"><span x-text="tr('Layer numbers or ranges')"></span>
+                  <input type="text" spellcheck="false" :value="trainRangeValue" @input="trainRangeEdit" placeholder="0, 2, 4-7">
+                </label>
+                <div x-show="trainMethod === 'LoRA'">
+                  <h4 x-text="tr('Example projection targets')"></h4>
+                  <div class="ft-targets">
+                    <template x-for="target in trainTargets" :key="target">
+                      <button :aria-pressed="trainHasProject(target)" @click="trainToggleProject(target)" x-text="target"></button>
+                    </template>
+                  </div>
+                </div>
+              </div>
+              <div class="panel">
+                <h3><svg class="icon" aria-hidden="true"><use href="#i-Settings2"></use></svg><span x-text="tr('Run settings')"></span></h3>
+                <div class="ft-fields ft-params">
+                  <label class="field"><span x-text="tr('Epochs')"></span><input type="number" min="1" step="1" x-model="trainEpochs"></label>
+                  <label class="field"><span x-text="tr('Batch size')"></span><input type="number" min="1" step="1" x-model="trainBatch"></label>
+                  <label class="field"><span x-text="tr('Learning rate')"></span><input type="number" min="0" step="any" x-model="trainRate"></label>
+                </div>
+              </div>
+              <p role="alert" class="hint danger" x-show="trainSettingsError" x-text="trainSettingsError"></p>
+              <div class="ft-nav">
+                <button class="btn" @click="trainGo(0)"><svg class="icon" aria-hidden="true"><use href="#i-ArrowLeft"></use></svg><span x-text="tr('Back')"></span></button>
+                <button class="btn primary" :disabled="!trainDataReady || !!trainSettingsError" @click="trainGo(2)"><span x-text="tr('Review run')"></span><svg class="icon" aria-hidden="true"><use href="#i-ArrowRight"></use></svg></button>
+              </div>
+            </div>
+
+            <div class="ft-stack" x-show="trainStep === 2">
+              <div class="panel">
+                <div class="line">
+                  <h3><svg class="icon" aria-hidden="true"><use href="#i-ClipboardCheck"></use></svg><span x-text="tr('Review run')"></span></h3>
+                  <button class="text-btn" @click="trainExport" :disabled="!trainDataReady || !!trainNameError || !!trainSettingsError"><svg class="icon" aria-hidden="true"><use href="#i-Download"></use></svg><span x-text="tr('Export plan')"></span></button>
+                </div>
+                <dl class="ft-summary">
+                  <dt x-text="tr('Starting model')"></dt><dd x-text="trainSourceName"></dd>
+                  <dt x-show="trainIsDrafter" x-text="tr('Frozen target')"></dt><dd x-show="trainIsDrafter" x-text="trainFrozenTarget"></dd>
+                  <dt x-text="tr('Training data')"></dt><dd x-text="trainFileName"></dd>
+                  <dt x-text="tr('Training method')"></dt><dd x-text="trainMethodSummary"></dd>
+                  <dt x-text="tr('Layer selection')"></dt><dd x-text="trainLayerSummary"></dd>
+                  <dt x-show="trainMethod === 'LoRA'" x-text="tr('Projections')"></dt><dd x-show="trainMethod === 'LoRA'" x-text="trainProjectionSummary"></dd>
+                  <dt x-text="tr('Epochs / batch size')"></dt><dd x-text="trainBatchSummary"></dd>
+                  <dt x-text="tr('Learning rate')"></dt><dd x-text="trainRate"></dd>
+                </dl>
+                <hr>
+                <label class="field"><span x-text="tr('Output name')"></span><input x-model="trainAlias" maxlength="80" spellcheck="false" autocomplete="off"></label>
+                <p role="alert" class="hint danger" x-show="trainNameError" x-text="trainNameError"></p>
+                <p class="hint" x-text="tr('Planning only. No weights will change.')"></p>
+                <p class="hint danger" x-show="!trainDataReady" x-text="tr('Revisit the first step and choose an available model and dataset.')"></p>
+              </div>
+              <div class="ft-nav">
+                <button class="btn" @click="trainGo(trainDataReady ? 1 : 0)"><svg class="icon" aria-hidden="true"><use href="#i-ArrowLeft"></use></svg><span x-text="tr('Back')"></span></button>
+                <button class="btn primary" disabled><svg class="icon" aria-hidden="true"><use href="#i-Play"></use></svg><span x-text="tr('Start training')"></span></button>
+              </div>
+            </div>
+
+            <template x-if="trainStep === 2">
+              <div class="panel ft-result">
+                <div class="line">
+                  <h3 x-text="tr('Progress and results')"></h3><strong>—</strong>
+                </div>
+                <progress :aria-label="tr('Training')" max="100" value="0" aria-disabled="true"></progress>
+                <div class="ft-file">
+                  <strong x-text="trainAlias"></strong>
+                  <small x-text="trainSourceName"></small>
+                </div>
+                <p class="hint" x-text="tr('Plan locally. This server cannot train, cancel runs or register results. Download a plan for review.')"></p>
+                <div class="actions">
+                  <button class="btn" disabled x-text="tr('Cancel run')"></button>
+                  <button class="btn" x-show="!trainingBusy" @click="trainNewRun" x-text="tr('New run')"></button>
+                  <button class="btn primary" disabled><span x-text="tr('View in library')"></span><svg class="icon" aria-hidden="true"><use href="#i-ArrowRight"></use></svg></button>
+                </div>
+              </div>
+            </template>
+          </section>
+        </template>
+
+        </div>
+      </div>
+    </main>
+  </div>
+  <dialog x-ref="modal" :class="dialogClass" aria-labelledby="modal-title" @cancel.prevent="close" @click.self="outside">
+    <div class="modal-body">
+      <div class="modal-head">
+        <button class="icon-btn" x-show="backTo" @click="back" :aria-label="tr('Back')"><svg class="icon" aria-hidden="true"><use href="#i-ArrowLeft"></use></svg></button>
+        <h2 id="modal-title" tabindex="-1" x-text="tr(dialogTitle)"></h2>
+        <button class="icon-btn push" @click="close" :aria-label="tr('Close dialog')"><svg class="icon" aria-hidden="true"><use href="#i-X"></use></svg></button>
+      </div>
+            <section x-show="modal === 'sources' || modal === 'picker'">
+        <div x-show="modal === 'picker' && chatModels.length">
+          <p x-text="tr('Select a model to load for chat.')"></p>
+          <div class="list">
+            <template x-for="m in chatModels" :key="m.id">
+              <button class="list-item" @click="useModel(m)">
+                <i :class="dotFor(m)"></i><span><strong x-text="m.name"></strong><small x-text="tr(status(m))"></small></span><svg class="icon" aria-hidden="true"><use href="#i-ChevronRight"></use></svg>
+              </button>
+            </template>
+          </div>
+          <button class="text-btn" x-show="loaded" @click="inspect(loaded)"><svg class="icon" aria-hidden="true"><use href="#i-SlidersHorizontal"></use></svg><span x-text="tr('Manage active model')"></span></button>
+          <hr>
+        </div>
+        <p x-show="!chatModels.length" x-text="tr('Choose where to get your chat model.')"></p>
+        <div class="list">
+          <button class="list-item" @click="chooseSource('local')"><span class="source-icon"><svg class="icon" aria-hidden="true"><use href="#i-FolderOpen"></use></svg></span><span><strong x-text="tr('Use a local model')"></strong><small x-text="tr('Open a model file or folder.')"></small></span><svg class="icon" aria-hidden="true"><use href="#i-ChevronRight"></use></svg></button>
+          <button class="list-item" @click="chooseSource('hub')"><span class="source-icon sky"><svg class="icon" aria-hidden="true"><use href="#i-CloudDownload"></use></svg></span><span><strong x-text="tr('Download a model')"></strong><small x-text="tr('Find one on Hugging Face.')"></small></span><svg class="icon" aria-hidden="true"><use href="#i-ChevronRight"></use></svg></button>
+          <button class="list-item" @click="sourcePicker()"><svg class="icon" aria-hidden="true"><use href="#i-FolderTree"></use></svg><span x-text="tr('Advanced source')"></span><svg class="icon" aria-hidden="true"><use href="#i-ChevronRight"></use></svg></button>
+        </div>
+      </section>
+
+      <section x-show="modal === 'guide'">
+        <p x-text="tr('Already have a model file or folder on the machine running Clumsy? Open it directly. Clumsy will use the files in place.')"></p>
+        <button class="text-btn" @click="chooseSource('local')"><svg class="icon" aria-hidden="true"><use href="#i-FolderOpen"></use></svg><span x-text="tr('Use a local model')"></span></button>
+        <hr>
+        <p x-text="tr('For your first download, try Qwen3.5-0.8B. It’s a small model for short conversations and needs about 1.7 GB of disk space.')"></p>
+        <button class="btn primary" @click="recommend" :disabled="!hubEnabled || resolving"><span x-text="tr('Try Qwen3.5-0.8B')"></span><svg class="icon" aria-hidden="true"><use href="#i-ArrowRight"></use></svg></button>
+      </section>
+
+      <section x-show="modal === 'local'">
+        <p x-text="tr('Enter a path on the machine running Clumsy. Files stay where they are.')"></p>
+        <form @submit.prevent="pathReview">
+          <label class="field"><span x-text="tr('Model file or folder')"></span><input type="text" x-model="path" id="local-source" placeholder="/models/ or ~/models/" autocomplete="off" spellcheck="false" data-focus></label>
+          <p class="hint" x-text="tr('Using Docker? Enter the path inside the container.')"></p>
+          <h4 x-text="tr('Saved models')"></h4>
+          <div class="list tight"><template x-for="m in savedModels" :key="m.key"><button type="button" class="list-item" @click="review(m,'local')"><span class="wrap" x-text="m.name"></span></button></template></div>
+          <div class="actions"><button class="btn" type="button" @click="close" x-text="tr('Cancel')"></button><button class="btn primary" :disabled="!path.trim()"><span x-text="tr('Review model')"></span><svg class="icon" aria-hidden="true"><use href="#i-ArrowRight"></use></svg></button></div>
+        </form>
+      </section>
+
+      <section x-show="modal === 'hub'">
+        <p x-text="tr('Choose a suggested model or paste a Hugging Face link.')"></p>
+        <form @submit.prevent="hubReview">
+          <label class="search"><svg class="icon" aria-hidden="true"><use href="#i-Search"></use></svg><input type="search" x-model="query" id="hub-source" :placeholder="tr('Search models or paste a URL')" :aria-label="tr('Search models or paste a URL')" data-focus></label>
+          <p class="hint" x-show="resolving" x-text="tr('Inspecting…')"></p>
+          <button type="button" class="text-btn" x-show="query.trim()" @click="directReview" :disabled="resolving" x-text="tr('Custom cache or offline load')"></button>
+          <p class="hint" x-show="!hubEnabled" x-text="tr('Hub downloads require a build with hf-hub. Use a local file instead.')"></p>
+          <h4 x-text="tr(searchTitle)"></h4>
+          <div class="list">
+            <template x-for="m in results" :key="m.name">
+              <button type="button" class="list-item" :disabled="!hubEnabled || resolving" @click="pickRepo(m)">
+                <span><strong x-text="m.name"></strong><small x-text="tr(m.note)"></small></span>
+                <span class="size" x-text="catalogSize(m)"></span><svg class="icon" aria-hidden="true"><use href="#i-ChevronRight"></use></svg>
+              </button>
+            </template>
+          </div>
+          <p class="hint" x-show="!results.length" x-text="tr('Try a repository ID such as Qwen/Qwen3.5-2B or a direct Hugging Face link.')"></p>
+          <button class="btn primary wide" x-show="query.trim()" :disabled="!hubEnabled || resolving"><span x-text="tr('Review source')"></span><svg class="icon" aria-hidden="true"><use href="#i-ArrowRight"></use></svg></button>
+        </form>
+      </section>
+
+      <section x-show="modal === 'variants'">
+        <p x-text="tr('Choose one version. Clumsy will keep all parts of a split model together.')"></p>
+        <h4 x-text="repository.name"></h4>
+        <div class="list">
+          <template x-for="v in repository.variants" :key="v.label">
+            <button class="list-item" @click="pickVariant(v)">
+              <span><strong x-text="v.label"></strong><small x-text="tr(v.note)"></small></span>
+              <span class="size" x-text="size(v)"></span><svg class="icon" aria-hidden="true"><use href="#i-ChevronRight"></use></svg>
+            </button>
+          </template>
+        </div>
+        <p class="hint" x-text="tr('Memory use also depends on your settings.')"></p>
+      </section>
+
+      <section x-show="modal === 'review'">
+        <form @submit.prevent="commit">
+          <p class="hint caution" role="alert" x-show="candidate.profileChanged" x-text="tr('The downloaded files use different defaults. Review the settings before loading.')"></p>
+          <div class="review-overview">
+            <div class="inset">
+              <div class="line"><strong class="wrap" x-text="candidate.name"></strong><span class="size" x-text="size(candidate)"></span></div>
+              <small class="wrap" x-text="candidate.source"></small>
+              <div class="status"><i class="led muted" x-show="candidate.saved"></i><span x-text="tr(reviewState)"></span></div>
+              <p class="hint wrap" x-text="inspectionNote"></p>
+            </div>
+            <div x-show="needsAlias || !candidate.saved || directSource && candidate.origin === 'hub'">
+              <label class="field" x-show="needsAlias"><span x-text="tr('Library name')"></span>
+                <input x-model="alias" maxlength="80" placeholder="my-chat" spellcheck="false">
+              </label>
+              <p class="hint" x-show="directSource && candidate.origin === 'hub'" x-text="tr('Uses model settings, not a library alias. Check settings after changing files.')"></p>
+              <label class="check" x-show="!candidate.saved && !overrides.offline"><input type="checkbox" x-model="autoLoad"><span x-text="tr('Load for chat after download')"></span></label>
+            </div>
+            <div>
+              <details x-ref="loadDetails" x-show="autoLoad || candidate.saved">
+                <summary><span x-text="tr('Load settings')"></span><span class="pl-summary" x-text="device"></span></summary>
+                <label class="field"><span x-text="tr('Device')"></span><select x-model="device" @change="advSimple('device',$event)">
+                  <option value="auto" x-text="tr('Inherit')+' · '+device"></option>
+                  <template x-for="d in plDeviceOptions" :key="d.id"><option :value="d.id" x-text="deviceCaption(d)"></option></template>
+                </select></label>
+                <label class="check"><input type="checkbox" x-model="vision" @change="advSimple('vision',$event)"><span x-text="tr('Enable image attachments')"></span></label>
+                <p class="hint" x-text="tr('Changing these settings requires a model reload. Conversations stay in place.')"></p>
+              </details>
+              <details x-show="files.length && !directSource" class="files" x-ref="files">
+                <summary x-text="tr('Files to use')"></summary>
+                <template x-for="file in files" :key="file"><small class="wrap" x-text="file"></small></template>
+              </details>
+            </div>
+          </div>
+          <div x-show="autoLoad || candidate.saved">
+<details class="eng-advanced" x-ref="advDetails">
+  <summary><span x-text="tr('Advanced configuration')"></span><span class="pl-summary" x-text="advOverrideCount+' '+tr(advOverrideCount===1?'override':'overrides')"></span></summary>
+  <div class="review-search">
+    <p class="hint" x-text="tr('Inherit reads saved settings. Auto uses the current model default. Custom overrides a single setting.')"></p>
+    <label class="search">
+      <svg class="icon" aria-hidden="true"><use href="#i-Search"></use></svg><input type="search" :placeholder="tr('Find a setting')" :aria-label="tr('Find a setting')" x-model="advQuery" @input="filterFields($event.target.value)" @keydown.enter.prevent>
+    </label>
+  </div>
+  <div x-ref="textFields" class="schema-fields review-grid"></div>
+  <div class="review-grid review-tools">
+    <div class="actions"><button type="button" class="btn compact" @click="advTuning('observe')" x-text="tr('Observe')"></button><button type="button" class="btn compact" @click="advTuning('prepare')" x-text="tr('Prepare')"></button></div>
+    <details class="eng-fieldset"><summary x-text="tr('Phase budgets')"></summary>
+      <p class="hint" x-text="tr('Only shared phase memory is supported. Per-phase values are for planning only.')"></p>
+      <template x-for="phase in phases" :key="phase.name"><label class="field"><span x-text="tr(phase.name)+' · MiB'"></span><input type="number" min="0" x-model="phase.value"></label></template>
+    </details>
+    <details class="eng-fieldset">
+      <summary x-text="tr('Placement profile · JSON')"></summary>
+      <label class="field"><span x-text="tr('Placement source')"></span>
+        <select :value="advPlaceMode" @change="advChoosePlacement($event.target.value)">
+          <option value="visual" :disabled="!plCount" x-text="tr('Visual device placement')"></option>
+          <option value="inherit" x-text="tr('Inherit saved placement')"></option>
+          <option value="auto" x-text="tr('Automatic placement')"></option>
+          <option value="raw" x-text="tr('Custom JSON')"></option>
+        </select>
+      </label>
+      <p class="hint" x-show="advPlaceMode === 'visual'" x-text="tr('Use the visual editor below or copy its rules into JSON.')"></p>
+      <button type="button" class="text-btn" @click="advUseVisual" x-show="advPlaceMode !== 'raw'" :disabled="!plCount" x-text="tr('Copy visual rules to JSON')"></button>
+      <p class="hint" x-show="!plCount && !advRaw" x-text="tr('Load this model to discover layer groups. You can also edit placement JSON.')"></p>
+      <p class="hint" x-show="advPlaceMode === 'inherit' && !advSavedProfile" x-text="tr('No saved profile. The loader will use its default device.')"></p>
+      <pre class="eng-json" x-show="advPlaceMode === 'inherit' && advSavedProfile" x-text="advSavedJSON"></pre>
+      <label class="field" x-show="advPlaceMode === 'raw'">
+        <span>clumsy.placement.v1</span>
+        <textarea rows="10" class="eng-code" x-model="advJson" spellcheck="false"></textarea>
+      </label>
+      <p class="hint" x-show="advHasProfile" x-text="tr('The profile takes priority over visual rules. Only the loader can resolve every group and memory policy.')"></p>
+    </details>
+  </div>
+  <div class="eng-actions">
+    <button type="button" class="btn compact" :disabled="resolving || pending" @click="advValidate"><svg class="icon" aria-hidden="true"><use href="#i-ListChecks"></use></svg><span x-text="tr('Check settings')"></span></button>
+    <button type="button" class="text-btn" @click="advRestore" x-text="tr('Reset overrides')"></button>
+  </div>
+  <p class="eng-alert" role="alert" x-show="advError()" x-text="advError()"></p>
+  <p class="eng-good" role="status" x-show="advChecked && !advError()" x-text="tr('Settings checked. Device admission is checked when loading.')"></p>
+  <details class="eng-fieldset eng-inspector" x-ref="advInspector">
+    <summary x-text="tr('Configuration inspector')"></summary>
+    <p class="hint" x-text="tr('Compare requested settings with the active snapshot. Before the first load, changes are compared with saved defaults.')"></p>
+    <template x-for="view in advViews" :key="view.id">
+      <details>
+        <summary x-text="tr(view.label)"></summary>
+        <pre class="eng-json" x-text="advInspect(view.id)"></pre>
+      </details>
+    </template>
+    <p class="hint" x-text="advError() || tr('No validation errors.')"></p>
+  </details>
+  <p class="hint" x-text="tr('Saving defaults affects future loads only. Temporary changes are applied when this model loads.')"></p>
+  <p class="hint" x-show="!advCanSave && !resolving && !pending" x-text="tr('Saving requires a writable profile directory on the server.')"></p>
+  <p class="hint caution" x-show="!connected" x-text="tr('Reconnect to continue. Your draft is here.')"></p>
+  <div class="eng-actions">
+    <button type="button" class="btn compact" @click="advSave" :disabled="!advCanSave"><svg class="icon" aria-hidden="true"><use href="#i-Save"></use></svg><span x-text="tr('Save defaults')"></span></button>
+    <button type="button" class="btn compact" @click="advApply" x-show="candidate.saved" :disabled="busy || !connected || !!advError() || draftBlocked"><svg class="icon" aria-hidden="true"><use href="#i-RotateCw"></use></svg><span x-text="reviewingActive ? tr('Reload with settings') : tr('Apply temporarily')"></span></button>
+  </div>
+  <p class="hint eng-good" role="status" x-show="advMessage" x-text="tr(advMessage)"></p>
+</details>
+
+<div class="review-grid review-extras">
+<details class="extras"  x-ref="adapterPanel">
+  <summary><span x-text="tr('LoRA adapter')"></span><small x-text="chosenAdapter ? tr('Attached') : tr('Off')"></small></summary>
+  <label class="field"><span x-text="tr('Adapter for this model')"></span>
+    <select :value="adapterId" @change="pickAdapter($event.target.value)">
+      <option value="" :selected="!adapterId" x-text="tr('Off')"></option>
+      <template x-for="item in matchingAdapters" :key="item.id"><option :value="item.id" :selected="item.id === adapterId" x-text="item.name || tr('Assistant')"></option></template>
+    </select>
+  </label>
+</details>
+<details x-ref="specPanel" class="extras">
+  <summary><span x-text="tr('Speculative decoding')"></span><small class="ell" x-text="draftSummary"></small></summary>
+  <label class="field"><span x-text="tr('Drafter')"></span>
+    <select :value="draftId" @change="pickDrafter($event.target.value)">
+      <option value="inherit" x-text="tr('Inherit')"></option><option value="draft-mtp" x-text="tr('Built-in MTP')"></option>
+      <option :selected="draftId === 'auto'" value="auto" x-text="tr('Auto · built-in head if available')"></option>
+      <option :selected="draftId === 'none'" value="none" x-text="tr('Off')"></option>
+      <template x-for="item in matchingDrafters" :key="item.id"><option :selected="draftId === '@' + item.id" :value="'@' + item.id" x-text="'@' + item.id"></option></template>
+    </select>
+  </label>
+  <p class="hint" x-show="!matchingDrafters.length" x-text="tr('No separate drafter for this model yet.')"></p>
+  <div x-show="chosenDraft">
+    <label class="field"><span x-text="tr('Proposals per step') + ' · 1–' + draftLimit"></span>
+      <input type="number" min="1" :max="draftLimit" :disabled="!chosenDraft" x-model.number="draftTokens" @change="setDraftTokens($event.target.value)">
+    </label>
+    <p class="hint" x-text="tr('Compatibility is checked by the loader. Use a resident KV cache.')"></p>
+  </div>
+  <button type="button" class="text-btn draft-toggle" @click="toggleDraftChooser" :disabled="draftBlocked" :aria-expanded="draftChooser"><svg class="icon" aria-hidden="true"><use href="#i-Plus"></use></svg><span x-text="draftChooser ? tr('Hide sources') : tr('Get a drafter')"></span></button>
+  <div class="inset" x-show="draftChooser"><div class="draft-add">
+  <div x-show="!draftTransfer">
+    <div class="line">
+      <strong x-text="tr('Add a drafter')"></strong>
+      <button type="button" class="text-btn"  @click="draftExample" x-text="tr('Use example')"></button>
+    </div>
+    <p class="hint" x-text="tr('Architecture and target choices stay on this page until reload. The loader checks compatibility.')"></p>
+    <div class="draft-grid">
+      <label class="field"><span x-text="tr('Architecture')"></span>
+        <select x-model="draftType"><option value="draft-dspark">DSpark</option><option value="draft-mtp" x-text="tr('MTP donor')"></option></select>
+      </label>
+      <label class="field"><span x-text="tr('Target model')"></span>
+        <select x-show="modal !== 'review'" :value="draftTarget" @change="draftTarget = $event.target.value">
+          <template x-for="family in draftTargets" :key="family"><option :value="family" :selected="family === draftTarget" x-text="family"></option></template>
+        </select>
+        <span x-show="modal === 'review'" class="frozen-target wrap" x-text="candidate.family"></span>
+      </label>
+    </div>
+    <label class="field"><span x-text="tr('Hugging Face repository, URL or local path')"></span>
+      <input type="text" spellcheck="false" x-model="draftSource" @input="draftIssue = ''" @keydown.enter.prevent="getDrafter" placeholder="org/repo">
+    </label>
+    <p class="hint" x-text="tr('Compatibility is checked by the loader. Use a resident KV cache.')"></p>
+    <p class="inline-error" role="alert" x-show="draftIssue" x-text="tr(draftIssue)"></p>
+    <div class="actions"><button type="button" class="btn primary compact" :disabled="!connected || !draftSource.trim()" @click="getDrafter"><svg class="icon" aria-hidden="true"><use href="#i-Download"></use></svg><span x-text="draftAction"></span></button></div>
+  </div>
+  <div x-show="draftTransfer" class="draft-progress">
+    <div class="line"><strong class="wrap" x-text="draftStatus"></strong><button type="button" class="btn compact" @click="cancelDraft" x-text="tr('Cancel')"></button></div>
+    <progress :value="draftProgress" max="100" :aria-label="tr('Drafter download')"></progress>
+</div>
+
+</div>
+</div>
+</details>
+<details class="pl-editor" x-show="!advRaw" x-ref="placementDetails">
+  <summary><span x-text="tr('Device placement')"></span><span class="pl-summary" x-text="plSummary"></span></summary>
+  <label class="check"><input type="checkbox" x-model="placementEnabled" @change="placementMode($event)" :disabled="!plCount && !placementEnabled"><span x-text="tr('Assign layers and groups to devices')"></span></label>
+  <p class="hint" x-show="!plCount" x-text="tr('Load this model to discover layer groups. You can also edit placement JSON.')"></p>
+  <p class="hint" x-show="!placementEnabled" x-text="tr('By default, all groups run on the selected device.')"></p>
+  <div class="pl-quick">
+      <button type="button" class="btn compact" @click="plQuick('host')" :disabled="!plCanHost"><svg class="icon" aria-hidden="true"><use href="#i-Cpu"></use></svg><span x-text="tr('Embedding on CPU')"></span></button>
+      <button type="button" class="btn compact" @click="plQuick('split')" :disabled="!plCanPair"><svg class="icon" aria-hidden="true"><use href="#i-Columns2"></use></svg><span x-text="tr('Split across GPUs')"></span></button>
+      <button type="button" class="btn compact" @click="plQuick('mixed')" :disabled="!plCanHost || !plCanPair"><svg class="icon" aria-hidden="true"><use href="#i-Network"></use></svg><span x-text="tr('CPU embedding + two GPUs')"></span></button>
+  </div>
+  <p class="hint" x-show="!plCanPair || !plCanHost" x-text="tr('Mixed placement needs a host, two accelerators and at least two layers.')"></p>
+  <div x-show="placementEnabled && plCount">
+    <p class="hint" x-text="tr('CPU placement runs the group on the host. Disk and host caching are separate settings.')"></p>
+    <p class="hint" x-show="plOwners.length > 1" x-text="tr('The loader checks whether this model supports multiple devices.')"></p>
+    <div class="pl-heading"><b x-text="tr('Decoder layers')"></b><small x-text="plCount"></small></div>
+    <div class="pl-strip" aria-hidden="true">
+      <template x-for="segment in plSegments" :key="segment.id">
+        <i :class="segment.css" :style="styleMap(segment.width)"></i>
+      </template>
+    </div>
+    <p class="hint" x-text="tr('Layer numbers start at 0. Change the last layer to move a boundary.')"></p>
+    <template x-for="(r,i) in plRanges" :key="i">
+      <div class="pl-row">
+        <span class="pl-start" x-text="plFrom(i)"></span>
+        <span aria-hidden="true">–</span>
+        <input type="number" step="1" :min="plFrom(i)" :max="plMax(i)" :value="r.to" :disabled="i === plRanges.length - 1" @change="plEnd(i,$event)" @keydown.enter.prevent="plEnd(i,$event)" :aria-label="tr('Last layer in range') + ' ' + (i+1)">
+        <select :aria-label="tr('Device for layer range') + ' ' + (i+1)" :value="r.owner" @change="plRoute(i,$event)">
+          <template x-for="deviceOption in plDeviceOptions" :key="deviceOption.id"><option :selected="deviceOption.id===r.owner" :value="deviceOption.id" x-text="plCaption(deviceOption)"></option></template>
+        </select>
+        <button type="button" class="icon-btn" :disabled="!plCanSplit(i)" @click="plSplit(i)" :title="tr('Split range')" :aria-label="tr('Split range') + ' ' + (i+1)"><svg class="icon" aria-hidden="true"><use href="#i-Plus"></use></svg></button>
+        <button type="button" class="icon-btn" :disabled="plRanges.length === 1" @click="plMerge(i)" :title="tr('Merge range')" :aria-label="tr('Merge range') + ' ' + (i+1)"><svg class="icon" aria-hidden="true"><use href="#i-Minus"></use></svg></button>
+      </div>
+    </template>
+    <div class="pl-heading"><b x-text="tr('Residency groups')"></b><small x-text="tr('Resident')"></small></div>
+    <template x-for="g in plGroupsList" :key="g.id">
+      <label class="pl-group">
+        <span><span x-text="tr(g.title)"></span><small x-text="g.path"></small></span>
+        <select :value="g.owner" :disabled="g.linked === true" @change="plGroup(g.id,$event)" :aria-label="tr(g.title)">
+          <template x-for="deviceOption in plDeviceOptions" :key="deviceOption.id"><option :selected="deviceOption.id===g.owner" :value="deviceOption.id" x-text="plCaption(deviceOption)"></option></template>
+        </select>
+      </label>
+    </template>
+    <p class="hint" x-show="plTied" x-text="tr('The output head shares the embedding weights, so both move together.')"></p>
+    <div class="pl-heading"><b x-text="tr('Estimated weights')"></b></div>
+    <div class="pl-loads">
+      <template x-for="d in plDevices" :key="d.id">
+        <span class="pl-load" :class="d.css"><i></i><span x-text="d.label"></span><strong x-text="d.amount"></strong></span>
+      </template>
+    </div>
+    <p class="hint" x-text="tr('Weight totals exclude cache, workspace and other processes.')"></p>
+    <p class="hint caution" role="alert" x-show="placementError()" x-text="placementError()"></p>
+    <details class="pl-profile">
+      <summary x-text="tr('Placement profile preview')"></summary>
+      <p class="hint" x-text="tr('Group paths come from the loaded model.')"></p>
+      <pre x-text="plJSON"></pre>
+      <button type="button" class="text-btn" @click="plExport"><svg class="icon" aria-hidden="true"><use href="#i-Download"></use></svg><span x-text="tr('Download JSON draft')"></span></button>
+    </details>
+  </div>
+</details>
+</div>
+</div>
+          <p class="hint" x-show="!candidate.saved && candidate.id" x-text="tr('The library downloads the registered file selection. Use a new source to change its revision or cache.')"></p>
+          <div class="actions">
+            <button type="button" class="btn" x-show="needsAlias" @click="saveOnly" :disabled="resolving || pending || !connected" x-text="tr('Add only')"></button>
+            <button type="button" class="btn" x-show="!needsAlias" @click="close" x-text="tr('Cancel')"></button>
+            <button class="btn primary" :disabled="reviewBlocked || draftBlocked" x-text="tr(reviewAction)"></button>
+          </div>
+          <p class="hint" x-show="reviewBlocked" x-text="reviewReason"></p>
+        </form>
+      </section>
+
+      <section x-show="modal === 'progress'"><div class="task">
+                <div class="task-icon" :class="jobClass">
+                  <span class="spinner" x-show="working || isDownload"></span><span x-show="failed"><svg class="icon" aria-hidden="true"><use href="#i-CircleAlert"></use></svg></span><span x-show="onDisk"><svg class="icon" aria-hidden="true"><use href="#i-CircleCheck"></use></svg></span>
+                </div>
+                <h3 x-text="tr(jobTitle)" tabindex="-1"></h3><p class="wrap" x-text="jobName"></p>
+                <progress x-show="isDownload || working" :value="progress" max="100" :aria-label="tr(jobTitle)"></progress>
+                <p class="hint" x-text="jobDetail"></p>
+                <p class="hint" x-show="imageBusy" x-text="tr('Wait for the image to finish, or cancel it in Images.')"></p>
+                <div class="actions centered">
+                  <button class="btn" x-show="working || isDownload" @click="cancelJob" :disabled="!connected || working || pending" x-text="tr('Cancel')"></button>
+                  <button class="btn" x-show="failed || onDisk" @click="dismissJob" x-text="tr(dismissLabel)"></button>
+                  <button class="btn primary" x-show="failed || onDisk" @click="recover" :disabled="busy" x-text="tr(recoveryLabel)"></button>
+                  <button class="btn primary" x-show="(working || isDownload) && modal === 'progress'" @click="close" x-text="tr('Run in background')"></button>
+                </div>
+              </div></section>
+
+<section class="lib-source" x-show="modal === 'sourceLibrary'">
+  <p class="hint" x-text="tr('Use a server path, a library alias or a Hugging Face source.')"></p>
+  <form class="lib-scan" @submit.prevent="libScan()">
+    <label class="field"><span x-text="tr('Repository, URL, server path or @alias')"></span>
+      <input x-model="libInput" id="advanced-source" @input="libReset()" data-focus type="text" placeholder="org/repo · @collection/vae/model.safetensors" autocomplete="off" spellcheck="false">
+    </label>
+    <label class="field" x-show="libRemote"><span x-text="tr('Revision')"></span><input x-model="libRevision" @input="libReset()" type="text" :placeholder="tr('Branch, tag or commit')" spellcheck="false"></label>
+    <button class="btn compact" type="submit" :disabled="libScanning || !connected || !libInput.trim() || (libRemote && !hubEnabled)"><svg class="icon" aria-hidden="true"><use href="#i-Search"></use></svg><span x-text="libScanning ? tr('Inspecting…') : tr('Inspect')"></span></button>
+  </form>
+  <p class="hint caution" x-show="!connected || (libRemote && !hubEnabled)" x-text="tr(connected?'Hub downloads require a build with hf-hub. Use a local file instead.':'Reconnect to inspect this source.')"></p>
+  <div class="lib-chips" x-show="!libDraft.ready && !libScanning">
+    <template x-for="v in libSuggestions" :key="v[1]">
+      <button :title="v[1]" @click="libExample(v[1])" x-text="tr(v[0])"></button>
+    </template>
+  </div>
+  <p class="inline-error" role="alert" x-show="libIssue" x-text="tr(libIssue)"></p>
+  <div class="lib-reading" x-show="libScanning" role="status"><span class="spinner"></span><span x-text="tr('Checking files and cache…')"></span></div>
+  <div x-show="libDraft.ready && !libScanning">
+    <div class="lib-resolution"><strong x-text="libDraft.source"></strong>
+      <small x-show="libDraft.resolved" x-text="tr('Resolved revision') + ' · ' + libDraft.resolved"></small>
+    </div>
+    <div class="lib-partial" x-show="libDraft.partial">
+      <p class="hint caution" x-text="tr('Listing incomplete. Retry the full listing or paste an exact file URL.')"></p>
+      <button class="text-btn" @click="libScan(true)" x-text="tr('Retry full listing')"></button>
+    </div>
+    <div x-show="libRemote">
+    <div class="lib-title"><strong x-text="tr('Suggested file groups')"></strong>
+      <button class="text-btn" @click="libBatch('')" x-text="tr('Select all')"></button></div>
+    <div class="lib-chips">
+      <template x-for="batch in libBatches" :key="batch"><button @click="libBatch(batch)" :title="tr('Select this group only')" x-text="tr(batch)"></button></template>
+    </div>
+    <label class="search lib-search"><svg class="icon" aria-hidden="true"><use href="#i-Search"></use></svg><input x-model="libDraft.query" type="search" :placeholder="tr('Search all files')" :aria-label="tr('Search all files')"></label>
+    <div class="lib-files">
+      <div class="lib-file-list">
+        <button class="lib-folder" x-show="libDraft.folder && !libDraft.query" @click="libPath('',true)"><svg class="icon" aria-hidden="true"><use href="#i-ArrowUp"></use></svg><span x-text="libDraft.folder"></span></button>
+        <template x-for="dir in libFolders" :key="dir"><button class="lib-folder" @click="libPath(dir)"><svg class="icon" aria-hidden="true"><use href="#i-Folder"></use></svg><span x-text="dir"></span><svg class="icon" aria-hidden="true"><use href="#i-ChevronRight"></use></svg></button></template>
+        <template x-for="a in libListed" :key="a.path">
+          <label class="lib-file">
+            <input type="checkbox" :checked="libSelected(a)" @change="libToggle(a)">
+            <span x-text="a.path"></span><small x-text="libBytes(a.bytes)"></small>
+            <small class="lib-cache" :class="a.cached ? 'ok' : ''" x-text="a.cached == null ? '—' : a.cached ? tr('Cached') : tr('Missing')"></small>
+          </label>
+        </template>
+        <p class="hint" x-show="!libListed.length && !libFolders.length" x-text="tr('No matches. Clear the search or change the filter.')"></p>
+      </div>
+      <div class="lib-total" x-text="libBytesLine"></div>
+    </div>
+    </div>
+    <div class="lib-two">
+      <label class="field"><span x-text="tr('Alias type')"></span>
+        <select :value="libDraft.type" @change="libSetType">
+          <option value="auto" x-text="tr('Auto detect')"></option>
+          <option value="model" x-text="tr('Model checkpoint')"></option>
+          <option value="adapter" x-text="tr('LoRA adapter')"></option>
+          <option value="asset" x-text="tr('Individual asset')"></option>
+          <option value="collection" x-text="tr('Asset collection')"></option>
+        </select>
+      </label>
+      <label class="field"><span x-text="tr('Library name')"></span><input x-model="libDraft.alias" maxlength="80" spellcheck="false"></label>
+    </div>
+    <label class="field"><span x-text="tr('Open at')"></span>
+      <select :value="libDraft.entry" @change="libDraft.entry = $event.target.value" :disabled="libEntries.length === 0">
+        <option disabled :selected="libDraft.entry == null" x-text="tr('Select files and an entry point.')"></option>
+        <template x-for="file in libEntries" :key="file"><option :value="file" :selected="file === libDraft.entry" x-text="file || tr('Root directory')"></option></template>
+      </select>
+    </label>
+    <label x-show="libMissing" class="check"><input type="checkbox" x-model="libDraft.fetch"><span x-text="tr('Download missing files now')"></span></label>
+    <p class="hint" x-show="libMissing && !libDraft.fetch" x-text="tr('The alias will be registered. Download its files from the library when needed.')"></p>
+    <p class="hint" x-show="libRemote && libChosen.length && !libMissing" x-text="tr('All selected files are available. No new copy is needed.')"></p>
+    <p role="alert" class="inline-error" x-show="libValidation && !libDraft.partial" x-text="libValidation"></p>
+    <div class="actions">
+      <button class="btn" @click="close" x-text="tr('Cancel')"></button>
+      <button class="btn primary" @click="libSave" :disabled="!!libValidation || libScanning" x-text="libMissing && libDraft.fetch ? tr('Register and download') : tr('Register alias')"></button>
+    </div>
+  </div>
+</section>
+
+<section x-show="modal === 'info'">
+  <div class="inset">
+    <strong class="wrap" x-text="candidate.name"></strong><small class="wrap" x-text="libDetails(candidate)"></small>
+    <div class="status"><i :class="dotFor(candidate)"></i><span x-text="libState(candidate)"></span></div>
+  </div>
+  <dl class="lib-meta">
+    <dt x-text="tr('Alias type')"></dt><dd x-text="libKind(candidate)"></dd>
+    <dt x-text="tr('Source')"></dt><dd x-text="candidate.source"></dd>
+    <dt x-text="tr('Storage')"></dt><dd x-text="tr(candidate.storage || 'Unavailable')"></dd>
+    <dt x-show="candidate.acquiredFrom" x-text="tr('Registered from')"></dt><dd x-show="candidate.acquiredFrom" x-text="candidate.acquiredFrom"></dd>
+    <dt x-show="candidate.origin === 'hub'" x-text="tr('Revision')"></dt><dd x-show="candidate.origin === 'hub'" x-text="candidate.revision || 'main'"></dd>
+    <dt x-show="candidate.origin === 'hub'" x-text="tr('Resolved revision')"></dt><dd x-show="candidate.origin === 'hub'" x-text="candidate.resolvedRevision || tr('Unavailable')"></dd>
+    <dt x-text="tr('Open at')"></dt><dd x-text="candidate.entrypoint || tr('Source default')"></dd>
+    <dt x-show="candidate.target" x-text="tr('Target model')"></dt><dd x-show="candidate.target" x-text="candidate.target"></dd>
+    <dt x-show="libReferences.length" x-text="tr('Related aliases')"></dt><dd x-show="libReferences.length" x-text="libReferences.join(', ')"></dd>
+  </dl>
+  <details class="lib-manifest" open>
+    <summary x-text="tr('Inspect files') + ' · ' + filesOf(candidate).length"></summary>
+    <label class="search lib-search" x-show="filesOf(candidate).length > 5"><svg class="icon" aria-hidden="true"><use href="#i-Search"></use></svg><input x-model="libFileFilter" type="search" :placeholder="tr('Search all files')" :aria-label="tr('Search all files')"></label>
+    <div class="lib-file-list">
+      <template x-for="a in libInspectedFiles" :key="a.path">
+        <div class="lib-file">
+          <svg class="icon" aria-hidden="true"><use href="#i-File"></use></svg><span x-text="a.path"></span><small x-text="libBytes(a.bytes)"></small>
+          <small class="lib-cache" :class="a.cached ? 'ok' : ''" x-text="a.cached == null ? '—' : a.cached ? (a.local ? tr('Local') : tr('Cached')) : tr('Missing')"></small>
+        </div>
+      </template>
+      <p class="hint" x-show="!libInspectedFiles.length" x-text="tr('No matches. Clear the search or change the filter.')"></p>
+    </div>
+  </details>
+  <p class="hint" x-show="!candidate.saved" x-text="tr('Download the source files first.')"></p>
+  <div class="actions" x-show="!candidate.saved">
+    <button class="btn primary" @click="libQuick(candidate)" :disabled="!connected" x-text="libQuickLabel(candidate)"></button>
+  </div>
+  <div class="list tight">
+    <button class="list-item" x-show="candidate.kind === 'model' || candidate.kind === 'asset'" :disabled="!candidate.saved || !connected" @click="useModel(candidate)"><svg class="icon" aria-hidden="true"><use href="#i-MessageSquare"></use></svg><span x-text="tr(modelAction(candidate))"></span><svg class="icon" aria-hidden="true"><use href="#i-ChevronRight"></use></svg></button>
+    <button class="list-item" x-show="candidate.kind === 'model' || candidate.kind === 'asset'" @click="configure" :disabled="busy || !connected"><svg class="icon" aria-hidden="true"><use href="#i-Settings2"></use></svg><span x-text="tr('Load settings')"></span><svg class="icon" aria-hidden="true"><use href="#i-ChevronRight"></use></svg></button>
+    <button class="list-item" x-show="isExtra(candidate)" :disabled="busy || !candidate.saved || !connected" @click="attachExtra(candidate)"><svg class="icon" aria-hidden="true"><use href="#i-Link"></use></svg><span x-text="tr('Attach')"></span><svg class="icon" aria-hidden="true"><use href="#i-ChevronRight"></use></svg></button>
+    <button class="list-item" x-show="candidate.kind === 'model' || candidate.kind === 'drafter'" :disabled="!trainingAvailable || !candidate.saved || trainingBusy" @click="beginFineTune(candidate.id)">
+      <svg class="icon" aria-hidden="true"><use href="#i-SlidersHorizontal"></use></svg><span x-text="tr('Fine-tune')"></span>
+      <small class="soon" x-show="!trainingAvailable" x-text="tr('Coming soon')"></small>
+      <svg x-show="trainingAvailable" class="icon" aria-hidden="true"><use href="#i-ChevronRight"></use></svg>
+    </button>
+    <button class="list-item" x-show="!isExtra(candidate)" @click="openExport(candidate)"><svg class="icon" aria-hidden="true"><use href="#i-PackageOpen"></use></svg><span x-text="tr('Export / Quantize')"></span><svg class="icon" aria-hidden="true"><use href="#i-ChevronRight"></use></svg></button>
+    <button class="list-item" x-show="isActive(candidate)" :disabled="busy || !connected" @click="unload"><svg class="icon" aria-hidden="true"><use href="#i-Power"></use></svg><span x-text="tr('Unload from memory')"></span></button>
+  </div>
+  <details x-show="!isExtra(candidate)" :open="candidate.kind === 'collection' || candidate.kind === 'asset'">
+    <summary x-text="tr('Use in other workflows')"></summary>
+    <div class="lib-two list tight">
+      <button class="list-item" @click="useMediaAsset(candidate,'image')"><svg class="icon" aria-hidden="true"><use href="#i-Image"></use></svg><span x-text="tr('Use for images')"></span></button>
+      <button class="list-item" @click="useMediaAsset(candidate,'speech')"><svg class="icon" aria-hidden="true"><use href="#i-AudioLines"></use></svg><span x-text="tr('Use for speech')"></span></button>
+      <button class="list-item" @click="attachLibrary(candidate,'adapter')"><svg class="icon" aria-hidden="true"><use href="#i-Cable"></use></svg><span x-text="tr('Attach as adapter')"></span></button>
+      <button class="list-item" @click="attachLibrary(candidate,'drafter')"><svg class="icon" aria-hidden="true"><use href="#i-Zap"></use></svg><span x-text="tr('Attach as drafter')"></span></button>
+    </div>
+  </details>
+  <div class="list tight">
+    <button class="list-item danger" :disabled="!!libBlockRemoval" @click="libReviewRemoval"><svg class="icon" aria-hidden="true"><use href="#i-Trash2"></use></svg><span x-text="tr('Remove from library')"></span></button>
+  </div>
+  <p class="hint caution" x-show="libBlockRemoval" x-text="libBlockRemoval"></p>
+</section>
+
+<section x-show="modal === 'bindAsset'">
+  <div class="inset"><strong class="wrap" x-text="candidate.name"></strong><small x-text="libBindType === 'adapter' ? tr('Attach as adapter') : tr('Attach as drafter')"></small></div>
+  <p class="hint" x-text="tr('Use the existing alias for this load. Only the loader can verify compatibility.')"></p>
+  <label class="field"><span x-text="tr('Target model')"></span>
+    <select :value="libBindParent" @change="libBindParent = $event.target.value">
+      <option disabled value="" x-show="!!libBindError" :selected="!!libBindError" x-text="tr('Choose a model')"></option>
+      <template x-for="m in libBindTargets" :key="m.id"><option :selected="libBindParent === m.id" :value="m.id" x-text="m.name + ' · @' + m.alias"></option></template>
+    </select>
+  </label>
+  <label class="field" x-show="libBindType === 'drafter'"><span x-text="tr('Architecture')"></span><select x-model="libBindSpec"><option value="draft-dspark">DSpark</option><option value="draft-mtp" x-text="tr('MTP donor')"></option></select></label>
+  <label class="field"><span x-text="tr('Library name')"></span><input x-model="libBindName" disabled spellcheck="false" maxlength="80"></label>
+  <p class="hint caution" x-show="libBindError" x-text="libBindError"></p>
+  <div class="actions">
+    <button class="btn" @click="back" x-text="tr('Back')"></button>
+    <button class="btn primary" :disabled="!!libBindError" @click="libBind" x-text="tr('Register and review')"></button>
+  </div>
+</section>
+
+<section x-show="modal === 'remove' || modal === 'retainedReview'">
+  <h3 class="wrap" x-show="!libRetained" x-text="removeText"></h3>
+  <template x-if="libRetained">
+    <div class="inset">
+      <strong class="wrap" x-text="libRetained && libRetained.record.name"></strong>
+      <small class="wrap" x-text="libRetained && libRetained.record.source"></small>
+      <label class="field"><span x-text="tr('Library name')"></span><input x-model="libRestore" maxlength="80" :disabled="libCleaning"></label>
+      <p class="hint caution" x-show="libRestoreIssue" x-text="libRestoreIssue"></p>
+      <div class="actions"><button class="btn compact primary" :disabled="!!libRestoreIssue || libCleaning" @click="libRecoverAlias"><svg class="icon" aria-hidden="true"><use href="#i-Undo2"></use></svg><span x-text="tr('Restore alias')"></span></button></div>
+    </div>
+  </template>
+  <dl class="lib-meta">
+    <dt x-text="tr('Reclaimable space')"></dt><dd x-text="libReclaim"></dd>
+    <dt x-text="tr('Eligible files')"></dt><dd x-text="libEligible.length + ' / ' + libPlan.length"></dd>
+    <dt x-show="!libRetained && libReferences.length" x-text="tr('Related aliases')"></dt><dd x-show="!libRetained && libReferences.length" x-text="libReferences.join(', ')"></dd>
+  </dl>
+  <p class="hint" x-text="tr('Only unused managed files are eligible. Estimates exclude shared files. The server must recheck references and disk usage.')"></p>
+  <label class="check"><input type="checkbox" x-model="libCleanup" :disabled="!libEligible.length || libCleaning"><span x-text="tr('Delete unused managed files')"></span></label>
+  <p class="hint" x-show="libRetained" x-text="tr('Restore the alias first to request a cleanup plan.')"></p>
+  <p class="hint" x-show="!libCleanup && !libRetained" x-text="tr('Only the alias will be removed. Managed files without another alias move to Retained files.')"></p>
+  <p class="hint" x-show="!libEligible.length" x-text="tr('No unused managed files can be deleted.')"></p>
+  <div class="lib-files lib-plan">
+    <div class="lib-file-list">
+      <template x-for="a in libPlan" :key="a.path">
+        <div class="lib-plan-item">
+          <div><strong x-text="a.path"></strong><small x-text="a.reason"></small></div>
+          <small x-text="libBytes(a.bytes)"></small>
+          <b :class="a.deleting ? 'danger' : ''" x-text="a.deleting ? tr('Delete') : tr('Retain')"></b>
+        </div>
+      </template>
+    </div>
+  </div>
+  <p role="alert" class="inline-error" x-show="libRemoveIssue" x-text="tr(libRemoveIssue)"></p>
+  <div class="actions">
+    <button class="btn" @click="close" :disabled="libCleaning" x-text="tr('Cancel')"></button>
+    <button class="btn danger" x-show="!libRetained" @click="remove" :disabled="libCleanBlocked" x-text="libRemoveLabel"></button>
+  </div>
+</section>
+
+      <section x-show="modal === 'reply'">
+        <form @submit.prevent="applyReply">
+          <p x-text="tr('These settings apply to your next reply only. Leave a field blank to use the model default.')"></p>
+          <p class="hint" x-show="draftAttached" x-text="tr('Temperature 0 enables drafting. Other values use the target alone.')"></p>
+          <div class="two-fields">
+            <div class="field">
+              <label for="reply-temperature" x-text="tr('Temperature')"></label>
+              <input type="number" id="reply-temperature" min="0" step="any" :placeholder="tr('Model default')" x-model="options.temp">
+              <input type="range" :aria-label="tr('Temperature')" x-effect="replySlider($el, 'temperature', options.temp)" @input="options.temp = $event.target.value">
+            </div>
+            <div class="field">
+              <label for="reply-top-p" x-text="tr('Top p')"></label>
+              <input type="number" id="reply-top-p" min="0" max="1" step="any" :placeholder="tr('Model default')" x-model="options.topP">
+              <input type="range" :aria-label="tr('Top p')" x-effect="replySlider($el, 'top_p', options.topP)" @input="options.topP = $event.target.value">
+            </div>
+            <label class="field"><span x-text="tr('Seed')"></span><input type="number" min="0" max="9007199254740991" :placeholder="tr('Random')" x-model="options.seed"></label>
+            <label class="field"><span x-text="tr('Max output tokens')"></span><input type="number" min="16" max="4294967295" placeholder="1024" x-model="options.tokens"></label>
+          </div>
+<details>
+  <summary x-text="tr('Advanced tools')"></summary>
+  <p class="hint" x-show="toolReason" x-text="tr(toolReason)"></p>
+  <label class="check"><input type="checkbox" x-model="toolOptions.artifacts" :disabled="!currentToolsAllowed"><span x-text="tr('Allow text artifact creation')"></span></label>
+  <label class="field"><span x-text="tr('Maximum tool calls')"></span><input type="number" min="1" :max="toolMax" x-model.number="toolOptions.limit" :disabled="!currentToolsAllowed || !toolOptions.artifacts" required></label>
+  <label class="check"><input type="checkbox" x-model="toolOptions.resident" :disabled="!currentToolsAllowed || !toolOptions.artifacts || !releaseReplay"><span x-text="tr('Keep the model in memory during tools')"></span></label>
+  <p class="hint" x-text="releaseHelp"></p>
+</details>
+
+          <div class="actions"><button type="button" class="btn" @click="resetOptions" x-text="tr('Reset')"></button><button class="btn primary" x-text="tr('Apply')"></button></div>
+        </form>
+      </section>
+
+<section x-show="modal === 'history'">
+  <div class="line"><button class="btn compact" @click="refreshClients" :disabled="refreshing || !connected || historyBusy"><svg class="icon" aria-hidden="true"><use href="#i-RefreshCw"></use></svg><span x-text="tr(refreshing?'Refreshing…':'Refresh conversations')"></span></button><button class="btn primary compact" @click="newChat" :disabled="historyBusy"><svg class="icon" aria-hidden="true"><use href="#i-Plus"></use></svg><span x-text="tr('New chat')"></span></button></div>
+  <p class="hint" x-text="tr('Showing conversations from Studio, CLI and API clients.')"></p>
+  <p class="hint" x-show="historyBusy" x-text="tr('Wait for a committed response.')"></p>
+  <p class="hint" x-show="!sessions.length && !unsent.length" x-text="tr('No conversations yet. Send a message to start.')"></p>
+  <div class="list">
+    <template x-for="(draft, i) in unsent" :key="i">
+      <button class="list-item" :disabled="historyBusy" @click="resumeDraft(i)"><svg class="icon" aria-hidden="true"><use href="#i-MessageSquare"></use></svg><span><span class="ell" x-text="draft.draft || draft.filename"></span><small x-text="tr('Draft')"></small></span></button>
+    </template>
+    <template x-for="c in sessions" :key="c.id">
+      <div class="thread-item">
+        <button class="list-item" @click="selectChat(c)" :disabled="historyBusy"><svg class="icon" aria-hidden="true"><use href="#i-MessageSquare"></use></svg><span><span class="ell" x-text="chatTitle(c)"></span><small x-text="sessionLine(c)"></small></span></button>
+        <button class="icon-btn danger" :disabled="!!c.busy || !connected || historyBusy" @click="askDelete(c)" :aria-label="tr('Delete conversation')+' '+chatTitle(c)"><svg class="icon" aria-hidden="true"><use href="#i-Trash2"></use></svg></button>
+      </div>
+    </template>
+  </div>
+</section>
+<section x-show="modal === 'createChat'">
+  <form @submit.prevent="createChat">
+    <label class="field"><span x-text="tr('System instructions')"></span><textarea rows="5" x-model="newInstructions" :placeholder="tr('Optional instructions for this conversation')" data-focus></textarea></label>
+    <label class="check"><input type="checkbox" x-model="newAuto" :disabled="!supportsCompact"><span x-text="tr('Compact context automatically')"></span></label>
+    <p class="hint" x-text="tr('Choose automatic compaction when creating a chat. A lossy handover replaces earlier context.')"></p>
+    <p class="hint" x-show="historyBusy" x-text="tr('Wait for a committed response.')"></p>
+    <div class="actions"><button class="btn" type="button" @click="close" x-text="tr('Cancel')"></button><button class="btn primary" :disabled="historyBusy" x-text="tr('Start chat')"></button></div>
+  </form>
+</section>
+<section x-show="modal === 'deleteChat'">
+  <strong class="wrap" x-text="selectedTitle"></strong>
+  <p class="hint" x-text="tr('Delete this conversation from the server?')"></p>
+  <div class="actions"><button class="btn" @click="back" x-text="tr('Cancel')"></button><button class="btn danger" @click="deleteThread" :disabled="!connected || historyBusy" x-text="tr('Delete conversation')"></button></div>
+</section>
+<section x-show="modal === 'context'">
+  <div class="inset"><b class="wrap" x-text="chatTitle(active)"></b><small x-text="sessionLine(active)"></small></div>
+  <details><summary x-text="tr('System instructions')"></summary><p class="hint wrap" x-text="active.system || tr('Model default')"></p></details>
+  <h4 x-text="tr('Context management')"></h4>
+  <p class="hint" x-text="tr('Choose automatic compaction when creating a chat. A lossy handover replaces earlier context.')"></p>
+  <label class="check"><input type="checkbox" x-model="active.auto" :disabled="!!active.id || !supportsCompact"><span x-text="tr('Compact context automatically')"></span></label>
+  <div class="line context-line">
+    <button class="btn compact" :disabled="!!compactionReason" @click="compactNow"><svg class="icon" aria-hidden="true"><use href="#i-Minimize2"></use></svg><span x-text="tr(compacting?'Compacting context…':'Compact now')"></span></button>
+    <small x-text="tr('Compactions')+' · '+contextCount"></small>
+  </div>
+  <p class="hint" x-show="compactionReason" x-text="tr(compactionReason)"></p>
+  <details><summary x-text="tr('Handover summary')"></summary>
+    <p class="hint caution" x-show="active.truncated" x-text="tr('Summary truncated')"></p>
+    <p class="hint wrap" x-text="contextSummary"></p>
+  </details>
+  <h4 x-text="tr('Artifacts')+' · '+allArtifacts.length"></h4>
+  <p x-show="!allArtifacts.length" class="hint" x-text="tr('Enable artifact creation in Reply settings.')"></p>
+  <template x-for="a in allArtifacts" :key="a.id"><button class="list-item artifact-row" @click="artifact(a,'context')"><svg class="icon" aria-hidden="true"><use href="#i-File"></use></svg><span class="wrap" x-text="a.name"></span><small x-text="tr(a.failed?'Failed':'View')"></small><svg class="icon" aria-hidden="true"><use href="#i-ChevronRight"></use></svg></button></template>
+  <div class="actions"><button class="btn" @click="open('history')" x-text="tr('Chat history')"></button><button class="btn primary" @click="close" x-text="tr('Done')"></button></div>
+</section>
+<section x-show="modal === 'artifact'">
+  <h3 class="wrap" x-text="artifactView.name"></h3>
+  <p class="hint wrap" x-text="artifactView.id"></p>
+  <div class="inset artifact-view">
+    <p x-show="artifactView.failed" x-text="tr('Artifact could not be opened. Reconnect and retry.')"></p>
+    <button class="btn compact" x-show="artifactView.failed" :disabled="!connected || !!artifactView.pending" @click="retryArtifact" x-text="tr(artifactView.pending?'Refreshing…':'Retry')"></button>
+    <template x-if="artifactView.kind==='image' && !artifactView.failed"><img :src="artifactView.url" :alt="artifactView.name" @error="selectedArtifact.failed=true"></template>
+    <pre x-show="!artifactView.failed && artifactView.kind==='text'" x-text="artifactView.text"></pre>
+  </div>
+  <div class="actions"><button class="btn danger" :disabled="!connected" @click="open('deleteArtifact','artifact')" x-text="tr('Remove')"></button><a class="btn primary" x-show="artifactURL" :href="artifactURL" :download="artifactView.name"><svg class="icon" aria-hidden="true"><use href="#i-Download"></use></svg><span x-text="tr('Download')"></span></a></div>
+</section>
+<section x-show="modal === 'deleteArtifact'">
+  <p x-text="tr('Remove this file from artifact storage?')"></p><strong class="wrap" x-text="artifactView.name"></strong>
+  <div class="actions"><button class="btn" @click="open('artifact',artifactReturn)" x-text="tr('Cancel')"></button><button class="btn danger" :disabled="!connected" @click="removeArtifact" x-text="tr('Remove')"></button></div>
+</section>
+
+      <section x-show="modal === 'attach'">
+        <p x-text="tr(attachHelp)"></p>
+        <div class="actions"><button class="btn" @click="close" x-text="tr('Close')"></button><button class="btn primary" @click="attachAction" x-text="tr(attachButton)"></button></div>
+      </section>
+
+      <section x-show="modal === 'appearance'" class="appearance">
+        <div class="artboard">
+          <img :src="previewURL" alt="Preview of the Clumsy glass stack and cubes">
+          <div class="states" role="group" :aria-label="tr('Artwork preview')">
+            <button :aria-pressed="!previewSmile" @click="previewSmile = false" x-text="tr('Welcome')"></button>
+            <button :aria-pressed="previewSmile" @click="previewSmile = true" x-text="tr('Ready')"></button>
+          </div>
+        </div>
+        <div class="export-row">
+          <span x-text="tr(themeName)"></span>
+          <button @click="exportSVG(false)" :title="tr('Download square SVG')"><svg class="icon" aria-hidden="true"><use href="#i-Download"></use></svg><span x-text="tr('Logo SVG')"></span></button>
+          <button @click="exportSVG(true)" :title="tr('Download wide SVG')"><svg class="icon" aria-hidden="true"><use href="#i-Download"></use></svg><span x-text="tr('Banner SVG')"></span></button>
+        </div>
+        <div role="group" :aria-label="tr('Theme presets')" class="palette-grid">
+          <template x-for="p in paletteList" :key="p.id">
+            <button class="palette" :style="swatches(p)" @click="chooseTheme(p)" :aria-pressed="editing.id === p.id">
+              <span class="dots"><i></i><i></i><i></i></span><span x-text="tr(p.name)"></span>
+              <span class="chosen" x-show="editing.id === p.id"><svg class="icon" aria-hidden="true"><use href="#i-Check"></use></svg></span>
+            </button>
+          </template>
+        </div>
+        <div class="pickers">
+          <template x-for="field in fields" :key="field.id">
+            <div class="color-field">
+              <span x-text="tr(field.name)"></span>
+              <div>
+                <input type="color" :aria-label="field.name + ' color'" :value="colorValue(field)" @input="setColor(field,$event)">
+                <input class="hex" type="text" :aria-label="field.name + ' hex code'" :value="hexValue(field)" maxlength="7" autocomplete="off" spellcheck="false" @change="finishHex(field,$event)" @keydown.enter.prevent="finishHex(field,$event)">
+              </div>
+            </div>
+          </template>
+        </div>
+        <label class="check"><input type="checkbox" x-model="editing.smile"><span x-text="tr('Show a smile when chat is ready')"></span></label>
+        <div class="actions">
+          <button class="text-btn" @click="resetAppearance" x-text="tr('Reset')"></button>
+          <button class="btn" @click="close" x-text="tr('Cancel')"></button>
+          <button class="btn primary" @click="saveAppearance" x-text="tr('Save theme')"></button>
+        </div>
+        <p class="hint" x-text="tr('Saved in this browser only.')"></p>
+      </section>
+<section x-show="modal==='connection'">
+  <div class="line"><strong x-text="serverLabel"></strong><code x-text="endpoint"></code></div>
+  <div class="actions">
+    <button class="btn" @click="reconnect" :disabled="connectedState==='retry'" x-text="tr('Reconnect')"></button>
+    <button class="btn primary" @click="close" x-text="tr('Done')"></button>
+  </div>
+</section>
+
+      <section x-show="modal === 'settings'">
+        <label class="field language-setting"><span x-text="tr('Interface language')"></span>
+          <select :value="lang" @change="changeLanguage($event.target.value)"><option value="en">English</option><option value="th">ไทย</option></select>
+        </label>
+        <button class="list-item appearance-link" @click="appearance"><svg class="icon" aria-hidden="true"><use href="#i-Palette"></use></svg><span x-text="tr('Appearance')"></span><small x-text="tr(themeName)"></small><svg class="icon" aria-hidden="true"><use href="#i-ChevronRight"></use></svg></button>
+        <h4 x-text="tr('Chat')"></h4>
+        <label class="check"><input type="checkbox" x-model="enterSends"><span x-text="tr('Press Enter to send')"></span></label>
+        <label class="check"><input type="checkbox" x-model="metrics"><span x-text="tr('Show performance after replies')"></span></label>
+        <hr>
+<h4 x-text="tr('Profiles and defaults')"></h4>
+<div class="list tight">
+  <button class="list-item" @click="openAdvanced"><svg class="icon" aria-hidden="true"><use href="#i-SlidersHorizontal"></use></svg><span x-text="tr('Advanced model settings')"></span><svg class="icon" aria-hidden="true"><use href="#i-ChevronRight"></use></svg></button>
+  <button class="list-item" @click="openMediaSetup('image')"><svg class="icon" aria-hidden="true"><use href="#i-Image"></use></svg><span x-text="tr('Image profiles')"></span><svg class="icon" aria-hidden="true"><use href="#i-ChevronRight"></use></svg></button>
+  <button class="list-item" @click="openMediaSetup('speech')"><svg class="icon" aria-hidden="true"><use href="#i-Mic"></use></svg><span x-text="tr('Speech profiles')"></span><svg class="icon" aria-hidden="true"><use href="#i-ChevronRight"></use></svg></button>
+</div>
+<button class="list-item" @click="open('connection','settings')"><svg class="icon" aria-hidden="true"><use href="#i-Radio"></use></svg><span x-text="tr('Server connection')"></span><small x-text="serverLabel"></small><svg class="icon" aria-hidden="true"><use href="#i-ChevronRight"></use></svg></button>
+        <div class="actions"><button class="btn primary" @click="close" x-text="tr('Done')"></button></div>
+      </section>
+      <section x-show="modal === 'help'">
+        <p x-text="tr('Open an existing model or download one, then load it into memory. Once you see a green dot next to the model name, you can chat.')"></p>
+        <button class="text-btn" @click="open('guide','help')"><span x-text="tr('Help me choose a model')"></span><svg class="icon" aria-hidden="true"><use href="#i-ArrowRight"></use></svg></button>
+        <hr>
+        <h4 x-text="tr('Keyboard shortcuts')"></h4>
+        <dl class="keys"><dt x-text="tr('Focus message')"></dt><dd><kbd>/</kbd></dd><dt x-text="tr('Send message')"></dt><dd><kbd x-text="sendKey"></kbd></dd><dt x-text="tr('New line')"></dt><dd><kbd>Shift + Enter</kbd></dd><dt x-text="tr('New chat')"></dt><dd><kbd>Ctrl + Shift + O</kbd></dd><dt x-text="tr('Close or stop reply')"></dt><dd><kbd>Esc</kbd></dd><dt x-text="tr('Open help')"></dt><dd><kbd>?</kbd></dd></dl>
+        <details class="license-links"><summary x-text="tr('Third-party licenses')"></summary>
+          <a href="vendor/licenses.txt" target="_blank" rel="noopener">Alpine CSP</a>
+          <a href="vendor/Lucide-LICENSE.txt" target="_blank" rel="noopener">Lucide</a>
+        </details>
+      </section>
+      <p class="hint caution" x-show="!connected && modal !== 'connection'" x-text="tr('Reconnect to continue. Your draft is here.')"></p>
+      <p class="hint" role="status" x-show="notice" x-text="tr(notice)"></p>
+      <p class="inline-error" role="alert" x-show="error" x-text="tr(error)"></p>
+    </div>
+  </dialog>
+  <div class="toast" role="status" x-show="notice && !modal" x-cloak>
+    <span x-text="tr(notice)"></span>
+    <button class="icon-btn" :aria-label="tr('Dismiss notice')" @click="notice = ''"><svg class="icon" aria-hidden="true"><use href="#i-X"></use></svg></button>
+  </div>
+  <div class="sr" role="status" x-text="announcement"></div>
+</body>
+</html>

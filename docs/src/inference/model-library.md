@@ -1,13 +1,14 @@
 # Model library and guided setup
 
-The dashboard opens **Models → Library**. Use this page to acquire files and give
-them names, then select those names in **Text models**, **Image models** or
-**Speech models**. A library item describes files; loading or configuring a model
+Open **Model library** in Clumsy Studio to acquire files and give them names.
+Use those names in Chat, Images, Speech and adapter settings. A library item describes files; loading or configuring a model
 is a separate action owned by its task page.
 
 ## Add a source
 
-Choose **Add model**, select **Hugging Face** or **Server path**, and enter an alias.
+For a chat model, **Add model** takes you through local files or a Hub download.
+For explicit file selection, choose **Advanced source**, enter a Hub source or
+absolute server path and choose **Inspect**. Review the files and give the alias a name.
 For example, `my-chat` is referenced in configuration as `@my-chat`. The prefix
 makes library references explicit; an ordinary path or repository ID keeps its
 usual meaning.
@@ -24,14 +25,16 @@ repository. An explicitly conflicting revision is rejected.
 The browser sends requests to the Clumsy server, which uses its startup Hub
 endpoint and credentials. Server-path suggestions refer to the server's filesystem,
 including its home directory when using `~/`. They do not refer to the browser's
-computer. Alias and local-file completion work independently of Hub rate limits.
+computer. Explicit paths such as `/` and `~/` browse files and directories
+without competing with matching aliases. Use `@` to look up an alias.
+Alias and local-file completion work independently of Hub rate limits.
 When completing a child name, the picker ignores case in the typed prefix and
 keeps the original spelling in the suggestion. Parent paths still need to match.
 
-**Download now** is checked initially for Hub sources. A successful add starts a
-tracked acquisition and shows a persistent download notification. The Library and
-**Downloads** page report progress and terminal errors. A registered source can be
-downloaded later. An existing server path is registered without copying its files.
+For missing Hub files, leave **Download missing files now** checked and choose
+**Register and download**, or uncheck it and choose **Register alias**. Download
+registered files later from the library. **Downloads** reports progress and
+terminal errors. Existing server paths are registered without copying their files.
 Unlike search, file downloads use the Hub client's bounded retries for transient
 failures such as HTTP 429 or 503. Retrying an incomplete file starts at byte zero.
 
@@ -60,7 +63,7 @@ split GGUF checkpoints, diffusion components, vision encoders and speech codecs.
 A multi-component repository may require several groups; a root `config.json`
 does not imply that nested components are optional.
 
-Choose **Asset** for one file entrypoint, **Asset collection** for a set of files,
+Choose **Individual asset** for one file entrypoint, **Asset collection** for a set of files,
 or a checkpoint entrypoint for the ordinary model flow. A collection opens its
 selected directory or the repository root; `@image-assets/vae/model.safetensors`
 selects one captured file beneath it. Completion only shows captured members,
@@ -75,7 +78,7 @@ selected. Selecting an ordinary GGUF file entrypoint still requires its standard
 numbered split set. Acquisition does not add model-family support or rename a
 custom companion into a loadable split.
 
-An exact `org/repo/path/model.gguf` source or corresponding Hub file URL skips the chooser. A standard numbered
+In the Chat download flow, an exact `org/repo/path/model.gguf` source or corresponding Hub file URL skips variant selection. A standard numbered
 GGUF part identifies its sibling set; the normal loader still verifies the
 physical headers and tensor inventory. Selecting a filename does not prove that
 the model architecture is supported. Filename discovery and Library acquisition
@@ -109,8 +112,10 @@ weight fields. Those folder roles do not imply encoding compatibility; see the
 
 ## Export to a new alias
 
-Choose **Export** on an available source, then enter a new output alias. The
-result is a native safetensors bundle containing text model weights, model
+Choose **Export / Quantize**, select an available source and enter a new output alias.
+For a collection, use **Checkpoint in collection** to select a member or type
+`@alias/path`. Paths start at the alias entry point, not the repository root.
+The result is a native safetensors bundle containing text model weights, model
 configuration and chat assets. The source files remain unchanged. Library
 exports omit vision components. For supported multimodal models, use the
 [CLI with `export --images`](serving.md#export-a-portable-model) to include them.
@@ -156,7 +161,7 @@ resolved tier formats are embedded in the native output.
 
 ## Remove an alias or its files
 
-**Remove** opens a preview. **Remove unused files** starts unchecked. Leaving it
+**Remove from library** opens a preview. **Delete unused managed files** starts unchecked. Leaving it
 unchecked removes the alias and keeps its files. Managed native outputs without
 an alias remain in **Retained files**, where **Restore alias** makes them usable
 again. Registered external server paths always retain their original files.
@@ -185,7 +190,7 @@ filesystem failure interrupts cleanup, the alias remains marked incomplete and
 the same removal action retries the remaining work. It cannot be rebound or
 silently downloaded again while removal is pending.
 
-**Text models** exposes **Attach a PEFT LoRA adapter** alongside the model source.
+Review a chat model and open **LoRA adapter** to attach an adapter for this load.
 Use it for the supported Linear LoRA/rsLoRA adapter contract; an arbitrary PEFT
 method is not automatically supported. Clumsy full-rank exports are complete
 checkpoints: select the exported checkpoint as the model source. They are not
@@ -194,7 +199,7 @@ and the [serving adapter contract](serving.md).
 
 ## Supported families and quantization
 
-**Supported families** is searchable by family, architecture and task. The task
+**Model library → Build support** is searchable by family, architecture and task. The task
 pages open it with their relevant filter. Text architecture identities come from
 the actual Auto registry; task-specific families publish descriptions beside their
 implementation. The public `clumsy_transformer::catalog::families()` iterator and
@@ -212,7 +217,7 @@ and the linked capability tables for the supported registry and container mappin
 
 ## Configure speech
 
-Open **Speech models** and choose the source role that matches the operation:
+Open **Speech → Configure** and choose the source role that matches the operation:
 
 | Goal | Main source | Additional source |
 | --- | --- | --- |

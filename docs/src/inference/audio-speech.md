@@ -69,13 +69,14 @@ requested complete-frame cap was reached, which can truncate the spoken text.
 
 ## Configure a server
 
-The dashboard's **Models → Speech models** page explains the source roles and
-opens the [shared Library](model-library.md) to acquire them. Use a CustomVoice
+Open **Speech → Configure** for the source roles. Acquire files in the
+[Model library](model-library.md). Use a CustomVoice
 source for named preset voices, a Base source for prepared voices, or Base plus
 the 1.7B VoiceDesign source to design and save voices. Source fields accept
 library aliases such as `@speech-base` and `@voice-designer` as well as explicit
 Hub IDs and paths. Model families and role descriptions are searchable in
-**Supported families**, filtered to speech from this page.
+**Model library → Build support**. A Base-to-CustomVoice adapter enables stock
+voices, not voice design. Remove it before configuring the designer.
 
 Start `serve` without a text model, or use the existing text server. Configure
 speech independently:
@@ -148,7 +149,7 @@ latter measures the first chunk's enqueue time, not network arrival or playback.
 
 ## Design, preview and save a voice
 
-Open **Models → Speech models** and select a profile ID. The common fields include
+Open **Speech → Configure** and enter or select a profile name. The common fields include
 the source, device, model alias and optional Designer source. Clear **Use inherited
 value** for each setting you want to supply explicitly:
 
@@ -157,10 +158,10 @@ value** for each setting you want to supply explicitly:
 - Device: the desired compiled CPU/CUDA/HIP selector.
 - Model alias: the exact name ordinary speech clients will send.
 
-Configure the profile, then open **Speech**. Enter a voice description
+Choose **Activate profile**, then **Voice design**. Enter a voice description
 and a short preview sentence, select a language and optionally a seed, and generate
 a preview. Listen before assigning a display name and stable lowercase voice ID.
-Save prepares the Base speaker embedding and publishes the complete voice directory.
+**Save and use voice** prepares the Base speaker embedding and publishes the complete voice directory.
 The saved voice then appears in the ordinary speech selector for new text.
 Progress and cancellation use the speech job owner and shared inference queue.
 

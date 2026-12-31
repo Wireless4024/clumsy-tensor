@@ -1,0 +1,95 @@
+/* Shared library controls and nested file browsers. */
+.library .lib-switch{gap:12px 22px;flex-wrap:wrap;margin:21px 0 24px}
+.library .lib-switch button{font-size:13.5px;white-space:normal}
+.lib-head,.lib-title,.lib-example,.lib-resolution,.lib-reading,.lib-folder{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.lib-head .btn,.lib-example .btn{flex:none}
+.lib-head .btn .icon,.lib-folder .icon,.lib-title .icon{color:var(--ice)}
+.lib-open{font-size:14.5px;text-align:start;overflow-wrap:anywhere}
+.lib-open:hover{color:var(--ice)}
+.lib-title{margin:18px 0 6px;font-size:13px}
+.lib-title .text-btn,.lib-partial .text-btn{margin:0}
+.lib-picker,.lib-chips{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+.lib-picker{background:var(--rail);border-radius:10px;border:1px solid var(--line);padding:4px}
+.lib-picker button,.lib-chips button{font-size:12.5px;color:var(--sub);border-radius:7px;padding:6px 11px;min-height:32px;overflow-wrap:anywhere}
+.lib-picker button:hover,.lib-picker button[aria-pressed=true],.lib-chips button:hover{background:var(--hover);color:var(--ice)}
+.lib-chips:not(.lib-title + .lib-chips){margin-top:14px}
+.lib-chips button{padding:5px 10px;border:1px solid var(--edge);color:var(--label)}
+.lib-complete{max-height:145px;overflow:auto;margin-top:8px}
+.lib-complete .text-btn{display:block;margin:0;padding:6px;overflow-wrap:anywhere;text-align:left}
+.lib-filter,.lib-two,.lib-scan{display:grid;gap:10px;grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+.lib-filter{grid-template-columns:minmax(0,1fr) minmax(155px,30%);margin:21px 0}
+.lib-scan{grid-template-columns:minmax(0,1fr) minmax(110px,24%) auto;align-items:end}
+.lib-scan .btn{min-height:43px}
+.lib-scan .field:first-child:has(+ label[style*="display: none"]){grid-column:1/3}
+.lib-scan .btn{grid-column:3}
+.lib-resolution{display:block;margin-top:18px;font-size:13px;overflow-wrap:anywhere}
+.lib-resolution small{display:block;margin-top:2px}
+.lib-reading{justify-content:flex-start;color:var(--sub);margin-top:18px;font-size:13px}
+.lib-reading .spinner{width:16px;height:16px}
+.lib-cap.panel{margin:9px 0 0;padding:15px 18px;border-radius:12px;border:1px solid var(--line)}
+.lib-cap[open]{border-color:var(--edge)}
+.lib-summary{display:inline-grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;align-items:center;gap:10px;width:calc(100% - 20px);margin-left:5px;vertical-align:middle;overflow-wrap:anywhere}
+.lib-summary strong{font-size:14px}
+.lib-summary small{font-size:12.5px;font-weight:430}
+.lib-available{display:inline-flex;align-items:center;gap:8px;color:var(--sub);font-size:12px}
+.lib-available:before{content:"";width:6px;height:6px;background:currentColor;border-radius:100%}
+.lib-available.ok,.lib-cache.ok{color:var(--green)}
+.lib-available.off,.library .caution{color:var(--amber)}
+.lib-meta{display:grid;grid-template-columns:minmax(100px,30%) minmax(0,1fr);font-size:13px;gap:8px 16px;margin:20px 0;align-items:start}
+.lib-meta dt,.lib-meta dd{overflow-wrap:anywhere;margin:0;text-align:start;line-height:1.55;color:var(--label);font-weight:430}
+.lib-meta dt{color:var(--sub)}
+.lib-example{border-top:1px solid var(--edge);padding-top:12px}
+.lib-example small{font-size:12.5px}
+dialog:has(.lib-source .lib-scan input:focus),dialog:has(.lib-source:not([style*="display: none"])){width:min(660px,100% - 24px)}
+.lib-search{margin:14px 0 9px}
+.lib-files{border:1px solid var(--edge);border-radius:12px;overflow:hidden}
+.lib-file-list{max-height:238px;overflow:auto;overscroll-behavior:contain}
+.lib-file-list p{padding:0 12px 12px}
+.lib-folder{width:100%;justify-content:flex-start;text-align:left;color:var(--label);font-size:13px;padding:11px 14px;overflow-wrap:anywhere;gap:9px;flex-wrap:nowrap}
+.lib-folder .icon,.lib-file .icon{width:16px;height:16px;flex-shrink:0}
+.lib-folder .icon:last-child:not(:first-child){margin-left:auto}
+.lib-file,.lib-plan-item{display:grid;align-items:center;grid-template-columns:17px minmax(0,1fr) auto minmax(60px,auto);font-size:12.5px;padding:10px 14px;gap:10px;overflow-wrap:anywhere}
+.lib-file-list > * + *{border-top:1px solid var(--line)}
+label.lib-file{cursor:pointer}
+.lib-file-list label:hover,.lib-folder:hover{background:var(--hover)}
+.lib-file small,.lib-plan-item small{font-size:11.5px;line-height:1.4}
+.lib-cache{text-align:right}
+.lib-total{font-size:12px;font-weight:530;color:var(--ice);background:color-mix(in srgb,var(--ice) 7%,var(--rail));padding:11px 14px;border-top:1px solid var(--edge)}
+.lib-manifest .lib-file{padding:10px 0}
+.lib-plan{margin-top:15px}
+.lib-plan-item{grid-template-columns:minmax(0,1fr) auto auto}
+.lib-plan-item strong,.lib-plan-item small{display:block}
+.lib-plan-item b{font-weight:520;color:var(--label)}
+.lib-plan-item b.danger{color:#ffaaaa}
+.lib-plan-item strong{font-weight:520;margin-bottom:2px}
+@media(max-width:1050px) and (min-width:761px),(max-width:760px){
+ .library .lib-switch{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;border:1px solid var(--line);border-radius:12px;padding:4px;background:var(--rail)}
+ .library .lib-switch button{font-size:12.5px;border-radius:8px;padding:8px 4px;line-height:1.35}
+ .library .lib-switch button[aria-pressed=true]{background:var(--hover)}
+ .library .lib-switch button[aria-pressed=true]:after{display:none}
+ .lib-head{align-items:flex-start}
+ .lib-scan{grid-template-columns:minmax(0,1fr) auto}
+ .lib-scan .field:first-child{grid-column:1/-1}
+ .lib-scan .btn{grid-column:2}
+ .lib-scan .field + .field{margin:0}
+}
+@media(max-width:540px){
+ .lib-filter,.lib-two{grid-template-columns:minmax(0,1fr);gap:8px}
+ .lib-summary{grid-template-columns:minmax(0,1fr) auto;gap:2px 6px}
+ .lib-summary small{grid-row:2}
+ .lib-summary span{grid-column:2;grid-row:1/3}
+ .lib-cap.panel{padding:13px 11px}
+ .lib-cap .tag,.lib-available{font-size:11px}
+ .lib-meta{font-size:12px;grid-template-columns:32% minmax(0,1fr);gap:8px 10px}
+ .lib-two .field + .field{margin:0}
+ .lib-file{grid-template-columns:17px minmax(0,1fr) auto;gap:3px 8px;padding:10px}
+ .lib-file>:first-child{grid-row:1/3}
+ .lib-file>span{grid-row:1/3}
+ .lib-file small{text-align:right}
+ .lib-plan-item{grid-template-columns:minmax(0,1fr) auto;gap:3px 8px;padding:10px}
+ .lib-plan-item>div{grid-row:1/3}
+ .lib-plan-item b{text-align:right;font-size:11px}
+ .lib-available{gap:4px}
+ .lib-chips button{min-height:36px}
+}
+@media(max-width:355px){.library .lib-switch{grid-template-columns:repeat(2,minmax(0,1fr))}}

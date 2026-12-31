@@ -4,23 +4,23 @@ Start the [server and Library](index.md) first. You can use image or speech task
 without loading a chat model. Dashboard source fields accept Library aliases such as
 `@my-model`, supported Hub sources, or paths on the server.
 
-For other model choices, open **Models → Supported families** and filter by task.
+For other model choices, open **Model library → Build support** and filter by task.
 That catalog describes the current build and lists source requirements. The
 examples below are starting points, not an exhaustive compatibility table.
 
 ## Text chat and adapters
 
 Follow [the first chat](index.md#3-load-it-and-chat) with a supported text source.
-To switch models, choose another source in **Models → Text models**, then load it.
+To switch models, choose another source in **Model library**, then load it.
 Downloads and conversations remain when you change the selected text model.
 
 For a PEFT LoRA, acquire the adapter directory, including its configuration and
-weights, through the Library. Enable **Attach a PEFT LoRA adapter** in the
-**Adapter** section and select its alias or source before loading the base model.
+weights, through the Library. Review the base model, open **LoRA adapter** and
+select the adapter alias, or specify its source in **Advanced configuration**.
 The adapter must match the base and the [supported LoRA contract](serving.md#serve-a-lora-adapter).
 
 A full-rank Clumsy export is a complete checkpoint: use it as the model source.
-The Library's **Export** action can copy or quantize weights under a new alias;
+The Library's **Export / Quantize** tab can copy or quantize weights under a new alias;
 see [encoding choices and memory needs](model-library.md#export-to-a-new-alias).
 
 ## Chat about an image
@@ -28,12 +28,11 @@ see [encoding choices and memory needs](model-library.md#export-to-a-new-alias).
 Use a supported Qwen3.5 or causal Gemma4 E2B source with its paired visual assets.
 The server must be built with `image-io`.
 
-1. Open **Models → Text models** and choose the source.
-2. Under **Load settings**, choose **Customize**. Clear **Use inherited value**
-   for **Load image input**.
-3. Enable **Load image input**, then load the model.
+1. Review a supported source from Chat or **Model library**.
+2. Under **Load settings**, turn on **Enable image attachments**.
+3. Load or reload the model.
 4. Open Chat, start a new conversation, and use the attachment button beside Send.
-5. Attach one PNG, JPEG or WebP, add your question, and send it. Continue with text
+5. Attach one PNG, JPEG or WebP, optionally add a question, and send it. Continue with text
    questions in the same conversation.
 
 This is the image-input chat workflow. To create a new picture, use the image
@@ -45,16 +44,17 @@ attachment bounds.
 Start with a built-in Qwen Image 2.1 recipe. It supplies the component sources
 and settings together, so you do not have to assemble the model by hand.
 
-1. Open **Models → Image models** and choose a **Built-in model**.
-2. Choose **Download model files** and wait for the missing assets to finish.
-3. Check the device in **Edit configuration**, then choose **Use this model**.
-4. In **Images**, enter a prompt, choose the size and generate. The result appears
-   with the job's progress and a download action.
+1. Open **Images → Configure** and choose a **Built-in recipe**.
+2. Choose **Download missing files** and wait for the files to arrive.
+3. Check the device, then choose **Activate profile**.
+4. Under **Generate**, enter a prompt, choose the size and select **Generate image**.
+   Choose **Save PNG** to download the result.
 
-For editing, load an edit-capable recipe and send the reference images to
-[`/v1/images/edits`](image-generation.md#edit-reference-images) or through
-[Open WebUI's Images playground](openwebui.md#edit-reference-images); the dashboard's
-image playground only generates. A generation-only recipe cannot serve edits.
+For edits, activate an editing recipe and choose **Edit**. Add one to four
+references in order or reuse a generated image. Describe the change, choose
+**Apply edit** and compare the result with the first reference. See [reference
+limits](image-generation.md#edit-reference-images). A generation-only recipe
+cannot serve edits.
 
 These are large, multi-component downloads. Check the reported sizes and choose
 a device with room for the recipe; downloaded bytes are not a VRAM estimate.
@@ -74,11 +74,10 @@ example `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice`. The server needs `audio-io`.
 
 1. Add the checkpoint to the Library. Include the root checkpoint files and the
    nested `speech_tokenizer/` configuration and weights, then wait for the download.
-2. Open **Models → Speech models**. Enter a Profile ID such as `my-voices` and
-   choose **Open / create profile**.
-3. In **Configuration**, choose the source alias and device. Set a served model
-   name, for example `my-speech`, then choose **Use this profile**.
-4. Open the **Speech** playground, select a stock voice and language, enter a
+2. Open **Speech → Configure** and enter a profile name such as `my-voices`.
+3. Choose the source alias and device. Set a served model alias, for example
+   `my-speech`, then choose **Activate profile**.
+4. Under **Speak**, select a stock voice and language, enter a
    short sentence, and choose **Generate speech**. Play or download the WAV result.
 
 The Library alias identifies files; the served model name is what an API client
@@ -91,11 +90,11 @@ For this workflow, configure **Base** as the main speech source and **VoiceDesig
 as the separate designer source. One starting pair is
 `Qwen/Qwen3-TTS-12Hz-0.6B-Base` plus `Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign`.
 Acquire both with their required assets, select them in the speech profile and
-choose **Use this profile**.
+choose **Activate profile**.
 
-In Speech, describe the voice and enter preview text, then choose **Generate preview**.
+Under **Voice design**, describe the voice and enter preview text, then choose **Generate preview**.
 Listen, enter a **Voice name** (such as `Warm narrator`) and **Voice ID**
-(such as `warm-narrator`), then choose **Save voice**. Select that saved voice for
+(such as `warm-narrator`), then choose **Save and use voice**. Select that saved voice for
 later speech. A VoiceDesign
 checkpoint alone is not the main speech source, and saved voices are tied to
 compatible Base models. See [speech and voice reference](audio-speech.md) for

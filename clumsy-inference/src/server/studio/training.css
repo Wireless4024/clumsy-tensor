@@ -1,0 +1,86 @@
+/* Fine-tuning uses the existing theme tokens and shared form controls. */
+.ft { --ft-selected: color-mix(in srgb, var(--ice) 9%, var(--surface)); }
+.ft h2:focus { outline: 0; }
+.ft .line { flex-wrap: wrap; gap: 10px; }
+.ft .text-btn { margin: 0; }
+.ft .field,.ft select,.ft input { min-width: 0; }
+.ft .danger { color: #ffaca9; }
+.ft-stack { display: grid; grid-template-columns: minmax(0,1fr); gap: 16px; }
+.ft-steps { display: flex; gap: 10px; border-bottom: 1px solid var(--edge); margin: 18px 0 21px; }
+.ft-steps button { flex: 1; border-bottom: 2px solid transparent; margin-bottom: -1px; padding: 12px 1px; color: var(--label); font-size: 13px; }
+.ft-steps button[aria-current=step] { border-color: var(--ice); color: var(--ice); }
+.ft-steps button:hover:not(:disabled) { color: var(--ice); }
+.ft-step-num { width: 23px; height: 23px; border-radius: 50%; color: var(--label); background: var(--hover); display: inline-grid; place-items: center; font-size: 12px; font-weight: 600; flex: none; }
+.ft-steps [aria-current=step] .ft-step-num { color: #0b1118; background: var(--ice); }
+.ft-meta { display: flex; margin-top: 12px; align-items: center; gap: 7px; }
+.ft-meta .icon { width: 15px; height: 15px; }
+.ft-notice { margin-top: 15px; background: var(--surface); border-radius: 10px; padding: 13px 15px; font-size: 13px; overflow-wrap: anywhere; }
+.ft-notice b { color: var(--ice); }
+.ft-notice p { margin-top: 3px; }
+.ft-segment { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 3px; display: inline-flex; gap: 4px; }
+.ft-segment button { font-size: 12px; line-height: 1; padding: 9px 13px; color: var(--label); border-radius: 7px; }
+.ft-segment [aria-pressed=true] { background: var(--hover); color: var(--ice); }
+.ft-segment button:hover { color: var(--ice); }
+.ft-drop { display: grid; justify-items: center; text-align: center; gap: 8px; padding: 22px 15px; margin-top: 16px; border: 1px dashed color-mix(in srgb,var(--ice) 37%,var(--edge)); border-radius: 14px; background: color-mix(in srgb,var(--tint) 4%,var(--bg)); }
+.ft-drop.dragging { border-color: var(--ice); background: var(--ft-selected); }
+.ft-drop > .icon { width: 26px; height: 26px; color: var(--ice); }
+.ft-actions,.ft-data-help,.ft-nav { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.ft-actions { margin-top: 5px; gap: 17px; justify-content: center; }
+.ft-data-help { margin-top: 13px; }
+.ft-nav { margin-top: 3px; }
+.ft-file { display: grid; gap: 5px; margin-top: 18px; background: var(--surface); border-radius: 12px; padding: 15px 16px; overflow-wrap: anywhere; }
+.ft-file .line > .icon { color: var(--ice); }
+.ft-file .grow { min-width: 110px; }
+.ft-file .icon-btn { width: 30px; height: 30px; }
+.ft-preview { display: grid; grid-template-columns: auto minmax(0,1fr); gap: 6px 14px; padding-top: 13px; margin-top: 9px; border-top: 1px solid var(--edge); font-size: 13px; color: var(--label); }
+.ft-preview b { color: var(--ice); font-size: 12px; }
+.ft-fields,.ft-methods { display: grid; gap: 0 12px; grid-template-columns: repeat(2,minmax(0,1fr)); }
+.ft-methods,.ft-params { grid-template-columns: repeat(3,minmax(0,1fr)); }
+.ft-methods { margin-top: 19px; gap: 10px; }
+.ft-methods button { min-width: 0; text-align: left; flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 5px; border: 1px solid var(--edge); padding: 14px; border-radius: 12px; background: var(--surface); }
+.ft-methods strong { display: flex; align-items: center; justify-content: space-between; gap: 5px; }
+.ft-methods small { font-size: 12.5px; font-weight: 430; }
+.ft-methods i { display: inline-block; width: 13px; height: 13px; border-radius: 50%; border: 1px solid var(--sub); flex: none; }
+.ft-methods [aria-pressed=true] i { border: 4px solid var(--ice); }
+.ft-bulk,.ft-targets { display: flex; flex-wrap: wrap; gap: 7px; }
+.ft-bulk { margin-top: 15px; }
+.ft-bulk button,.ft-layers button,.ft-targets button { border: 1px solid var(--edge); border-radius: 8px; font-size: 12.5px; color: var(--label); padding: 7px 12px; background: var(--surface); }
+.ft-bulk button { border-color: transparent; padding: 6px 10px; }
+.ft-bulk button:last-child { margin-left: auto; }
+.ft-layers { display: grid; grid-template-columns: repeat(auto-fit,minmax(38px,1fr)); gap: 6px; margin-top: 13px; }
+.ft-layers button { min-height: 35px; padding: 4px; font-variant-numeric: tabular-nums; }
+.ft-methods button:hover,.ft-bulk button:hover,.ft-layers button:hover,.ft-targets button:hover { border-color: var(--accent); }
+.ft-methods [aria-pressed=true],.ft-layers [aria-pressed=true],.ft-targets [aria-pressed=true] { border-color: var(--ice); background: var(--ft-selected); color: var(--ice); }
+.ft-targets button { font-family: ui-monospace,monospace; }
+.ft-summary { grid-template-columns: minmax(0,1fr) minmax(0,1.55fr); }
+.ft-summary dd { font-variant-numeric: tabular-nums; }
+.ft-result { margin-top: 26px; }
+.ft-result .line > strong { color: var(--ice); font-variant-numeric: tabular-nums; }
+.ft-result .spinner { width: 18px; height: 18px; }
+@media (max-width: 600px) {
+  .ft .panel { padding: 16px; }
+  .ft-steps { gap: 6px; margin: 13px 0 17px; }
+  .ft-steps button { flex-direction: column; gap: 6px; font-size: 12px; justify-content: flex-start; }
+  .ft-methods { grid-template-columns: 1fr; gap: 8px; }
+  .ft-methods button { padding: 11px 13px; }
+  .ft-drop { padding: 18px 8px; }
+  .ft-actions { gap: 10px; }
+  .ft-fields { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .ft-params label:last-child { grid-column: 1/-1; }
+  .ft-nav { gap: 9px; }
+  .ft-nav .btn { font-size: 13px; padding: 10px 12px; }
+  .ft-summary { font-size: 13px; }
+  .ft-layers { grid-template-columns: repeat(auto-fit,minmax(36px,1fr)); gap: 5px; }
+  .ft-layers button { min-height: 38px; }
+  .ft-file { padding: 12px; }
+  .ft-file .line > .icon { display: none; }
+  .ft-bulk { gap: 5px; }
+  .ft-bulk button { font-size: 12px; padding: 6px 8px; }
+}
+@media (max-width: 370px) {
+  .ft-fields { grid-template-columns: minmax(0,1fr); }
+  .ft h2 { font-size: 21px; }
+  .ft-nav .btn { font-size: 12px; padding: 10px; gap: 6px; }
+  .ft-bulk button:last-child { margin-left: 0; }
+  .ft-actions { flex-direction: column; }
+}

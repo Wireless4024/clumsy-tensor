@@ -1,0 +1,81 @@
+/* Appearance dialog. The preview also drives the live app behind it. */
+.theme-dialog { width: min(548px, 100% - 32px); max-height: 94dvh; }
+.theme-dialog::backdrop { backdrop-filter: none; background: #04070b8a; }
+.theme-dialog .modal-head { margin-bottom: 14px; }
+.artboard {
+  border: 1px solid var(--line); border-radius: 14px; background: var(--bg);
+  display: flex; flex-direction: column; align-items: center; padding: 4px 0 13px; overflow: hidden;
+}
+.artboard img { display: block; width: min(126%,58vh); min-width: 350px; height: auto; aspect-ratio: 3; }
+.states { display: flex; gap: 3px; padding: 3px; border-radius: 8px; background: var(--rail); border: 1px solid var(--line); }
+.states button { height: 26px; color: var(--sub); font-size: 12px; border-radius: 5px; min-width: 78px; padding: 0 10px; }
+.states [aria-pressed=true] { color: var(--ice); background: var(--hover); }
+.export-row { display: flex; align-items: center; gap: 15px; margin: 12px 0 14px; }
+.export-row > span { font-weight: 590; font-size: 15px; margin-right: auto; }
+.export-row button { color: var(--label); font-size: 12px; gap: 6px; padding: 4px 0; }
+.export-row .icon { width: 14px; height: 14px; }
+.export-row button:hover, .states button:hover { color: var(--ice); }
+.palette-grid, .pickers { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 9px; }
+.palette {
+  background: var(--surface); color: var(--label); border: 1px solid var(--edge);
+  border-radius: 10px; height: 46px; justify-content: flex-start; padding: 0 12px;
+  gap: 9px; font-size: 13px;
+}
+.palette:hover { border-color: var(--sub); }
+.palette[aria-pressed=true] { border-color: var(--ice); color: var(--fg); background: color-mix(in srgb,var(--ice) 8%,var(--surface)); }
+.chosen { color: var(--ice); margin-left: auto; }
+.chosen .icon { width: 14px; height: 14px; stroke-width: 2.5; }
+.dots { display: inline-flex; align-items: center; padding-left: 3px; flex-shrink: 0; }
+.dots i { display: block; width: 14px; height: 14px; margin-left: -3px; border-radius: 50%; border: 1px solid #15162675; }
+.dots i:first-child { background: var(--one); }
+.dots i:nth-child(2) { background: var(--two); }
+.dots i:last-child { background: var(--three); }
+.side-palette { margin-left: auto; }
+.side-palette i { width: 11px; height: 11px; }
+.pickers { margin-top: 16px; }
+.color-field > span { display: block; font-size: 12.5px; font-weight: 500; color: var(--label); margin-bottom: 6px; }
+.color-field > div { display: flex; gap: 9px; align-items: center; background: var(--bg); border: 1px solid var(--edge); border-radius: 10px; padding: 8px 10px; }
+.color-field input[type=color], .color-field input.hex {
+  display: block; margin: 0; padding: 0; appearance: none; border: 0; border-radius: 5px;
+  min-height: 0; height: 24px; background: none; font: 13px ui-monospace, monospace; min-width: 0;
+}
+.color-field input[type=color] { flex: 0 0 24px; cursor: pointer; width: 24px; }
+.color-field input[type=color]::-webkit-color-swatch-wrapper { padding: 0; }
+.color-field input[type=color]::-webkit-color-swatch { border-radius: 6px; border: 1px solid #ffffff30; }
+.color-field input[type=color]::-moz-color-swatch { border-radius: 6px; border: 1px solid #ffffff30; }
+.color-field > div:focus-within { border-color: var(--ice); }
+.color-field input.hex:focus { outline: 0; }
+.appearance .actions { padding-top: 16px; margin-top: 16px; border-top: 1px solid var(--line); }
+.appearance .actions .text-btn { margin: 0 auto 0 0; padding: 0 3px; }
+.appearance .hint { text-align: right; margin-top: 7px; font-size: 11px; }
+.appearance-link { margin-top: 0; width: 100%; }
+.appearance-link small { margin-top: 0; }
+@media(max-width:530px) {
+  .theme-dialog { width: min(100% - 18px,480px); }
+  .palette-grid, .pickers { gap: 6px; }
+  .palette { font-size: 12px; gap: 5px; padding: 0 8px; height: 48px; }
+  .palette .dots i { width: 12px; height: 12px; }
+  .palette .chosen { display: none; }
+  .color-field > div { padding: 8px 6px; gap: 6px; }
+  .color-field input.hex { font-size: 12px; }
+  .color-field input[type=color] { flex-basis: 20px; height: 22px; }
+  .artboard img { min-width: 290px; width: 132%; }
+  .export-row { gap: 11px; }
+  .appearance .actions { gap: 7px; }
+  .appearance .actions button { font-size: 12.5px; padding: 9px 12px; }
+}
+@media(max-width:375px) {
+  .theme-dialog .modal-body { padding: 14px 11px; }
+  .palette { flex-direction: column; justify-content: center; height: 56px; gap: 4px; }
+  .color-field > div { gap: 4px; padding: 6px 4px; }
+  .color-field input.hex { font-size: 11px; letter-spacing: -.4px; }
+  .color-field input[type=color] { flex-basis: 17px; height: 20px; }
+  .export-row > span { font-size: 13px; }
+  .export-row button { font-size: 11px; gap: 3px; }
+  .appearance .actions button { padding: 8px 10px; }
+}
+@media(max-height:770px) and (min-width:531px) {
+  .artboard img { width: 43vh; }
+  .theme-dialog .modal-body { padding-top: 17px; padding-bottom: 15px; }
+  .appearance .actions { padding-top: 12px; margin-top: 14px; }
+}

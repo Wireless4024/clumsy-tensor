@@ -27,13 +27,13 @@ outside this path.
 Image conversations currently require BF16 KV state. Automatic KV selection
 chooses BF16 for image-enabled loads; an explicit FP8, Q8 or TurboQuant choice
 is rejected before loading weights. If a saved profile selects one of those
-formats, open **Customize → Advanced settings** and use **Use automatic** for KV
+formats, open **Advanced configuration → Hardware & memory** and use **Use automatic** for KV
 format, or clear **Use inherited value** and select BF16. This permits complete host
 checkpoints for templates that rewrite earlier assistant delimiters. Text-only loads retain
 their ordinary KV selection policy.
 
-In **Models → Text models**, select the model, open **Customize**, clear **Use
-inherited value** for **Load image input**, then enable it and load. Open **Chat**
+Review the model in Studio and select **Load settings → Enable image
+attachments**, then load it. Open **Chat** and start a new conversation
 to attach an image. The management API accepts the equivalent top-level field:
 
 ```json

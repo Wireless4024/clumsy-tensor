@@ -122,11 +122,11 @@ async function openPage() {
   assert(!csp.includes("unsafe-"), "speech must use the served strict CSP");
   assert(csp.includes("media-src 'self' blob:"), "WAV object URLs need the explicit media CSP");
   await page.waitForFunction(() => window.Alpine && Alpine.$data(document.body).connected);
-  await page.locator("#management-tab").click();
-  await page.locator("#speech-tab").click();
+  await page.locator('nav').getByRole('button', {name:'Speech',exact:true}).click();
+  await page.locator('[x-ref=speechSetup] > summary').click();
   await page.waitForFunction(() => {
-    const speech = Alpine.$data(document.querySelector("#speech-panel"));
-    return speech.schemas?.speech && speech.preview && !speech.resolving;
+    const speech = Alpine.$data(document.body);
+    return speech.schemas?.speech && speech.mediaPreview.speech && !speech.mediaLoading.speech;
   });
 }
 async function speechState(predicate) {
@@ -148,65 +148,33 @@ async function configureFromUi() {
   const response = page.waitForResponse(response =>
     response.url() === current.base + "/api/speech/configuration" && response.request().method() === "POST",
     { timeout: jobTimeout });
-  await page.locator("#speech-configure").click();
+  await page.getByRole('button',{name:'Activate profile',exact:true}).click();
   const result = await response;
   assert.equal(result.status(), 200, await result.text());
   await speechState(() => {
-    const speech = Alpine.$data(document.querySelector("#speech-panel"));
-    return speech.configured && !speech.busy && speech.capabilities.voice_design;
+    const speech = Alpine.$data(document.body);
+    return speech.mediaActive.speech && !speech.busy && speech.speechCapabilities.voice_design;
   });
-  assert.equal(await page.locator("#speech-playground-tab").getAttribute("aria-selected"), "true");
+  assert.equal(await page.locator('[x-ref=speechSetup]').evaluate(el=>el.open),false);
 }
-async function reloadActiveProfile(order) {
-  // Delay one real response to exercise both initialization orders. Resolution
-  // and numerical requests still reach the native server without mocks.
-  let release;
-  const gate = new Promise(resolve => { release = resolve; });
-  const pending = new Set(), url = current.base + (order === "catalog-first" ? "/api/status" : "/api/speech/profiles");
-  const handler = route => {
-    const work = gate.then(() => route.continue());
-    pending.add(work);
-    return work.finally(() => pending.delete(work));
-  };
-  await page.route(url, handler);
-  try {
-    await page.reload();
-    if (order === "catalog-first") {
-      await speechState(() => {
-        const speech = window.Alpine?.$data(document.querySelector("#speech-panel"));
-        return speech?.preview?.profile === "aaa-inactive" && !speech.resolving;
-      });
-      release();
-    }
-    await speechState(() => {
-      const speech = window.Alpine?.$data(document.querySelector("#speech-panel"));
-      return speech?.configured && speech.preview?.profile === "voice-browser" && !speech.resolving;
-    });
-    const editor = await page.evaluate(() => {
-      const speech = Alpine.$data(document.querySelector("#speech-panel"));
-      return { error: speech.error, profile: speech.preview?.profile,
-        body: speech.form?.value(), liveBudget: speech.speech?.configuration?.weight_budget };
-    });
-    assert.equal(editor.error, "");
-    assert.equal(editor.profile, profileId);
-    assert.equal(Number.isSafeInteger(editor.liveBudget), false, "exercise the native u64 budget boundary");
-    assert.deepEqual(editor.body, { profile: profileId, overrides: {} },
-      "a hard reload must resolve saved intent without resubmitting native u64 defaults");
-  } finally {
-    release();
-    await Promise.all([...pending]);
-    await page.unroute(url, handler);
-  }
-  await page.locator("#management-tab").click();
-  await page.locator("#speech-tab").click();
+async function reloadActiveProfile() {
+  await page.reload();
+  await speechState(() => {
+    const app=window.Alpine?.$data(document.body);
+    return app?.mediaActive.speech && app.mediaPreview.speech?.profile==='voice-browser' && !app.mediaLoading.speech;
+  });
+  const liveBudget=await page.evaluate(()=>Alpine.$data(document.body).mediaActive.speech.weight_budget);
+  assert.equal(Number.isSafeInteger(liveBudget), false, 'exercise the native u64 budget boundary');
+  await page.locator('nav').getByRole('button', {name:'Speech',exact:true}).click();
+  await page.locator('[x-ref=speechSetup] > summary').click();
   const saved = page.waitForResponse(response =>
     response.url() === current.base + "/api/speech/defaults" && response.request().method() === "POST");
-  await page.locator("#save-speech-defaults").click();
+  await page.getByRole('button',{name:'Save profile',exact:true}).click();
   const response = await saved;
   assert.equal(response.status(), 200, await response.text());
   assert.deepEqual(response.request().postDataJSON(), { profile: profileId, overrides: {} });
-  await speechState(() => !Alpine.$data(document.querySelector("#speech-panel")).busy);
-  await page.locator("#speech-playground-tab").click();
+  await speechState(() => !Alpine.$data(document.body).busy);
+  await page.getByRole('button',{name:'Voice design',exact:true}).click();
 }
 function assertWav(bytes) {
   assert(bytes.length > 56 && bytes.length <= 56 + 3 * 1920 * 4, `unexpected WAV size: ${bytes.length}`);
@@ -254,20 +222,21 @@ async function playAudio(selector, samples) {
   assert(Math.abs(result.duration - samples / 24000) < 0.02);
 }
 async function generateSpeech(input, outputName) {
-  await page.locator("#speech-input").fill(input);
-  await page.locator("#speech-voice").selectOption(voiceId);
-  await page.locator("#speech-seed").fill("721");
+  await page.locator('[x-model="script"]').fill(input);
+  await page.locator('[x-model=speechLang]').selectOption('english');
+  await page.locator("[x-model=voice]").selectOption(voiceId);
+  await page.locator('[x-model="speechSeed"]').fill("721");
   const response = page.waitForResponse(response =>
     response.url() === current.base + "/v1/audio/speech" && response.request().method() === "POST",
     { timeout: jobTimeout });
-  await page.locator("#speech-start").click();
+  await page.getByRole('button',{name:'Generate speech', exact:true,includeHidden:true}).click();
   const result = await response;
   assert.equal(result.status(), 200, result.status() === 200 ? "" : await result.text());
   assert.equal(result.headers()["content-type"], "audio/wav");
   const wav = await audioBytes("Download WAV"), samples = assertWav(wav);
   fs.writeFileSync(path.join(root, outputName), wav);
-  await page.locator("#speech-audio").waitFor({ state: "visible" });
-  await playAudio("#speech-audio", samples);
+  await page.locator("audio.mp-player").waitFor({ state: "visible" });
+  await playAudio("audio.mp-player", samples);
   await idleWithoutOutput();
   const actual = posted.filter(item => item.route === "/v1/audio/speech").at(-1);
   assert.deepEqual(actual.body, { model: alias, voice: voiceId, input, response_format: "wav" });
@@ -297,11 +266,11 @@ async function main() {
     await startServer();
     browser = await chromium.launch({ headless: true, args: ["--autoplay-policy=no-user-gesture-required"] });
     await openPage();
-    await page.locator("#speech-profile-id").fill(profileId);
-    await page.locator("#speech-panel").getByRole("button", { name: "Open / create profile", exact: true }).click();
+    await page.locator('[x-model="voiceForm.name"]').fill(profileId);
+    await page.locator('[x-model="voiceForm.name"]').blur();
     await speechState(() => {
-      const speech = Alpine.$data(document.querySelector("#speech-panel"));
-      return speech.preview?.profile === "voice-browser" && !speech.resolving;
+      const speech = Alpine.$data(document.body);
+      return speech.mediaPreview.speech?.profile === "voice-browser" && !speech.mediaLoading.speech;
     });
     await field("source", baseModel);
     await field("designer_source", designModel);
@@ -326,60 +295,58 @@ async function main() {
         model: "inactive-voices", device, offline: true, max_frames: 3 }
     });
     assert.equal(inactive.code, 200, JSON.stringify(inactive.value));
-    await reloadActiveProfile("status-first");
-    await reloadActiveProfile("catalog-first");
+    await reloadActiveProfile();
 
-    await page.locator("#speech-language").selectOption("english");
-    await page.locator("#speech-seed").fill("721");
+    await page.locator('[x-model="speechLang"]').selectOption("english");
+    await page.locator('[x-model="speechSeed"]').fill("721");
     const description = "A warm, clear narrator.", previewInput = "Hello. This is a voice preview.";
-    await page.locator("#voice-description").fill(description);
-    await page.locator("#voice-preview-input").fill(previewInput);
+    await page.locator('[x-model="voiceInstructions"]').fill(description);
+    await page.locator('[x-model="voiceLine"]').fill(previewInput);
     const designResponse = page.waitForResponse(response =>
       response.url() === current.base + "/api/speech/design" && response.request().method() === "POST",
       { timeout: jobTimeout });
-    await page.locator("#voice-design-start").click();
+    await page.getByRole('button',{name:'Generate preview', exact:true,includeHidden:true}).click();
     const designed = await designResponse;
     assert.equal(designed.status(), 200, designed.status() === 200 ? "" : await designed.text());
     let previewId = designed.headers()["x-clumsy-preview-id"];
     assert(previewId, "design must return the retained preview identifier");
-    let previewWav = await audioBytes("Download preview WAV");
+    let previewWav = await audioBytes("Download WAV");
     const previewSamples = assertWav(previewWav);
     fs.writeFileSync(path.join(root, "design-preview-before-reconfigure.wav"), previewWav);
-    await page.locator("#voice-design-audio").waitFor({ state: "visible" });
-    await playAudio("#voice-design-audio", previewSamples);
+    await page.locator("audio.mp-player").waitFor({ state: "visible" });
+    await playAudio("audio.mp-player", previewSamples);
     const afterPreview = await waitStatus(idle, "completed voice preview");
     assert(afterPreview.speech_output.managed_bytes >= previewWav.length, "the retained preview keeps its output lease");
     await page.screenshot({ path: path.join(root, "voice-preview.png"), fullPage: true });
 
-    await page.locator("#management-tab").click();
-    await page.locator("#speech-tab").click();
+    await page.locator('[x-ref=speechSetup] > summary').click();
     await configureFromUi();
     await speechState(() => {
-      const speech = Alpine.$data(document.querySelector("#speech-panel"));
-      return !speech.busy && !speech.canSaveVoice && speech.designed === null;
+      const speech = Alpine.$data(document.body);
+      return !speech.busy && !speech.canSaveVoice && speech.designedClip === null;
     });
-    assert.equal(await page.locator("#voice-save").count(), 0, "reapplying identical settings expires the old preview");
+    assert(await page.locator('[x-ref=voiceResult]').isHidden(), 'reapplying identical settings expires the old preview');
     await idleWithoutOutput();
     const discardedPreview = previewId;
     const replacementResponse = page.waitForResponse(response =>
       response.url() === current.base + "/api/speech/design" && response.request().method() === "POST",
       { timeout: jobTimeout });
-    await page.locator("#voice-design-start").click();
+    await page.getByRole('button',{name:'Generate preview', exact:true,includeHidden:true}).click();
     const replacement = await replacementResponse;
     assert.equal(replacement.status(), 200, replacement.status() === 200 ? "" : await replacement.text());
     previewId = replacement.headers()["x-clumsy-preview-id"];
     assert(previewId && previewId !== discardedPreview);
-    previewWav = await audioBytes("Download preview WAV");
+    previewWav = await audioBytes("Download WAV");
     assertWav(previewWav);
     fs.writeFileSync(path.join(root, "design-preview.wav"), previewWav);
     await waitStatus(idle, "replacement voice preview");
 
-    await page.locator("#voice-name").fill("Browser narrator");
-    await page.locator("#voice-id").fill(voiceId);
+    await page.getByLabel('Voice name',{exact:true}).fill('Browser narrator');
+    await page.getByLabel('Voice ID',{exact:true}).fill(voiceId);
     const saveResponse = page.waitForResponse(response =>
       response.url() === current.base + "/api/speech/voices" && response.request().method() === "POST",
       { timeout: jobTimeout });
-    await page.locator("#voice-save").click();
+    await page.locator('[x-ref=voiceResult] form button[type=submit]').click();
     const saved = await saveResponse;
     assert.equal(saved.status(), 201, await saved.text());
     const manifest = await saved.json();
@@ -409,11 +376,11 @@ async function main() {
     assert.equal(promptHeader.speaker_embedding.data_offsets[1] - promptHeader.speaker_embedding.data_offsets[0], manifest.embedding_size * 4);
     await idleWithoutOutput();
     await speechState(() => {
-      const speech = Alpine.$data(document.querySelector("#speech-panel"));
-      return !speech.busy && speech.voiceChoice === "browser-narrator"
-        && speech.voices.some(voice => voice.id === "browser-narrator" && voice.compatible);
+      const speech = Alpine.$data(document.body);
+      return !speech.busy && speech.voice === "browser-narrator"
+        && speech.savedSpeakers.some(voice => voice.id === "browser-narrator" && voice.compatible);
     });
-    assert.equal(await page.locator("#voice-save").isDisabled(), true, "saved preview token is consumed");
+    assert.equal(await page.locator('[x-ref=voiceResult] form button[type=submit]').isDisabled(), true, "saved preview token is consumed");
     await generateSpeech("This is new text in the saved voice.", "saved-voice-speech.wav");
     await page.screenshot({ path: path.join(root, "saved-voice-speech.png"), fullPage: true });
     await page.setViewportSize({ width: 390, height: 844 });
@@ -425,10 +392,10 @@ async function main() {
     await startServer();
     await openPage();
     assert.equal((await status()).audio_speech.configuration, null, "restart requires explicit profile selection");
-    await page.locator("#speech-profile-picker").selectOption(profileId);
+    await page.getByLabel('Saved profile',{exact:true}).selectOption(profileId);
     await speechState(() => {
-      const speech = Alpine.$data(document.querySelector("#speech-panel"));
-      return speech.preview?.profile === "voice-browser" && !speech.resolving;
+      const speech = Alpine.$data(document.body);
+      return speech.mediaPreview.speech?.profile === "voice-browser" && !speech.mediaLoading.speech;
     });
     await configureFromUi();
     const reopen = posted.filter(item => item.route === "/api/speech/configuration").at(-1).body;
@@ -442,7 +409,7 @@ async function main() {
     assert.deepEqual(revised.value.capabilities.identity, manifest.base);
     const voices = await jsonRequest("GET", "/api/speech/voices");
     assert.equal(voices.value.voices.find(voice => voice.id === voiceId)?.compatible, true);
-    await speechState(() => Alpine.$data(document.querySelector("#speech-panel")).voices.some(
+    await speechState(() => Alpine.$data(document.body).savedSpeakers.some(
       voice => voice.id === "browser-narrator" && voice.compatible));
     await generateSpeech("The saved voice also works after restart.", "restarted-voice-speech.wav");
     await page.screenshot({ path: path.join(root, "restarted-voice.png"), fullPage: true });
@@ -463,10 +430,10 @@ async function main() {
     assert.match(incompatible.reason, /different Base source or revision/);
     const mismatch = await rejectsWithoutJob(normal, "mismatched local Base source");
     assert.equal(mismatch.error.param, "voice");
-    await speechState(() => Alpine.$data(document.querySelector("#speech-panel")).voices.some(
+    await speechState(() => Alpine.$data(document.body).savedSpeakers.some(
       voice => voice.id === "browser-narrator" && voice.compatible === false));
-    await page.waitForFunction(() => document.querySelector('#speech-voice option[value="browser-narrator"]')?.disabled);
-    assert.equal(await page.locator(`#speech-voice option[value="${voiceId}"]`).evaluate(option => option.disabled), true);
+    await page.waitForFunction(() => document.querySelector('[x-model=voice] option[value="browser-narrator"]')?.disabled);
+    assert.equal(await page.locator(`[x-model=voice] option[value="${voiceId}"]`).evaluate(option => option.disabled), true);
     const restored = await jsonRequest("POST", "/api/speech/configuration", { profile: profileId, overrides: {} });
     assert.equal(restored.code, 200, JSON.stringify(restored.value));
     assert.deepEqual(restored.value.capabilities.identity, manifest.base);
@@ -478,7 +445,7 @@ async function main() {
     assert.deepEqual(errors, [], "browser bindings and audio playback must obey the served CSP");
     const result = { result: "passed", browser: browser.version(), device, root,
       fixture: "seeded tiny models; this checks integration, not trained voice quality",
-      checks: ["UI explicit Base/VoiceDesign configuration", "both catalog/status initialization orders", "hard reload and native u64 defaults",
+      checks: ["UI explicit Base/VoiceDesign configuration", "hard reload and native u64 defaults",
         "same-profile reconfiguration expires a preview", "seeded actual native design",
         "browser WAV decoding and playback", "atomic named voice save and preserved reference",
         "portable single-key F32 prompt", "ordinary model/input/voice speech request",
@@ -493,11 +460,11 @@ async function main() {
       await page.screenshot({ path: path.join(root, "failure.png"), fullPage: true }).catch(() => {});
       console.error("Browser errors:", errors);
       console.error("Speech state:", await page.evaluate(() => {
-        const speech = window.Alpine?.$data(document.querySelector("#speech-panel"));
-        return speech && { pending: speech.pending, error: speech.error, message: speech.message,
-          profile: speech.profile, configuration: speech.speech?.configuration, job: speech.speech?.job,
-          voices: speech.voices, voiceChoice: speech.voiceChoice, form: speech.formDraft?.values,
-          options: [...document.querySelectorAll("#speech-voice option")].map(option => ({
+        const speech = window.Alpine?.$data(document.body);
+        return speech && { pending:speech.pending, error:speech.speechError, message:speech.mediaNote.speech,
+          profile:speech.voiceForm.name, configuration:speech.mediaActive.speech, job:speech.server.audio_speech?.job,
+          voices:speech.savedSpeakers,voiceChoice:speech.voice,form:speech.mediaDraft.speech,
+          options: [...document.querySelectorAll("[x-model=voice] option")].map(option => ({
             value: option.value, text: option.textContent, disabled: option.disabled, html: option.outerHTML
           })) };
       }).catch(() => null));

@@ -249,13 +249,17 @@ async function main() {
     await page.locator("#automatic-overrides-cache_mode-inherit").uncheck();
     assert.equal((await value()).overrides.cache_mode, "host", "an inherited enum value seeds its editor");
 
-    await page.evaluate(() => window.editor.setCapabilities({ default_max_seq_len: 4096,
+    await page.evaluate(() => window.editor.setCapabilities({ model_max_seq_len: 131072, default_max_seq_len: 4096,
       default_kv_format: "q8_0", default_image_kv_format: "bf16" }));
+    const capacity = page.locator("#automatic-overrides-max_seq_len-slider");
+    assert.equal(await capacity.getAttribute("max"), "131072", "the automatic capacity is not the model limit");
     assert.equal(await page.locator("#automatic-overrides-max_seq_len").inputValue(), "4096");
     assert.equal(await page.locator("#automatic-overrides-kv_format").inputValue(), "q8_0");
     assert.equal((await value()).overrides.max_seq_len, undefined, "a resolved automatic hint does not become a saved override");
     await page.locator("#automatic-overrides-max_seq_len-inherit").uncheck();
     assert.equal((await value()).overrides.max_seq_len, 4096);
+    await capacity.press("End");
+    assert.equal((await value()).overrides.max_seq_len, 131072);
     await page.locator("#automatic-overrides-max_seq_len-automatic").click();
     assert.equal((await value()).overrides.max_seq_len, null, "Use automatic still submits reset intent");
     assert.equal(await page.locator("#automatic-overrides-max_seq_len").inputValue(), "4096");
@@ -274,7 +278,10 @@ async function main() {
     assert.equal(await page.locator("#automatic-overrides-kv_format").inputValue(), "bf16", "image input uses the owner's BF16 automatic value");
     await page.locator("#automatic-overrides-kv_format-inherit").uncheck();
     assert.equal((await value()).overrides.kv_format, "bf16");
+    await page.evaluate(() => window.editor.setCapabilities({ model_max_seq_len: 1024, default_max_seq_len: 1024 }));
+    assert.equal(await page.locator("#automatic-overrides-max_seq_len").evaluate(el => el.validity.rangeOverflow), true);
     await page.evaluate(() => window.editor.setCapabilities(null));
+    assert.equal(await capacity.count(), 0);
     assert.equal((await value()).overrides.max_seq_len, 2048, "capability refresh preserves explicit values");
     assert.equal((await value()).overrides.kv_format, "bf16");
 
