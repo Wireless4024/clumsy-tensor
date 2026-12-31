@@ -42,6 +42,36 @@ fn hardware() -> (clumsy_compute::launch::Gpu, clumsy_compute::launch::KernelRes
 }
 
 #[test]
+fn fp8_init_leaves_codes_and_scales_untouched() {
+    use clumsy_compute::memory::Global;
+    use clumsy_kernels_data::block_codec::init::{
+        Fp8InitArgs,
+        clumsy_fp8_init,
+    };
+
+    #[repr(align(16))]
+    struct Aligned([u8; 64]);
+    for (end, scale) in [(0, 0), (32, 32), (33, 48), (47, 48), (48, 48)] {
+        let mut storage = Aligned([0xcc; 64]);
+        let args = Fp8InitArgs {
+            output: Global::new_mut(storage.0.as_mut_ptr()),
+            header: [0x12; 16],
+            grid_tail: [0x34; 16],
+            grid_payload_end: end,
+        };
+        // SAFETY: the sole worker owns the aligned header and any gap up to byte 48.
+        unsafe { clumsy_fp8_init::TYPED.dispatch(args) };
+        let mut expected = [0xcc; 64];
+        expected[..16].fill(0x12);
+        if end != 0 {
+            expected[16..32].fill(0x34);
+            expected[end as usize..scale].fill(0);
+        }
+        assert_eq!(storage.0, expected, "payload end {end}");
+    }
+}
+
+#[test]
 fn fp8_grid_dedicates_blocks_when_full_height_cells_fit_the_grid_limit() {
     use clumsy_compute::encoding::{
         Fp8BlockLayout,

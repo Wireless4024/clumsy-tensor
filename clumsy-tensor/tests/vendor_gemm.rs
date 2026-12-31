@@ -175,6 +175,48 @@ async fn layouts(device: &Device) -> Result<()> {
     }
     Ok(())
 }
+async fn replay_batches(device: &Device) -> Result<()> {
+    use clumsy_tensor::{
+        NativeGraphCapture,
+        TensorMut,
+    };
+
+    for stride in [1, 2] {
+        let mut values = vec![0.5f32; 4 * 16 * 32];
+        let mut lhs = TensorMut::from_slice_on(&values, &[4, 16, 32], device).await?;
+        let rhs = Tensor::from_slice_on(&vec![0.25f32; 4 * 32 * 16 * stride], &[4 * 32 * 16 * stride], device)
+            .await?
+            .view(
+                DynLayout::strided(&[4, 32, 16], &[512 * stride, 16 * stride, stride])?,
+                0,
+            )?;
+        drop(lhs.matmul(&rhs, None).await?);
+        let mut frame = NativeGraphCapture::record(device)?;
+        drop(lhs.matmul(&rhs, None).await?);
+        let before = stats(device).executions;
+        // SAFETY: no provisional outputs escape; this stream runs only the recorded product.
+        unsafe { frame.begin_capture()? };
+        let output = lhs.matmul(&rhs, None).await;
+        let graph = frame.finish();
+        let output = output?;
+        let mut graph = graph?;
+        // Only the non-unit inner stride requires a custom launch and device axes.
+        assert_eq!(stats(device).executions - before, u64::from(stride == 1));
+        for sign in [1., -1.] {
+            for (i, row) in values.chunks_mut(16 * 32).enumerate() {
+                row.fill(sign * i as f32);
+            }
+            lhs.set_slice(&values).await?;
+            // SAFETY: both operands stay live; updates and readbacks use the same stream.
+            unsafe { graph.launch()? };
+            let host = output.to_device(&Device::Cpu).await?;
+            for (i, matrix) in host.as_slice::<f32>()?.chunks(16 * 16).enumerate() {
+                assert!(matrix.iter().all(|&x| x == sign * i as f32 * 8.));
+            }
+        }
+    }
+    Ok(())
+}
 async fn all(cuda: bool) -> Result<()> {
     let device = device(cuda)?;
     let full = Gemm::default();
@@ -204,6 +246,7 @@ async fn all(cuda: bool) -> Result<()> {
     )
     .await?;
     layouts(&device).await?;
+    replay_batches(&device).await?;
     device.synchronize().await
 }
 async fn strided_batches<T: TensorElement + CastImpl<f32> + PartialEq + core::fmt::Debug>(

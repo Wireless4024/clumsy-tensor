@@ -191,11 +191,11 @@ async fn headerless_direct_preserves_block_bytes() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires CUDA and DATA family artifact"]
 async fn cuda_pipeline_retains_existing_bytes() -> Result<()> {
-    run(&Device::cuda(0)?).await
+    run(&clumsy_tensor::DeviceSelector::Cuda(0).open_with_env_images()?).await
 }
 #[cfg(feature = "hip")]
 #[clumsy_compute_macros::test]
 #[ignore = "requires HIP and DATA family artifact"]
 async fn hip_pipeline_retains_existing_bytes() -> Result<()> {
-    run(&Device::hip(0)?).await
+    run(&clumsy_tensor::DeviceSelector::Hip(0).open_with_env_images()?).await
 }

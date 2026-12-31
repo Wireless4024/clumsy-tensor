@@ -13,8 +13,6 @@ use crate::{
     TensorError,
 };
 use anyhow::ensure;
-#[cfg(any(feature = "cuda", feature = "hip"))]
-use clumsy_compute::memory::Global;
 use clumsy_compute::{
     Scalar,
     TypedKernel,
@@ -274,33 +272,21 @@ fn submit<T: Product>(lhs: &Tensor, rhs: &Tensor, prepared: &PreparedMatmul, ope
     #[cfg(any(feature = "cuda", feature = "hip"))]
     macro_rules! native {
         ($a:ident,$b:ident,$variant:ident,$allocation:ty,$vendor:literal, $upload:ident) => {{
-            use clumsy_gpu_driver::UseGuard;
             let device = &$a.device;
-            let stream = device.stream();
             let mut output = <$allocation>::new(bytes, device)?;
             if bytes == 0 {
                 return Ok(Allocation::$variant(output));
             }
             device.context().bind_to_thread()?;
-            let metadata = if prepared.metadata().is_empty() {
-                None
-            } else {
-                Some(device.$upload(prepared.metadata())?)
-            };
             {
                 let (a, _a_guard) = $a.read();
                 let (b, _b_guard) = $b.read();
                 let (out, _out_guard) = output.write();
-                let (axes, _axes_guard) = match &metadata {
-                    Some(data) => data.device_ptr(stream)?,
-                    None => (0, UseGuard::empty()),
-                };
                 let mut args = prepared.gemm(
                     (a + lhs.start_offset() as u64 * size_of::<T>() as u64) as *const T,
                     (b + rhs.start_offset() as u64 * size_of::<T>() as u64) as *const T,
                     out as *mut T,
                 )?;
-                args.axes = Global::new(axes as *const u64);
                 let vendor = {
                     #[cfg(feature=$vendor)]
                     {
@@ -313,32 +299,37 @@ fn submit<T: Product>(lhs: &Tensor, rhs: &Tensor, prepared: &PreparedMatmul, ope
                         false
                     }
                 };
-                if !vendor && let Some(product) = T::native_matrix(args, operation) {
-                    // SAFETY: guards above cover these views for the complete product.
-                    let result = unsafe { launch(device.modules(), device.dense_gemm(), product, prepared) };
-                    match result {
-                        Err(e)
-                            if e.is::<clumsy_kernels::autotune::NoApplicableCandidate>()
-                                && matches!(T::DTYPE, DType::F8E4M3FN | DType::F8E5M2) =>
-                        {
-                            return Err(TensorError::UnsupportedOperation {
-                                operation: "FP8 GEMM",
-                                dtype: T::DTYPE,
+                if !vendor {
+                    super::with_device_axes(
+                        prepared,
+                        |axes| device.$upload(axes),
+                        |axes| {
+                            args.axes = axes;
+                            if let Some(product) = T::native_matrix(args, operation) {
+                                // SAFETY: the input, output and axes guards cover the complete product.
+                                match unsafe { launch(device.modules(), device.dense_gemm(), product, prepared) } {
+                                    Err(e)
+                                        if e.is::<clumsy_kernels::autotune::NoApplicableCandidate>()
+                                            && matches!(T::DTYPE, DType::F8E4M3FN | DType::F8E5M2) =>
+                                    {
+                                        Err(TensorError::UnsupportedOperation {
+                                            operation: "FP8 GEMM",
+                                            dtype: T::DTYPE,
+                                        }
+                                        .into())
+                                    }
+                                    result => result,
+                                }
+                            } else {
+                                device.with_module(&clumsy_kernels::NN, |rt| {
+                                    let entry = T::select(&args, operation, Some(rt))?;
+                                    // SAFETY: same guarded operands, batch mapping and disjoint output.
+                                    unsafe { rt.launch(&entry, &args, &())? };
+                                    Ok(())
+                                })
                             }
-                            .into());
-                        }
-                        result => result?,
-                    }
-                } else if !vendor {
-                    device.with_module(&clumsy_kernels::NN, |rt| {
-                        let entry = T::select(&args, operation, Some(rt))?;
-                        // SAFETY: the packet retains these guarded origins,
-                        // the device batch mapping and fresh disjoint output.
-                        unsafe {
-                            rt.launch(&entry, &args, &())?;
-                        }
-                        Ok(())
-                    })?;
+                        },
+                    )?;
                 }
             }
             device.context().check_err()?;

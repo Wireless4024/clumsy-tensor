@@ -18,6 +18,45 @@ use clumsy_compute::memory::{
 };
 /// Codec registrations exported by this device image.
 pub struct Codecs;
+/// Known metadata travels in the launch packet. Unlike the encoder, this
+/// also runs for empty storage and imports, which have no payload launch.
+#[cfg(not(clumsy_spirv))]
+pub mod init {
+    use super::*;
+
+    #[repr(C)]
+    #[derive(clumsy_compute::KernelArg)]
+    pub struct Fp8InitArgs {
+        pub output: Global<u8, ReadWrite>,
+        pub header: [u8; 16],
+        pub grid_tail: [u8; 16],
+        /// Zero for a tensor scale. For a grid, the byte offset just after
+        /// the last code (at least 32, even for an empty grid).
+        pub grid_payload_end: u64,
+    }
+
+    #[clumsy_compute::kernel(plan)]
+    pub fn plan(_: &Fp8InitArgs, _: &(), context: &LaunchContext<'_>) -> clumsy_compute::launch::PlanResult {
+        clumsy_compute::launch::LaunchPlan::linear(1, 1, 1, context)
+    }
+
+    /// # Safety
+    /// One worker owns the aligned 16-byte header or both aligned halves
+    /// of the grid header and the gap up to the aligned scale table.
+    #[clumsy_compute::kernel(launch = plan)]
+    pub unsafe fn clumsy_fp8_init(args: Fp8InitArgs) {
+        args.output.store(args.header);
+        if args.grid_payload_end != 0 {
+            args.output.offset_elements(16).store(args.grid_tail);
+            let mut i = args.grid_payload_end as usize;
+            while i & 15 != 0 {
+                args.output.set(i, 0);
+                i += 1;
+            }
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct Fp8HeaderArgs {

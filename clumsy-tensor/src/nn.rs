@@ -230,6 +230,24 @@ pub async fn gemm(lhs: &Tensor, rhs: &Tensor, operation: Gemm) -> Result<Tensor>
     }
 }
 
+/// Vendor GEMM walks the host table. Only a custom launch needs a device
+/// address, held under its stream guard through all trials and split passes.
+#[cfg(any(feature = "cuda", feature = "hip"))]
+fn with_device_axes<B: clumsy_gpu_driver::GpuBackend>(
+    prepared: &PreparedMatmul,
+    upload: impl FnOnce(&[u64]) -> Result<clumsy_gpu_driver::Buffer<B, u64>>,
+    submit: impl FnOnce(clumsy_compute::memory::Global<u64>) -> Result<()>,
+) -> Result<()> {
+    use clumsy_compute::memory::Global;
+
+    if prepared.metadata().is_empty() {
+        return submit(Global::new(core::ptr::null()));
+    }
+    let axes = upload(prepared.metadata())?;
+    let (ptr, _guard) = axes.device_ptr(axes.stream())?;
+    submit(Global::new(ptr as *const u64))
+}
+
 fn prepare(lhs: &Tensor, rhs: &Tensor) -> Result<PreparedMatmul, TensorError> {
     PreparedMatmul::new(lhs.layout(), rhs.layout()).map_err(|error| match error {
         PrepareError::Layout(error) => TensorError::Layout(error),

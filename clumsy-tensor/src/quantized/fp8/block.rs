@@ -16,25 +16,15 @@ use clumsy_compute::encoding::{
     Fp8Grid,
 };
 
-async fn allocate(layout: Fp8BlockLayout, device: &Device) -> Result<(Allocation, Tensor)> {
-    let format = crate::StorageFormat::Encoded(QuantizedFormat::BlockScaledF8E4M3FN(layout));
-    let mut output = Allocation::new_format(layout.byte_len()?, format, device.as_ref()).await?;
-    let header = Tensor::from_slice_on(&layout.header()?, &[FP8_GRID_HEADER_BYTES], device).await?;
-    crate::data::copy_into(&header, &mut output, 0).await?;
-    let payload_end = FP8_GRID_HEADER_BYTES + layout.values()?;
-    let padding = payload_end..layout.scale_offset()?;
-    match &mut output {
-        #[cfg(feature = "dynamic")]
-        Allocation::Dynamic(allocation) if !padding.is_empty() => {
-            let zeros = [0u8; 15];
-            let mut pad = allocation.region(padding.clone(), format)?;
-            // SAFETY: this unpublished allocation owns the entire gap up to
-            // the next 16-byte boundary; no codes or scales are overwritten.
-            unsafe { pad.write(&zeros[..padding.len()]).await? };
-        }
-        _ if padding.is_empty() => {}
-        _ => crate::data::fill_allocation(&mut output, payload_end, padding.len(), 0u8)?,
-    }
+async fn allocate(layout: Fp8BlockLayout, device: &Device) -> Result<(Allocation, Option<Tensor>)> {
+    let format = QuantizedFormat::BlockScaledF8E4M3FN(layout);
+    let mut output = Allocation::new_format(
+        layout.byte_len()?,
+        crate::StorageFormat::Encoded(format),
+        device.as_ref(),
+    )
+    .await?;
+    let header = super::write_header(&mut output, format, &layout.header()?).await?;
     Ok((output, header))
 }
 
@@ -103,7 +93,7 @@ async fn quantize_fp8_grid(input: &Tensor, grid: Fp8Grid) -> Result<Tensor> {
         match input.device() {
             #[cfg(feature = "dynamic")]
             crate::DeviceRef::Dynamic(_) => {
-                super::super::dispatch::shader::encode(&source, Some(&_header), format, &mut output).await?;
+                super::super::dispatch::shader::encode(&source, _header.as_ref(), format, &mut output).await?;
             }
             _ => super::super::dispatch::encode_fp8_grid(&source, layout, &mut output)?,
         }
