@@ -403,8 +403,8 @@ pub struct HalfImage {
     pub split_bf16_f32: bool,
     /// Packed partition worker, in addition to the general path.
     pub split_packed_bf16_f32: bool,
-    /// K-contiguous B with a word-aligned column pitch.
-    pub split_bt_words: bool,
+    /// The image exports this build's [`split::BT_PARTS`] worker.
+    pub split_bt: bool,
     /// Word copies across incomplete K partitions and odd right edges.
     pub split_edges: bool,
     /// A single wave owns a complete 16×16 partition tile.

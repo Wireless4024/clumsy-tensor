@@ -166,6 +166,8 @@ pub unsafe trait Stage: Copy {
     /// copies pairs along N for `Xor8` or `RowPairs` (even valid width),
     /// or along K for `Columns16Xor8` (any number of valid columns).
     /// [`Identity::masked_words`] also allows a single final column.
+    /// [`Identity::masked_bt`] takes `Columns16Xor8` with just 2-byte
+    /// pitch alignment. Both masked stages still require whole K groups.
     /// Cells are 32-bit (`Xor8`, `Columns16Xor4`), 16-bit (`Rows`, `RowPairs`, `Xor8`, `Columns16Xor8`)
     /// or bytes (`Rows`, `Xor16`, `Columns16`, `Columns64`). The column
     /// stride is one, except that
@@ -404,8 +406,9 @@ impl<const COLS: usize> ColumnPacket<COLS> {
 }
 
 /// Stages the stored element unchanged.
+/// `ALIGN` is the source pitch alignment in bytes for packed copies.
 #[derive(Clone, Copy)]
-pub struct Identity<T, const WORDS: bool = false, const MASKED: bool = false>(PhantomData<T>);
+pub struct Identity<T, const ALIGN: usize = 16, const MASKED: bool = false>(PhantomData<T>);
 
 impl<T> Default for Identity<T> {
     fn default() -> Self {
@@ -416,12 +419,17 @@ impl<T> Default for Identity<T> {
 impl<T> Identity<T> {
     /// Stage pairs of 16-bit values when the pitch or tail rules out
     /// aligned 16-byte copies. Choose once for the entire contraction.
-    pub const fn words() -> Identity<T, true> {
+    pub const fn words() -> Identity<T, 4> {
         Identity(PhantomData)
     }
 
     /// Copy aligned words and zero the missing half of the final word.
-    pub const fn masked_words() -> Identity<T, true, true> {
+    pub const fn masked_words() -> Identity<T, 4, true> {
+        Identity(PhantomData)
+    }
+
+    /// Stage K-contiguous 16-bit columns without assuming word alignment.
+    pub const fn masked_bt() -> Identity<T, 2, true> {
         Identity(PhantomData)
     }
 }
@@ -503,7 +511,7 @@ unsafe fn copy_row_words<const COLS: usize, const N: usize, const MASKED: bool, 
 // publishing any: copying a word at a time serializes reads behind stores.
 #[cfg(not(clumsy_spirv))]
 #[inline(always)]
-unsafe fn copy_bt<const COLS: usize, const N: usize, const WORDS: bool, T: MemoryValue>(
+unsafe fn copy_bt<const COLS: usize, const N: usize, const ALIGN: usize, T: MemoryValue>(
     src: Panel<T>,
     dst: impl Memory<T, Access = ReadWrite>,
     index: usize,
@@ -514,7 +522,7 @@ unsafe fn copy_bt<const COLS: usize, const N: usize, const WORDS: bool, T: Memor
         let input = src.source.offset_elements(src.origin + offset as usize);
         core::array::from_fn(|i| {
             let packet = input.offset_elements(i * 16);
-            if WORDS {
+            if ALIGN < 16 {
                 unsafe { packet.load_unaligned() }
             } else {
                 unsafe { packet.load_aligned() }
@@ -532,8 +540,8 @@ unsafe fn copy_bt<const COLS: usize, const N: usize, const WORDS: bool, T: Memor
 // SAFETY: both partitions cover the panel once; whole packets are used
 // only for aligned, contiguous rows. The sealed arithmetic scalars encode
 // zero as all-zero bits (including decimal scale), so absent rows can use zfill.
-unsafe impl<T: MemoryValue + crate::ArithmeticIdentity, const WORDS: bool, const MASKED: bool> Stage
-    for Identity<T, WORDS, MASKED>
+unsafe impl<T: MemoryValue + crate::ArithmeticIdentity, const ALIGN: usize, const MASKED: bool> Stage
+    for Identity<T, ALIGN, MASKED>
 {
     type Source = T;
     type Staged = T;
@@ -556,16 +564,16 @@ unsafe impl<T: MemoryValue + crate::ArithmeticIdentity, const WORDS: bool, const
         const {
             if PACKETS {
                 assert!(matches!(size_of::<T>(), 1 | 2 | 4) && (COLS * size_of::<T>()).is_multiple_of(16));
-                assert!(!WORDS || (size_of::<T>() == 2 && ROWS.is_multiple_of(4)));
+                assert!(ALIGN == 16 || (size_of::<T>() == 2 && ROWS.is_multiple_of(4)));
             }
         }
         #[cfg(not(clumsy_spirv))]
         {
             let pitch = src.strides[0];
-            let words = PACKETS && WORDS;
+            let words = PACKETS && ALIGN < 16;
             let wide_pair = PACKETS
                 && ROWS * COLS == WIDTH * 16
-                && (!WORDS || ROWS.is_multiple_of(8))
+                && (ALIGN == 16 || ROWS.is_multiple_of(8))
                 && matches!(src.layout, PanelLayout::RowPairs);
             let pack = if wide_pair {
                 16
@@ -579,7 +587,8 @@ unsafe impl<T: MemoryValue + crate::ArithmeticIdentity, const WORDS: bool, const
                 let count = ROWS * COLS / pack;
                 // CUDA's swizzled packets use cp.async below. Synchronous
                 // copies can hold the packet while the other operand issues.
-                let swizzled = cfg!(any(clumsy_host, clumsy_hip)) && !WORDS && matches!(src.layout, PanelLayout::Xor8);
+                let swizzled =
+                    cfg!(any(clumsy_host, clumsy_hip)) && ALIGN == 16 && matches!(src.layout, PanelLayout::Xor8);
                 if PACKETS
                     && size_of::<T>() == 2
                     && count == WIDTH
@@ -601,15 +610,15 @@ unsafe impl<T: MemoryValue + crate::ArithmeticIdentity, const WORDS: bool, const
                 // both K halves across the pipeline spills the 64-column tiles.
                 if !cfg!(clumsy_cuda)
                     && PACKETS
-                    && (ROWS == 32 || WORDS && ROWS == 16)
+                    && (ROWS == 32 || words && ROWS == 16)
                     && WIDTH == 2 * COLS
                     && matches!(src.layout, PanelLayout::Columns16Xor8)
                 {
                     // Keep exactly the live packets in registers, even for K16.
                     if ROWS == 32 {
-                        unsafe { copy_bt::<COLS, 2, WORDS, _>(src, dst, index as usize) };
+                        unsafe { copy_bt::<COLS, 2, ALIGN, _>(src, dst, index as usize) };
                     } else {
-                        unsafe { copy_bt::<COLS, 1, WORDS, _>(src, dst, index as usize) };
+                        unsafe { copy_bt::<COLS, 1, ALIGN, _>(src, dst, index as usize) };
                     }
                     next();
                     return;
@@ -630,7 +639,15 @@ unsafe impl<T: MemoryValue + crate::ArithmeticIdentity, const WORDS: bool, const
                                     unsafe { src.anchor(pack).cp_async_zfill(&target, pack, 0) };
                                 } else {
                                     let offset = col as u32 * src.strides[1] + row as u32;
-                                    unsafe { base.offset_elements(offset as usize).cp_async(&target, pack) };
+                                    let input = base.offset_elements(offset as usize);
+                                    if PACKETS && ALIGN == 2 {
+                                        // A pair of halves needs only element alignment, unlike
+                                        // a four-byte async copy. Both halves lie in this K panel.
+                                        let pair = unsafe { input.load_aligned::<[u16; 2]>() };
+                                        unsafe { target.store_aligned(pair) };
+                                    } else {
+                                        unsafe { input.cp_async(&target, pack) };
+                                    }
                                 }
                             } else {
                                 unsafe {
@@ -1153,6 +1170,8 @@ mod tests {
                 unsafe {
                     if pitch.is_multiple_of(8) && (bt || cols.is_multiple_of(8)) {
                         Identity::default().fill::<32, N, 128, true>(lane, src, dst, next);
+                    } else if bt && !pitch.is_multiple_of(2) {
+                        Identity::masked_bt().fill::<32, N, 128, true>(lane, src, dst, next);
                     } else if !bt && !cols.is_multiple_of(2) {
                         Identity::masked_words().fill::<32, N, 128, true>(lane, src, dst, next);
                     } else {
@@ -1177,6 +1196,8 @@ mod tests {
         check::<32>(Xor8, 48, 17, 32);
         check::<64>(Columns16Xor8, 40, 32, 55);
         check::<64>(Columns16Xor8, 34, 32, 55);
+        check::<64>(Columns16Xor8, 33, 32, 55);
+        check::<32>(Columns16Xor8, 33, 32, 31);
         for layout in [Xor8, RowPairs] {
             check::<32>(layout, 48, 32, 24);
             check::<32>(layout, 42, 32, 10);

@@ -201,8 +201,8 @@ fn nn_words<D>(args: &GemmArgs<BF16, BF16, D>) -> bool {
     !(args.n | args.rhs_strides[0]).is_multiple_of(8)
 }
 
-// Whole-panel copies, in preference order. The word export only handles BT;
-// the ordinary NN export selects its own copy width.
+// Rank only whole-panel copies here. BT has a separate entry for word
+// copies, whereas the ordinary NN entry chooses its own copy width.
 #[cfg(clumsy_host)]
 fn packet_worker<D>(
     args: &GemmArgs<BF16, BF16, D>,
@@ -214,8 +214,8 @@ fn packet_worker<D>(
     let bt = args.rhs_strides[0] == 1;
     if !prefer_words && image.split_packed_bf16_f32 && packed::eligible(args, parts, panel, false) {
         Some((clumsy_gemm_bf16_f32_packed_parts::TYPED, !bt && nn_words(args)))
-    } else if bt && image.split_bt_words && packed::eligible(args, parts, panel, true) {
-        Some((clumsy_gemm_bf16_f32_bt_word_parts::TYPED, true))
+    } else if bt && image.split_bt && packed::eligible(args, parts, panel, true) {
+        Some((BT_PARTS, true))
     } else {
         None
     }
@@ -379,7 +379,7 @@ fn vector_plan<const MAX: u32, D, A, O>(
         }
     }
     let edge = image.split_edges && edges(args, small);
-    let prefer_words = crosses && small.depth == 64 && image.split_bt_words;
+    let prefer_words = crosses && small.depth == 64 && image.split_bt;
     let paired = (can_pair(gpu) && args.n > SMALL as u32).then(|| packet_panel(gpu, bt, LARGE));
     let general_cost = (!bt).then(|| {
         let wide = |base: Global<BF16>, pitch: u32| base.is_aligned_by(16) && pitch.is_multiple_of(8);
@@ -548,7 +548,7 @@ impl<O> SplitK<O> {
         let b_crosses = crosses_sector(args.rhs, b_pitch);
         // A K64 row starting halfway through a 32-byte sector costs extra
         // L2 reads. Only the split can switch a wide BT copy to words.
-        let bt_words = bt && pipelined && image.split_bt_words && args.m.min(args.n) >= SMALL as u32 && b_crosses;
+        let bt_words = bt && pipelined && image.split_bt && args.m.min(args.n) >= SMALL as u32 && b_crosses;
         let wave = |parts| can_pair(gpu) && image.split_wave && gpu.subgroup_size == 32 && wave_eligible(args, parts);
         let paired = |parts| packet_worker(args, image, panel(LARGE), parts, false).map(|(worker, _)| worker);
 
@@ -708,6 +708,10 @@ impl<O> SplitK<O> {
             (SMALL, worker)
         } else if edge {
             (SMALL, clumsy_gemm_bf16_f32_edge_parts::TYPED)
+        } else if image.split_bt && odd_columns(args, panel(SMALL)) {
+            // Substitute for the general worker only after choosing its K16
+            // boundaries. The aligned-packet cost model would change the tree.
+            (SMALL, BT_PARTS)
         } else {
             (SMALL, clumsy_gemm_bf16_f32_parts::TYPED)
         };
@@ -788,27 +792,27 @@ fn workers<'a, D, O: Copy>(
         && split_image(a, Some(image)).is_some()
         && a.len <= cell_budget(a, units) / u64::from(parts)
         && jobs(a, Panels::native(SMALL, SMALL, Some(gpu))).is_ok_and(|n| n <= u64::from(GROUPS_PER_UNIT) * units);
-    let packets = |cols, words| {
+    let packets = |cols, bt_only| {
         (cols == SMALL || can_pair(gpu))
-            && (if words {
-                image.split_bt_words && bt
+            && (if bt_only {
+                image.split_bt && bt
             } else {
                 image.split_packed_bf16_f32
             })
-            && packed::eligible(a, parts, packet_panel(gpu, bt, cols), words)
+            && split_packets(a, parts, packet_panel(gpu, bt, cols), bt_only)
     };
     allowed
         .then(|| {
             [
                 (packets(SMALL, false), SMALL, clumsy_gemm_bf16_f32_packed_parts::TYPED),
-                (packets(SMALL, true), SMALL, clumsy_gemm_bf16_f32_bt_word_parts::TYPED),
+                (packets(SMALL, true), SMALL, BT_PARTS),
                 (
                     image.split_edges && edges(a, packet_panel(gpu, bt, SMALL)),
                     SMALL,
                     clumsy_gemm_bf16_f32_edge_parts::TYPED,
                 ),
                 (packets(LARGE, false), LARGE, clumsy_gemm_bf16_f32_packed_parts::TYPED),
-                (packets(LARGE, true), LARGE, clumsy_gemm_bf16_f32_bt_word_parts::TYPED),
+                (packets(LARGE, true), LARGE, BT_PARTS),
                 (
                     image.split_wave && can_pair(gpu) && gpu.subgroup_size == 32 && wave_eligible(a, parts),
                     NARROW,
@@ -1045,8 +1049,28 @@ pub unsafe fn clumsy_gemm_bf16_f32_edge_parts(a: PartialArgs) {
     }
 }
 
+/// Whether this build's split-K BT worker also accepts odd column pitches.
+pub const ODD_BT: bool = clumsy_compute::clumsy_config_select! {
+    /// Include element-aligned K-contiguous B copies in Fast BF16 split K.
+    "clumsy.gemm.bf16.odd_bt";
+    On => { true },
+    #[default]
+    Off => { false },
+};
+
 #[clumsy_compute::kernel(plan)]
-fn plan_packed_parts<const BT_WORDS: bool>(
+fn odd_columns<D>(args: &GemmArgs<BF16, BF16, D>, p: Panels) -> bool {
+    let [k, n] = args.rhs_strides;
+    ODD_BT && p.cols == SMALL && !n.is_multiple_of(2) && packet_layout(args, p, [n, k], 2)
+}
+
+#[clumsy_compute::kernel(plan)]
+fn split_packets<D>(args: &GemmArgs<BF16, BF16, D>, parts: u32, p: Panels, bt_only: bool) -> bool {
+    packed::eligible(args, parts, p, bt_only) || (bt_only && odd_columns(args, p))
+}
+
+#[clumsy_compute::kernel(plan)]
+fn plan_packed_parts<const BT_ONLY: bool>(
     a: &PartialArgs,
     _: &(),
     context: &clumsy_compute::launch::LaunchContext<'_>,
@@ -1057,7 +1081,7 @@ fn plan_packed_parts<const BT_WORDS: bool>(
         return Err(LaunchError::InvalidWork("paired tiles require HIP"));
     }
     packed::plan::<_, SMALL>(a, a.cols as usize, context, |p| {
-        packed::eligible(&a.matrix, a.parts, p, BT_WORDS)
+        split_packets(&a.matrix, a.parts, p, BT_ONLY)
     })
 }
 
@@ -1079,21 +1103,39 @@ pub unsafe fn clumsy_gemm_bf16_f32_packed_parts(a: PartialArgs) {
     }
 }
 
-/// As [`clumsy_gemm_bf16_f32_packed_parts`], with word-aligned K-contiguous B.
-/// # Safety
-/// Use the plan for these exact views. B requires unit K stride and an
-/// even column pitch in elements. Both input origins remain 16-byte aligned.
-#[clumsy_compute::kernel(launch = plan_packed_parts::<true>, max_threads = WORKGROUP_SIZE, min_blocks = BOUNDED_BLOCKS)]
-pub unsafe fn clumsy_gemm_bf16_f32_bt_word_parts(a: PartialArgs) {
-    // SAFETY: each full K panel consists of aligned pairs, even in the last column.
-    unsafe {
-        if !cfg!(clumsy_cuda) && a.cols == LARGE as u32 {
-            packed::run!(a, BF16, SMALL, LARGE, true, Identity::words());
-        } else {
-            packed::run!(a, BF16, SMALL, SMALL, true, Identity::words());
+// The symbol identifies the image's alignment contract. A host built with
+// odd pitches enabled must never bind a word-only image to its wider plan.
+macro_rules! bt_parts {
+    ($name:ident) => {
+        /// The single K-contiguous B entry expected in the loaded image.
+        #[cfg(clumsy_host)]
+        pub const BT_PARTS: Worker = $name::TYPED;
+
+        /// Stage K-contiguous B along K. Choose the copy width before the K loop.
+        /// # Safety
+        /// Use the plan for these exact views with 16-byte aligned origins and A
+        /// rows. Even pitches require whole K panels per partition. Odd pitches
+        /// require [`ODD_BT`] and 32×32 tiles and allow a short final panel.
+        #[clumsy_compute::kernel(launch = plan_packed_parts::<true>, max_threads = WORKGROUP_SIZE, min_blocks = BOUNDED_BLOCKS)]
+        pub unsafe fn $name(a: PartialArgs) {
+            // SAFETY: only a whole, word-aligned partition can pair column tiles.
+            unsafe {
+                if !cfg!(clumsy_cuda) && a.cols == LARGE as u32 {
+                    packed::run!(a, BF16, SMALL, LARGE, true, Identity::words());
+                } else if ODD_BT && !a.matrix.rhs_strides[1].is_multiple_of(2) {
+                    packed::run!(a, BF16, SMALL, SMALL, true, Identity::masked_bt());
+                } else {
+                    packed::run!(a, BF16, SMALL, SMALL, true, Identity::words());
+                }
+            }
         }
-    }
+    };
 }
+
+#[clumsy_compute::clumsy_config_cfg("clumsy.gemm.bf16.odd_bt" = "On")]
+bt_parts!(clumsy_gemm_bf16_f32_bt_parts);
+#[clumsy_compute::clumsy_config_cfg(not("clumsy.gemm.bf16.odd_bt" = "On"))]
+bt_parts!(clumsy_gemm_bf16_f32_bt_word_parts);
 
 #[repr(C)]
 #[derive(Clone, Copy, clumsy_compute::KernelArg)]

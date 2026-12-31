@@ -18,7 +18,7 @@ use crate::{
         packed,
         reduced,
         split::{
-            clumsy_gemm_bf16_f32_bt_word_parts,
+            BT_PARTS,
             clumsy_gemm_bf16_f32_edge_parts,
             clumsy_gemm_bf16_f32_packed_parts,
             clumsy_gemm_bf16_f32_parts,
@@ -80,7 +80,7 @@ impl ImageFact for HalfImage {
             split_bf16: parts && exported(image, clumsy_gemm_sum_bf16::TYPED.name())?,
             split_bf16_f32: parts && exported(image, clumsy_gemm_sum_f32::TYPED.name())?,
             split_packed_bf16_f32: exported(image, clumsy_gemm_bf16_f32_packed_parts::TYPED.name())?,
-            split_bt_words: exported(image, clumsy_gemm_bf16_f32_bt_word_parts::TYPED.name())?,
+            split_bt: exported(image, BT_PARTS.name())?,
             split_edges: exported(image, clumsy_gemm_bf16_f32_edge_parts::TYPED.name())?,
             split_wave: exported(image, clumsy_gemm_bf16_f32_wave_parts::TYPED.name())?,
         })

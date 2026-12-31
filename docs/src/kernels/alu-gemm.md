@@ -471,8 +471,8 @@ Their preferred copies require equal numbers of whole K panels per partition:
 | Transposed (unit K stride) | Even column pitch in elements | K64 | K16, or K32 for paired tiles |
 | Row-major (unit N stride) | Even N and even row pitch in elements | K64 | K32 |
 
-For transposed B, the word-copy entry reads pairs along K when the column
-pitch prevents 16-byte copies. Even when both widths work, CUDA prefers
+For transposed B with an even column pitch, the BT entry reads pairs along
+K when the pitch prevents 16-byte copies. Even when both widths work, CUDA prefers
 pairs for a single row if B columns can start between 32-byte sector
 boundaries. For matrices, require at least one full 32×32 tile. If B
 columns can cross sectors and the unsplit grid exceeds ¾ tile per SM,
@@ -482,10 +482,14 @@ A rows must also cross sectors. Count one slot per SM per round of
 workgroups: the split grid must fill at least 5/6 of the slots or cover
 more than one and a half rounds.
 
-If a partition ends in a short panel or row-major B has odd N, the edge
-entry can still read pairs along either contiguous axis with an even pitch.
-It copies a lone final column without reading past it, and gathers just
-the short K panel of each 32×32 tile.
+An odd column pitch puts adjacent BT columns on different halves of a word.
+By default these products keep the general split worker. With the
+[odd-pitch option](build-configuration.md#odd-column-pitches-in-bf16-split-k),
+the BT worker selects element-aligned loads before the K loop and keeps
+the general worker's K16 partition boundaries. With an even pitch in either
+layout, the edge worker can copy a lone final column without reading past it.
+Both use 32×32 tiles for short panels and gather only the incomplete panel
+at the end of each partition, if any.
 For example, K = 5145 split four ways gives 81, 81, 80 and 80 K16 steps;
 the final step uses nine real terms.
 

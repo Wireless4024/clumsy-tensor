@@ -488,6 +488,10 @@ fn split_k<B: NativeLoader>() {
             DenseGemm,
             Product,
         },
+        nn::gemm::split::{
+            BT_PARTS,
+            ODD_BT,
+        },
     };
 
     let (mut modules, stream) = native::<B>();
@@ -517,6 +521,7 @@ fn split_k<B: NativeLoader>() {
         (17, 48, 2176, None),
         (17, 42, 2176, None),
         (bt_rows, 35, 2089, Some(1)),
+        (bt_rows, 35, 2089, Some(0)),
         (17, 35, 2089, None),
         (17, 35, 2049, None),
         (17, 35, 127, Some(0)),
@@ -592,19 +597,26 @@ fn split_k<B: NativeLoader>() {
             {
                 // A two-element pad forces word copies. A busy grid can
                 // favor the masked worker even with whole K panels.
-                let words = matches!(
-                    s.partial.name(),
-                    "clumsy_gemm_bf16_f32_bt_word_parts" | "clumsy_gemm_bf16_f32_edge_parts"
-                );
-                assert_eq!(words, image.split_bt_words || image.split_edges);
+                let words =
+                    s.partial.name() == BT_PARTS.name() || s.partial.name() == "clumsy_gemm_bf16_f32_edge_parts";
+                assert_eq!(words, image.split_bt || image.split_edges);
             }
             if !k.is_multiple_of(16)
                 && let Some(s) = split
             {
-                assert_eq!(
-                    s.partial.name() == "clumsy_gemm_bf16_f32_edge_parts",
-                    edge && image.split_edges
-                );
+                if bt_padding == Some(0) {
+                    let expected = if ODD_BT && image.split_bt {
+                        BT_PARTS.name()
+                    } else {
+                        "clumsy_gemm_bf16_f32_parts"
+                    };
+                    assert_eq!(s.partial.name(), expected);
+                } else {
+                    assert_eq!(
+                        s.partial.name() == "clumsy_gemm_bf16_f32_edge_parts",
+                        edge && image.split_edges
+                    );
+                }
             }
             // SAFETY: padded A, B allocated through its last strided element, disjoint guarded output.
             // All allocations remain live through readback.
