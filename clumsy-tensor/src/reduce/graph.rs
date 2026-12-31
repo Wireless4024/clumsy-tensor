@@ -51,7 +51,7 @@ async fn sum(value: &Tensor, dims: &[usize]) -> Result<Tensor> {
     // A scalar kernel reduction starts with +0 even for a single element.
     // The general Tensor reduction's equal-shape fast path is an identity.
     if value.layout().dims().eq(dims.iter().copied()) {
-        crate::data::scalar_like(value, 0.).await?.add(value).await
+        crate::data::scalar_like(value, 0u8).await?.add(value).await
     } else {
         crate::reduce::sum_to_shape(value, dims).await
     }

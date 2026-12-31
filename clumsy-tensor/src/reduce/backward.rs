@@ -54,7 +54,7 @@ impl SingleRule<1> for Extreme {
         let (selected, _, count) = extreme_parts(input, output).await?;
         let sum = crate::reduce::sum_to_shape(
             &selected
-                .where_cond(value, &crate::data::scalar_like(value, 0.).await?)
+                .where_cond(value, &crate::data::scalar_like(value, 0u8).await?)
                 .await?,
             &output.layout().dims().collect::<Vec<_>>(),
         )

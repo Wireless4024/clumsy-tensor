@@ -13,7 +13,7 @@ To regenerate after an intentional declaration change, prefix that command with
 The declared ragged matrix is the supported rule. There is no implied product
 of operations and dtypes, and a forward entry does not imply an adjoint. These
 are raw entry signatures: Tensor endpoints, packet admission and installed
-device images can impose further restrictions.
+device images can impose further restrictions. Decimal entries are CPU only.
 
 `T` is the value storage type for single-parameter packets. The tracked maximum
 also writes a U8 winner per window. In `PoolBackwardArgs<T, S>`, `T` stores the
@@ -23,7 +23,7 @@ In `ResizeBackwardArgs<T>` `T` stores incoming and outgoing gradients. In
 and `O` the resulting gradient. In `BicubicArgs<T, C>`, `T` stores source/output
 and `C` stores coefficients. Dtype parameters below follow that order.
 
-Declared entries: 113.
+Declared entries: 119.
 
 | Entry | Packet | Dtype parameters |
 | --- | --- | --- |
@@ -48,6 +48,8 @@ Declared entries: 113.
 | `clumsy_col2im_u32` | `ColumnsArgs<T>` | U32 |
 | `clumsy_col2im_u8` | `ColumnsArgs<T>` | U8 |
 | `clumsy_conv1d_bf16` | `Conv1dArgs<T>` | BF16 |
+| `clumsy_conv1d_decimal128` | `Conv1dArgs<T>` | BigDecimal { limbs: 3 } |
+| `clumsy_conv1d_decimal512` | `Conv1dArgs<T>` | BigDecimal { limbs: 15 } |
 | `clumsy_conv1d_f16` | `Conv1dArgs<T>` | F16 |
 | `clumsy_conv1d_f32` | `Conv1dArgs<T>` | F32 |
 | `clumsy_conv1d_f64` | `Conv1dArgs<T>` | F64 |
@@ -66,6 +68,8 @@ Declared entries: 113.
 | `clumsy_conv_input_backward_bf16` | `ConvBackwardArgs<T, G, O>` | BF16, BF16, BF16 |
 | `clumsy_conv_input_backward_bf16_f32` | `ConvBackwardArgs<T, G, O>` | BF16, F32, F32 |
 | `clumsy_conv_input_backward_bf16_f32_bf16` | `ConvBackwardArgs<T, G, O>` | BF16, F32, BF16 |
+| `clumsy_conv_input_backward_decimal128` | `ConvBackwardArgs<T, G, O>` | BigDecimal { limbs: 3 }, BigDecimal { limbs: 3 }, BigDecimal { limbs: 3 } |
+| `clumsy_conv_input_backward_decimal512` | `ConvBackwardArgs<T, G, O>` | BigDecimal { limbs: 15 }, BigDecimal { limbs: 15 }, BigDecimal { limbs: 15 } |
 | `clumsy_conv_input_backward_f16_f32` | `ConvBackwardArgs<T, G, O>` | F16, F32, F32 |
 | `clumsy_conv_input_backward_f32` | `ConvBackwardArgs<T, G, O>` | F32, F32, F32 |
 | `clumsy_conv_input_backward_f64` | `ConvBackwardArgs<T, G, O>` | F64, F64, F64 |
@@ -88,6 +92,8 @@ Declared entries: 113.
 | `clumsy_conv_weight_backward_bf16` | `ConvBackwardArgs<T, G, O>` | BF16, BF16, BF16 |
 | `clumsy_conv_weight_backward_bf16_f32` | `ConvBackwardArgs<T, G, O>` | BF16, F32, F32 |
 | `clumsy_conv_weight_backward_bf16_f32_bf16` | `ConvBackwardArgs<T, G, O>` | BF16, F32, BF16 |
+| `clumsy_conv_weight_backward_decimal128` | `ConvBackwardArgs<T, G, O>` | BigDecimal { limbs: 3 }, BigDecimal { limbs: 3 }, BigDecimal { limbs: 3 } |
+| `clumsy_conv_weight_backward_decimal512` | `ConvBackwardArgs<T, G, O>` | BigDecimal { limbs: 15 }, BigDecimal { limbs: 15 }, BigDecimal { limbs: 15 } |
 | `clumsy_conv_weight_backward_f16_f32` | `ConvBackwardArgs<T, G, O>` | F16, F32, F32 |
 | `clumsy_conv_weight_backward_f32` | `ConvBackwardArgs<T, G, O>` | F32, F32, F32 |
 | `clumsy_conv_weight_backward_f64` | `ConvBackwardArgs<T, G, O>` | F64, F64, F64 |

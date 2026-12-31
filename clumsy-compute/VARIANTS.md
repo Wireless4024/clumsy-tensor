@@ -48,7 +48,11 @@ use `Tensor::apply` directly. The compute-owned
 operation and variant types are re-exported by `clumsy_tensor`;
 there is no second Tensor configuration type or bounded-input configuration.
 All four activations have configuration-aware first-order compute rules and
-CPU/CUDA/HIP F32/F64 Tensor backward. Allocation, capture and errors use the same apply path.
+CPU/CUDA/HIP F32/F64 Tensor backward. On CPU, DECIMAL128 and DECIMAL512
+also support backward and retained derivative graphs. Both Native and Accurate
+use certified Decimal evaluation; GELU rounds the entire selected formula once.
+See [Decimal activations](../docs/src/development/bigdecimal-scientific.md#activations-and-statistics).
+Allocation, capture and errors use the same apply path.
 See [unary backward](../docs/src/kernels/unary-backward.md) for derivative conventions,
 gradient precision, and the narrow/higher-order Tensor tape limits.
 CUDA retains the contiguous, strided and supported grouped entry names, plus
@@ -72,7 +76,7 @@ See [Rust type layout](https://doc.rust-lang.org/reference/type-layout.html#prim
 | Gelu | Full, Tanh, Quick | Tanh |
 | Sigmoid, Silu, Tanh | Each owns Native, Accurate | Native |
 
-Full means erf GELU `x*Phi(x)`, not correctly rounded evaluation. Tanh is the
+Full means erf GELU `x*Phi(x)`, not a correct-rounding guarantee for binary floats. Tanh is the
 conventional cubic/tanh approximation. Quick is `x*sigmoid(1.702*x)`, a different
 formula. Native F32 Tanh GELU follows ATen's ordinary tanh expression,
 including its negative-tail cancellation; it is not rewritten through sigmoid.

@@ -1,4 +1,8 @@
 //! Shape conveniences, allocating constructors and operator syntax on CPU.
+use clumsy_compute::{
+    BigDecimal,
+    BigInteger,
+};
 use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
@@ -87,6 +91,73 @@ async fn arange_counts_in_f64_and_rejects_bad_steps() -> Result<()> {
             .await
             .is_err()
     );
+    Ok(())
+}
+
+#[clumsy_tensor::test]
+async fn decimal_constants_and_grids_preserve_exact_inputs() -> Result<()> {
+    async fn check<const N: usize>() -> Result<()>
+    where
+        BigDecimal<N>: creation::ConstantElement + creation::RangeElement + creation::ScalarValue,
+    {
+        let zero = BigDecimal::<N>::ZERO;
+        let one = BigDecimal::<N>::ONE;
+        let eye = creation::eye::<BigDecimal<N>>(2, &Device::Cpu).await?.with_grad()?;
+        assert_eq!(eye.as_slice::<BigDecimal<N>>()?, &[one, zero, zero, one]);
+        let tenth = "0.1".parse::<BigDecimal<N>>()?;
+        let scalar = creation::scalar_like(&eye, tenth).await?;
+        assert_eq!(scalar.get::<BigDecimal<N>>(&[])?, tenth);
+        assert!(!scalar.requires_grad());
+        let imported = creation::scalar_like(&eye, 0.1f64).await?;
+        assert_ne!(imported.get::<BigDecimal<N>>(&[])?, tenth);
+        let exact = creation::full_like(&eye, u64::MAX).await?;
+        assert_eq!(exact.storage().len(), 1);
+        assert_eq!(exact.get::<BigDecimal<N>>(&[1, 1])?, "18446744073709551615".parse()?);
+
+        let start = "9007199254740993.00000000001".parse::<BigDecimal<N>>()?;
+        let end = "9007199254740993.00000000004".parse::<BigDecimal<N>>()?;
+        let step = "0.00000000001".parse::<BigDecimal<N>>()?;
+        let grid = creation::arange(start, end, step, &Device::Cpu).await?;
+        assert_eq!(
+            grid.as_slice::<BigDecimal<N>>()?,
+            &[
+                start,
+                "9007199254740993.00000000002".parse()?,
+                "9007199254740993.00000000003".parse()?,
+            ]
+        );
+        let down = creation::arange(one, zero, "-0.4".parse()?, &Device::Cpu).await?;
+        assert_eq!(
+            down.as_slice::<BigDecimal<N>>()?,
+            &[one, "0.6".parse()?, "0.2".parse()?]
+        );
+        assert!(creation::arange(one, zero, step, &Device::Cpu).await?.is_empty());
+        assert!(creation::arange(zero, one, zero, &Device::Cpu).await.is_err());
+
+        let tiny = BigDecimal::from_parts(BigInteger::from(1), i32::MAX);
+        assert!(creation::arange(zero, one, tiny, &Device::Cpu).await.is_err());
+        // Exact span is just over one, even though 1 - tiny rounds to 1.
+        let remote = creation::arange(-tiny, one, one, &Device::Cpu).await?;
+        assert_eq!(remote.as_slice::<BigDecimal<N>>()?, &[-tiny, one]);
+        Ok(())
+    }
+    check::<3>().await?;
+    check::<15>().await
+}
+
+#[clumsy_tensor::test]
+async fn decimal_grid_rounds_each_position_not_the_running_sum() -> Result<()> {
+    type Decimal = BigDecimal<3>;
+    // One half of the last significant place: adding it repeatedly to 1
+    // in the destination context would leave every element at 1.
+    let step = Decimal::from_parts(BigInteger::from(5), 28);
+    let next = "1.000000000000000000000000001".parse::<Decimal>()?;
+    let end = "1.000000000000000000000000002".parse::<Decimal>()?;
+    let grid = creation::arange(Decimal::ONE, end, step, &Device::Cpu).await?;
+    assert_eq!(grid.as_slice::<Decimal>()?, &[Decimal::ONE, Decimal::ONE, next, end]);
+    let midpoint = "1.0000000000000000000000000015".parse::<BigDecimal<15>>()?;
+    let rounded = creation::scalar_like(&grid, midpoint).await?;
+    assert_eq!(rounded.get::<Decimal>(&[])?, end);
     Ok(())
 }
 

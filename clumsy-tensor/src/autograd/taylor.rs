@@ -285,11 +285,7 @@ async fn evaluate(
             // Keep absent replay series structural until the public return boundary.
             rows[0].push(if graph { (*output).clone() } else { output.detach() });
             for row in &mut rows[1..] {
-                row.push(
-                    crate::data::scalar_like(output, 0.)
-                        .await?
-                        .broadcast_as(&output.layout().dims().collect::<crate::ShapeVec>())?,
-                );
+                row.push(creation::zeros_like(output).await?);
             }
         }
     }
@@ -343,7 +339,7 @@ pub async fn direction_coefficients(direction: &Tensor, order: usize) -> Result<
 }
 /// Untracked dense zeros with the shape, dtype and owner of `like`.
 async fn dense_zeros(like: &Tensor) -> Result<Tensor> {
-    creation::full_like(like, 0.).await?.contiguous().await
+    creation::zeros_like(like).await?.contiguous().await
 }
 
 async fn with_mode(

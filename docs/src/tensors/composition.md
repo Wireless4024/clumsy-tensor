@@ -82,9 +82,33 @@ are not adjacent in memory fails with `IncompatibleReshape`, so call
 `narrow` views; the last view
 may be shorter, and an empty axis yields one empty view.
 
+## Constants and grids
+
 In `operation::creation`, `full(0f32, &dims, &device)`, `eye::<T>` and
-`arange(start, end, step, &device)` allocate dense values. `full_like(&x, 0.)`
-and `ones_like(&x)` instead broadcast an independent scalar on `x`'s device.
+`arange(start, end, step, &device)` allocate dense values. Decimal grids
+count steps up to the exclusive end before rounding. Each value is rounded
+from `start + index * step`, not from the previous rounded value.
+`scalar_like(&x, value)` creates an independent rank-zero constant in `x`'s
+dtype on its device. `full_like(&x, value)` and `ones_like(&x)` broadcast
+one such constant over `x`'s shape.
+
+Use a parsed decimal for an exact literal. Casting an existing float imports
+its stored binary value, which may differ even for a number as short as `0.1`:
+
+```rust
+use clumsy_compute::BigDecimal;
+use clumsy_tensor::{DType, Result, Tensor, operation::creation};
+
+async fn tenths() -> Result<()> {
+    type Decimal = BigDecimal<3>;
+    let x = Tensor::from_slice(&[0.1f64], &[])?;
+    let imported = x.to_dtype(DType::DECIMAL128).await?;
+    let exact = creation::scalar_like(&imported, "0.1".parse::<Decimal>()?).await?;
+    assert_ne!(imported.get::<Decimal>(&[])?, exact.get::<Decimal>(&[])?);
+    Ok(())
+}
+```
+
 For random values, draw from an [`Rng`](../models/initialization.md) and use
 `into_tensor()` to freeze the result.
 

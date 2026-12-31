@@ -8,11 +8,11 @@ Custom rules and higher-order limitations are described below.
 
 | Surface | Support |
 |---|---|
-| Compute value VJPs | F32/F64; F16, BF16, E4M3FN and E5M2 return F32 gradients where their forward operation exists |
+| Compute value VJPs | F32/F64 and [registered decimals](../development/bigdecimal-scientific.md#execution-and-operation-surface); F16, BF16, E4M3FN and E5M2 return F32 gradients where their forward operation exists |
 | Tensor CPU tape | Operation-owned typed unary rules with independent result and cotangent types; detached `backward` / `GradStore::accumulate` |
 | Tensor GPU unary tape | Plain and configured F32/F64 and narrow unary operations on CUDA/HIP and [WGPU](../features/clumsy-tensor.md#backends), subject to selected images and dtype |
 | Narrow signatures | F32 cotangents for every native F16 and BF16 unary operation and for raw FP8 `sqr`, `cube`, `powf`, `powi`. BF16 also accepts BF16 cotangents. CPU rules without native forward entries stay available on CPU. |
-| Higher-order unary tape | Same-domain F32/F64 operation-owned scalar/graph recipes, including Clamp; see the [admitted rules](../tensors/autograd.md) |
+| Higher-order unary tape | Same-domain F32/F64 and CPU decimal rules, including Clamp; see the [admitted rules](../tensors/autograd.md) |
 | Integer, bitwise, scale and quantized encoders | No fabricated real gradients or straight-through estimator |
 
 Primal storage and gradient precision are independent. Narrow first-order kernels
@@ -33,11 +33,12 @@ recipes, with full division in `seed / (2 * output)`.
 evaluation variants are supplied as operations to `apply`.
 `add_scalar`, `sub_scalar`, `mul_scalar`, and `div_scalar` bind a same-dtype scalar
 without a scalar Tensor. `powf` preserves the separately typed exponent: F32 for
-F32/narrow inputs and F64 for F64 inputs. `powi` takes the existing U32 exponent.
+F32/narrow inputs, F64 for F64 inputs, and the same Decimal width on CPU.
+`powi` takes a U32 exponent. For DECIMAL128 and DECIMAL512 the products round
+in the base's decimal context; the U32 exponent and its decrement remain exact.
 The exponent and configuration are constants, not additional gradient targets.
 
-`powf` requires a compute power capability for its exponent type. With the
-current scalar catalogue, only `f32` and `f64` exponents compile; integer and
+`powf` requires a compute power capability for its exponent type. Integer and
 narrow exponent types are rejected by Rust. The bound wrappers also constrain
 direct construction, including `Default`. `BindRhs<L,R>` proves the exact binary
 input pair and returns an operation implementing `UnaryOp<L>` with the binary
@@ -85,6 +86,8 @@ one element traversal and needs no scalar Tensor operands. The same operation is
 available as `clumsy_compute::ops::Clamp::new(min, max)?` and a serializable
 `clumsy_nn::builtin::clamp(min, max)?` recipe. Bounds must have the input dtype;
 F32, F64, F16 and BF16 forward use their ordinary unary exports.
+CPU DECIMAL128 and DECIMAL512 take full-width bounds with same-width gradients,
+including retained VJP and JVP. Decimal bounds have no capture or recipe codec.
 
 NaN bounds and reversed intervals are rejected before execution, including for
 empty inputs. Infinite endpoints and `min == max` are allowed. Input NaNs and
@@ -152,6 +155,12 @@ differentiate the stated real function, not each rounding or compensation step.
 | GELU Full | Phi(x)+x*phi(x) |
 | GELU Tanh | derivative of x*s(2*sqrt(2/pi)*(x+0.044715*x^3)) |
 | GELU Quick | s(1.702*x)+1.702*x*s(1.702*x)*(1-s(1.702*x)) |
+| Erf | 2/sqrt(pi) * exp(-x²) |
+| NormCdf | phi(x) |
+| ELU | 1 for x>=0; alpha * exp(x) otherwise |
+
+For CPU DECIMAL128 and DECIMAL512, see [Decimal activations and statistics](../development/bigdecimal-scientific.md#activations-and-statistics).
+The following special-value and approximation rules apply to binary floats.
 
 The VJP multiplies by `g`. Actual expression order is in compute; this table is
 not a correctly-rounded promise. Root/reciprocal singularities follow the stated
@@ -301,7 +310,7 @@ Zero exponent is structurally constant: return positive zero even for nonfinite
 input/seed. Exponent one returns the incoming seed unchanged. These choices avoid
 spurious `0 * infinity`, `pow(NaN, 0)` contamination, and `output / input` at zero.
 Other cases do not skip arithmetic merely because the seed is numerically zero.
-For example, `UPowf(0.5)` at zero with a zero seed follows `0 * infinity` and yields
+In binary floating point, `UPowf(0.5)` at zero with a zero seed follows `0 * infinity` and yields
 NaN. Non-real powers of negative bases also yield NaN under the stated formula.
 Strictly negative inputs require a finite integer exponent for this local rule;
 the check uses the original exponent, since subtracting one can erase a tiny
@@ -312,6 +321,12 @@ potentially rounded `p - 1` parity. UPowi never converts its exponent to F32 for
 power evaluation; only the derivative coefficient is converted and may round.
 All other products and exponent subtraction follow the gradient working format.
 No universal correctly-rounded-gradient or fixed-ULP promise is made.
+
+For Decimal `UPowf(p)`, a negative base with nonintegral `p` fails in forward,
+and the singular derivative at zero for `0 < p < 1` fails by division by zero.
+The derivative uses the exact `p - 1` when it fits. Otherwise it uses the
+saved output divided by the input to preserve the original power's sign.
+At zero with `p > 1`, the slope is zero without a singular division.
 
 The exponent derivative is not evaluated. In particular, UPowf(3) at -2 has base
 gradient 12 without attempting `log(-2)` for an unused exponent gradient. Full

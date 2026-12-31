@@ -32,6 +32,7 @@ use super::super::{
     UAdd,
     UDiv,
     UMul,
+    UPowi,
     USub,
     UnaryOp,
 };
@@ -125,6 +126,10 @@ pub fn identity<V: Clone>(grad: &V) -> V {
 pub struct ScalarAlgebra;
 macro_rules! scalar_algebra {
     ($ty:ty) => {
+        scalar_algebra!($ty, #[crate::algebraic] crate::Division::div_full,
+            |x| x.is_sign_negative(), |op, x| op.scalar(*x));
+    };
+    ($ty:ty, $(#[$attr:meta])? $divide:path, |$s:ident| $negative:expr, |$op:ident, $x:ident| $exp:expr) => {
         #[clumsy_compute_macros::scalar_recipe]
         impl AsyncUnaryVjpAlgebra<$ty> for ScalarAlgebra {
             type Value = $ty;
@@ -158,14 +163,14 @@ macro_rules! scalar_algebra {
             async fn mul(&self, lhs: &$ty, rhs: &$ty) -> Result<$ty, Infallible> {
                 Ok(Mul.scalar(*lhs, *rhs))
             }
-            #[crate::algebraic]
+            $(#[$attr])?
             #[inline(always)]
             async fn div(&self, lhs: &$ty, rhs: &$ty) -> Result<$ty, Infallible> {
                 Ok(*lhs / *rhs)
             }
             #[inline(always)]
             async fn div_full(&self, lhs: &$ty, rhs: &$ty) -> Result<$ty, Infallible> {
-                Ok(crate::Division::div_full(*lhs, *rhs))
+                Ok($divide(*lhs, *rhs))
             }
             #[inline(always)]
             async fn mul_add(&self, lhs: &$ty, rhs: &$ty, addend: &$ty) -> Result<$ty, Infallible> {
@@ -205,12 +210,12 @@ macro_rules! scalar_algebra {
                     &op,
                     *value,
                     op.scalar(*value),
-                    1.,
+                    <$ty as crate::ArithmeticIdentity>::ONE,
                 ))
             }
             #[inline(always)]
-            async fn derivative_exp(&self, value: &$ty, op: DerivativeExp) -> Result<$ty, Infallible> {
-                Ok(op.scalar(*value))
+            async fn derivative_exp(&self, $x: &$ty, $op: DerivativeExp) -> Result<$ty, Infallible> {
+                Ok($exp)
             }
             #[inline(always)]
             async fn normcdf(&self, value: &$ty) -> Result<$ty, Infallible> {
@@ -225,8 +230,8 @@ macro_rules! scalar_algebra {
                 Ok(super::super::UPowi(exponent).scalar(*value))
             }
             #[inline(always)]
-            async fn is_sign_negative(&self, value: &$ty) -> Result<bool, Infallible> {
-                Ok(value.is_sign_negative())
+            async fn is_sign_negative(&self, $s: &$ty) -> Result<bool, Infallible> {
+                Ok($negative)
             }
             #[inline(always)]
             async fn less(&self, lhs: &$ty, rhs: &$ty) -> Result<bool, Infallible> {
@@ -254,6 +259,18 @@ macro_rules! scalar_algebra {
 }
 scalar_algebra!(f32);
 scalar_algebra!(f64);
+// Decimal division and exponential have one numerical policy, and no signed zero.
+macro_rules! decimal_algebra {
+    ($n:literal, $($_rest:tt)*) => {
+        scalar_algebra!(
+            crate::BigDecimal<$n>,
+            core::ops::Div::div,
+            |x| *x < crate::BigDecimal::ZERO,
+            |_op, x| Exp.scalar(*x)
+        );
+    };
+}
+crate::registered_decimal_widths!(decimal_algebra);
 #[inline(always)]
 pub fn scalar<T: Copy, Op: UnaryVjpRecipe<T>>(op: &Op, input: T, output: T, grad: T) -> T
 where
@@ -282,8 +299,52 @@ macro_rules! recipe {
         }
     };
 }
+mod decimal_activation;
+macro_rules! basic_recipes {
+    ($ty:ty, $zero:expr) => {
+        recipe!($ty, Affine<$ty>, |op, a, _x, _y, g| a
+            .mul(g, &a.constant(op.mul).await?)
+            .await);
+        // ReLU selects +0 on x <= 0, even for a nonfinite seed. NaN fails that
+        // comparison and selects the actual seed. Multiplying by a numeric mask
+        // would change both this isolation and the seed's continuation.
+        recipe!($ty, Relu, |_op, a, x, _y, g| {
+            let x = a.freeze(x).await?;
+            let zero = a.constant($zero).await?;
+            a.select(&a.greater_equal(&zero, &x).await?, &zero, async || Ok(g.clone()))
+                .await
+        });
+        recipe!($ty, Clamp<$ty>, |op, a, x, _y, g| {
+            let x = a.freeze(x).await?;
+            let zero = a.constant_like($zero, g).await?;
+            let below_upper = a.greater_equal(&a.constant(op.max()).await?, &x).await?;
+            let below_upper = a.select(&below_upper, g, async || Ok(zero.clone())).await?;
+            let above_lower = a.greater_equal(&x, &a.constant(op.min()).await?).await?;
+            a.select(&above_lower, &below_upper, async || Ok(zero.clone()))
+                .await
+        });
+        // These declared zero-slope rules have neither primal nor seed history.
+        // constant_like supplies shape/owner without evaluating zero * seed.
+        recipe!($ty, Sign, |_op, a, _x, _y, g| a.constant_like($zero, g).await);
+        recipe!($ty, Ceil, |_op, a, _x, _y, g| a.constant_like($zero, g).await);
+        recipe!($ty, Floor, |_op, a, _x, _y, g| a.constant_like($zero, g).await);
+        recipe!($ty, Round, |_op, a, _x, _y, g| a.constant_like($zero, g).await);
+        recipe!($ty, UPowi, |op, a, x, _y, g| {
+            match op.0 {
+                0 => a.constant_like($zero, x).await,
+                1 => Ok(g.clone()),
+                n => {
+                    // Decrement in U32, independently of coefficient rounding.
+                    let factor = a.constant(crate::Cast::conv::<$ty>(n)).await?;
+                    a.mul(g, &a.mul(&factor, &a.powi(x, n - 1).await?).await?).await
+                }
+            }
+        });
+    };
+}
 macro_rules! recipes {
     ($ty:ty) => {
+        basic_recipes!($ty, 0.);
         recipe!($ty, Identity, |_op, _a, _x, _y, g| Ok(identity(g)));
         recipe!($ty, Neg, |_op, a, _x, _y, g| a.neg(g).await);
         // Abs multiplies the seed by a frozen sign: both signed zeros and NaN
@@ -302,21 +363,6 @@ macro_rules! recipes {
                 .await?;
             a.mul(g, &factor).await
         });
-        // ReLU selects +0 on x <= 0, even for a nonfinite seed. NaN fails that
-        // comparison and selects the actual seed. Multiplying by a numeric mask
-        // would change both this isolation and the seed's continuation.
-        recipe!($ty, Relu, |_op, a, x, _y, g| {
-            let x = a.freeze(x).await?;
-            let zero = a.constant(0.).await?;
-            a.select(&a.greater_equal(&zero, &x).await?, &zero, async || Ok(g.clone()))
-                .await
-        });
-        // These declared zero-slope rules have neither primal nor seed history.
-        // constant_like supplies shape/owner without evaluating zero * seed.
-        recipe!($ty, Sign, |_op, a, _x, _y, g| a.constant_like(0., g).await);
-        recipe!($ty, Ceil, |_op, a, _x, _y, g| a.constant_like(0., g).await);
-        recipe!($ty, Floor, |_op, a, _x, _y, g| a.constant_like(0., g).await);
-        recipe!($ty, Round, |_op, a, _x, _y, g| a.constant_like(0., g).await);
         // Sqr and Rsqrt each carry two orders, and each matches the same-mode branch of
         // `clumsy_delta_norm128_bf16_f32_backward`. Default arithmetic doubles the cotangent and halves the
         // saved output, so an unoptimized instantiation rounds like that kernel; an optimized one may still
@@ -338,18 +384,6 @@ macro_rules! recipes {
         recipe!($ty, UDiv<$ty>, |op, a, _x, _y, g| a
             .div_full(g, &a.constant(op.0).await?)
             .await);
-        recipe!($ty, Affine<$ty>, |op, a, _x, _y, g| a
-            .mul(g, &a.constant(op.mul).await?)
-            .await);
-        recipe!($ty, Clamp<$ty>, |op, a, x, _y, g| {
-            let x = a.freeze(x).await?;
-            let zero = a.constant_like(0., g).await?;
-            let below_upper = a.greater_equal(&a.constant(op.max()).await?, &x).await?;
-            let below_upper = a.select(&below_upper, g, async || Ok(zero.clone())).await?;
-            let above_lower = a.greater_equal(&x, &a.constant(op.min()).await?).await?;
-            a.select(&above_lower, &below_upper, async || Ok(zero.clone()))
-                .await
-        });
         recipe!($ty, Sqrt, |_op, a, _x, y, g| a
             .div(g, &a.mul(&a.constant(2.).await?, y).await?)
             .await);
@@ -395,9 +429,59 @@ recipe!(f32, Exp, |_op, a, _x, y, g| a
     .await);
 recipe!(f64, Exp, |_op, a, _x, y, g| a.mul(g, y).await);
 
+pub(super) enum DecimalPowerSlope<T> {
+    Zero,
+    Identity,
+    Power(T),
+    Quotient,
+}
+
+/// Subtract the order exactly. Rounding a large integer p-1 can change
+/// parity at negative bases; tiny fractional offsets can disappear too.
+/// Only when the shifted exponent cannot be stored, use the saved y/x.
+pub(super) fn decimal_power_slope<const N: usize>(p: crate::BigDecimal<N>) -> DecimalPowerSlope<crate::BigDecimal<N>> {
+    use crate::BigDecimal;
+    if p == BigDecimal::ZERO {
+        DecimalPowerSlope::Zero
+    } else if p == BigDecimal::ONE {
+        DecimalPowerSlope::Identity
+    } else if let Ok(shifted) = p.exact_sub(BigDecimal::ONE) {
+        DecimalPowerSlope::Power(shifted)
+    } else {
+        DecimalPowerSlope::Quotient
+    }
+}
+
 // Registered decimal recipes retain arithmetic and certified elementary leaves.
 macro_rules! decimal_recipes {
     ($limbs:literal, $($_rest:tt)*) => {
+        basic_recipes!(crate::BigDecimal<$limbs>, crate::BigDecimal::ZERO);
+        recipe!(
+            crate::BigDecimal<$limbs>,
+            crate::ops::UPowf<crate::BigDecimal<$limbs>>,
+            |op, a, x, y, g| {
+                use crate::BigDecimal;
+                let power = match decimal_power_slope(op.0) {
+                    DecimalPowerSlope::Zero => return a.constant_like(BigDecimal::ZERO, x).await,
+                    DecimalPowerSlope::Identity => return Ok(g.clone()),
+                    DecimalPowerSlope::Power(p) => a.powf(x, p).await?,
+                    DecimalPowerSlope::Quotient if op.0 > BigDecimal::ONE => {
+                        // Here p is a large integer. At zero the slope vanishes;
+                        // don't record a division by zero even on an inactive lane.
+                        let magnitude = a.unary(&a.freeze(x).await?, Abs).await?;
+                        let zero = a
+                            .greater_equal(&a.constant(BigDecimal::ZERO).await?, &magnitude)
+                            .await?;
+                        let safe = a
+                            .select(&zero, &a.constant(BigDecimal::ONE).await?, async || Ok(x.clone()))
+                            .await?;
+                        a.div_full(y, &safe).await?
+                    }
+                    DecimalPowerSlope::Quotient => a.div_full(y, x).await?,
+                };
+                a.mul(g, &a.mul(&a.constant(op.0).await?, &power).await?).await
+            }
+        );
         recipe!(crate::BigDecimal<$limbs>, crate::ops::Exp2, |_op, a, _x, y, g| {
             let base = a
                 .constant(

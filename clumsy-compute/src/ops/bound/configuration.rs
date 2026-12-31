@@ -40,7 +40,7 @@ macro_rules! family {
 macro_rules! arithmetic_families {
     ($($name:ident),+ $(,)?) => {$(
         family!($name; u8,i8,u16,i16,u32,i32,u64,i64,f32,f64,F16,BF16,F8E4M3FN,F8E5M2;
-            crate::DType::C64|crate::DType::C128|crate::DType::U24|crate::DType::F8E8M0FNU|crate::DType::F4E2M1FN|crate::DType::FloatExpansion32{..}|crate::DType::FloatExpansion64{..}|crate::DType::BigInteger{..}|crate::DType::UBigInteger{..}|crate::DType::BigDecimal{..});
+            crate::DType::C64|crate::DType::C128|crate::DType::ComplexDecimal{..}|crate::DType::U24|crate::DType::F8E8M0FNU|crate::DType::F4E2M1FN|crate::DType::FloatExpansion32{..}|crate::DType::FloatExpansion64{..}|crate::DType::BigInteger{..}|crate::DType::UBigInteger{..}|crate::DType::BigDecimal{..});
     )+};
 }
 arithmetic_families!(UAdd, USub, UMul, UDiv);

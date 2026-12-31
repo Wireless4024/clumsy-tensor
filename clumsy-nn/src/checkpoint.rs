@@ -598,13 +598,15 @@ pub(crate) fn file_layout(dtype: DType, shape: &[usize]) -> Result<(Dtype, Vec<u
         .filter(|&n| n <= isize::MAX as usize)
         .context("invalid checkpoint dtype/extent")?;
     let mut shape = shape.to_vec();
+    // Only the manifest identifies a complex pair. Keep both parts, then
+    // apply the real component's physical encoding, including decimal scales.
+    let dtype = if let Some(component) = dtype.complex_component() {
+        shape.push(2);
+        component
+    } else {
+        dtype
+    };
     let physical = match dtype {
-        // Only the manifest carries the complex dtype. Plain real tensors
-        // with a final size-two axis must never be inferred to be complex.
-        DType::C64 | DType::C128 => {
-            shape.push(2);
-            if dtype == DType::C64 { Dtype::F32 } else { Dtype::F64 }
-        }
         DType::FloatExpansion32 { limbs } => {
             shape.push(limbs.get() as usize);
             Dtype::F32

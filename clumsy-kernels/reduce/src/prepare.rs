@@ -220,7 +220,7 @@ impl PreparedReduce {
         }
         Some(plan)
     }
-    pub fn bind<T>(&self, source: *const T, output: *mut T) -> ReduceArgs<T> {
+    pub fn bind<T, O>(&self, source: *const T, output: *mut O) -> ReduceArgs<T, O> {
         ReduceArgs {
             source: Global::new(source),
             output: Global::new_mut(output),

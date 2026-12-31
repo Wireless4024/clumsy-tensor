@@ -143,7 +143,8 @@ operation still needs an implementation for the requested types and backend.
 | Element type | Registered | Store, view, move | Copy | Fill | Compute on CPU | Compute on CUDA and HIP | Compute on WGPU |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | F32 | Yes | Yes | Yes | Yes | Every operation | The widest set | The widest shader set |
-| [C64, C128](../tensors/datatypes.md#complex-numbers) | Yes | Yes | Yes | No | [Complex scalar operations](clumsy-compute.md) and `sum` | Arithmetic, `neg`, `conj`, `abs`, `abs_squared`, equality and `sum` | No complex shaders |
+| [C64, C128](../tensors/datatypes.md#complex-numbers) | Yes | Yes | Yes | No | [Complex scalar operations](clumsy-compute.md), `sum` and [fractional histories](#fractional-calculus) | Arithmetic, `neg`, `conj`, `abs`, `abs_squared`, equality and `sum` | No complex shaders |
+| [CDECIMAL128, CDECIMAL512](../tensors/datatypes.md#complex-numbers) | Yes | Yes | Yes | No | Complex scalar operations, `sum`, [casts](#casts) and [fractional histories](#fractional-calculus) | No | No |
 | F64 | Yes | Yes | Yes | Yes | Every operation | As F32, without `log1p` and `log10` | Unary operations without `log1p` and `log10`, arithmetic, comparisons, `max`, `min`, `where` values, `Fma`, casts, [indexing and cross-entropy](#sorting-indexing-and-loss), [reductions and normalization](#reductions-and-normalization), [convolution, pooling, columns and resize](#convolution-family), [random fills and dropout](#random-numbers). An entry that computes in F64 needs a device that grants 64-bit floats |
 | BF16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic, comparisons, and `Add` with an F32 operand | 30 unary operations, arithmetic, comparisons, `max`, `min`, `Add` with an F32 operand, casts, `where` values, sorting, indexing, `argmin`, `argmax`, matmul, [softmax and normalization](#reductions-and-normalization), [convolution, pooling, columns and resize](#convolution-family), [random fills and dropout](#random-numbers), and as a decode target |
 | F16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations with F32 gradients; forward arithmetic and comparisons | 30 unary operations, arithmetic, comparisons, `max`, `min`, casts, `where` values, sorting, indexing, [convolution, pooling, columns and resize](#convolution-family), [dropout](#random-numbers) and [matmul with F32 accumulation](#matmul-routes) |
@@ -151,7 +152,7 @@ operation still needs an implementation for the requested types and backend.
 | F8E8M0FNU, F4E2M1FN | Yes | Yes | Yes | Yes | `identity` and the comparisons | Casts only | Casts only |
 | U8, U16, U32, I64 | Yes | Yes | Yes | Yes | Every operation | Comparisons, `max`, `min`, `where`, sort, indexing, the convolution family, a unary subset. U8 also has `BitAnd` and `BitOr`. No `add`, `sub`, `mul` or `div` | Comparisons, `max`, `min`, `where` masks and values, casts, sorting, indexing, [convolution, pooling, columns and resize](#convolution-family), class labels and the integer unary subset. U8 also has `BitAnd` and `BitOr` |
 | I8, I16, I32, U64 | Yes | Yes | Yes | Yes | Every operation | The integer unary subset and casts | The integer unary subset and casts |
-| DECIMAL128, DECIMAL512 | Yes | Yes | Yes | CPU only | Arithmetic, comparisons, unary including the decimal-only functions, matmul, `sum`, `softmax`, `where`, Newton-CG | No | No |
+| DECIMAL128, DECIMAL512 | Yes | Yes | Yes | CPU only | Arithmetic, comparisons, unary including the decimal-only functions, both forms of `clamp`, matmul, [ordinary Conv1D](#convolution-family), [fractional histories](#fractional-calculus), [sums, means, extrema, extreme indices and softmax](#reductions-and-normalization), `where`, Newton-CG | No | No |
 | U24 | No | Yes | Yes | By copy | As an index or label type only | As an index or label type only | As an index or label type only |
 | `FloatExpansion32`, `FloatExpansion64`, two and four components | No | Yes | Yes | No | Casts to and from F32 and F64, and between expansions | Casts to and from F32 and F64, and between expansions | No |
 | `BigInteger`, `UBigInteger` | No | Yes | No | No | No | No | No |
@@ -171,9 +172,9 @@ a 64-bit fill value. A nonempty complex, `FloatExpansion` or decimal tensor
 is not copied there.
 
 For complex values use `Tensor::from_slice_on` or a checked pair view, not a
-scalar `Literal` or `full`. Both precisions support dense and strided inputs
-on CPU, CUDA and HIP. `abs` and `abs_squared` return F32 for C64 and F64 for
-C128. See [native kernel selection](clumsy-kernels.md#native-complex-kernels)
+scalar `Literal` or `full`. All four types support dense and strided inputs
+on CPU. `abs` and `abs_squared` return the real component type. Only C64
+and C128 compute on CUDA and HIP; see [native kernel selection](clumsy-kernels.md#native-complex-kernels)
 for the required images. There is no complex matrix product, gradient or
 optimizer support.
 
@@ -207,13 +208,14 @@ hold: its column says what runs on the device, not what the last resort adds.
 | Operation | CPU | CUDA and HIP | WGPU |
 | --- | --- | --- | --- |
 | Unary | Any compute unary operation on a registered type | F32: 36 operations. F64: those without `log1p` and `log10`. F16 and BF16: 30, without `sin`, `cos`, `log1p`, `log10` and the two derivative helpers. F8E4M3FN and F8E5M2: `sqr`, `cube`, `powf`, `powi`. Integers: the subset above. C64 and C128: `neg`, `conj`, `abs`, `abs_squared` | As CUDA and HIP except for complex types. An entry that computes in F64, including F16 `affine`, needs a device that grants 64-bit floats |
-| `Add`, `Sub`, `Mul`, `Div` | Same-type pairs with arithmetic, including C64 and C128 | F16, BF16, F32, F64, C64, C128 | F16, BF16, F32, F64 |
-| `Max`, `Min`, the six comparisons | Same-type pairs implementing the operation. For C64 and C128 only `eq` and `ne` | F16, BF16, F32, F64, U8, U16, U32, I64. For C64 and C128 only `eq` and `ne` | F16, BF16, F32, F64, U8, U16, U32, I64 |
+| `Add`, `Sub`, `Mul`, `Div` | Same-type pairs with arithmetic, including all registered complex types | F16, BF16, F32, F64, C64, C128 | F16, BF16, F32, F64 |
+| `map_binary` with `Powf` | Same-width F32, F64, DECIMAL128 and DECIMAL512; BF16 with F32 exponents | No | No |
+| `Max`, `Min`, the six comparisons | Same-type pairs implementing the operation. For complex types only `eq` and `ne` | F16, BF16, F32, F64, U8, U16, U32, I64. For C64 and C128 only `eq` and `ne` | F16, BF16, F32, F64, U8, U16, U32, I64 |
 | `BitAnd`, `BitOr` | Same-type integer pairs | U8 | U8 |
-| Mixed operands | `Add` of BF16 and F32, giving BF16. `Add`, `Sub`, `Mul`, `Div` of C64 with F32 or C128 with F64 in either order, giving the complex type | Same as CPU | `Add` of BF16 and F32, giving BF16 |
+| Mixed operands | `Add` of BF16 and F32, giving BF16. `Add`, `Sub`, `Mul`, `Div` of a registered complex type with its real component type in either order, giving the complex type | Same as CPU except Decimal | `Add` of BF16 and F32, giving BF16 |
 | `where_cond` | Masks U8, U16, U32, I64. Values F32, F64, DECIMAL128, DECIMAL512, F16, BF16, U8, U16, U32, I64 | The same without the decimals | The same without the decimals |
-| `Fma` | F32, F64, F8E4M3FN, F8E5M2 | F32, F64 | F32, F64, F8E4M3FN, F8E5M2 |
-| `clamp` with tensor bounds | BF16, F16, F32, F64 | The same | The same |
+| `Fma` | F32, F64, DECIMAL128, DECIMAL512, F8E4M3FN, F8E5M2 | F32, F64 | F32, F64, F8E4M3FN, F8E5M2 |
+| `clamp` with tensor bounds | BF16, F16, F32, F64, DECIMAL128, DECIMAL512 | The same without the decimals | The same without the decimals |
 
 On WGPU an entry runs where the device grants one of its [records](../backends/spirv.md#entry-records); one that computes in F64 needs 64-bit floats.
 
@@ -227,13 +229,13 @@ Target-shape reductions, sums of squares, weighted sums, `extreme_index`,
 | Operation | Element types on CPU, CUDA and HIP | WGPU |
 | --- | --- | --- |
 | `sum`, `mean`, `sum_to_shape`, `mean_to_shape` | F32, F64. DECIMAL128 and DECIMAL512 on CPU | F32 and F64 full and axis reductions, including backward and reduction of broadcast gradients. F64 requires Float64 and the record's float controls |
-| Complex `sum`, `sum_to_shape` | C64 and C128 reduce a view of both real components, preserving the complex dtype without a separate complex kernel | Untested |
+| Complex `sum`, `sum_to_shape` | C64, C128; CDECIMAL128 and CDECIMAL512 on CPU. Reduce both components through a real view, preserving the complex dtype | Untested |
 | `sum_squares_f64` | Scalar F64 from a supported cast to F64, square and full sum. CUDA/HIP fuse contiguous, nonempty, untracked F32/BF16 inputs outside capture; other cases use the composition | Cast, square and full sum, including first-order gradients for F32 and BF16 inputs |
 | `sum_squares_to_shape` | Those of `sqr` followed by `sum_to_shape`, in the input's type | F32 and F64, including backward |
 | `weighted_sum_to_shape`, `weighted_mean_to_shape` | Those of `mul`, `sum_to_shape` and `div`. The weights have the input's shape | As the composition |
 | `max_with_index` | F32, F64, BF16. The value is gathered at the strict index | Same, including first-order value gradients; requires both `reduce` and `indexing` |
-| `min`, `max`, `min_to_shape`, `max_to_shape` | F32, F64 | F32 and F64, including backward. See [shader limits](../backends/wgpu.md#supported-execution) |
-| `argmin`, `argmax`, `extreme_index_on_owner` | F32, F64, BF16 | F32, F64 and BF16 to U32. The explicit async operation takes a strictness flag. Synchronous `extreme_index` is unavailable |
+| `min`, `max`, `min_to_shape`, `max_to_shape` | F32, F64. DECIMAL128 and DECIMAL512 on CPU; empty buckets are a domain error | F32 and F64, including backward. See [shader limits](../backends/wgpu.md#supported-execution) |
+| `argmin`, `argmax`, `extreme_index`, `extreme_index_on_owner` | F32, F64, BF16. DECIMAL128 and DECIMAL512 on CPU. All return U32 | F32, F64 and BF16 to U32. The explicit async operation takes a strictness flag. Synchronous `extreme_index` is unavailable |
 | `softmax` | F32, F64, and BF16 computed in F32. Decimals on CPU | F32, F64 and BF16 including backward from stored probabilities. Non-last axes require a supported dense copy; see [layout and workgroup limits](../backends/wgpu.md#supported-execution) |
 | `layer_norm`, `rms_norm` | BF16, F32, F64 | BF16, F32 and F64 including input and parameter gradients. See [row and workgroup limits](../backends/wgpu.md#supported-execution) |
 | `rms_norm_unit_offset` | Cast both operands to F32, apply `rms_norm` with `weight + 1`, then cast to the input dtype | Same composition. Contiguous, untracked BF16 operands can [fuse into one pass](../backends/wgpu.md#supported-execution) outside capture |
@@ -269,8 +271,9 @@ matching indexing images on native devices. See [value gradients](../tensors/ind
 | Columns, average pooling, nearest resize | The same eight | F32, F64 |
 | Bilinear resize | F32, F64, F16, BF16, U8, U32 | F32, F64 |
 | Antialiased bicubic resize | F32, F64, U8 | F32, F64 |
+| Ordinary `conv1d` on CPU only | DECIMAL128, DECIMAL512 | Matching Decimal |
 
-The table covers CPU, CUDA, HIP and WGPU on Vulkan SPIR-V. Keep both inputs of
+Unless marked CPU only, the table covers CPU, CUDA, HIP and WGPU on Vulkan SPIR-V. Keep both inputs of
 [ordinary and transposed convolution](../tensors/convolution.md) on one owner;
 both input and weight are differentiable. [Pooling](../tensors/pooling.md),
 [columns](../tensors/image-columns.md) and [resize](../tensors/resizing.md)
@@ -284,9 +287,13 @@ generated [convolution entries](https://github.com/Wireless4024/clumsy-tensor/bl
 | Operation | Element types | WGPU |
 | --- | --- | --- |
 | Copy | Every storable type except `BigInteger` and `UBigInteger` | Every dense scalar of 8, 16, 24, 32 or 64 bits. [External axes and pointwise packing](../backends/wgpu.md#supported-execution) for wide views |
-| Fill | The registered types. Decimals on CPU only | Every dense scalar of 8, 16, 24, 32 or 64 bits |
+| Fill | Registered non-complex types. Decimals on CPU only | Every dense scalar of 8, 16, 24, 32 or 64 bits |
 | `Rng::uniform`, `Rng::normal` | F32, F64, BF16 | [Random numbers](#random-numbers) |
 | Dropout | F32, F64, F16, BF16 | [Forward, replay and first-order gradients](#random-numbers) |
+
+`creation::eye` and `creation::arange` build both Decimal widths on CPU.
+`scalar_like` and `full_like` accept integers, F32, F64 or either Decimal
+width for F32, F64 and Decimal inputs. See [constant construction](../tensors/composition.md#constants-and-grids).
 
 ### Casts
 
@@ -296,6 +303,9 @@ generated [convolution entries](https://github.com/Wireless4024/clumsy-tensor/bl
 | F32, F64, F16, BF16 to F8E8M0FNU. F8E8M0FNU to F32, F64 | Yes | Yes | Yes. A pair whose entry computes in F64 needs a device that grants 64-bit floats |
 | `FloatExpansion` to and from F32 and F64, and between expansions | Yes | Yes | No |
 | F32 and F64 to and from DECIMAL128 and DECIMAL512 | Yes | No | No |
+| DECIMAL128 to and from DECIMAL512 | Yes | No | No |
+| C64 and C128 to and from CDECIMAL128 and CDECIMAL512; CDECIMAL128 to and from CDECIMAL512 | Yes | No | No |
+| U8, I8, U16, I16, U32, I32, U64, I64 to and from DECIMAL128 and DECIMAL512 | Yes | No | No |
 | U24, `BigInteger`, `UBigInteger`, other decimal widths | No | No | No |
 
 ## Differentiation
@@ -342,25 +352,29 @@ backward and accumulation.
 | `add`, `sub`, `mul`, `div` and their `_same_shape` forms, `maximum`, `minimum` | R, D, BF16. BF16 `add` with an F32 operand | R, D | R, D | Yes. The `_same_shape` forms through `map_binary` | Records |
 | `map_binary` | As the operation it carries, if that is one of the six above | The same | The same | Yes | Records |
 | Comparisons | Constant: the U8 result is never recorded | | | Yes | Records |
-| `identity`, `neg`, `abs`, `sqr`, `cube`, `exp`, `log`, the four `_scalar` forms | R, D, Narrow, BF16 | R, D | R, D | Yes. The `_scalar` forms through `apply` | Records |
+| `identity`, `neg`, `abs`, `sqr`, `cube`, `exp`, `log` | R, D, Narrow, BF16 | R, D | R, D | Yes | Records |
+| `add_scalar`, `sub_scalar`, `mul_scalar`, `div_scalar` | R, D, Narrow, BF16 | R, D | R, D | Through `apply` | Requires `LiteralValue`; rejects D |
 | `sqrt`, `rsqrt`, `recip` | R, D, Narrow, BF16 | R, D | D. R with the full-accuracy policy | Yes | Records |
 | `tanh` | R, D, Narrow, BF16 | R, D | D. R with the accurate variant | Yes | Records |
 | `apply(TanhSlope)` | D | D | D | `tanh_slope` | Records |
 | `sin`, `cos` | R, D | R, D | R, D | Yes | Records |
 | `log1p` | F32, D | F32, D | F32, D | Yes | Records |
 | `exp2`, `cbrt`, `expm1`, `log2`, `log10` | D | D | D | Yes | Records |
-| `relu`, `sign`, `ceil`, `floor`, `round` | R, Narrow, BF16 | R | No | Through `apply` | Records |
-| `gelu`, `gelu_erf`, `sigmoid`, `silu`, `powf`, `powi` | R, Narrow, BF16 | R | No | Through `apply` | Records |
-| `erf`, `normcdf`, `elu`, `affine` | R, F16, BF16 | R | No | Through `apply` | Records |
+| `relu`, `sign`, `ceil`, `floor`, `round`, `round_with`, `powi` | R, D, Narrow, BF16 | R, D | No | Through `apply` | Records |
+| `powf` with a fixed exponent | R, D, Narrow, BF16 | R, D | No | Through `apply` | Records except for D |
+| `apply(Asin)`, `map_binary` with `Powf` | No | No | No | Through `apply` or `map_binary` | Records |
+| `gelu`, `gelu_erf`, `sigmoid`, `silu` | R, D, Narrow, BF16 | R, D | No | Through `apply` | Records |
+| `affine`, `elu` | R, D, F16, BF16 | R, D | No | Through `apply` | Records except for D |
+| `erf`, `normcdf` | R, D, F16, BF16 | R, D | No | Through `apply` | Records |
 | `gamma`, `log_gamma`, `log_gamma_coefficient`, `digamma`, `polygamma` | D. R on the CPU only | The same | The same | Yes | Records |
 | `zeta`, `deflated_zeta`, `zeta_coefficient` | D | D | D | Yes | Records |
 | `operation::special::log_gamma_coefficients` | D. R on the CPU only | The same | The same | No | Rejects |
 | `operation::special::zeta_coefficients` | D | D | D | No | Rejects |
 | `apply` with an operation that has no rule | No | | | Yes | Needs an `OperationConfig` |
 | `where_cond` | R, D, BF16. The mask is a constant | R, D | R, D | Yes | Rejects |
-| `clamp` with tensor bounds | R, BF16 | No | No | No | Rejects |
-| `apply(Clamp::new(min, max)?)` | R, F16, BF16 | R | No | Through `apply` | Records |
-| `Fma` | R. F8E4M3FN and F8E5M2 with F32 cotangents on CPU and WGPU | R | R | No | Records |
+| `clamp` with tensor bounds | R, D, BF16 | No | No | No | Rejects |
+| `apply(Clamp::new(min, max)?)` | R, D, F16, BF16 | R, D | No | Through `apply` | Records except for D |
+| `Fma` | R, D. F8E4M3FN and F8E5M2 with F32 cotangents on CPU and WGPU | R, D | R, D | No | Records |
 
 The piecewise operations use a zero gradient where they are flat, not a
 straight-through estimate. `maximum`, `minimum` and the `min` and `max`
@@ -382,7 +396,7 @@ a gradient.
 | `narrow`, `shape::cat`, `shape::stack`, `shape::split`, `shape::chunk` | R, D, BF16 | R, D | R, D | `narrow`, `cat` | Rejects |
 | `shape::gather_rows` | R | R | R | No | Rejects |
 | `detach`, `no_grad` | Constant by design | | | `detach` | |
-| `creation::ones_like`, `creation::full_like` | Constant by design | | | `ones_like` | Rejects |
+| `creation::scalar_like`, `creation::ones_like`, `creation::full_like` | Constant by design | | | `ones_like` | Rejects |
 | `view`, `reinterpret`, `with_dequant_dtype`, `set_rows` | No. A tracked input is refused | | | | |
 | `view_as_complex`, `view_as_real`, `real`, `imag` | No. A tracked input is refused | No | No | No | Rejects |
 
@@ -391,12 +405,13 @@ a gradient.
 | Operation | First order | Graph and JVP | Taylor | vmap | Capture |
 | --- | --- | --- | --- | --- | --- |
 | `sum` and `mean`, every form | R, D | R, D | R, D | `BatchedTensor` full and target-shape forms | Records except for complex `sum` |
-| `sum_squares_f64` | As `to_dtype(F64).sqr().sum(.., false)` | As the composition | As the composition | As the composition | Records cast, square and sum |
-| `sum_squares_to_shape` | R, one rule that keeps the input and no squared copy | R | No | No | Records square and sum, which replay with their own rules |
+| `sum_squares_f64` | As `to_dtype(F64).sqr().sum(.., false)` | As the composition | As the composition | As the composition | Records the composition unless the cast rejects capture |
+| `sum_squares_to_shape` | R, D. One rule keeps the input and no squared copy | R, D | No | No | Records square and sum, which replay with their own rules |
 | `weighted_sum_to_shape`, `weighted_mean_to_shape` | As `mul`, `sum_to_shape` and `div`, for the input and the weights | As the composition | As the composition | No | As the composition |
 | `max_with_index` | As `gather` at the selected index. The index is constant | As `gather` | No | No | Rejects, as `gather` does |
-| `min` and `max`, every form | R | R | No | No | Records |
-| `argmin`, `argmax`, `argsort` | Constant: the index result is never recorded | | | | |
+| `min` and `max`, every form | R, D | R, D | No | No | Records |
+| `argmin`, `argmax`, `extreme_index`, `extreme_index_on_owner` | Constant: the index is untracked | | | | Records axis and strictness |
+| `argsort` | Constant: the index is untracked | | | | Rejects |
 | `softmax` | R, D, BF16 | R, D | R, D | No | Records |
 | `cumsum` | F32 | No | No | No | Rejects |
 | `layer_norm`, `rms_norm` | R, BF16 | R | No | No | Records |
@@ -505,7 +520,8 @@ patches. Fourier transforms live in `clumsy_tensor::spectral`.
 
 | Operation | First order | Graph and JVP | Taylor | vmap | Capture |
 | --- | --- | --- | --- | --- | --- |
-| `conv1d`, `conv2d`, `conv_transpose1d`, `conv_transpose2d`, `max_pool2d` | R, F16 with F32 cotangents, BF16 | R | No | No | Rejects |
+| `conv1d` | R, D on CPU, F16 with F32 cotangents, BF16 | R, D on CPU | No | No | Rejects |
+| `conv2d`, `conv_transpose1d`, `conv_transpose2d`, `max_pool2d` | R, F16 with F32 cotangents, BF16 | R | No | No | Rejects |
 | `avg_pool2d` | R | R | No | No | Rejects |
 | `upsample_nearest2d`, `upsample_bilinear2d`, `resize_bicubic2d_aa` | R | R | No | No | Rejects |
 | `unfold1d`, `unfold2d` (im2col), `fold1d`, `fold2d` (col2im) | R | R | No | No | Rejects |
@@ -542,11 +558,11 @@ caught by the aliased-mutation guard.
 | R unary | Yes | Yes, through native backward entries | First order for 34 F32 and 33 F64 rules, subject to [shader requirements](clumsy-kernels.md#additional-pointwise-shader-builds) |
 | BF16 unary | Yes | Yes, where a BF16 backward entry exists | 30 operations with BF16 or F32 gradients |
 | F16 and raw FP8 unary | Yes, with F32 cotangents | F32 cotangents for all 30 F16 and four raw FP8 operations per format | Same as CUDA and HIP |
-| Arithmetic, `maximum`, `minimum`, `where_cond`, tensor-bound `clamp` | R, BF16 (also decimals for operations listed above) | R, BF16 | First order for F32, F64 and BF16, including BF16 + F32. Broadcast adjoints use F32 or F64 reductions |
-| `Fma` | R, raw FP8 | R | First order for F32, F64 and raw FP8. FP8 gradients use F32 |
+| Arithmetic, `maximum`, `minimum`, `where_cond`, tensor-bound `clamp` | R, D, BF16 | R, BF16 | First order for F32, F64 and BF16, including BF16 + F32. Broadcast adjoints use F32 or F64 reductions |
+| `Fma` | R, D, raw FP8 | R | First order for F32, F64 and raw FP8. FP8 gradients use F32 |
 | Decimals | Yes | No | No |
 | Tracked `matmul` | Yes | Yes | [Dense products with F32 or BF16 gradients](#matmul-routes) |
-| Ordinary and transposed 1D and 2D convolution | R, F16 and BF16 | The same | [First order for the same types](#convolution-family) |
+| Ordinary and transposed 1D and 2D convolution | R, F16 and BF16; D for ordinary 1D | R, F16 and BF16 | [First order for the same non-Decimal types](#convolution-family) |
 | Average and max pooling | R, plus F16 and BF16 for max pooling | The same | [First order for the same types, JVPs for R](../tensors/pooling.md#gradients) |
 | Resize, columns | R | The same | [First order and JVPs for R](#convolution-family) |
 
@@ -572,7 +588,7 @@ parent order and graph-producing expressions keep their existing rules.
 Equal-shaped tensor-bound `clamp` fuses its predicates, selection and gradient
 publication on CPU, CUDA, HIP and WGPU for F32/F64 and BF16 with BF16/F32 cotangents.
 Each requested contribution converts before Add, and rejected branches publish
-positive zero. Broadcast reductions retain the composed rule. Tensor-bound
+positive zero. Broadcast reductions and decimals use the composed rule. Tensor-bound
 clamp's retained-derivative, JVP, Taylor and capture restrictions are unchanged;
 see the [kernel contract](clumsy-kernels.md#clamp-gradient-destinations).
 
@@ -704,15 +720,16 @@ also needs an F32 matrix product, negation and U8 mask selection.
 ### Fractional calculus
 
 [`operation::fractional`](../tensors/caputo.md) supports dense F32 and F64
-histories along one axis, including strided views. `caputo_l1` uses adjacent
-differences; `riemann_liouville` uses left endpoints and may pack strided
-histories. Both use [`conv1d`](#spatial) with one shared weight vector on the
-input device, or an empty sum for one sample. Gradients are with respect to
-samples, not order or spacing. The selected backend must support the component
-operations and, for backward, their adjoints. No capture or Taylor rule for
-the quadrature itself.
+histories, plus DECIMAL128 and DECIMAL512 on CPU, including strided views.
+`caputo_l1` uses adjacent differences; `riemann_liouville` uses left endpoints
+and may pack strided histories. Both accept the corresponding complex histories
+without gradients. They use [`conv1d`](#spatial) with one weight vector shared
+across the batch and components, or an empty sum for one sample. Real gradients
+are with respect to samples, not order or spacing. The backend must support
+the component operations and, for backward, their adjoints. No capture or
+Taylor rule for the quadrature itself.
 
-`caputo_from_taylor` consumes existing [Taylor rows](../tensors/taylor.md)
+`caputo_from_taylor` consumes existing real [Taylor rows](../tensors/taylor.md)
 before quadrature. Exact integer orders need only the corresponding ordinary
 derivative. Parameter gradients require retained rows and differentiable operations.
 

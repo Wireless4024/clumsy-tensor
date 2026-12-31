@@ -1,6 +1,8 @@
 use clumsy_compute::{
     BigDecimal,
+    BigInteger,
     Cast,
+    DecimalCastError,
 };
 use clumsy_tensor::{
     DType,
@@ -8,6 +10,8 @@ use clumsy_tensor::{
     DynLayout,
     Result,
     Tensor,
+    TensorError,
+    operation::creation,
 };
 #[path = "../../clumsy-compute/tests/support/big_decimal_conversion_fixtures.rs"]
 mod fixtures;
@@ -44,11 +48,13 @@ async fn check(device:Device)->Result<()> {
             assert_eq!(output64.as_slice::<f64>()?[i].to_bits(),bits64);
         }
     }
-    let bad=Tensor::from_slice_on(&[f64::NAN,1.,2.,f64::INFINITY],&[4],&device).await?
-        .view(DynLayout::strided(&[2],&[2])?,1)?;
-    let error=bad.to_dtype(<Decimal as clumsy_compute::Scalar>::DTYPE).await.expect_err("nonfinite input must fail");
-    assert!(matches!(error.downcast_ref::<clumsy_tensor::TensorError>(),
-        Some(clumsy_tensor::TensorError::DecimalCast {index:1,..})));
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let view = Tensor::from_slice_on(&[bad, 1., bad, bad], &[4], &device).await?
+            .view(DynLayout::strided(&[2, 2], &[0, 2])?, 1)?;
+        let error = view.to_dtype(<Decimal as clumsy_compute::Scalar>::DTYPE).await.unwrap_err();
+        assert!(matches!(error.downcast_ref::<TensorError>(),
+            Some(TensorError::DecimalCast {index: 1, reason: DecimalCastError::NonFinite, ..})));
+    }
     // A checked failure must leave the device usable.
     let source=Tensor::from_slice_on(&[1.25f64],&[],&device).await?;
     let decimal=source.to_dtype(<Decimal as clumsy_compute::Scalar>::DTYPE).await?;
@@ -82,3 +88,115 @@ async fn cpu_conversions()->Result<()> {check(Device::Cpu).await}
 }};}
 width!(decimal128, 3);
 width!(decimal512, 15);
+
+type Short = BigDecimal<3>;
+type Wide = BigDecimal<15>;
+
+#[clumsy_tensor::test]
+async fn direct_width_and_integer_casts_follow_logical_order() -> Result<()> {
+    let values = Tensor::from_slice(&[0u64, u64::MAX, 9007199254740993], &[3])?
+        .view(DynLayout::strided(&[2, 2], &[0, 1])?, 1)?;
+    let short = values.to_dtype(DType::DECIMAL128).await?;
+    let wide = short.transpose(0, 1)?.to_dtype(DType::DECIMAL512).await?;
+    assert_eq!(wide.get::<Wide>(&[1, 0])?, "9007199254740993".parse()?);
+    let ints = wide.to_dtype(DType::U64).await?;
+    assert_eq!(
+        ints.as_slice::<u64>()?,
+        &[u64::MAX, u64::MAX, 9007199254740993, 9007199254740993]
+    );
+
+    let tie = "1.0000000000000000000000000015".parse::<Wide>()?;
+    let overflow = Wide::from_parts(BigInteger::from(10i128.pow(30)), i32::MIN);
+    let data = Tensor::from_slice(&[tie, overflow, Wide::ONE, Wide::ZERO], &[2, 2])?.transpose(0, 1)?;
+    let error = data.to_dtype(DType::DECIMAL128).await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<TensorError>(),
+        Some(&TensorError::DecimalCast {
+            from: DType::DECIMAL512,
+            to: DType::DECIMAL128,
+            index: 2,
+            reason: DecimalCastError::Overflow,
+        })
+    );
+    let rounded = data.narrow(0, 0, 1)?.to_dtype(DType::DECIMAL128).await?;
+    assert_eq!(
+        rounded.as_slice::<Short>()?,
+        &["1.000000000000000000000000002".parse()?, Short::ONE]
+    );
+    let fractional = rounded.transpose(0, 1)?.to_dtype(DType::I64).await.unwrap_err();
+    assert_eq!(
+        fractional.downcast_ref::<TensorError>(),
+        Some(&TensorError::DecimalCast {
+            from: DType::DECIMAL128,
+            to: DType::I64,
+            index: 0,
+            reason: DecimalCastError::Fractional,
+        })
+    );
+    let negative = Tensor::from_slice(&[0i64, i64::MIN], &[2])?
+        .to_dtype(DType::DECIMAL512)
+        .await?;
+    let error = negative.to_dtype(DType::U8).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<TensorError>(),
+        Some(TensorError::DecimalCast {
+            index: 1,
+            reason: DecimalCastError::Overflow,
+            ..
+        })
+    ));
+    assert_eq!(negative.to_dtype(DType::I64).await?.as_slice::<i64>()?, &[0, i64::MIN]);
+    let empty = Tensor::from_slice::<Wide>(&[], &[0, 2])?
+        .to_dtype(DType::DECIMAL128)
+        .await?;
+    assert_eq!(empty.to_dtype(DType::I8).await?.shape(), [0, 2]);
+    Ok(())
+}
+
+#[clumsy_tensor::test]
+async fn width_casts_convert_real_derivatives_but_not_integer_outputs() -> Result<()> {
+    use clumsy_tensor::autograd::{
+        self,
+        ConstantOutputs,
+    };
+    let x = Tensor::from_slice(&["1.00000000000000000001".parse::<Short>()?], &[])?.with_grad()?;
+    let y = x.to_dtype(DType::DECIMAL512).await?.sqr().await?;
+    let gradient = autograd::grad_graph(&y, &[&x]).await?;
+    assert_eq!(gradient[0].get::<Short>(&[])?, "2.00000000000000000002".parse()?);
+    assert_eq!(
+        autograd::grad(&gradient[0], &[&x]).await?[0].get::<Short>(&[])?,
+        2u8.conv()
+    );
+    let direction = Tensor::from_slice(&[Short::ONE], &[])?;
+    let tangent = autograd::jvp(&[&y], &[&x], &[&direction], ConstantOutputs::Reject).await?;
+    assert_eq!(tangent[0].get::<Wide>(&[])?, "2.00000000000000000002".parse()?);
+    let series = autograd::taylor(
+        &[&y],
+        &[&x],
+        &[&[&direction, &creation::scalar_like(&x, 0).await?]],
+        ConstantOutputs::Reject,
+    )
+    .await?;
+    assert_eq!(series[2][0].get::<Wide>(&[])?, Wide::ONE);
+    let error = x.to_dtype(DType::I32).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<TensorError>(),
+        Some(TensorError::BackwardNotSupported { .. })
+    ));
+    Ok(())
+}
+
+#[clumsy_tensor::test]
+async fn the_same_routine_keeps_a_decimal_unit_past_f64_precision() -> Result<()> {
+    async fn unit(x: &Tensor) -> Result<Tensor> {
+        let one = creation::scalar_like(x, 1).await?;
+        x.add(&one).await?.sub(x).await
+    }
+    let binary = Tensor::from_slice(&[1e16f64], &[])?;
+    assert_eq!(unit(&binary).await?.get::<f64>(&[])?, 0.);
+    let short = binary.to_dtype(DType::DECIMAL128).await?;
+    let wide = binary.to_dtype(DType::DECIMAL512).await?;
+    assert_eq!(unit(&short).await?.get::<Short>(&[])?, Short::ONE);
+    assert_eq!(unit(&wide).await?.get::<Wide>(&[])?, Wide::ONE);
+    Ok(())
+}

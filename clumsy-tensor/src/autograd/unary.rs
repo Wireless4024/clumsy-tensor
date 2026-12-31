@@ -810,15 +810,7 @@ impl TaylorCapability for clumsy_compute::ops::Abs {
         order: usize,
     ) -> LocalBoxFuture<'a, Result<TaylorSeries>> {
         async move {
-            let primal = x.coefficients()[0].detach();
-            let zero = crate::data::scalar_like(output, 0.).await?;
-            let one = crate::data::scalar_like(output, 1.).await?;
-            let negative = primal
-                .lt(&zero)
-                .await?
-                .where_cond(&crate::data::scalar_like(output, -1.).await?, &zero)
-                .await?;
-            let factor = primal.gt(&zero).await?.where_cond(&one, &negative).await?;
+            let factor = x.coefficients()[0].detach().sign().await?;
             let mut y = TaylorSeries::constant(output.clone())?;
             for k in 1..=order {
                 y.push(x.coefficient(k).await?.mul(&factor).await?)?;

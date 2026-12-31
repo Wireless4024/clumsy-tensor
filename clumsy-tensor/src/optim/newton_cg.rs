@@ -176,7 +176,7 @@ async fn axpy<T: OptimizerElement>(base: &[Tensor], scale: T, direction: &[Tenso
 async fn zeros(values: &[Tensor]) -> Result<Vec<Tensor>> {
     let mut result = Vec::with_capacity(values.len());
     for value in values {
-        result.push(creation::full_like(value, 0.).await?);
+        result.push(creation::zeros_like(value).await?);
     }
     Ok(result)
 }

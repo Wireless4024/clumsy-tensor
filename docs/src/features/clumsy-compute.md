@@ -44,6 +44,7 @@ functions. Every other gate is written out in its cell and collected under
 | Integers | `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `u64`, `i64` |
 | F32, F64 | `f32`, `f64` |
 | [C64, C128](../tensors/datatypes.md#complex-numbers) | `Complex<f32>`, `Complex<f64>` |
+| [CDECIMAL128, CDECIMAL512](../tensors/datatypes.md#complex-numbers) | `Complex<BigDecimal<3>>`, `Complex<BigDecimal<15>>` |
 | F16, BF16 | `F16`, `BF16` |
 | FP8 | `F8E4M3FN`, `F8E5M2` |
 | [Multi-limb](#multi-limb-types) | `FloatExpansion32<N>`, `FloatExpansion64<N>`, `BigInteger<N>`, `UBigInteger<N>`, `BigDecimal<N>` |
@@ -152,6 +153,9 @@ where the target has no native one.
 
 Integers have no `Fma`. The F32 and F64 rows call the core `mul_add`, which
 always rounds once; LLVM picks an instruction or a library call for it.
+For DECIMAL128 and DECIMAL512, `Full` and `Approx` both keep the exact
+product through addition. `Fma` and `Affine` round only the final sum,
+half-even, to 28 or 144 significant digits respectively.
 
 Which row applies is a build setting as well as an argument:
 
@@ -183,7 +187,7 @@ prototype with their own
 | `FloatExpansion32<N>`, `FloatExpansion64<N>` | `Identity`, `Neg`, `Abs`, `Sign`, `Ceil`, `Floor`, `Round`, `Trunc`, `Sqr`, `Cube`, `Sqrt`, `Rsqrt`, `Recip`, `Cbrt`, `Exp`, `Exp2`, `Expm1`, `Log`, `Log1p`, `Log2`, `Log10`, `Sin`, `Cos`, `Tan`, `Asin`, `Acos`, `Atan`, `Sinh`, `Cosh`, `Asinh`, `Acosh`, `Atanh`, `Tanh` | `Add`, `Sub`, `Mul`, `Div`, `Powf`, `Powi`, `Atan2`, `Hypot`, `Ldexp`, `Nroot`, `Pown` and the comparisons; also `Fma` |
 | `BigInteger<N>` | `Identity`, `Neg`, `Not`, `Sqr`, `Cube` | `Add`, `Sub`, `Mul`, `Div`, `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr` and the comparisons |
 | `UBigInteger<N>` | `Identity`, `Not`, `Sqr`, `Cube`, `Sqrt` | The same as `BigInteger<N>` |
-| `BigDecimal<N>` | `Identity`, `Neg`, `Abs`, `Sqr`, `Cube`, `Sqrt`, `Rsqrt`, `Recip`, `Cbrt`, `Exp`, `Exp2`, `Expm1`, `Log`, `Log1p`, `Log2`, `Log10`, `Sin`, `Cos`, `Tanh`, `Gamma`, `LogGammaCoefficient`, `Polygamma`, `ZetaCoefficient`, `TanhSlope` | `Add`, `Sub`, `Mul`, `Div`, `Maximum`, `Minimum` and the comparisons |
+| `BigDecimal<N>` | `Identity`, `Neg`, `Abs`, `Sign`, `Ceil`, `Floor`, `Round`, `Relu`, `Clamp`, `Affine`, `Sqr`, `Cube`, `Sqrt`, `Rsqrt`, `Recip`, `Cbrt`, `Exp`, `Exp2`, `Expm1`, `Log`, `Log1p`, `Log2`, `Log10`, `Sin`, `Cos`, `Asin`, `Tanh`, `Sigmoid`, `Silu`, `Gelu`, `Elu`, `Erf`, `NormCdf`, `Gamma`, `LogGammaCoefficient`, `Polygamma`, `ZetaCoefficient`, `TanhSlope` | `Add`, `Sub`, `Mul`, `Div`, `Powf` (same-width exponent), `Powi` (U32 exponent), `Maximum`, `Minimum` and the comparisons; also `Fma` |
 
 `Trunc`, `Cbrt`, `Exp2`, `Expm1`, `Log2`, `Tan`, `Acos`, `Atan`, `Sinh`,
 `Cosh`, the inverse hyperbolic functions, `Atan2`, `Hypot`, `Ldexp`, `Nroot`
@@ -313,6 +317,13 @@ saturating F16 or BF16 encode takes the portable codec on every target. The
 [conversions](../kernels/conversions.md) chapter owns the rounding and
 saturation rules. Pair conversions of FP8 are native on the same targets as
 the scalar ones, and FP4 pairs on the same targets as scalar FP4.
+
+The registered `BigDecimal<3>` and `BigDecimal<15>` use software conversions
+[directly between widths and to and from F32, F64 and 8–64-bit signed and unsigned integers](../development/bigdecimal-scientific.md#conversion-contract).
+`try_conv` checks float imports, width narrowing and integer exports; the
+other directions use `conv`.
+Complex Decimal uses the same conversions componentwise between widths and
+to and from C64/C128. A checked conversion fails if either component fails.
 
 ## Quantization catalog
 

@@ -46,11 +46,6 @@ fn compatible(value: &Tensor, first: &Tensor) -> Result<()> {
     );
     Ok(())
 }
-async fn zero(value: &Tensor) -> Result<Tensor> {
-    crate::data::scalar_like(value, 0.)
-        .await?
-        .broadcast_as(&value.layout().dims().collect::<crate::ShapeVec>())
-}
 async fn scale(value: &Tensor, factor: f64) -> Result<Tensor> {
     match value.dtype() {
         DType::F32 => value.mul_scalar(factor as f32).await,
@@ -167,7 +162,7 @@ impl TaylorSeries {
     async fn get_or_zero(&self, degree: usize) -> Result<Tensor> {
         match self.coefficients.get(degree) {
             Some(value) => Ok(value.clone()),
-            None => zero(&self.coefficients[0]).await,
+            None => creation::zeros_like(&self.coefficients[0]).await,
         }
     }
     async fn bilinear(&self, rhs: &Self, degree: usize, matrix: bool) -> Result<Tensor> {
@@ -199,7 +194,7 @@ impl TaylorSeries {
                 } else {
                     self.coefficients[0].mul(&rhs.coefficients[0]).await?
                 };
-                zero(&primal).await
+                creation::zeros_like(&primal).await
             }
         }
     }

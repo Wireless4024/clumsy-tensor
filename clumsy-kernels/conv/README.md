@@ -1,8 +1,9 @@
 # Clumsy's Convolution Kernels
 
-The convolution family exports eight entries each for Conv1D, Conv2D, ConvTranspose1D and ConvTranspose2D,
-one per operation and F32/F64/F16/BF16/U8/U16/U32/I64 dtype. CPU, CUDA and HIP
+Conv1D, Conv2D, ConvTranspose1D and ConvTranspose2D each support
+F32/F64/F16/BF16/U8/U16/U32/I64. CPU, CUDA and HIP
 share `reference::conv1d`, `conv2d::map`, `transpose1d::map` and `transpose2d::map`, using the same `ConvValue` arithmetic.
+Ordinary CPU Conv1D also accepts DECIMAL128 and DECIMAL512.
 Average and max pooling share this family, with their own window arithmetic below.
 
 Building this crate needs nightly Rust; the [installation guide](../../docs/src/getting-started/installation.md#rust-toolchain)
@@ -82,7 +83,8 @@ then channels, both in increasing order. Input position is
 matching contiguous range of input channels without splitting the allocation.
 Strided and broadcast operands are read directly.
 
-F32/F64 use ordinary products and additions in their own type. F16/BF16 use F32
+F32/F64 and Decimal use ordinary products and additions in their own type.
+Decimal always uses the ordered path. F16/BF16 use F32
 products/accumulation with one final narrowing. Integers wrap on multiplication
 and addition. Accumulation starts at positive zero; no numerical-zero shortcut
 changes nonfinite arithmetic. Structurally absent padding taps are omitted and
@@ -284,7 +286,8 @@ Tensor usage: [Convolution](../../docs/src/tensors/convolution.md).
 
 `backward::ConvBackwardArgs` normalizes 1D geometry to a singleton height and
 retains original input/weight/cotangent strides. Input and weight gradient entries
-cover F32, F64, F16 and BF16 primals. F16 uses F32 for both gradient buffers.
+cover F32, F64, F16 and BF16 primals, plus both Decimal widths on CPU. Decimal
+uses matching cotangents and gradients. F16 uses F32 for both gradient buffers.
 A BF16 primal takes a BF16 cotangent into a BF16
 gradient, or an F32 cotangent into an F32 or BF16 gradient; the `exports!` list in
 `src/backward.rs` names each entry. The packet

@@ -50,8 +50,9 @@ choices, not extra stock kernel exports. See [Division](division.md) for roundin
 and [Arithmetic policy](arithmetic-policy.md) for the policy,
 backward guidance and validation limits.
 
-`Fma` forwards the separate `FusedMulAdd` value trait. Production implementations
-cover F32, F64, F16, BF16, E4M3FN/E5M2, their supported packed forms, and SIMD packets. F32/F64 use
+`Fma` and `FusedMulAdd` share the dtype's working precision. For registered
+decimals, both policies use [one final rounding](../features/clumsy-compute.md#fused-multiply-add),
+including when the two constants are bound by `Affine`. F32/F64 use
 `core::f32::math::mul_add` / `core::f64::math::mul_add` on the selected nightly,
 with one rounding to the working format. No intermediate multiply rounding,
 F32/F64 approximate leaf, flush-to-zero request, or implicit backward rule is added.

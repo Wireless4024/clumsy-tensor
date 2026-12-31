@@ -17,8 +17,9 @@ macro_rules! plain {
 }
 macro_rules! bound {
     ($($name:ident=>$op:ident:$binary:ident),+) => {$(
-        #[doc=concat!("Apply `",stringify!($op),"` with one captured scalar, not a scalar Tensor allocation.")]
+        #[doc=concat!("Apply `",stringify!($op),"` with one bound scalar, not a scalar Tensor allocation.")]
         /// The scalar must match the input dtype; no implicit dtype conversion.
+        /// Forward capture cannot encode a Decimal scalar. Use a rank-zero Tensor operand instead.
         pub async fn $name<T:TensorElement>(&self,value:T)->Result<Self>
         where clumsy_compute::ops::$binary:clumsy_compute::ops::BinaryOp<T> {
             self.apply(clumsy_compute::ops::$op(value)).await
@@ -34,11 +35,11 @@ impl Tensor {
         conj=>Conj:"Complex conjugate, negating only the imaginary component.",
         sqr=>Sqr:"Elementwise square using the existing multiplication rule.",
         cube=>Cube:"Elementwise cube, retaining the existing intermediate rounding.",
-        relu=>Relu:"Rectified linear activation. Floating backward chooses zero at the origin.",
-        sign=>Sign:"Elementwise sign. Floating backward uses the zero-gradient convention, not an STE.",
-        ceil=>Ceil:"Round toward positive infinity. Floating backward uses the zero-gradient convention.",
-        floor=>Floor:"Round toward negative infinity. Floating backward uses the zero-gradient convention.",
-        round=>Round:"Round to nearest, ties to even. Floating backward uses the zero-gradient convention.",
+        relu=>Relu:"Rectified linear activation. Backward chooses zero at the origin.",
+        sign=>Sign:"Elementwise sign. Backward uses the zero-gradient convention, not an STE.",
+        ceil=>Ceil:"Round toward positive infinity. Backward uses the zero-gradient convention.",
+        floor=>Floor:"Round toward negative infinity. Backward uses the zero-gradient convention.",
+        round=>Round:"Round to nearest, ties to even. Backward uses the zero-gradient convention.",
         sqrt=>Sqrt:"Elementwise square root with the configured default policy; use `apply(Sqrt(policy))` for an explicit choice.",
         rsqrt=>Rsqrt:"Elementwise reciprocal square root with the configured default policy; use `apply(Rsqrt(policy))` for an explicit choice.",
         recip=>Recip:"Elementwise reciprocal.",
@@ -92,6 +93,7 @@ impl Tensor {
             .await
     }
     /// Select a rounding direction; the no-argument round method remains nearest-even.
+    /// CPU decimals round the stored value directly to an integer in all modes.
     pub async fn round_with(&self, mode: clumsy_compute::ops::RoundMode) -> Result<Self> {
         self.apply(clumsy_compute::ops::Round(mode)).await
     }
@@ -101,33 +103,37 @@ impl Tensor {
     }
     bound!(add_scalar=>UAdd:Add,sub_scalar=>USub:Sub,mul_scalar=>UMul:Mul,div_scalar=>UDiv:Div);
 
-    /// Error function. F32/F64 gradients; narrow forward uses F32 working arithmetic.
+    /// Error function with gradients for F32/F64 and CPU decimals. Narrow forward works in F32.
     pub async fn erf(&self) -> Result<Self> {
         self.apply(clumsy_compute::ops::Erf).await
     }
-    /// Standard normal CDF through erfc; backward is the standard normal density.
+    /// Standard normal CDF, including CPU decimals. Backward is the standard normal density.
     pub async fn normcdf(&self) -> Result<Self> {
         self.apply(clumsy_compute::ops::NormCdf).await
     }
-    /// Erf-based GELU using the existing Full variant, including its derivative.
+    /// Full GELU, `x * Phi(x)`. CPU decimals round the product once.
     pub async fn gelu_erf(&self) -> Result<Self> {
         self.apply(clumsy_compute::ops::Gelu::new(clumsy_compute::ops::GeluVariant::Full))
             .await
     }
     /// Exponential linear unit. F32/narrow inputs take F32 alpha; F64 takes F64.
-    /// F32/F64 backward selects derivative one at zero, matching the nonnegative branch.
+    /// CPU decimals take a same-width alpha, which cannot be captured.
+    /// Backward selects derivative one at zero, matching the nonnegative branch.
     pub async fn elu<P: TensorElement>(&self, alpha: P) -> Result<Self> {
         self.apply(clumsy_compute::ops::Elu(alpha)).await
     }
-    /// Fused floating multiply-add or wrapping integer affine map, in one traversal.
-    /// Both constants match the input dtype; F32/F64 input gradients multiply by mul.
+    /// Fused multiply-add or wrapping integer affine map, in one traversal.
+    /// Both constants match the input dtype. CPU decimals round the sum once,
+    /// half-even, and differentiate only the input, multiplying its seed by `mul`.
     pub async fn affine<T: TensorElement>(&self, mul: T, add: T) -> Result<Self> {
         self.apply(clumsy_compute::ops::Affine { mul, add }).await
     }
 
-    /// Power with a captured, separately typed exponent. Use an F32 exponent
-    /// for F32/narrow inputs and F64 for F64. Unsupported exponent types fail
-    /// to compile; a mismatch with the Tensor's runtime dtype returns an error.
+    /// Power with a fixed exponent. Use F32 for narrow/F32 bases, F64 for F64,
+    /// or the same Decimal width on CPU. Decimal power rounds once; negative
+    /// bases require an integral exponent. Zero to power zero is one, and a
+    /// negative exponent at zero fails. Decimal constants cannot be captured.
+    /// Unsupported exponent types fail to compile; mismatched widths return an error.
     /// No scalar Tensor, dtype promotion, or exponent gradient is created.
     ///
     /// ```compile_fail
@@ -146,8 +152,8 @@ impl Tensor {
     {
         self.apply(clumsy_compute::ops::UPowf(exponent)).await
     }
-    /// Power with a U32 exponent, never narrowed to the input's floating dtype.
-    /// This is the existing nonnegative integer-exponent operation.
+    /// Nonnegative integer power by squaring. The exponent stays U32; zero
+    /// gives one even at zero. CPU decimals round each product half-even.
     ///
     /// ```
     /// use clumsy_tensor::Tensor;

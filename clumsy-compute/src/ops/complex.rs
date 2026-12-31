@@ -11,7 +11,11 @@ use super::{
     Sub,
     UnaryOp,
 };
-use crate::Complex;
+use crate::{
+    ArithmeticIdentity,
+    BigDecimal,
+    Complex,
+};
 
 /// Complex conjugate, including the sign of an imaginary zero.
 #[repr(C)]
@@ -19,7 +23,7 @@ use crate::Complex;
 pub struct Conj;
 super::configuration::unit_op!(Conj, "clumsy.math.conj", ["input"]);
 
-/// Real component squares added in component precision, without a square root.
+/// Sum of component squares in the real dtype, without rounding a magnitude first.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AbsSquared;
@@ -71,8 +75,10 @@ macro_rules! complex_ops {
         mixed!(Mul, z: Complex<$real>, x: $real, $real, Complex::new(z.re * x, z.im * x));
         mixed!(Mul, x: $real, z: Complex<$real>, $real, Complex::new(x * z.re, x * z.im));
         mixed!(Div, z: Complex<$real>, x: $real, $real, Complex::new(z.re / x, z.im / x));
-        mixed!(Div, x: $real, z: Complex<$real>, $real, Complex::new(x, 0.) / z);
+        mixed!(Div, x: $real, z: Complex<$real>, $real, Complex::new(x, <$real>::ZERO) / z);
     };
 }
 complex_ops!(f32);
 complex_ops!(f64);
+complex_ops!(BigDecimal<3>);
+complex_ops!(BigDecimal<15>);

@@ -1,5 +1,6 @@
-//! Compute's Fma as a TensorOperation: F32/F64 with matching cotangents, or
-//! E4M3FN/E5M2 with F32 cotangents. Working precision follows compute.
+//! Compute's Fma as a TensorOperation: F32/F64 and CPU DECIMAL128/512
+//! with matching cotangents, or E4M3FN/E5M2 with F32 cotangents. Both
+//! policies round a decimal result once, half-even, after addition.
 //! Prepare mixed-owner inputs before invoke. This is reference execution, not
 //! native FP8 instruction/Tensor Core throughput or a quantizer surrogate.
 use super::{
@@ -48,10 +49,14 @@ impl TensorOperation<3, 1> for Fma {
         let dtype = inputs[0].dtype;
         let owner = &inputs[0].owner;
         ensure!(
-            matches!(dtype, DType::F32 | DType::F64 | DType::F8E4M3FN | DType::F8E5M2),
-            "FMA Tensor signature requires F32, F64, E4M3FN or E5M2"
+            matches!(
+                dtype,
+                DType::F32 | DType::F64 | DType::DECIMAL128 | DType::DECIMAL512 | DType::F8E4M3FN | DType::F8E5M2
+            ),
+            "unsupported FMA Tensor dtype {dtype:?}"
         );
-        let grad_dtype = if dtype == DType::F64 { DType::F64 } else { DType::F32 };
+        let services = crate::capabilities::default_services(dtype).expect("FMA cotangent domain");
+        let grad_dtype = services.dtype;
         for (i, (input, gradient)) in inputs.iter().zip(gradients).enumerate() {
             ensure!(
                 input.format == StorageFormat::Dense(dtype),
@@ -70,19 +75,16 @@ impl TensorOperation<3, 1> for Fma {
             );
         }
         let layout = shape(inputs)?;
+        crate::spec::extent(&layout, dtype)?;
         let dims = layout.dims().collect::<Vec<_>>();
-        let value = match dtype {
-            DType::F32 => ValueSpec::dense::<f32>(&dims, owner.clone())?,
-            DType::F64 => ValueSpec::dense::<f64>(&dims, owner.clone())?,
-            DType::F8E4M3FN => ValueSpec::dense::<crate::F8E4M3FN>(&dims, owner.clone())?,
-            DType::F8E5M2 => ValueSpec::dense::<crate::F8E5M2>(&dims, owner.clone())?,
-            _ => unreachable!(),
+        let value = ValueSpec {
+            layout,
+            offset: 0,
+            format: StorageFormat::Dense(dtype),
+            dtype,
+            owner: owner.clone(),
         };
-        let gradient = if grad_dtype == DType::F64 {
-            GradientSpec::dense::<f64>(&dims, owner.clone())?
-        } else {
-            GradientSpec::dense::<f32>(&dims, owner.clone())?
-        };
+        let gradient = GradientSpec::with_services(&dims, owner.clone(), services)?;
         Ok([OutputSpec {
             value,
             cotangent: Some(gradient),
@@ -112,6 +114,8 @@ impl TensorOperation<3, 1> for Fma {
         let output = match inputs[0].dtype() {
             DType::F32 => execute::<f32>(inputs, layout, &axes, self).await?,
             DType::F64 => execute::<f64>(inputs, layout, &axes, self).await?,
+            DType::DECIMAL128 => execute::<clumsy_compute::BigDecimal<3>>(inputs, layout, &axes, self).await?,
+            DType::DECIMAL512 => execute::<clumsy_compute::BigDecimal<15>>(inputs, layout, &axes, self).await?,
             DType::F8E4M3FN => execute::<crate::F8E4M3FN>(inputs, layout, &axes, self).await?,
             DType::F8E5M2 => execute::<crate::F8E5M2>(inputs, layout, &axes, self).await?,
             _ => unreachable!("resolved FMA signature"),
@@ -119,7 +123,7 @@ impl TensorOperation<3, 1> for Fma {
         cx.finish(output, |save| {
             Ok(Backward {
                 inputs: [save.input(0)?, save.input(1)?, save.input(2)?],
-                graph: matches!(inputs[0].dtype(), DType::F32 | DType::F64),
+                graph: crate::capabilities::working_services(inputs[0].dtype()).is_some(),
             })
         })
     }
@@ -242,7 +246,7 @@ impl super::Taylor<3, 1> for Backward {
         output: &Tensor,
         order: usize,
     ) -> Result<[Option<crate::autograd::TaylorSeries>; 1]> {
-        ensure!(self.graph, "automatic FMA Taylor requires F32/F64 real arithmetic");
+        ensure!(self.graph, "automatic FMA Taylor requires same-width real arithmetic");
         let mut result = crate::autograd::TaylorSeries::constant(output.clone())?;
         for k in 1..=order {
             result.push(
@@ -264,7 +268,7 @@ impl super::Jvp<3, 1> for Backward {
         cx: &super::DerivativeContext<'_>,
         tangents: &[Option<&Tensor>; 3],
     ) -> Result<[Option<Tensor>; 1]> {
-        ensure!(self.graph, "FMA JVP requires matching F32/F64 primals and tangents");
+        ensure!(self.graph, "FMA JVP requires matching real primals and tangents");
         let inputs = [
             cx.value(&self.inputs[0])?,
             cx.value(&self.inputs[1])?,

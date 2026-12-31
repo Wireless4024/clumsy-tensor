@@ -183,6 +183,22 @@ impl<const N: usize, S: crate::DecimalScale> UnaryOp<crate::BigDecimal<N, S>> fo
     }
 }
 
+macro_rules! decimal_unary {
+    ($n:literal, $($_rest:tt)*) => {
+        implementations!(crate::BigDecimal<$n>, x,
+            Relu => if x.coefficient() < crate::BigInteger::ZERO { crate::BigDecimal::ZERO } else { x },
+            Sign => match x.coefficient().cmp(&crate::BigInteger::ZERO) {
+                core::cmp::Ordering::Less => crate::BigDecimal::NEG_ONE,
+                core::cmp::Ordering::Equal => crate::BigDecimal::ZERO,
+                core::cmp::Ordering::Greater => crate::BigDecimal::ONE,
+            },
+            Floor => super::Round(super::RoundMode::Down).scalar(x),
+            Ceil => super::Round(super::RoundMode::Up).scalar(x),
+        );
+    };
+}
+crate::registered_decimal_widths!(decimal_unary);
+
 // Neg and Abs change only the stored sign bit. LLVM folds a bitcast with XOR or
 // AND into floating negation or absolute value, and the PTX instructions those
 // lower to need not keep a NaN's payload (SM89 negates 0x7fa1_2345 to

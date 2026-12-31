@@ -31,7 +31,8 @@ For CUDA and HIP, [select](../kernels/build-configuration.md#selecting-device-ke
 follows the complex operand, even when the result is real or a U8 mask.
 For example, `kernel-abs-squared,dtype-c64` writes F32, and
 `kernel-mul,dtype-c64` includes C64 × C64, C64 × F32 and F32 × C64.
-Complex sums use the `reduce` family on F32 or F64 component views.
+Complex sums use the `reduce` family on F32 or F64 component views. On CPU,
+CDECIMAL128 and CDECIMAL512 use the corresponding real Decimal sum entries.
 See [Tensor operations by backend](clumsy-tensor.md#operations-by-backend)
 for the supported signatures. There are no complex backward entries.
 
@@ -200,6 +201,15 @@ run one axis at a time; floating backward reuses them with transposed rows.
 
 Check each record's capabilities before dispatch. F64 arithmetic needs
 Float64 even when 64-bit integer operations use software.
+
+## Host Decimal reductions
+
+With `bigdecimal`, the `reduce` family exports sum, min, max, argmin and
+argmax for DECIMAL128 and DECIMAL512 on the host only. Use `PreparedReduce`
+and its ordinary dimensions and strides, not a tiled extrema plan. Min and
+max need a value in each output bucket. Index entries write U32, choosing
+the first logical tie or zero for an empty axis. See the
+[Decimal reduction contract](../development/bigdecimal-scientific.md#reduction-contract).
 
 ## Reduction shader builds
 
@@ -461,6 +471,11 @@ These low-level artifacts do not by themselves enable operations through
 Tensor's WGPU provider or inference. The [provider guide](../backends/wgpu.md)
 describes its separate execution coverage.
 
+Decimal casts are **host entries only**, not shaders. The Data family's
+`bigdecimal` feature supplies the [Decimal cast pairs](clumsy-tensor.md#casts),
+with a status byte per element for float imports, narrowing and integer exports.
+For complex pairs, a single status byte covers both components.
+
 ## GGML shader entries
 
 Build `ggml` with `--features ggml`. All thirteen weight formats have F32,
@@ -570,6 +585,14 @@ broadcast reductions and recorded derivatives. Saved inputs and seed can share
 read storage, but all must be disjoint from the dense writable destination.
 
 ## Clamp gradient destinations
+
+With `bigdecimal`, the host unary family exports `sign`, `floor`, `ceil`,
+`round`, `relu`, `affine`, scalar `clamp`, `powi`, same-width `powf`, `sigmoid`,
+`silu`, `gelu`, `elu`, `erf` and `normcdf` in both directions for DECIMAL128
+and DECIMAL512. It exports `asin` for forward only.
+The ternary family exports forward `Fma` and
+tensor-bound clamp for both widths. Tensor composes the [clamp gradient](clumsy-tensor.md#differentiation)
+from comparisons, selection and broadcast reduction in the same precision.
 
 The ternary family's tensor-clamp backward entries read the seed and three
 saved operands, then publish one requested parent's contribution directly on

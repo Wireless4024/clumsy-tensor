@@ -99,7 +99,7 @@ To regenerate after an intentional declaration change, prefix that command with\
 The declared ragged matrix is the supported rule. There is no implied product\n\
 of operations and dtypes, and a forward entry does not imply an adjoint. These\n\
 are raw entry signatures: Tensor endpoints, packet admission and installed\n\
-device images can impose further restrictions.\n\n\
+device images can impose further restrictions. Decimal entries are CPU only.\n\n\
 `T` is the value storage type for single-parameter packets. The tracked maximum\n\
 also writes a U8 winner per window. In `PoolBackwardArgs<T, S>`, `T` stores the\n\
 gradient or tangent and `S` stores the input values or saved U8 offsets.\n\

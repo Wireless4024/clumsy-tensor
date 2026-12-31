@@ -9,6 +9,9 @@ use super::{
     MathContext,
     RoundingMode,
 };
+mod activation;
+mod power;
+
 pub(super) type Work<const A: usize> = BigDecimal<A, i64>;
 #[derive(Clone, Copy)]
 enum Function {
@@ -64,21 +67,22 @@ pub(super) fn integer_bounds<const A: usize>(value: i64, d: &Directed) -> Result
 /// One guard digit plus an exact sticky bit rounds sqrt once, including exact
 /// decimal ties. floor(sqrt(floor(v))) = floor(sqrt(v)) for nonnegative v.
 /// The scaled radicand has at most 2*p+2 digits, independent of the input scale.
+/// `tail` marks a positive remainder below the retained radicand digits.
 #[inline(never)]
-fn square_root<const N: usize, const A: usize>(
-    input: BigDecimal<N>,
+pub(super) fn square_root<const N: usize, const A: usize>(
+    x: Work<A>,
+    tail: bool,
     context: &MathContext,
 ) -> Result<BigDecimal<N>, DecimalError> {
     if context.precision() > BigDecimal::<N>::max_precision() {
         return Err(DecimalError::InvalidPrecision);
     }
-    if input < BigDecimal::ZERO {
+    if x < Work::ZERO {
         return Err(DecimalError::Domain);
     }
-    if input == BigDecimal::ZERO {
+    if x == Work::ZERO {
         return Ok(BigDecimal::ZERO);
     }
-    let x = input.widen::<A>();
     let digits = super::Magnitude::from_signed(x.coefficient()).0.digits() as i64;
     let exponent = (digits - 1 - x.scale()).div_euclid(2);
     let scale = i64::from(context.precision()) - exponent;
@@ -88,7 +92,7 @@ fn square_root<const N: usize, const A: usize>(
     };
     let root = radicand.isqrt();
     // Numeric limb comparison avoids a raw array-equality libc call on devices.
-    let sticky = scaled != x || (root * root).cmp(&radicand) != core::cmp::Ordering::Equal;
+    let sticky = tail || scaled != x || (root * root).cmp(&radicand) != core::cmp::Ordering::Equal;
     let magnitude = super::Magnitude::from_signed(BigInteger { limbs: root.limbs }).0;
     let rounded = Work::<A>::finish(
         magnitude,
@@ -181,10 +185,10 @@ fn reciprocal_square_root<const N: usize, const A: usize>(
     rounded.narrow_then_round::<N>(context)
 }
 
-/// Positive odd-power terms enclose 2*atanh(z). The omitted tail is strictly
-/// less than twice its first term since z^2<1/2.
+/// Positive odd-power series for atanh or asin. The omitted tail is less
+/// than twice the next term: z² < 1/2 and the coefficients decrease.
 #[inline(never)]
-fn atanh_log<const A: usize>(z: Bounds<A>, d: &Directed) -> Result<Bounds<A>, DecimalError> {
+fn odd_series<const A: usize>(z: Bounds<A>, d: &Directed, arcsine: bool) -> Result<Bounds<A>, DecimalError> {
     let square = Bounds {
         lo: z.lo.mul_with_context(z.lo, &d.down)?,
         hi: z.hi.mul_with_context(z.hi, &d.up)?,
@@ -202,6 +206,20 @@ fn atanh_log<const A: usize>(z: Bounds<A>, d: &Directed) -> Result<Bounds<A>, De
             lo: power.lo.mul_with_context(square.lo, &d.down)?,
             hi: power.hi.mul_with_context(square.hi, &d.up)?,
         };
+        if arcsine {
+            // Integrate the binomial series for (1-z²)^(-1/2). Its successive
+            // coefficients have ratio (degree-2)/(degree-1) before integration.
+            let numerator = integer(i64::from(degree - 2));
+            let denominator = integer(i64::from(degree - 1));
+            power.lo = power
+                .lo
+                .mul_with_context(numerator, &d.down)?
+                .div_with_context(denominator, &d.down)?;
+            power.hi = power
+                .hi
+                .mul_with_context(numerator, &d.up)?
+                .div_with_context(denominator, &d.up)?;
+        }
         let divisor = integer(i64::from(degree));
         let upper = power.hi.div_with_context(divisor, &d.up)?;
         let tail = upper.mul_with_context(Work::TWO, &d.up)?;
@@ -215,6 +233,11 @@ fn atanh_log<const A: usize>(z: Bounds<A>, d: &Directed) -> Result<Bounds<A>, De
         sum.hi = sum.hi.add_with_context(upper, &d.up)?;
         degree = degree.checked_add(2).ok_or(DecimalError::RoundingUncertain)?;
     }
+    Ok(sum)
+}
+
+fn atanh_log<const A: usize>(z: Bounds<A>, d: &Directed) -> Result<Bounds<A>, DecimalError> {
+    let sum = odd_series(z, d, false)?;
     Ok(Bounds {
         lo: sum.lo.mul_with_context(Work::TWO, &d.down)?,
         hi: sum.hi.mul_with_context(Work::TWO, &d.up)?,
@@ -575,6 +598,53 @@ fn trigonometric<const A: usize>(x: Work<A>, function: Function, d: &Directed) -
     }
 }
 
+/// Keep the series argument at most 1/2. Near either endpoint the subtraction
+/// is exact, before taking a directed square root at working precision.
+#[inline(never)]
+fn arcsine<const N: usize, const A: usize, const B: usize>(
+    input: BigDecimal<N>,
+    context: &MathContext,
+) -> Result<BigDecimal<N>, DecimalError> {
+    BigDecimal::<N>::context_mode(context)?;
+    let negative = input < BigDecimal::ZERO;
+    let x = input.widen::<A>().abs();
+    if x > Work::ONE {
+        return Err(DecimalError::Domain);
+    }
+    if x == Work::ZERO {
+        return Ok(BigDecimal::ZERO);
+    }
+    let complement = if x > Work::from_parts(BigInteger::from(5), 1) {
+        let t = Work::ONE.exact_sub(x)?.exact_div(Work::TWO)?;
+        // In [1/2,1] even an unrounded input has at most N's coefficient
+        // digit count in fractional places. The halving adds at most one.
+        Some(BigDecimal::from_parts(
+            t.coefficient(),
+            i32::try_from(t.scale()).map_err(|_| DecimalError::ScaleOverflow)?,
+        ))
+    } else {
+        None
+    };
+    certified(context, |precision| {
+        let d = Directed::new(precision)?;
+        let result = if let Some(t) = complement {
+            let z = Bounds {
+                lo: square_root::<A, B>(t.widen(), false, &d.down)?.widen::<A>(),
+                hi: square_root::<A, B>(t.widen(), false, &d.up)?.widen::<A>(),
+            };
+            let angle = odd_series(z, &d, true)?;
+            Bounds {
+                lo: Work::frac_pi_2(&d.down)?
+                    .sub_with_context(angle.hi.mul_with_context(Work::TWO, &d.up)?, &d.down)?,
+                hi: Work::frac_pi_2(&d.up)?.sub_with_context(angle.lo.mul_with_context(Work::TWO, &d.down)?, &d.up)?,
+            }
+        } else {
+            odd_series(Bounds { lo: x, hi: x }, &d, true)?
+        };
+        if negative { negate(result) } else { Ok(result) }
+    })
+}
+
 /// exp(a)-1 for a>0. Exact binary reduction fits the registered guard widths:
 /// range admission needs at most 37 halvings and therefore at most 37 added
 /// coefficient digits. The positive series has tail < 2*next_term for r<=1/16.
@@ -587,7 +657,13 @@ pub(super) fn positive_expm1<const A: usize>(mut r: Work<A>, d: &Directed) -> Re
         r = r.exact_div(Work::TWO)?;
         squarings += 1;
     }
-    let mut sum = Bounds { lo: r, hi: r };
+    reduced_expm1(Bounds { lo: r, hi: r }, squarings, d)
+}
+
+/// Enclose exp(r * 2^squarings) - 1 for 0 < r <= 1/16.
+#[inline(never)]
+fn reduced_expm1<const A: usize>(r: Bounds<A>, squarings: u32, d: &Directed) -> Result<Bounds<A>, DecimalError> {
+    let mut sum = r;
     let mut term = sum;
     let epsilon = Work::from_parts(BigInteger::ONE, i64::from(d.down.precision()));
     let mut degree = 2u32;
@@ -597,9 +673,12 @@ pub(super) fn positive_expm1<const A: usize>(mut r: Work<A>, d: &Directed) -> Re
         term = Bounds {
             lo: term
                 .lo
-                .mul_with_context(r, &d.down)?
+                .mul_with_context(r.lo, &d.down)?
                 .div_with_context(divisor, &d.down)?,
-            hi: term.hi.mul_with_context(r, &d.up)?.div_with_context(divisor, &d.up)?,
+            hi: term
+                .hi
+                .mul_with_context(r.hi, &d.up)?
+                .div_with_context(divisor, &d.up)?,
         };
         let tail = term.hi.mul_with_context(Work::TWO, &d.up)?;
         if tail <= sum.lo.mul_with_context(epsilon, &d.down)? {
@@ -693,19 +772,11 @@ fn exponential_two<const A: usize>(x: Work<A>, d: &Directed, output_precision: u
     }
     let lo = r.mul_with_context(Work::<A>::ln_2(&d.down)?, &d.down)?;
     let hi = r.mul_with_context(Work::<A>::ln_2(&d.up)?, &d.up)?;
-    let mut u = Bounds {
-        lo: positive_expm1(lo, d)?.lo,
-        hi: positive_expm1(hi, d)?.hi,
-    };
-    #[rustc_unroll(never)]
-    for _ in 0..squarings {
-        u = Bounds {
-            lo: u
-                .lo
-                .mul_with_context(u.lo.add_with_context(Work::TWO, &d.down)?, &d.down)?,
-            hi: u.hi.mul_with_context(u.hi.add_with_context(Work::TWO, &d.up)?, &d.up)?,
-        };
-    }
+    let u = reduced_expm1(Bounds { lo, hi }, squarings, d)?;
+    exponential(u, negative, d)
+}
+
+fn exponential<const A: usize>(u: Bounds<A>, negative: bool, d: &Directed) -> Result<Bounds<A>, DecimalError> {
     if negative {
         negative_exp(u, d)
     } else {
@@ -778,16 +849,7 @@ fn enclosure<const A: usize>(
         | Function::Log10
         | Function::Sin
         | Function::Cos => unreachable!("enclosure returned above"),
-        Function::Exp => {
-            if negative {
-                negative_exp(u, &d)
-            } else {
-                Ok(Bounds {
-                    lo: u.lo.add_with_context(Work::ONE, &d.down)?,
-                    hi: u.hi.add_with_context(Work::ONE, &d.up)?,
-                })
-            }
-        }
+        Function::Exp => exponential(u, negative, &d),
         Function::Expm1 => {
             if !negative {
                 Ok(u)
@@ -899,30 +961,35 @@ fn evaluate<const N: usize, const A: usize>(
     {
         return Ok(value);
     }
+    let x = input.widen::<A>();
+    certified(context, |precision| {
+        enclosure(x, function, precision, context.precision())
+    })
+}
+
+/// Exact results and rounding boundaries must be handled before this point.
+/// A nonzero value strictly inside one rounding cell can be certified from
+/// either side even if a directed bound itself lies on the boundary.
+fn certified<const N: usize, const A: usize>(
+    context: &MathContext,
+    mut enclose: impl FnMut(u32) -> Result<Bounds<A>, DecimalError>,
+) -> Result<BigDecimal<N>, DecimalError> {
     if context.rounding() == RoundingMode::Unnecessary {
         return Err(DecimalError::Inexact);
     }
-    let x = input.widen::<A>();
     super::certify::with_precision(context, Work::<A>::max_precision(), 16, |precision| {
-        let trig = matches!(function, Function::Sin | Function::Cos);
-        let bounds = match enclosure(x, function, precision, context.precision()) {
-            Ok(bounds) => Some(bounds),
-            Err(DecimalError::RoundingUncertain) if trig => None,
+        let bounds = match enclose(precision) {
+            Ok(bounds) => bounds,
+            Err(DecimalError::RoundingUncertain) => return Ok(None),
             Err(error) => return Err(error),
         };
-        if let Some(bounds) = bounds {
-            // Inward rounding needs a nonzero endpoint. A trig interval touching
-            // zero has not yet resolved its phase/sign; increase work precision.
-            if !trig
-                || (bounds.lo > Work::ZERO && bounds.hi > Work::ZERO)
-                || (bounds.lo < Work::ZERO && bounds.hi < Work::ZERO)
-            {
-                let lo = inward_round(bounds.lo, true, context)?;
-                let hi = inward_round(bounds.hi, false, context)?;
-                if lo == hi {
-                    return lo.narrow_then_round::<N>(context).map(Some);
-                }
-            }
+        if bounds.lo <= Work::ZERO && bounds.hi >= Work::ZERO {
+            return Ok(None);
+        }
+        let lo = inward_round(bounds.lo, true, context)?;
+        let hi = inward_round(bounds.hi, false, context)?;
+        if lo == hi {
+            return lo.narrow_then_round::<N>(context).map(Some);
         }
         Ok(None)
     })
@@ -930,6 +997,33 @@ fn evaluate<const N: usize, const A: usize>(
 /// Certified elementary functions for registered decimals. Methods without a
 /// context use the width's default half-even context and panic on failure.
 pub trait DecimalElementary: super::RegisteredDecimal {
+    /// Logistic sigmoid. Both operation variants use this same decimal evaluator.
+    fn sigmoid_with_context(self, context: &MathContext) -> Result<Self, DecimalError>;
+    /// x times its logistic sigmoid, rounded once.
+    fn silu_with_context(self, context: &MathContext) -> Result<Self, DecimalError>;
+    /// Identity on nonnegative inputs, alpha * expm1(x) elsewhere.
+    fn elu_with_context(self, alpha: Self, context: &MathContext) -> Result<Self, DecimalError>;
+    /// Round the selected GELU formula, including its gate, only at the end.
+    fn gelu_with_context(self, variant: crate::ops::GeluVariant, context: &MathContext) -> Result<Self, DecimalError>;
+    /// Gaussian error function.
+    fn erf_with_context(self, context: &MathContext) -> Result<Self, DecimalError>;
+    /// Standard normal cumulative probability, including the negative tail.
+    fn normcdf_with_context(self, context: &MathContext) -> Result<Self, DecimalError>;
+    /// Real power, rounded once. Negative bases require integral exponents;
+    /// zero to a negative power returns DivisionByZero, and 0^0 is one.
+    fn powf_with_context(self, exponent: Self, context: &MathContext) -> Result<Self, DecimalError>;
+    /// Real power in the default half-even context; panics on numerical failure.
+    fn powf(self, exponent: Self) -> Self {
+        self.powf_with_context(exponent, &Self::default_context())
+            .expect("decimal power failed")
+    }
+    /// Correctly rounded principal arcsine in radians. Requires -1 <= x <= 1.
+    fn asin_with_context(self, context: &MathContext) -> Result<Self, DecimalError>;
+    /// Arcsine in the default half-even context; panics on numerical failure.
+    fn asin(self) -> Self {
+        self.asin_with_context(&Self::default_context())
+            .expect("decimal arcsine failed")
+    }
     /// Correctly rounded sine in radians. Argument reduction retries within the
     /// fixed guard capacity; an unresolved phase returns RoundingUncertain.
     fn sin_with_context(self, context: &MathContext) -> Result<Self, DecimalError>;
@@ -1040,6 +1134,35 @@ pub trait DecimalElementary: super::RegisteredDecimal {
 macro_rules! registered {
     ($n:literal, $a:literal, $c:literal, $_special:literal, $_tag:ident) => {
         impl DecimalElementary for BigDecimal<$n> {
+            fn sigmoid_with_context(self, context: &MathContext) -> Result<Self, DecimalError> {
+                activation::evaluate::<$n, $a, { 2 * $a + 1 }>(self, activation::Function::Sigmoid, context)
+            }
+            fn silu_with_context(self, context: &MathContext) -> Result<Self, DecimalError> {
+                activation::evaluate::<$n, $a, { 2 * $a + 1 }>(self, activation::Function::Silu, context)
+            }
+            fn elu_with_context(self, alpha: Self, context: &MathContext) -> Result<Self, DecimalError> {
+                activation::elu::<$n, $a>(self, alpha, context)
+            }
+            fn gelu_with_context(
+                self,
+                variant: crate::ops::GeluVariant,
+                context: &MathContext,
+            ) -> Result<Self, DecimalError> {
+                activation::evaluate::<$n, $a, { 2 * $a + 1 }>(self, activation::Function::Gelu(variant), context)
+            }
+            fn erf_with_context(self, context: &MathContext) -> Result<Self, DecimalError> {
+                activation::evaluate::<$n, $a, { 2 * $a + 1 }>(self, activation::Function::Erf, context)
+            }
+            fn normcdf_with_context(self, context: &MathContext) -> Result<Self, DecimalError> {
+                activation::evaluate::<$n, $a, { 2 * $a + 1 }>(self, activation::Function::NormCdf, context)
+            }
+            fn powf_with_context(self, exponent: Self, context: &MathContext) -> Result<Self, DecimalError> {
+                power::evaluate::<$n, $a>(self, exponent, context)
+            }
+            fn asin_with_context(self, context: &MathContext) -> Result<Self, DecimalError> {
+                // The integer square root needs at most 2p+2 radicand digits.
+                arcsine::<$n, $a, { 2 * $a + 1 }>(self, context)
+            }
             fn sin_with_context(self, context: &MathContext) -> Result<Self, DecimalError> {
                 evaluate::<$n, $a>(self, context, Function::Sin)
             }
@@ -1050,7 +1173,7 @@ macro_rules! registered {
                 cube_root::<$n, $c>(self, context)
             }
             fn sqrt_with_context(self, context: &MathContext) -> Result<Self, DecimalError> {
-                square_root::<$n, $a>(self, context)
+                square_root::<$n, $a>(self.widen(), false, context)
             }
             fn rsqrt_with_context(self, context: &MathContext) -> Result<Self, DecimalError> {
                 reciprocal_square_root::<$n, $a>(self, context)

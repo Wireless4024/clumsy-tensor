@@ -15,7 +15,10 @@ use crate::{
     TensorError,
     spec::GradientServices,
 };
-use clumsy_compute::Entry;
+use clumsy_compute::{
+    BigDecimal,
+    Entry,
+};
 use clumsy_kernels::conv::{
     PreparedConv1d,
     PreparedConv2d,
@@ -69,6 +72,8 @@ pub async fn conv_transpose2d(source: &Tensor, weight: &Tensor, config: ConvTran
 /// F32/F64 in their own type, and integers wrap. No valid window gives an
 /// empty output; empty contractions initialize nonempty outputs to +0.
 /// Matching F32/F64 graph VJP/JVP; mixed owners require auto-transfer permission.
+/// Ordinary Conv1D also supports CPU DECIMAL128/512 with ordered products,
+/// sums and matching graph VJP/JVP in the input dtype.
 /// First-order F16 gradients require F32 cotangents; BF16 accepts BF16 or F32.
 /// Execution follows the input owner; no encoded tensors or capture.
 /// Dynamic providers require same-owner operands, 32-bit packet and padded
@@ -82,7 +87,7 @@ pub async fn conv1d(source: &Tensor, weight: &Tensor, config: Conv1dConfig) -> R
 /// groups and all extents are checked before output allocation. Arbitrary
 /// supported input strides/origins are read directly. Dot order is kernel
 /// height, kernel width, input channel. Arithmetic, empty work and gradient
-/// support match [`conv1d`]. Mixed CPU/CUDA/HIP weights require auto-transfer
+/// support match [`conv1d`] except for Decimal. Mixed CPU/CUDA/HIP weights require auto-transfer
 /// permission and execute on the input owner.
 pub async fn conv2d(source: &Tensor, weight: &Tensor, config: Conv2dConfig) -> Result<Tensor> {
     Kind::Ordinary2(config).apply(source, weight).await
@@ -93,7 +98,7 @@ pub async fn conv2d(source: &Tensor, weight: &Tensor, config: Conv2dConfig) -> R
 /// `[left,right]`; output_padding selects a longer right boundary rather
 /// than forcing extra values to zero. Empty spatial input or full cropping
 /// yields zero length. Dot order, arithmetic and gradient support match
-/// [`conv1d`]. Input and weight strides/origins are read directly.
+/// [`conv1d`] except for Decimal. Input and weight strides/origins are read directly.
 pub async fn conv_transpose1d(source: &Tensor, weight: &Tensor, config: ConvTranspose1dConfig) -> Result<Tensor> {
     Kind::Transposed1(config).apply(source, weight).await
 }
@@ -239,14 +244,14 @@ impl Kind {
             };
         }
         macro_rules! types {
-            ($($variant:ident => $ty:ty),+) => {match source.dtype() {
-                $(DType::$variant => match prepared {
-                    Prepared::Ordinary1(p) => run!(p, Conv1dArgs, $ty),
-                    Prepared::Ordinary2(p) => run!(p, Conv2dArgs, $ty),
-                    Prepared::Transposed1(p) => run!(p, ConvTranspose1dArgs, $ty),
-                    Prepared::Transposed2(p) => run!(p, ConvTranspose2dArgs, $ty),
-                },)+
-                dtype => Err(TensorError::UnsupportedOperation { operation, dtype }.into()),
+            ($($variant:ident => $ty:ty),+) => {match (source.dtype(), prepared) {
+                (DType::DECIMAL128, Prepared::Ordinary1(p)) => run!(p, Conv1dArgs, BigDecimal<3>),
+                (DType::DECIMAL512, Prepared::Ordinary1(p)) => run!(p, Conv1dArgs, BigDecimal<15>),
+                $((DType::$variant, Prepared::Ordinary1(p)) => run!(p, Conv1dArgs, $ty),
+                  (DType::$variant, Prepared::Ordinary2(p)) => run!(p, Conv2dArgs, $ty),
+                  (DType::$variant, Prepared::Transposed1(p)) => run!(p, ConvTranspose1dArgs, $ty),
+                  (DType::$variant, Prepared::Transposed2(p)) => run!(p, ConvTranspose2dArgs, $ty),)+
+                (dtype, _) => Err(TensorError::UnsupportedOperation { operation, dtype }.into()),
             }};
         }
         types!(F32 => f32, F64 => f64, F16 => crate::F16, BF16 => crate::BF16, U8 => u8, U16 => u16, U32 => u32, I64 => i64)

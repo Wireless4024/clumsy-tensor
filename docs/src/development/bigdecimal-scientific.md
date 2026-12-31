@@ -7,7 +7,7 @@ execution is CPU-only with the repository's kernel catalogues. Shared arithmetic
 NN, optimizers and transform admission remain available, but CUDA/HIP family
 builds do not export decimal entries. Missing native entries fail at lookup;
 see [build configuration](../kernels/build-configuration.md).
-The linked guides provide current startup instructions.
+To separate arithmetic rounding from timestep error, [compare all three CPU precisions on the same Verlet rollout](../getting-started/scientific-examples.md#compare-cpu-precisions-at-a-fixed-timestep).
 
 The registered decimal names describe the **complete stored value**, including
 its I32 decimal scale.
@@ -160,13 +160,13 @@ the other decimal constants, not this fixed-size Bernoulli table.
 
 Import `clumsy_compute::DecimalElementary` to use the registered elementary methods.
 The registered widths provide scalar `recip`, `rsqrt`, `log1p`, `log2`, `log10`, `sin`, `cos`,
-`sqrt`, `cbrt`, `ln`, `exp`, `exp2`, `expm1`, `tanh` and `tanh_slope`, with corresponding
-`*_with_context(&MathContext)` methods. Tensor exposes `recip()`, `rsqrt()`,
+`asin`, `powf`, `sqrt`, `cbrt`, `ln`, `exp`, `exp2`, `expm1`, `tanh` and `tanh_slope`, with
+corresponding `*_with_context` methods. Tensor exposes `recip()`, `rsqrt()`,
 `log1p()`, `log2()`, `log10()`, `sin()`, `cos()`, `sqrt()`, `cbrt()`, `log()`, `exp()`, `exp2()`, `expm1()`,
-configured `Recip`/`Rsqrt`/`Sqrt`/`Tanh` and
+`powf(p)`, `apply(Asin)`, configured `Recip`/`Rsqrt`/`Sqrt`/`Tanh` and
 `apply(clumsy_compute::ops::TanhSlope)`. Both decimal Recip/Rsqrt/Sqrt policies
 and both decimal Tanh variants use certified evaluation; primitive
-configuration and arithmetic stay unchanged.
+configuration and arithmetic stay unchanged. See also [activations and statistics](#activations-and-statistics).
 
 Each successful scalar result is correctly rounded at the requested precision
 and rounding mode. Half-even remains the default. All seven ordinary rounding
@@ -175,8 +175,8 @@ Rsqrt and Cbrt use integer root/remainder constructions. The interval-certified 
 increase working precision and accept a result only when both inward-rounded
 endpoints agree. `RoundingMode::Unnecessary` accepts Recip/Sqrt/Rsqrt/Cbrt
 results exactly representable at the requested precision, exact integer
-Log2/Log10 answers and exact Exp2 dyadics that fit that context, `log(1)`, and
-the existing exact zero-input identities; it rejects inexact results.
+Log2/Log10 answers, exact Exp2 and Powf results that fit that context, `log(1)`
+and the existing exact zero-input identities; it rejects inexact results.
 
 The registered interval, Sqrt and Rsqrt evaluators use the following work values.
 Cbrt uses separate 10/46-limb scratch as described below. Generic Recip instead
@@ -270,11 +270,71 @@ slope even when a near-extremum primal rounds to one or minus one.
 These composed derivatives round at each arithmetic operation; scalar correct
 rounding does not make a derivative or Taylor coefficient a single rounded result.
 
-Terminal and graph VJP, JVP and automatic Taylor support the listed registered operations.
+Except for real powers and arcsine, the listed registered elementary operations
+support terminal and graph VJP, JVP and automatic Taylor.
 Taylor degree factors and divisors are exact decimal integers. Returned
 derivative graphs and supplied coefficient/seed histories remain differentiable.
 These are real-operation derivatives evaluated using rounded decimal
 arithmetic, not derivatives of the representation's rounding map.
+
+### Real powers and arcsine
+
+Use `x.powf(p).await?` with a same-width Decimal constant, or
+`x.map_binary(&p, &Powf).await?` with broadcastable Decimal tensors. Both
+round the real power once, unlike `powi`'s separately rounded products.
+`0^0` is one. A negative exponent at zero gives `DivisionByZero`; a negative
+base requires an integral exponent or gives `Domain`. For checked scalar
+evaluation use `x.powf_with_context(p, &context)`.
+
+The reduced denominator of a decimal exponent has only factors two and five.
+Exact roots and integer products resolve terminating values and rounding ties.
+Otherwise the evaluator encloses `exp(p * ln(abs(x)))` at increasing working
+precision, restoring the sign from the original exponent before rounding.
+
+`x.apply(Asin).await?` returns the principal angle in radians. The checked
+`x.asin_with_context(&context)` returns `Domain` outside `[-1, 1]`.
+For `a = abs(x)` above one half, the evaluator uses
+`pi/2 - 2*asin(sqrt((1-a)/2))` with exact subtraction and directed square
+roots, keeping the series argument at most one half even at the endpoints.
+
+As in F64, only the fixed-exponent form supports differentiation. It retains
+the base and seed for [higher derivatives](../kernels/unary-backward.md#power-boundaries-and-approximation),
+not an automatic Taylor rule. Decimal scalar exponents have no capture codec.
+Tensor-exponent `Powf` and `Asin` record capture but reject tracked inputs.
+Recompute their directed MPFR references with
+`python3 clumsy-compute/tests/big_decimal_power_mpfr.py`.
+
+### Activations and statistics
+
+Use `x.sigmoid()`, `x.silu()`, `x.elu(alpha)`, `x.gelu()`, `x.gelu_erf()`,
+`x.erf()` or `x.normcdf()` on CPU with either Decimal width. Each returns a
+future and preserves shape and dtype. The ELU constant must match the input
+width. All these operations record capture except ELU: the scalar codec cannot
+store a Decimal alpha.
+
+Both `Native` and `Accurate` sigmoid and SiLU use the same certified Decimal
+evaluation. GELU variants select different functions. `gelu_erf()` computes
+`x * Phi(x)` (Full); `gelu()` follows the configured default (Tanh in source).
+Use `x.apply(Gelu::new(GeluVariant::Quick))` for `x * sigmoid(1.702*x)`.
+The Tanh formula uses the exact decimal cubic coefficient `0.044715` and a
+directed enclosure of `sqrt(2/pi)`. Gates and products round together once.
+The Gaussian functions evaluate small tails directly, including when `erf`
+at the corresponding argument would already round to minus one.
+
+For checked scalar results import `DecimalElementary` and call
+`sigmoid_with_context`, `silu_with_context`, `elu_with_context`,
+`gelu_with_context`, `erf_with_context` or `normcdf_with_context`. Pass alpha
+or `GeluVariant` before the context. A nonzero tail outside the scale range
+returns `ScaleOverflow`, not zero. Default Tensor arithmetic panics on
+numerical failure.
+
+Use detached backward for first derivatives or retain a VJP or JVP graph for
+higher derivatives. These operations do not support automatic Taylor.
+ELU selects unit slope at zero.
+Logistic slopes use `sech²(x/2)/4` to retain saturated tails and small
+curvatures near zero. Derivative intermediates round at the input width and must
+fit its scale range. Regenerate the independent value, slope and curvature
+references with `python3 clumsy-compute/tests/big_decimal_activation_mpfr.py --write`.
 
 ### Square-root and logarithm references
 
@@ -569,40 +629,93 @@ owns one complete scalar value per logical work item; a GPU thread can visit
 several work items through its grid-stride loop. Primitive packet specialization
 and its layout/alignment proofs remain available.
 
-The runtime catalogue explicitly registers the two widths. Generic scalar
-support does not dynamically compile every possible limb count. Decimal entries
-are host-only, backed by shared algorithm bodies. The table below describes
-CPU numerical support; generic metadata and transform admission do not imply
-an exported CUDA/HIP decimal kernel.
+Use DECIMAL128 or DECIMAL512 on CPU. Both widths support the same operations
+below. Other limb counts do not acquire Tensor kernels from generic scalar
+support. Moving stored values to a GPU does not enable Decimal arithmetic.
+For comparison with F64, see [operations by backend](../features/clumsy-tensor.md#operations-by-backend)
+and [differentiation and capture](../features/clumsy-tensor.md#differentiation).
 
 | Family | Forward | Derivative surface for registered decimals |
 | --- | --- | --- |
 | Add/Sub/Mul/Div | Scalar arithmetic with broadcasting | Terminal/graph VJP, JVP, Taylor |
+| `Fma` | Three broadcast operands, one rounding of the exact sum under either policy | Terminal/graph VJP, JVP and automatic Taylor |
+| `affine(mul, add)` | Same fused arithmetic with two same-width constants | Terminal/graph VJP and JVP for the input only |
 | Identity/Neg/Sqr/Cube | Scalar arithmetic | Terminal/graph VJP, JVP, Taylor/jet |
+| Sign/Floor/Ceil/Round | Ordered sign; all five `RoundMode` choices applied directly to the stored coefficient | Constant-zero VJP and JVP |
+| ReLU, fixed `Clamp` | Select a stored value or zero; scalar bounds must be ordered | Terminal/graph VJP and JVP; freeze the branch and retain the selected seed |
+| `clamp` with tensor bounds | Broadcast three operands; apply lower then upper, even for reversed bounds | First-order VJP only, summed to each input shape |
+| `powi(n)` | U32 exponent, left-to-right squaring with half-even rounding after each product; `0^0 = 1` | Terminal/graph VJP and JVP; constant zero for `n = 0`, identity for `n = 1` |
+| `powf(p)` | Same-width constant, one final rounding | Terminal/graph VJP and JVP for the base |
+| `map_binary` with `Powf`, `apply(Asin)` | [Certified real powers and arcsine](#real-powers-and-arcsine) | Forward only |
+| Sigmoid/SiLU/ELU/GELU/Erf/NormCdf | [Certified activations and statistics](#activations-and-statistics) | Terminal/graph VJP and JVP, retained derivative graphs |
 | Recip/Rsqrt/Log1p/Log2/Log10/Sin/Cos/Sqrt/Cbrt/Log/Exp/Exp2/Expm1/Tanh/TanhSlope | Certified scalar elementary evaluation | Terminal/graph VJP, JVP, automatic Taylor and retained derivative graphs |
 | Gamma/LogGammaCoefficient/Polygamma/ZetaCoefficient | Certified decimal special-function evaluation | Terminal/graph VJP, JVP, automatic Taylor and retained derivative graphs |
-| Full-value bound Add/Sub/Mul/Div | Decimal parameter ABI | Terminal/graph VJP, JVP, Taylor |
+| `add_scalar`, `sub_scalar`, `mul_scalar`, `div_scalar` | Same-width Decimal parameter | Terminal/graph VJP, JVP and Taylor for the input |
 | Comparisons | EQ/NE/LT/LE/GT/GE | Predicate metadata |
 | Abs, binary min/max | Decimal comparison and value selection | VJP, JVP, Taylor under fixed-subgradient conventions |
 | Where | U8/U16/U32/I64 masks | VJP, JVP and coefficientwise Taylor for value branches |
 | Sum/mean | Wider scalar accumulation | VJP, JVP, Taylor |
+| `sum_squares_to_shape` | Same-width squares followed by a widened sum | Terminal/graph VJP and JVP; no automatic Taylor |
+| `weighted_sum_to_shape`, `weighted_mean_to_shape` | Same-width products, widened sums, division for the mean | As the composition for both values and weights |
+| Min/max reductions | Exact selection of a stored value | Terminal/graph VJP and JVP with equal shares on ties |
+| Argmin/argmax | U32 logical position, retaining the selected axis | Untracked |
 | Softmax | Finite row maximum, decimal exponential, widened sum and division | Terminal/graph VJP, JVP, automatic Taylor and retained coefficient histories |
 | Batched/strided GEMM | Wider scalar products and accumulation | Terminal/graph VJP, JVP, Taylor/jet; Hessians and HVPs |
+| Ordinary [Conv1D](../tensors/convolution.md#direct-tangents-and-higher-derivatives) | Matching real input and weights | Terminal/graph VJP and JVP for both, including mixed derivatives; no automatic Taylor |
+| [Caputo L1 and Riemann–Liouville integral](../tensors/caputo.md) | Real or complex histories, real weights in component precision | Terminal/graph VJP and JVP for real samples only; order and spacing are constants |
 | Fill/copy/contiguous and exact constants | Stored-value transport | Applicable copy/shape rules retain history |
 | Reshape/permute/broadcast/narrow/cat | Dense and strided composition | Graph derivatives and Taylor; Jacobian assembly |
 | F32/F64 ↔ either decimal width | Direct checked import / rounded export | VJP, JVP and coefficientwise Taylor |
+| DECIMAL128 ↔ DECIMAL512 | Exact widening / checked half-even narrowing | VJP, JVP and coefficientwise Taylor |
+| [Complex Decimal](../tensors/datatypes.md#complex-numbers) | Component casts, pair views, arithmetic with matching real or complex values, conjugation, magnitude, squared magnitude and sums | Forward only; pair views, casts and sums reject capture |
+| 8–64-bit primitive integer ↔ either decimal width | Exact import / checked exact export | No integer derivative |
+| `creation::scalar_like`, `full_like`, `ones_like`, `eye`, `arange` | Typed constants and grids | Independent constants |
 | Explicit device transfer on CPU/CUDA/HIP | Existing stored-value transport | Terminal/graph VJP, JVP and coefficientwise automatic Taylor |
 | Deterministic same-owner checkpoint | Replay with declared output specifications | Graph VJP, terminal/graph JVP and prepared automatic Taylor for supported interiors |
 
-Checkpoint derivative admission requires matching dense primal/cotangent
-domains. Frozen boundary dependencies remain explicit, and every boundary value
-and output specification shares one exact owner.
+`caputo_from_taylor` consumes existing real Taylor rows. Retain those rows for
+parameter gradients. The quadrature itself has no automatic Taylor rule.
 
-The same-width gradient policy is explicit: decimal leaves keep decimal
-cotangents. An F32 cotangent override rejects. Autograd differentiates the named
-real operation at the stored values, ignoring representation rounding.
+General indexing and scatter, `max_with_index`, layer and RMS normalization,
+and transposed or 2D convolutions have no Decimal kernels.
+Some elementary operations, including `Hypot`, `Atan2`, `Pown` and `Nroot`,
+are absent from **both** F64 and Decimal. See the
+[multi-limb operation table](../features/clumsy-compute.md#multi-limb-types).
 
-Abs uses derivative zero at the origin. Min/max split ties equally between
+### Differentiation and capture
+
+Decimal leaves require same-width cotangents. Autograd differentiates the real
+operation at the stored values, not the rounding map. Each derivative step
+rounds in its working dtype. Integer factors, structural zeros and padding are
+constructed directly, without importing binary floats. A finite primal need
+not have a finite derivative: for example, `sqrt(0)` succeeds but its derivative
+divides by zero. See the [numerical contract](#numerical-contract).
+
+Use `grad_graph`, `vjp_graph` or `jvp_graph` to differentiate the result again.
+Every operation on that path needs the requested rule. Automatic Taylor is a
+separate capability. Checkpoint replay requires matching dense primal/cotangent
+domains, explicit frozen dependencies and one device owner for all boundary
+values and output specifications.
+
+Forward capture is separate from autograd. Run derivative transforms outside
+`with_capture`. Decimal casts and scalar construction are not capturable.
+The trace cannot encode a bound Decimal literal: for arithmetic, pass a
+rank-zero Tensor as an input and use `x.add(&c)` instead of `x.add_scalar(c)`
+and likewise for subtraction, multiplication and division. Integer parameters
+such as the exponent of `powi` do not need a Decimal literal.
+
+Use `operation::invoke(Fma(policy), &[x, w, b]).await?` for tensor operands,
+or `x.affine(w, b).await?` for constants. Both retain the exact product until
+addition so cancellation can expose digits that `x.mul(&w).await?` would lose.
+The final sum rounds half-even at 28 or 144 significant digits. Only the final
+scale must fit; failure follows the ordinary arithmetic panic contract. The
+single rounding applies to the forward value, not to a sequence of derivative
+products and reductions. `Fma` records its policy in capture; `affine` rejects
+capture for Decimal constants.
+
+Abs and ReLU use derivative zero at the origin. Clamp passes the input seed
+at both endpoints. Neither clamp form supports Decimal capture.
+Binary min/max split ties equally between
 input positions, so repeated inputs accumulate a full derivative. Where keeps
 the mask fixed and differentiates both recorded value ports. Retained masks are
 included in the saved-value alias inventory before a gradient store is reused.
@@ -616,7 +729,8 @@ Hessians and Hessian-vector products for the supported operations.
 ## Reduction contract
 
 `clumsy-kernels/reduce/src/decimal.rs` uses one scalar work item per output
-bucket, traversing the prepared retained/reduced coordinates.
+bucket, traversing the prepared retained/reduced coordinates. Sums use these
+accumulators:
 
 | Input | Accumulator | Accumulator precision | Output precision |
 | --- | --- | --- | --- |
@@ -634,6 +748,14 @@ without a binary floating reciprocal. An empty decimal mean returns a
 division-by-zero error. A zero-sized mapped batch with nonempty logical
 samples is distinct: its mean is an empty result. See [vmap](vmap.md).
 
+`min` and `max` compare stored decimals and return a winner without rounding.
+There is no finite identity: reducing `[2, 0]` along axis 1 would need two
+empty buckets and returns `DecimalError::Domain`. Reducing axis 0 returns an
+empty tensor. `argmin` and `argmax` choose the first logical tie in either
+math mode and return zero for an empty axis. Capture records the target
+shape for values or the axis and strictness for indices. Value derivatives
+keep the winner set fixed and [split ties](../tensors/backward-coverage.md#elementwise-values-and-reductions);
+there is no automatic Taylor rule for these reductions.
 
 `x.softmax(-1)` uses a finite row maximum and the existing decimal exponential,
 widened sum and division, without a binary-float conversion. It records the smooth
@@ -678,7 +800,7 @@ exact re-expression at `i32::MIN` when possible. A final result outside the
 stored context remains an arithmetic failure. K=0 returns zero without reading
 inputs; zero output extents preserve the prepared shape.
 
-GEMM and reductions use `BigDecimal::load_widened_parts` and `round_then_narrow`.
+GEMM and sums use `BigDecimal::load_widened_parts` and `round_then_narrow`.
 Elementary certification uses `narrow_then_round`: its coefficient must fit even
 before rounding. Reduction accumulation remains at its own
 6/30-limb precision and I32 scale; it does not acquire GEMM's wider policy.
@@ -690,7 +812,7 @@ The test `big_decimal_gemm.rs` checks both input adjoints, actual retained seeds
 strided/broadcast inputs, empty axes, Hessians, HVPs, and third-order Taylor/jet
 against independent matrix-polynomial formulas with sub-F64 decimal tails.
 
-## Binary conversion contract
+## Conversion contract
 
 `f32/f64.try_conv::<BigDecimal<3>>()` (or `BigDecimal<15>`) reconstructs the exact finite binary
 significand/exponent, then rounds once to the destination's 28- or 144-digit
@@ -710,11 +832,18 @@ extreme decimal exponents, then uses checked integer scaling. Compile-time
 guards enforce the supported coefficient/scratch bounds. The normalized
 division scratch does not overwrite the original divisor used for rounding.
 
-Tensor `to_dtype` exposes F32/F64 pairs with each decimal width on CPU.
-Import kernels initialize output and status bytes, and
-Tensor reads status before publishing the result. Decimal cast during capture
-remains unsupported. Direct numerical conversion between the two decimal widths
-is not registered.
+`decimal128.conv::<BigDecimal<15>>()` preserves the stored coefficient and scale,
+even for raw values beyond the default arithmetic precision.
+`decimal512.try_conv::<BigDecimal<3>>()` rounds half-even to 28 significant
+digits and reports `DecimalCastError::Overflow` if the result does not fit.
+Signed and unsigned 8-, 16-, 32- and 64-bit integers import exactly with `conv`.
+Export with `try_conv` requires an integral value (`Fractional` otherwise) in
+the destination range (`Overflow` otherwise). Neither path uses binary floats.
+
+CPU Tensor `to_dtype` exposes [these pairs](../features/clumsy-tensor.md#casts)
+outside capture. Checked kernels initialize output and status bytes. Tensor
+reports `TensorError::DecimalCast` at the first failing logical index instead
+of publishing a partial result.
 
 ## Independent references
 

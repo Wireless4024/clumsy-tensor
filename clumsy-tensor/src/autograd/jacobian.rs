@@ -8,7 +8,10 @@ use super::{
     vjp_many,
     vjp_many_graph,
 };
-use crate::operation::shape;
+use crate::operation::{
+    creation,
+    shape,
+};
 use crate::{
     DType,
     DynLayout,
@@ -77,9 +80,6 @@ fn shapes(outputs: &[&Tensor], inputs: &[&Tensor], constants: ConstantOutputs) -
         })
         .collect()
 }
-async fn zero(value: &Tensor, dims: &[usize]) -> Result<Tensor> {
-    crate::data::scalar_like(value, 0.).await?.broadcast_as(dims)
-}
 async fn basis(value: &Tensor, coordinate: usize) -> Result<Tensor> {
     // Never mutate a previous basis: a graph result may retain its storage.
     let dims = value.layout().dims().collect::<Vec<_>>();
@@ -147,7 +147,7 @@ async fn jacobian(
         let seeded = if forward { inputs } else { outputs };
         let mut zeros = Vec::with_capacity(seeded.len());
         for value in seeded {
-            zeros.push(zero(value, &value.layout().dims().collect::<Vec<_>>()).await?);
+            zeros.push(creation::zeros_like(value).await?);
         }
         let mut pieces = outputs
             .iter()
@@ -179,7 +179,7 @@ async fn jacobian(
             let mut row = Vec::with_capacity(blocks.len());
             for (i, dims) in blocks.into_iter().enumerate() {
                 if outputs[o].is_empty() || inputs[i].is_empty() {
-                    row.push(zero(inputs[i], &dims).await?);
+                    row.push(creation::scalar_like(inputs[i], 0u8).await?.broadcast_as(&dims)?);
                     continue;
                 }
                 // Forward columns are packed as rows, then transposed once. Packing

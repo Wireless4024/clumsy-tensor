@@ -75,12 +75,14 @@ impl SingleRule<1> for SumSquares {
     }
 }
 
-/// Sum of squares after widening each input to F64, on the input's owner.
+/// Sum of squares after converting each input to F64, on the input's owner.
 /// This has the value and differentiation semantics of
 /// `to_dtype(F64).sqr().sum(.., false)`, including its backend reduction tree.
 /// Native contiguous untracked F32/BF16 inputs can produce the squared values
 /// inside that tree. Tracked values, capture, empty and other layouts use
 /// the ordinary composition; this operation adds no differentiation rule.
+///
+/// For Decimal arithmetic use [`sum_squares_to_shape`] instead.
 pub async fn sum_squares_f64(input: &Tensor) -> Result<Tensor> {
     #[cfg(any(feature = "cuda", feature = "hip"))]
     if !input.requires_grad()

@@ -101,7 +101,7 @@ impl<T: crate::LiteralValue + PartialOrd> super::OperationConfig for Clamp<T> {
     }
 }
 
-macro_rules! floats {
+macro_rules! clamps {
     ($($ty:ty),+) => {$(
         impl UnaryOp<$ty> for Clamp<$ty> {
             type Output = $ty;
@@ -118,4 +118,11 @@ macro_rules! floats {
         }
     )+};
 }
-floats!(f32, f64, crate::F16, crate::BF16);
+clamps!(
+    f32,
+    f64,
+    crate::F16,
+    crate::BF16,
+    crate::BigDecimal<3>,
+    crate::BigDecimal<15>
+);

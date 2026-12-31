@@ -24,6 +24,8 @@ macro_rules! runtime_scalars { ($dispatch:ident) => { $dispatch!(
     clumsy_compute::DType::U64=>u64,clumsy_compute::DType::I64=>i64,
     clumsy_compute::DType::F32=>f32,clumsy_compute::DType::F64=>f64,
     clumsy_compute::DType::C64=>clumsy_compute::Complex<f32>,clumsy_compute::DType::C128=>clumsy_compute::Complex<f64>,
+    clumsy_compute::DType::CDECIMAL128=>clumsy_compute::Complex<clumsy_compute::BigDecimal<3>>,
+    clumsy_compute::DType::CDECIMAL512=>clumsy_compute::Complex<clumsy_compute::BigDecimal<15>>,
     clumsy_compute::DType::F16=>$crate::F16,clumsy_compute::DType::BF16=>$crate::BF16,
     clumsy_compute::DType::F8E4M3FN=>$crate::F8E4M3FN,clumsy_compute::DType::F8E5M2=>$crate::F8E5M2,
     clumsy_compute::DType::F8E8M0FNU=>$crate::F8E8M0FNU,clumsy_compute::DType::F4E2M1FN=>$crate::F4E2M1FN,

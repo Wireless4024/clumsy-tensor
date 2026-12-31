@@ -268,8 +268,8 @@ impl Tensor {
 
     /// Apply a `BinaryOp<L, R>` for a supported ordered pair of input dtypes.
     /// Alongside equal dtypes, BF16 + F32 adds in F32 and rounds once to BF16.
-    /// Add, subtract, multiply and divide also accept C64 with F32 or C128
-    /// with F64, in either order, returning the complex dtype.
+    /// Add, subtract, multiply and divide also accept a complex value and
+    /// its real component dtype in either order, returning the complex dtype.
     /// There is no implicit promotion or reversal. Mixed owners require transfer::set_auto_transfer(true)
     /// and execute on the left owner. Unsupported input/output
     /// signatures return an error; output dtype comes from BinaryOp::Output.
@@ -332,6 +332,7 @@ impl Tensor {
     }
 
     /// GELU with the configured default variant and general input domain (Tanh in source).
+    /// CPU decimals round the selected formula once and support higher derivatives.
     /// Same dtype and shape as the input. This delegates to [`Self::apply`].
     /// First-order backward retains the selected variant. BF16 inputs support BF16 or F32 cotangents.
     ///
@@ -356,6 +357,7 @@ impl Tensor {
     }
 
     /// Logistic sigmoid with the configured default variant and general input domain (Native in source).
+    /// CPU decimals use the same certified evaluation for Native and Accurate.
     /// Same dtype and shape as the input; delegates to [`Self::apply`].
     /// First-order backward retains the selected variant. BF16 inputs support BF16 or F32 cotangents.
     ///
@@ -378,6 +380,7 @@ impl Tensor {
     }
 
     /// SiLU with the configured default variant and general input domain (Native in source).
+    /// CPU decimals use the same certified evaluation for Native and Accurate.
     /// Same dtype and shape as the input; delegates to [`Self::apply`].
     /// First-order backward retains the selected variant. BF16 inputs support BF16 or F32 cotangents.
     ///

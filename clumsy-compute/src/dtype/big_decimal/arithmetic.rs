@@ -5,6 +5,7 @@ use super::{
     DecimalError,
     DecimalScale,
     MathContext,
+    RegisteredDecimal,
     RoundingMode,
     Scale,
 };
@@ -13,6 +14,13 @@ use crate::memory::{
     ReadWrite,
     RelativeOffset,
     Writable,
+};
+use crate::ops::{
+    Affine,
+    Fma,
+    Policy,
+    TernaryOp,
+    UnaryOp,
 };
 use core::{
     cmp::Ordering,
@@ -748,8 +756,8 @@ unsafe fn binary<const OP: usize, const N: usize, S: DecimalScale, const PAD: us
         }
     }
     let bank = |at| Words::new(memory.offset_elements(at * stride), 4 * N);
-    let mut left = bank(0);
-    let mut right = bank(1);
+    let left = bank(0);
+    let right = bank(1);
     let probe = bank(2);
     let capacity = capacity::<N>();
     let mode = mode.unwrap_or(ArithmeticMode::Context(
@@ -759,8 +767,8 @@ unsafe fn binary<const OP: usize, const N: usize, S: DecimalScale, const PAD: us
     if matches!(mode,ArithmeticMode::Context(p,_) if p==0 || p>=capacity) {
         return Err(DecimalError::InvalidPrecision);
     }
-    let (mut left_negative, a_scale) = unsafe { decode::<N, S, _>(lhs, &left) };
-    let (mut right_negative, b_scale) = unsafe { decode::<N, S, _>(rhs, &right) };
+    let (left_negative, a_scale) = unsafe { decode::<N, S, _>(lhs, &left) };
+    let (right_negative, b_scale) = unsafe { decode::<N, S, _>(rhs, &right) };
     if OP == 2 {
         unsafe {
             multiply(&Words::new(left.memory, N), &Words::new(right.memory, N), &probe);
@@ -775,9 +783,27 @@ unsafe fn binary<const OP: usize, const N: usize, S: DecimalScale, const PAD: us
             );
         }
     }
-    right_negative ^= OP == 1;
-    let mut left_scale = Scale::new(a_scale);
-    let mut right_scale = Scale::new(b_scale);
+    unsafe {
+        sum_into(
+            (left, left_negative, Scale::new(a_scale)),
+            (right, right_negative ^ (OP == 1), Scale::new(b_scale)),
+            probe,
+            mode,
+            output,
+        )
+    }
+}
+
+// The two magnitudes and the probe own distinct 4*N-word banks. At most
+// one term is a full product; neither term has been rounded or normalized.
+#[inline(never)]
+unsafe fn sum_into<const N: usize, S: DecimalScale, A: Writable, M: Memory<u32, Access = ReadWrite>>(
+    (mut left, mut left_negative, mut left_scale): (Words<M>, bool, Scale<S>),
+    (mut right, mut right_negative, mut right_scale): (Words<M>, bool, Scale<S>),
+    probe: Words<M>,
+    mode: ArithmeticMode,
+    output: impl Memory<BigDecimal<N, S>, Access = A>,
+) -> Result<(), DecimalError> {
     if unsafe { left.is_zero() } {
         return unsafe { finish_into::<N, S, A, _>(right, probe, right_negative, right_scale, mode, false, output) };
     }
@@ -790,12 +816,18 @@ unsafe fn binary<const OP: usize, const N: usize, S: DecimalScale, const PAD: us
         core::mem::swap(&mut left_scale, &mut right_scale);
     }
     let gap = right_scale.distance(left_scale);
-    if gap.is_none_or(|gap| gap > 2 * capacity + 2) {
+    // Keep one guard place even if subtraction borrows across a power of
+    // ten. Beyond it only the direction and presence of the tail matter.
+    // Otherwise exact alignment fits: for B = 2^(32*N-1), L*R <= B^3,
+    // 10^(capacity-1) <= B and 10^digits(R) <= 10R. Thus L*10^gap
+    // is at most 10 B^4, leaving room for R in the 16 B^4 bank.
+    let capacity = capacity::<N>();
+    if gap.is_none_or(|gap| gap > capacity && gap - capacity >= unsafe { right.digits(&probe) }) {
         if matches!(mode, ArithmeticMode::Exact) {
             return Err(DecimalError::CoefficientOverflow);
         }
         unsafe {
-            left.mul_pow10(capacity + 2)?;
+            left.mul_pow10(capacity)?;
             if left_negative != right_negative {
                 assert!(!left.one::<true>());
             }
@@ -803,7 +835,7 @@ unsafe fn binary<const OP: usize, const N: usize, S: DecimalScale, const PAD: us
                 left,
                 probe,
                 left_negative,
-                left_scale.offset(capacity + 2, false),
+                left_scale.offset(capacity, false),
                 mode,
                 true,
                 output,
@@ -822,6 +854,99 @@ unsafe fn binary<const OP: usize, const N: usize, S: DecimalScale, const PAD: us
             left_negative = right_negative;
         }
         finish_into::<N, S, A, _>(left, probe, left_negative, right_scale, mode, false, output)
+    }
+}
+
+impl<const N: usize> crate::FusedMulAdd for BigDecimal<N>
+where
+    Self: RegisteredDecimal,
+{
+    #[inline(always)]
+    fn mul_add_full(self, multiplier: Self, addend: Self) -> Self {
+        Fma(Policy::Full).scalar_from_into(self, multiplier, addend)
+    }
+}
+
+impl<const N: usize> TernaryOp<BigDecimal<N>> for Fma
+where
+    BigDecimal<N>: RegisteredDecimal,
+{
+    type Scratch = DecimalScratch<N>;
+
+    #[inline(always)]
+    unsafe fn scalar_with_scratch<M: Memory<Self::Scratch, Access = ReadWrite>>(
+        &self,
+        lhs: BigDecimal<N>,
+        multiplier: BigDecimal<N>,
+        addend: BigDecimal<N>,
+        scratch: M,
+    ) -> Self::Output {
+        unsafe { self.scalar_from_into_with_scratch(lhs, multiplier, addend, scratch) }
+    }
+
+    #[inline(never)]
+    unsafe fn scalar_into<A: Writable>(
+        &self,
+        lhs: impl Memory<BigDecimal<N>>,
+        multiplier: impl Memory<BigDecimal<N>>,
+        addend: impl Memory<BigDecimal<N>>,
+        output: impl Memory<Self::Output, Access = A>,
+        scratch: impl Memory<Self::Scratch, Access = ReadWrite>,
+    ) {
+        // Full and Approx both keep the exact product. Reuse the two
+        // multiplicand banks for the addend and the rounding probe.
+        let memory = scratch.cast::<u32>();
+        let stride = DecimalScratch::<N>::BANK_LIMBS;
+        let a = Words::new(memory, N);
+        let b = Words::new(memory.offset_elements(stride), N);
+        let product = Words::new(memory.offset_elements(2 * stride), 4 * N);
+        unsafe {
+            let (an, sa) = decode(lhs, &a);
+            let (bn, sb) = decode(multiplier, &b);
+            multiply(&a, &b, &product);
+            let c = Words::new(a.memory, 4 * N);
+            let (cn, sc) = decode(addend, &c);
+            sum_into(
+                (product, an != bn, Scale::new(sa).add(sb)),
+                (c, cn, Scale::new(sc)),
+                Words::new(b.memory, 4 * N),
+                BigDecimal::<N>::default_mode(),
+                output,
+            )
+            .expect("decimal fused multiply-add failed");
+        }
+    }
+}
+
+impl<const N: usize> UnaryOp<BigDecimal<N>> for Affine<BigDecimal<N>>
+where
+    BigDecimal<N>: RegisteredDecimal,
+{
+    type Output = BigDecimal<N>;
+    type Scratch = DecimalScratch<N>;
+
+    #[inline(always)]
+    fn scalar(&self, value: BigDecimal<N>) -> Self::Output {
+        self.scalar_from_into(value)
+    }
+
+    #[inline(always)]
+    unsafe fn scalar_with_scratch<M: Memory<Self::Scratch, Access = ReadWrite>>(
+        &self,
+        value: BigDecimal<N>,
+        scratch: M,
+    ) -> Self::Output {
+        unsafe { self.scalar_from_into_with_scratch(value, scratch) }
+    }
+
+    #[inline(always)]
+    unsafe fn scalar_into<A: Writable>(
+        &self,
+        value: impl Memory<BigDecimal<N>>,
+        output: impl Memory<Self::Output, Access = A>,
+        scratch: impl Memory<Self::Scratch, Access = ReadWrite>,
+    ) {
+        unsafe { Fma(Policy::Full).scalar_into(value, &raw const self.mul, &raw const self.add, output, scratch) }
     }
 }
 

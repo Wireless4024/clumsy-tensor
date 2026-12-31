@@ -32,6 +32,10 @@ fn native_scalars_have_one_shared_identity_and_exact_storage_width() {
     check::<f64>(DType::F64, 8);
     check::<Complex<f32>>(DType::C64, 8);
     check::<Complex<f64>>(DType::C128, 16);
+    check::<Complex<BigDecimal<3>>>(DType::CDECIMAL128, 32);
+    check::<Complex<BigDecimal<15>>>(DType::CDECIMAL512, 128);
+    assert_eq!(clumsy_compute::memory::alignment::<Complex<BigDecimal<3>>>(), 4);
+    assert_eq!(clumsy_compute::memory::alignment::<Complex<BigDecimal<15>>>(), 4);
     assert_eq!(align_of::<Complex<f32>>(), align_of::<f32>());
     assert_eq!(align_of::<Complex<f64>>(), align_of::<f64>());
     assert_eq!(clumsy_compute::memory::alignment::<Complex<f64>>(), align_of::<f64>());
@@ -58,7 +62,7 @@ fn dtype_representatives_are_unique_and_const_usable() {
         }
         sizes
     };
-    assert_eq!(DType::COUNT, 24);
+    assert_eq!(DType::COUNT, 25);
     for (i, dtype) in DType::ALL.into_iter().enumerate() {
         assert_eq!(TABLE[i], dtype.size_in_bytes());
         assert!(
@@ -248,6 +252,7 @@ fn composite_descriptor_sizes_do_not_overflow_the_limb_count() {
         (DType::FloatExpansion32 { limbs: NonZeroU32::MAX }, 32, 0),
         (DType::FloatExpansion64 { limbs: NonZeroU32::MAX }, 64, 0),
         (DType::BigDecimal { limbs: NonZeroU32::MAX }, 32, 1),
+        (DType::ComplexDecimal { limbs: NonZeroU32::MAX }, 64, 1),
     ] {
         let words = u64::from(u32::MAX) + extra;
         assert_eq!(largest.bit_width(), bits * words);

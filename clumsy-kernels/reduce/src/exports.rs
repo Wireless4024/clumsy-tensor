@@ -266,38 +266,46 @@ macro_rules! extended {
 extended!(f32 => f32, Some(clumsy_layernorm_vector_f32::TYPED), rows::layer::vector_as, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], [3, 4, 5, 6, 7, 8, 9]);
 extended!(f64 => f64, None, rows::layer::no_vector, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [2, 3, 4, 5, 6, 7, 8, 9]);
 
-#[cfg(feature = "bigdecimal")]
-#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
-#[clumsy_compute::kernel(launch = crate::decimal::plan, shader_exclude = "BigDecimal is host-only")]
-/// # Safety
-/// decimal::map's checked metadata, extent and disjointness contract.
-pub unsafe fn clumsy_sum_to_decimal512(args: ReduceArgs<clumsy_compute::BigDecimal<15>>) {
-    crate::decimal::map::<15, 30>(&args);
+#[cfg(all(feature = "bigdecimal", not(any(clumsy_cuda, clumsy_hip))))]
+macro_rules! decimal_entries {
+    ($($symbol:ident => $n:literal, $wide:literal);+ $(;)?) => { paste::paste! { $(
+        #[clumsy_compute::kernel(launch = crate::decimal::plan, shader_exclude = "BigDecimal is host-only")]
+        /// # Safety
+        /// Arguments satisfy decimal::map's checked metadata, extent and disjointness contract.
+        pub unsafe fn [<clumsy_sum_to_ $symbol>](args: ReduceArgs<clumsy_compute::BigDecimal<$n>>) {
+            crate::decimal::map::<$n, $wide>(&args);
+        }
+        #[clumsy_compute::kernel(launch = crate::decimal::row_max_plan, shader_exclude = "BigDecimal is host-only")]
+        /// # Safety
+        /// Arguments satisfy decimal::row_max's dense source and disjoint row-output contract.
+        pub unsafe fn [<clumsy_row_max_ $symbol>](args: RowArgs<clumsy_compute::BigDecimal<$n>>) {
+            crate::decimal::row_max(&args);
+        }
+        #[clumsy_compute::kernel(launch = crate::decimal::plan, shader_exclude = "BigDecimal is host-only")]
+        /// # Safety
+        /// As for decimal::map, with nonempty buckets whenever there is an output.
+        pub unsafe fn [<clumsy_min_to_ $symbol>](args: ReduceArgs<clumsy_compute::BigDecimal<$n>>) {
+            crate::decimal::values(&args, false);
+        }
+        #[clumsy_compute::kernel(launch = crate::decimal::plan, shader_exclude = "BigDecimal is host-only")]
+        /// # Safety
+        /// As for decimal::map, with nonempty buckets whenever there is an output.
+        pub unsafe fn [<clumsy_max_to_ $symbol>](args: ReduceArgs<clumsy_compute::BigDecimal<$n>>) {
+            crate::decimal::values(&args, true);
+        }
+        #[clumsy_compute::kernel(launch = crate::decimal::plan, shader_exclude = "BigDecimal is host-only")]
+        /// # Safety
+        /// As for decimal::map, with `len` disjoint U32 outputs and `reduced_len` fitting U32.
+        pub unsafe fn [<clumsy_argmin_ $symbol>](args: ReduceArgs<clumsy_compute::BigDecimal<$n>, u32>) {
+            crate::decimal::indices(&args, false);
+        }
+        #[clumsy_compute::kernel(launch = crate::decimal::plan, shader_exclude = "BigDecimal is host-only")]
+        /// # Safety
+        /// As for decimal::map, with `len` disjoint U32 outputs and `reduced_len` fitting U32.
+        pub unsafe fn [<clumsy_argmax_ $symbol>](args: ReduceArgs<clumsy_compute::BigDecimal<$n>, u32>) {
+            crate::decimal::indices(&args, true);
+        }
+    )+ } };
 }
-
-#[cfg(feature = "bigdecimal")]
-#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
-#[clumsy_compute::kernel(launch = crate::decimal::plan, shader_exclude = "BigDecimal is host-only")]
-/// # Safety
-/// decimal::map's checked metadata, extent and disjointness contract.
-pub unsafe fn clumsy_sum_to_decimal128(args: ReduceArgs<clumsy_compute::BigDecimal<3>>) {
-    crate::decimal::map::<3, 6>(&args);
-}
-
-#[cfg(feature = "bigdecimal")]
-#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
-#[clumsy_compute::kernel(launch = crate::decimal::row_max_plan, shader_exclude = "BigDecimal is host-only")]
-/// # Safety
-/// decimal::row_max's dense source and disjoint row-output contract.
-pub unsafe fn clumsy_row_max_decimal128(args: RowArgs<clumsy_compute::BigDecimal<3>>) {
-    crate::decimal::row_max(&args);
-}
-
-#[cfg(feature = "bigdecimal")]
-#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
-#[clumsy_compute::kernel(launch = crate::decimal::row_max_plan, shader_exclude = "BigDecimal is host-only")]
-/// # Safety
-/// decimal::row_max's dense source and disjoint row-output contract.
-pub unsafe fn clumsy_row_max_decimal512(args: RowArgs<clumsy_compute::BigDecimal<15>>) {
-    crate::decimal::row_max(&args);
-}
+#[cfg(all(feature = "bigdecimal", not(any(clumsy_cuda, clumsy_hip))))]
+decimal_entries!(decimal128 => 3, 6; decimal512 => 15, 30);
