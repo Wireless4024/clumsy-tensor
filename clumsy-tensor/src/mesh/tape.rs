@@ -485,7 +485,7 @@ impl<I: RegionInputs, const O: usize> Run<I, O> {
                     }
                     Some(ExchangeEntry::Backward { value: input, uses, .. })
                         if plan.inputs() + uses[0].step as usize == value
-                            && plan.update_layout(input.0 as usize).is_some() =>
+                            && plan.reduction_shard(input.0 as usize).is_some() =>
                     {
                         let port = next_port;
                         next_port += 1;

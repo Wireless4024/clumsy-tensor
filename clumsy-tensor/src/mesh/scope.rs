@@ -147,11 +147,11 @@ impl Declared {
             return Err(InputFault::Cotangent);
         }
         if let Some(binding) = binding {
-            if binding.name.is_empty() || binding.gradient.is_some() != *tracked {
+            if binding.name.is_empty() || binding.gradient.layout(&label.layout).is_some() != *tracked {
                 return Err(InputFault::Binding);
             }
             let mut from = &label.layout;
-            for to in binding.gradient.iter().chain([&binding.compute]) {
+            for to in binding.gradient.via().into_iter().chain([&binding.compute]) {
                 check(to)?;
                 // A broadcast can leave a pin, but no transition moves a value onto one.
                 if MeshAxis::ALL
@@ -164,11 +164,14 @@ impl Declared {
             }
             // A cut owns the update, not just an intermediate reduction. A
             // broadcast may replicate its compute view but not its owners.
-            if let Some(axis) = binding
-                .update_shard(&label.layout)
-                .and_then(MeshLayout::replicated_axis)
-            {
-                return Err(InputFault::ReplicatedUpdate(axis));
+            if let Some(update) = binding.gradient.update_shard() {
+                check(update)?;
+                if !binding.valid_update(&label.layout, update) {
+                    return Err(InputFault::Placement);
+                }
+                if let Some(axis) = update.replicated_axis() {
+                    return Err(InputFault::ReplicatedUpdate(axis));
+                }
             }
         }
         Ok(())
@@ -180,9 +183,7 @@ impl InputBinding {
     // the gradient view before returning the stored pieces.
     async fn present(&self, value: &mut MeshValue, storage: &MeshLayout) -> crate::Result<()> {
         let mut from = storage;
-        // A ZeRO-2 cut is a return destination, not a forward reshard.
-        let middle = self.gradient.iter().filter(|_| self.update_shard(storage).is_none());
-        for to in middle.chain([&self.compute]) {
+        for to in self.gradient.via().into_iter().chain([&self.compute]) {
             let changed = |&axis: &MeshAxis| slot(from, axis) != slot(to, axis);
             // Free every changing tensor axis before cutting any of them: two mesh axes
             // can trade the tensor axes they cut.

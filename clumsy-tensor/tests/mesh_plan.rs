@@ -6,6 +6,7 @@ use clumsy_tensor::mesh::{
     Cause,
     Declared,
     ExchangeEntry,
+    GradientPlacement,
     InputBinding,
     InputFault,
     Lowering,
@@ -574,7 +575,7 @@ async fn placement_at_the_only_index_is_a_replica_in_both_directions() -> Result
         let mut input = declared(storage.clone(), &[WIDTH]);
         input.binding = Some(InputBinding {
             name: "scale".into(),
-            gradient: Some(gradient.clone()),
+            gradient: GradientPlacement::Via(gradient.clone()),
             compute: storage.clone(),
         });
         let plan = dry_run(slices(1), [input], async |[weight]: [MeshValue; 1]| {
@@ -600,15 +601,61 @@ fn a_sharded_update_cannot_be_replicated_across_slices() -> Result<()> {
         let mut input = declared(layout.clone(), &[WIDTH]);
         input.binding = Some(InputBinding {
             name: "scale".into(),
-            gradient: Some(gradient),
+            gradient,
             compute: compute.clone(),
         });
         input.check()
     };
     let duplicated = compute.clone().across(MeshAxis::Replica, cut.clone())?;
-    assert_eq!(scale(&compute, duplicated), Err(InputFault::ReplicatedUpdate(SLICE)));
-    assert_eq!(scale(&storage, storage.clone().across(MeshAxis::Replica, cut)?), Ok(()));
-    assert_eq!(scale(&compute, compute.clone()), Ok(()));
+    for placement in [
+        |update| GradientPlacement::Replicated { update },
+        |update| GradientPlacement::Sharded { update },
+    ] {
+        assert_eq!(
+            scale(&compute, placement(duplicated.clone())),
+            Err(InputFault::ReplicatedUpdate(SLICE))
+        );
+        assert_eq!(
+            scale(
+                &storage,
+                placement(storage.clone().across(MeshAxis::Replica, cut.clone())?)
+            ),
+            Ok(())
+        );
+        assert_eq!(scale(&storage, placement(storage.clone())), Err(InputFault::Placement));
+    }
+    assert_eq!(scale(&compute, GradientPlacement::Via(compute.clone())), Ok(()));
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn agreement_includes_a_cut_that_only_affects_commit() -> Result<()> {
+    let mesh = MeshShape::new(2, 1, 1)?;
+    let layout = MeshLayout::at(mesh, MeshCoord::ORIGIN)?.across(MeshAxis::Replica, Spread::Replica)?;
+    let row = async |shares: [u32; 2]| {
+        let mut input = declared(layout.clone(), &[WIDTH]);
+        let update = layout.clone().across(
+            MeshAxis::Replica,
+            Spread::Shard {
+                tensor_axis: 0,
+                pieces: Arc::new(PieceMap::from_shares(WIDTH, &shares)?),
+            },
+        )?;
+        input.binding = Some(InputBinding {
+            name: "scale".into(),
+            gradient: GradientPlacement::Replicated { update },
+            compute: layout.clone(),
+        });
+        dry_run(mesh, [input], async |[value]: [MeshValue; 1]| {
+            Ok([RegionOutput::from(value)])
+        })
+        .await
+    };
+    let a = row([1, 3]).await?;
+    let b = row([3, 1]).await?;
+    assert_eq!(a.entries(), b.entries());
+    assert_eq!(a.cotangent(ValueId(0)), b.cotangent(ValueId(0)));
+    assert_ne!(a.digest(), b.digest());
     Ok(())
 }
 
@@ -621,7 +668,7 @@ async fn agreement_includes_names_and_the_gradient_boundary_even_for_identical_s
         let mut input = declared(owner.clone(), &[WIDTH]);
         input.binding = Some(InputBinding {
             name: name.into(),
-            gradient: Some(gradient.clone()),
+            gradient: GradientPlacement::Via(gradient.clone()),
             compute: compute.clone(),
         });
         input
@@ -660,7 +707,7 @@ async fn a_row_has_one_digest() -> Result<()> {
     // serialised form or cotangent type of its element type moves.
     assert_eq!(
         hex(plan.digest()),
-        "01d6b7a611c706edad2a37fa925a010111bd7272ea035dce6a4f18bab2174dc2"
+        "a92d7d54300bf0e5724abd506e86f969586d1675fe1d3a1beb9831166c6f8fb8"
     );
     Ok(())
 }

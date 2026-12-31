@@ -32,6 +32,7 @@ use clumsy_nn::mesh::{
 use clumsy_nn::*;
 use clumsy_tensor::StorageFormat;
 use clumsy_tensor::mesh::{
+    GradientPlacement,
     MeshAxis,
     MeshCoord,
     MeshLayout,
@@ -91,7 +92,11 @@ async fn seats(world: &World, label: &ValueLabel, device: &Device, init: Init) -
         dtype: label.format.value_dtype(),
         policy: ParameterPolicy::default(),
     }
-    .place(label.layout.clone(), Some(label.layout.clone()), label.layout.clone())?;
+    .place(
+        label.layout.clone(),
+        GradientPlacement::Via(label.layout.clone()),
+        label.layout.clone(),
+    )?;
     let mut seats = Vec::new();
     for (at, coord) in world.coords().iter().enumerate() {
         let model = VarStore::for_training()?;

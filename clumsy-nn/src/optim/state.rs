@@ -3,6 +3,30 @@ use super::*;
 
 pub(super) type MeshStep<'a> = (&'a World, &'a SemanticPlan, MeshCoord, u64);
 
+// Placement belongs to this seat and row, not the portable optimizer record.
+#[derive(PartialEq)]
+pub(super) struct UpdateShard {
+    pub input: usize,
+    pub held: Held,
+    pub replicated_gradient: bool,
+}
+
+impl UpdateShard {
+    pub fn local(plan: &SemanticPlan, input: usize, coord: MeshCoord) -> Result<Option<Self>> {
+        let Some(label) = plan.update_shard(input).filter(|label| label.layout.holds(coord)) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            input,
+            held: crate::mesh::held(&label, coord)?,
+            replicated_gradient: matches!(
+                plan.binding(input).unwrap().gradient,
+                GradientPlacement::Replicated { .. }
+            ),
+        }))
+    }
+}
+
 pub(super) struct Slot<S> {
     pub variable: NamedVar,
     pub state: S,
@@ -38,7 +62,7 @@ pub(super) trait Algorithm<T: OptimizerElement>: Copy + PartialEq + Serialize + 
         parameter: &crate::SelectedParameter,
         variables: &VarBuilder,
         options: Option<AdamWOptions>,
-        shard: Option<(usize, Held)>,
+        shard: Option<UpdateShard>,
     ) -> Result<(Self::Binding, Self::Plan)>;
     async fn load(
         variable: &NamedVar,
@@ -48,8 +72,8 @@ pub(super) trait Algorithm<T: OptimizerElement>: Copy + PartialEq + Serialize + 
         fresh: bool,
     ) -> Result<Self::Buffers>;
     fn buffers(state: &Self::Buffers) -> impl Iterator<Item = &Tensor>;
-    /// For an update of a replicated weight, the dense moment has the local gradient shape.
-    fn gradient_shard(_: &Self::Buffers) -> Option<&Tensor> {
+    /// Shape witness for a gradient whose update needs a mesh exchange.
+    fn mesh_gradient(_: &Slot<Self::Buffers>) -> Option<&Tensor> {
         None
     }
     async fn prepare(&self, slot: &Slot<Self::Buffers>, value: &Tensor, count: u64) -> Result<Self::Update>;
@@ -183,7 +207,7 @@ where
         variables: VarBuilder,
         requested: Option<AdamWOptions>,
         // A seat may have no updates, or own cuts of otherwise replicated parameters.
-        mut seat: Option<BTreeMap<&str, (usize, Held)>>,
+        mut seat: Option<BTreeMap<&str, UpdateShard>>,
     ) -> Result<Self> {
         let name = C::NAME;
         reject_capture()?;
@@ -403,7 +427,7 @@ where
         let slot = &self.slots[position];
         let name = C::NAME;
         let parameter = slot.variable.tensor();
-        let target = C::gradient_shard(&slot.state).unwrap_or(parameter);
+        let target = C::mesh_gradient(slot).unwrap_or(parameter);
         let declared = self.bindings[slot.index].gradient_dtype();
         ensure!(
             value.layout().dims().eq(target.layout().dims()),
@@ -448,7 +472,7 @@ where
     ) -> Result<usize> {
         reject_capture()?;
         ensure!(
-            mesh.is_some() || self.slots.iter().all(|slot| C::gradient_shard(&slot.state).is_none()),
+            mesh.is_some() || self.slots.iter().all(|slot| C::mesh_gradient(slot).is_none()),
             "sharded updates of replicated weights require a mesh Trainer"
         );
         let Batch {

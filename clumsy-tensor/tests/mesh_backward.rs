@@ -10,6 +10,7 @@ use clumsy_tensor::autograd::{
 use clumsy_tensor::mesh::{
     Cause,
     Declared,
+    GradientPlacement,
     InputBinding,
     InputFault,
     LocalExchange,
@@ -256,7 +257,7 @@ async fn a_replicated_use_returns_the_distinct_terms_via_the_requested_gradient_
     let mut gain = declared(MeshLayout::at(two(), at(1))?, &[4], true);
     gain.binding = Some(InputBinding {
         name: "gain".into(),
-        gradient: Some(gradient.clone()),
+        gradient: GradientPlacement::Via(gradient.clone()),
         compute: over(Spread::Replica),
     });
     let region = async |[x, gain]: [MeshValue; 2]| Ok([RegionOutput::from(x.mul(&gain).await?)]);

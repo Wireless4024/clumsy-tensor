@@ -25,16 +25,16 @@ pub fn validate_dense_state<T: OptimizerElement>(
     state: &[&TensorMut],
     gradient: &Tensor,
 ) -> Result<()> {
-    validate_dense_buffers::<T>(parameter, state, gradient, false)
+    validate_dense_buffers::<T>(parameter, state, gradient, parameter.as_tensor())
 }
 
-// The buffers match the gradient. For a partitioned update the parameter
-// itself is still a whole replica until the verdict, not a packed copy.
+// A partitioned update keeps the parameter whole until commit. Its gradient
+// can match either the parameter (ZeRO-1) or the moment pair (ZeRO-2).
 fn validate_dense_buffers<T: OptimizerElement>(
     parameter: &TensorMut,
     state: &[&TensorMut],
     gradient: &Tensor,
-    partitioned: bool,
+    state_shape: &Tensor,
 ) -> Result<()> {
     crate::capture::reject("optimizer mutation")?;
     anyhow::ensure!(
@@ -48,23 +48,30 @@ fn validate_dense_buffers<T: OptimizerElement>(
         "unsupported optimizer gradient dtype {:?}",
         gradient.dtype()
     );
+    if !gradient.layout().dims().eq(parameter.layout().dims())
+        && !gradient.layout().dims().eq(state_shape.layout().dims())
+    {
+        return Err(TensorError::ShapeMismatch.into());
+    }
     let mut values = vec![parameter.as_tensor()];
     values.extend(state.iter().map(|s| s.as_tensor()));
     values.push(gradient);
     for (i, value) in values.iter().enumerate() {
         value.storage().require_dense("optimizer update")?;
-        if i != 0 && i + 1 != values.len() && value.dtype() != T::DTYPE {
-            return Err(TensorError::DType {
-                expected: T::DTYPE,
-                actual: value.dtype(),
+        if i != 0 && i <= state.len() {
+            if value.dtype() != T::DTYPE {
+                return Err(TensorError::DType {
+                    expected: T::DTYPE,
+                    actual: value.dtype(),
+                }
+                .into());
             }
-            .into());
+            if !value.layout().dims().eq(state_shape.layout().dims()) {
+                return Err(TensorError::ShapeMismatch.into());
+            }
         }
         if !value.device().same_device(&parameter.device()) {
             return Err(TensorError::BackendMismatch.into());
-        }
-        if (i != 0 || !partitioned) && !value.layout().dims().eq(gradient.layout().dims()) {
-            return Err(TensorError::ShapeMismatch.into());
         }
         if !value.layout().is_contiguous() {
             return Err(TensorError::NonContiguous.into());
@@ -164,9 +171,9 @@ impl<T: OptimizerElement> TypedAdamWUpdate<T> {
         validate_dense_state::<T>(parameter, &[first, second], gradient)
     }
 
-    /// Prepare the local gradient of a replicated weight without packing the
-    /// parameter before the commit decision. The caller checks the ownership
-    /// cut; `apply` still requires the matching packed parameter at commit.
+    /// Prepare a replicated or sharded gradient without packing the weight
+    /// before commit. The caller checks the gradient against the selected
+    /// placement. `apply` requires matching packed weight and gradient.
     pub async fn prepare_shard(
         &self,
         parameter: &TensorMut,
@@ -175,7 +182,7 @@ impl<T: OptimizerElement> TypedAdamWUpdate<T> {
         gradient: &Tensor,
     ) -> Result<Tensor> {
         self.coefficients()?;
-        validate_dense_buffers::<T>(parameter, &[first, second], gradient, true)?;
+        validate_dense_buffers::<T>(parameter, &[first, second], gradient, first.as_tensor())?;
         crate::no_grad(async { gradient.detach().to_dtype(T::DTYPE).await?.contiguous().await }).await
     }
 

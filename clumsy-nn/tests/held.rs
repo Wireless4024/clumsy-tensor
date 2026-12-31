@@ -4,6 +4,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use clumsy_nn::*;
+use clumsy_tensor::mesh::GradientPlacement::{
+    Frozen,
+    Via,
+};
 use clumsy_tensor::mesh::{
     Declared,
     Exchange,
@@ -56,11 +60,11 @@ fn placement_checks_each_view_before_loading() -> Result<()> {
             .unwrap_err()
             .to_string()
     };
-    assert!(wrong(Some(shard.clone()), replica.clone()).contains("Shape"));
-    assert!(wrong(Some(replica.clone()), shard).contains("Shape"));
-    assert!(wrong(Some(root.clone()), MeshLayout::world_of_one()).contains("OtherMesh"));
-    assert!(wrong(Some(replica.clone()), root.clone()).contains("Placement"));
-    assert!(wrong(None, replica.clone()).contains("Binding"));
+    assert!(wrong(Via(shard.clone()), replica.clone()).contains("Shape"));
+    assert!(wrong(Via(replica.clone()), shard).contains("Shape"));
+    assert!(wrong(Via(root.clone()), MeshLayout::world_of_one()).contains("OtherMesh"));
+    assert!(wrong(Via(replica.clone()), root.clone()).contains("Placement"));
+    assert!(wrong(Frozen, replica.clone()).contains("Binding"));
     let empty = root.clone().across(
         SLICE,
         Spread::Shard {
@@ -68,19 +72,19 @@ fn placement_checks_each_view_before_loading() -> Result<()> {
             pieces: Arc::new(PieceMap::new(WIDTH, 1, &[], &[0], 2)?),
         },
     )?;
-    assert!(wrong(Some(empty), replica.clone()).contains("EmptyShard"));
+    assert!(wrong(Via(empty), replica.clone()).contains("EmptyShard"));
     let partial = root
         .clone()
         .across(SLICE, Spread::Partial(clumsy_tensor::mesh::ReduceKind::Sum))?;
-    assert!(wrong(Some(root.clone()), partial).contains("Partial"));
+    assert!(wrong(Via(root.clone()), partial).contains("Partial"));
     assert!(
         parameter(1)
-            .place(replica.clone(), Some(replica.clone()), replica.clone())
+            .place(replica.clone(), Via(replica.clone()), replica.clone())
             .unwrap_err()
             .to_string()
             .contains("more than one updater")
     );
-    assert!(parameter(4).place(replica.clone(), None, replica).is_ok());
+    assert!(parameter(4).place(replica.clone(), Frozen, replica).is_ok());
     Ok(())
 }
 
@@ -106,7 +110,7 @@ fn frozen_encoding_needs_local_whole_rows() -> Result<()> {
         ..parameter(4)
     };
     let encode = |p: mesh::Parameter, storage: MeshLayout, compute| {
-        let gradient = p.policy.enabled.then(|| storage.clone());
+        let gradient = if p.policy.enabled { Via(storage.clone()) } else { Frozen };
         p.place(storage, gradient, compute)?.encode_frozen_rows()
     };
     assert!(encode(matrix(true, 64), root.clone(), root.clone()).is_err());
@@ -141,10 +145,10 @@ async fn placed_block(slices: u32) -> Result<(Vec<Vec<f64>>, Box<[mesh::Seat<f64
         },
     )?;
     let weights = [
-        parameter(1).place(owner.clone(), Some(owner), scale.layout.clone())?,
-        parameter(2).place(by_column, Some(scale.layout), gate.layout)?,
-        parameter(3).place(up.layout.clone(), Some(up.layout.clone()), up.layout)?,
-        parameter(4).place(down.layout.clone(), None, down.layout)?,
+        parameter(1).place(owner.clone(), Via(owner), scale.layout.clone())?,
+        parameter(2).place(by_column, Via(scale.layout), gate.layout)?,
+        parameter(3).place(up.layout.clone(), Via(up.layout.clone()), up.layout)?,
+        parameter(4).place(down.layout.clone(), Frozen, down.layout)?,
     ];
     let [scale, gate, up, down] = weights.each_ref().map(mesh::PlacedParameter::declared);
     let plan = Rc::new(

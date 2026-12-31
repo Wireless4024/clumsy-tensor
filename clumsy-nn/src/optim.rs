@@ -20,6 +20,7 @@ use anyhow::{
     ensure,
 };
 use clumsy_tensor::mesh::{
+    GradientPlacement,
     MeshCoord,
     SemanticPlan,
     World,
@@ -50,6 +51,7 @@ use state::{
     Batch,
     Slot,
     State,
+    UpdateShard,
 };
 
 // The state fields are siblings of the parameter fields on disk. Keep
@@ -211,7 +213,7 @@ macro_rules! single_buffer {
             p: &crate::SelectedParameter,
             variables: &VarBuilder,
             _: Option<AdamWOptions>,
-            _: Option<(usize, Held)>,
+            _: Option<UpdateShard>,
         ) -> Result<(Binding, ())> {
             let variable = p.variable();
             ensure!(
