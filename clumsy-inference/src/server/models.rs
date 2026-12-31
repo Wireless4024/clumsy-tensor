@@ -98,7 +98,11 @@ pub(super) fn entries(controller: &Controller) -> Vec<Value> {
         .collect();
     let selected = controller.selected();
     if let Some(service) = &selected.service
-        && (rows.contains_key(service.model.as_str()) || selected.state != ControllerState::Model(ModelState::Error))
+        && (rows.contains_key(service.model.as_str())
+            || !matches!(
+                selected.state,
+                ControllerState::Model(ModelState::Error | ModelState::Cancelled)
+            ))
     {
         let id = &service.model;
         let row = rows.entry(id.as_str().into()).or_insert_with(|| {

@@ -21,10 +21,10 @@ const Diagnostics = () => ({
       : this.serverLabel;
   },
   get rtModel() {
-    return this.server.model || this.tr('No model loaded');
+    return this.server.state === 'cancelled' ? this.tr('No model loaded') : this.server.model || this.tr('No model loaded');
   },
   get rtAdapter() {
-    return this.server.configuration?.requested?.adapter;
+    return this.server.state === 'cancelled' ? null : this.server.configuration?.requested?.adapter;
   },
   get rtDrafter() {
     const o = this.server.configuration?.effective?.settings;
@@ -66,7 +66,7 @@ const Diagnostics = () => ({
         memoryBar: `width:${ratio || 0}%`,
         free: used == null ? '—' : b(total - used) + ' ' + this.tr('Free'),
         layerText: s.state,
-        weight: b((s.runtime?.weight_memory?.resident_weight_bytes || s.load?.allocated_weight_bytes)?.[d.id]),
+        weight: b((s.runtime?.weight_memory?.resident_weight_bytes || (s.state === 'loading' ? s.load?.allocated_weight_bytes : null))?.[d.id]),
         kv: active ? b(s.runtime.cache?.allocated_bytes) : '—',
         other: '—',
       };

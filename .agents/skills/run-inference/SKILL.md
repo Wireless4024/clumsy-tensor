@@ -369,6 +369,9 @@ curl http://127.0.0.1:8000/api/status
 The listener starts before loading. `/health` reports 503 while loading and
 200 when ready; a completed download or `/models` response is not readiness.
 Inspect startup progress and the `server_ready` log event.
+To stop an accepted load, choose **Cancel load** in Studio or post `{}` to
+`/api/models/load/{id}/cancel` with that attempt's `load.cancel_id`. Wait for
+cleanup before retrying. Downloaded files remain, but a retired model is not restored.
 
 After readiness, use the configured model identifier. This request assumes the
 Qwen CPU recipe above:

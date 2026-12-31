@@ -183,7 +183,7 @@ test('cancel and retry keep the load continuation on the new download ID and con
   await app.cancelJob();
   attempt.state = 'cancelled';
   await app.observeTransfer();
-  assert(app.failed);
+  assert(app.interrupted);
   await app.recover();
   assert.deepEqual(requests, ['/api/downloads/first/cancel', '/api/downloads/first/retry']);
   assert.equal(app.job.download, 'retry');

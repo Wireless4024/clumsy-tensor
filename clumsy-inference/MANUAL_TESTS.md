@@ -959,11 +959,12 @@ node clumsy-inference/tests/library.http.cjs
 ```
 
 Add `--browser` to exercise the embedded Studio UI. Use `--browser-only` for
-first-run acquisition, cancellation, retry, streamed chat, file selection and
-the adapter attachment dialog without the preceding HTTP scenarios. Use
-`--followup-only --browser` for export tiers, layer selection, plans, removal
-and alias restoration. The browser uses the real Clumsy APIs; only the upstream
-Hub is a fixture.
+first-run acquisition, download cancellation and retry, streamed chat, file
+selection and the adapter attachment dialog. It also cancels an accepted
+replacement, checks that a stale cancellation is rejected and reloads the
+downloaded alias without fetching the weights again. Use `--followup-only --browser`
+for export tiers, layer selection, plans, removal and alias restoration.
+The browser uses the real Clumsy APIs; only the upstream Hub is a fixture.
 
 ```sh
 CLUMSY_PLAYWRIGHT="$PWD/target/dashboard-browser-tools/node_modules/playwright" \

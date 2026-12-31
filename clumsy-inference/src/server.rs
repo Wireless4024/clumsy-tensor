@@ -810,16 +810,19 @@ impl Service {
             ModelState::Error | ModelState::Released => self.clear_worker(),
             // Retirement closes admission first. Only the owner may drop the
             // device after cancelling the worker and draining transfers.
-            ModelState::Retired => {
+            ModelState::Retired | ModelState::Cancelling | ModelState::Cancelled => {
                 self.ready.borrow_mut().take();
             }
             ModelState::Reloading => self.progress.stage(LoadStage::Pending),
             ModelState::Loading | ModelState::Ready | ModelState::Releasing => {}
         }
         self.phase.set(phase);
+        if matches!(phase, ModelState::Error | ModelState::Cancelling) {
+            self.revoke_pending();
+        }
         self.changed.notify_waiters();
     }
-    fn fail(&self, error: impl Into<String>) {
+    fn revoke_pending(&self) {
         self.compaction.borrow_mut().take();
         for permit in self
             .pending_admissions
@@ -829,11 +832,18 @@ impl Service {
         {
             permit.release();
         }
+    }
+    fn fail(&self, error: impl Into<String>) {
         self.progress.failed(error.into());
         self.set_phase(ModelState::Error);
     }
     fn ready(&self) -> std::result::Result<Ready, ApiError> {
         self.ready.borrow().clone().ok_or_else(ApiError::unavailable)
+    }
+    // The instance number is process-local. A browser may outlive a restart.
+    fn load_cancel_id(&self) -> Option<String> {
+        (self.phase.get() == ModelState::Loading)
+            .then(|| format!("load_{:x}_{}", self.shared.instance, self.instance_id))
     }
     fn status(&self) -> Value {
         let load = self.progress.snapshot();
@@ -850,6 +860,7 @@ impl Service {
         let runtime = self.status.borrow().wire(loading);
         let mut progress = json!(load);
         progress["stage"] = phase.wire_stage(load.stage);
+        progress["cancel_id"] = json!(self.load_cancel_id());
         let memory = self
             .device
             .borrow()

@@ -44,6 +44,7 @@ fn selected_cache_stays_protected_through_residency_transitions() -> Result<()> 
     let (controller, _changes) = Controller::with_instance(service.clone());
     for phase in [
         ModelState::Loading,
+        ModelState::Cancelling,
         ModelState::Ready,
         ModelState::Releasing,
         ModelState::Released,
@@ -997,6 +998,38 @@ fn instance_activity_and_publications_are_independent_of_default_selection() -> 
         "model_busy",
         "loading rejects replacement even with no requests"
     );
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn cancellation_before_driver_start_revokes_admission_and_cannot_reach_a_retry() -> Result<()> {
+    let (controller, changes) = Controller::new(Shared::new(None, 32, None, oneshot::channel().0))?;
+    // A real directory passes source selection, but opening it as a checkpoint
+    // would fail if the worker ignored the cancellation before its first poll.
+    let request = serde_json::from_value(json!({"model":env!("CARGO_MANIFEST_DIR"), "offline":true}))?;
+    let first = controller.load(&request, false).await?;
+    let attempt = controller.pending_instance()?;
+    let pending = attempt.admit_pending()?;
+    let id = controller.status()["load"]["cancel_id"].as_str().unwrap().to_owned();
+    controller.cancel_load(&id)?;
+    assert_eq!(controller.status()["state"], "cancelling");
+    assert_eq!(controller.can_change().unwrap_err().code, "model_busy");
+    assert!(pending.activate().is_err());
+    let (stop, stopped) = oneshot::channel();
+    let driver = clumsy_runtime::spawn(controller.clone().run(changes, stopped));
+    clumsy_runtime::time::timeout(Duration::from_secs(3), async {
+        while attempt.phase.get() == ModelState::Cancelling {
+            controller.changed.notified().await;
+        }
+    })
+    .await?;
+    assert_eq!(attempt.phase.get(), ModelState::Cancelled);
+    let retry = controller.load(&request, false).await?;
+    assert_ne!(first, retry);
+    assert_eq!(controller.cancel_load(&id).unwrap_err().code, "load_not_active");
+    assert_eq!(controller.status()["state"], "loading");
+    let _ = stop.send(());
+    driver.await?;
     Ok(())
 }
 

@@ -124,7 +124,7 @@ curl --fail http://127.0.0.1:8000/api/models/unload \
 
 `POST /api/models/load` accepts the [configuration-preview request](#inspect-model-configuration)
 and returns `202` with a fresh `instance_id` and a loading status. Poll status
-until `state` becomes `ready` or `error`; acceptance does not promise that source,
+until `state` becomes `ready`, `error` or `cancelled`; acceptance does not promise that source,
 device or model admission will succeed. The same route performs first load,
 replacement and retry. Even the same path, alias or shared profile creates a
 new instance. `POST /api/models/unload` returns `200` after retirement finishes;
@@ -141,8 +141,16 @@ One model may be loaded at a time. Changes return `409 model_busy` while a model
 is loading or has admitted work: partial request bodies, preprocessing, terminal
 pending turns, queued/running generation, publication or cancellation/eviction
 cleanup. Cancel an operation through its existing transport or session endpoint,
-then wait for cleanup before retrying the change. There is no force-unload or
-cancel-loading operation.
+then wait for cleanup before retrying the change. There is no force-unload.
+
+To stop an accepted load, send `{}` to `POST /api/models/load/{id}/cancel`
+using the `load.cancel_id` from the load response or `/api/status`. This opaque
+ID is available only during that initial load, not for a suspended worker's
+automatic restoration. A stale ID returns `409 load_not_active`, even when
+the same model is loading again. `202` reports `cancelling`; wait for
+`cancelled` (or `error` if cleanup fails) before starting another load.
+Cancellation does not remove downloaded files or bring back a retired model.
+Download and generation cancellation are separate operations.
 
 Split GGUF loads check the complete source before returning `202`. During this
 check the current model can still serve inference, while other model changes

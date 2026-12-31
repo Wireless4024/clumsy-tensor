@@ -88,10 +88,13 @@ const Operations = () => {
       );
     },
     get working() {
-      return ['loading', 'reloading', 'unloading', 'releasing', 'stopping'].includes(this.residence);
+      return ['loading', 'cancelling', 'reloading', 'unloading', 'releasing', 'stopping'].includes(this.residence);
     },
-    get failed() {
-      return this.job?.step === 'failed';
+    get canCancelJob() {
+      return this.connected && !this.pending && (this.isDownload || !!this.job?.cancelId);
+    },
+    get interrupted() {
+      return this.job?.step === 'failed' || this.job?.step === 'cancelled';
     },
     get onDisk() {
       return this.job?.step === 'disk';
@@ -103,7 +106,8 @@ const Operations = () => {
       return (
         {
           download: 'Downloading model',
-          loading: 'Loading model',
+          loading: this.residence === 'cancelling' ? 'Cancelling… waiting for cleanup' : 'Loading model',
+          cancelled: 'Load cancelled',
           disk: 'Downloaded to disk',
           failed: this.job?.download ? 'Download interrupted' : 'Load failed',
         }[this.job?.step] || ''
@@ -111,16 +115,13 @@ const Operations = () => {
     },
     get jobDetail() {
       if (this.isDownload) return this.percent + ' · ' + this.tr('You can switch tabs while you wait.');
-      if (this.working)
-        return [
-          this.server.load?.stage,
-          this.percent,
-          this.tr('Load cancellation is unavailable. You can leave this dialog.'),
-        ].join(' · ');
+      if (this.job?.step === 'cancelled') return this.tr('No model loaded. Downloaded files are still on disk.');
+      if (this.residence === 'cancelling') return this.tr('Wait for cleanup before loading another model.');
+      if (this.working) return [this.server.load?.stage, this.percent, this.tr('You can switch tabs while you wait.')].join(' · ');
       return this.job?.error || this.tr('Files are on disk. Load the model into memory to start chatting.');
     },
     get recoveryLabel() {
-      return this.failed && this.job.download ? 'Retry download' : 'Review model';
+      return this.interrupted && this.job.download ? 'Retry download' : 'Review model';
     },
     get dismissLabel() {
       return this.onDisk ? 'Later' : 'Dismiss';
@@ -254,9 +255,12 @@ const Operations = () => {
           step: 'loading',
           model: this.job?.instance === s.instance_id ? this.job.model : model,
           instance: s.instance_id,
+          cancelId: s.load.cancel_id,
         };
-      else if (this.job?.step === 'loading') {
-        this.job = s.load.error ? { ...this.job, step: 'failed', error: s.load.error } : null;
+      else if (this.job?.step === 'loading' || this.job?.step === 'cancelled') {
+        if (s.instance_id !== this.job.instance) this.job = null;
+        else if (s.state === 'cancelled') this.job = { model: this.job.model, instance: s.instance_id, step: 'cancelled' };
+        else this.job = s.load.error ? { model: this.job.model, step: 'failed', error: s.load.error } : null;
         if (!this.job && this.modal === 'progress') this.close();
       }
     },
@@ -389,13 +393,15 @@ const Operations = () => {
     },
     cancelJob() {
       if (this.isDownload) return this.cancelAttempt({ id: this.job.download });
+      const id = this.job?.cancelId;
+      if (id) return this.action(() => api(`/api/models/load/${encodeURIComponent(id)}/cancel`, post()));
     },
     dismissJob() {
       this.job = null;
       if (this.modal === 'progress') this.close();
     },
     recover() {
-      if (this.job.download && this.failed) return this.retryAttempt({ id: this.job.download });
+      if (this.job.download && this.interrupted) return this.retryAttempt({ id: this.job.download });
       const model = this.job.model;
       this.dismissJob();
       this.review(model);

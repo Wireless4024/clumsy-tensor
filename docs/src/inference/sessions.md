@@ -63,8 +63,10 @@ supply a placement profile as JSON before loading.
   [resource preflight](../models/resource-preflight.md).
 - **Save defaults** [persists preferences](serving.md#save-defaults-without-reloading)
   without replacing the running model. Supply both temperature and top p to set
-  sampling defaults. Load or reload to apply changes. Model loads cannot be
-  cancelled; you can leave the dialog while the server works.
+  sampling defaults. Load or reload to apply changes.
+- Choose **Cancel load** on the progress card to stop an accepted load. Wait for
+  cleanup before loading again. Downloaded files remain on disk. Cancelling a
+  replacement does not restore the previous model.
 
 In Chat, use **Reply settings** for next-turn sampling, seed, output limits and
 artifact tools. A blank sampling value inherits the model default. Choose **New
@@ -141,10 +143,10 @@ Stdin remains readable while an answer streams. Lines are limited to
 1 MiB; at most 16 stdin operations wait behind the active one, also bounded
 by the shared admission capacity. A turn accepted during preload binds to that
 attempt, and pending turns count as model activity before generation starts.
-Unload/replacement rejects while this work remains. Idle or failed models reject
-new turns; failed loads discard their queued turns instead of replaying them
-against a retry. With HTTP enabled, the reader remains available after a load
-failure, so a model loaded later through the API serves stdin turns again. Status, session
+Unload/replacement rejects while this work remains. A failed or cancelled load
+discards queued turns instead of replaying them against a retry. Idle, failed
+or cancelled models reject new turns. With HTTP enabled, the reader remains
+available for a model loaded later through the API. Status, session
 creation/selection and cancellation remain usable without a loaded model.
 
 EOF drains already queued stdin work
@@ -209,6 +211,7 @@ remain on stderr. This is a local control protocol, not an HTTP proxy.
 | `GET /api/status` | Lifecycle state, instance identity, loading, configuration, memory, lane/queue and recent request snapshots |
 | `POST /api/models/resolve` | Read-only [configuration preview](serving.md#inspect-model-configuration) using the CLI's profile merge |
 | `POST /api/models/load` | Load/replace/retry with the same typed request; `202` identifies the attempt |
+| `POST /api/models/load/{id}/cancel` | `{}` with `load.cancel_id` in the path; `202` during cleanup, `409` for a stale attempt |
 | `POST /api/models/unload` | `{}`; `200` after retirement, or `409 model_busy` while work remains |
 | `GET /api/sessions` | Session IDs, titles, revisions and busy state |
 | `POST /api/sessions` | Optional `instructions`, `max_output_tokens`, `auto_compact`; returns the session |

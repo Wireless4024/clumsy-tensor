@@ -227,7 +227,7 @@ document.addEventListener('alpine:init', () => {
         return this.progress == null ? '—' : this.progress + '%';
       },
       get jobClass() {
-        return this.failed ? 'warn' : this.onDisk ? 'ok' : '';
+        return this.interrupted ? 'warn' : this.onDisk ? 'ok' : '';
       },
       get jobName() {
         return this.job?.model?.name || '';
@@ -254,7 +254,7 @@ document.addEventListener('alpine:init', () => {
         return this.isActive(m) || this.attached(m) ? 'led' : this.ownsJob(m) || !m.saved ? 'led amber' : 'led muted';
       },
       modelAction(m) {
-        if (this.ownsJob(m) && !this.onDisk) return this.failed ? 'Resolve' : 'View progress';
+        if (this.ownsJob(m) && !this.onDisk) return this.interrupted ? 'Resolve' : 'View progress';
         return this.isActive(m) ? 'Open chat' : m.saved ? 'Load' : 'Download';
       },
       useModel(m) {
@@ -283,7 +283,7 @@ document.addEventListener('alpine:init', () => {
       get compactModelLabel() {
         if (!this.mobile) return this.modelLabel;
         if (!this.job) return this.loaded?.name || 'No model';
-        return this.isDownload ? this.percent : this.failed ? 'Needs help' : this.onDisk ? 'On disk' : 'Loading…';
+        return this.isDownload ? this.percent : this.interrupted ? 'Needs help' : this.onDisk ? 'On disk' : 'Loading…';
       },
       get stateDot() {
         return !this.connected || this.runtimeLocked || this.job ? 'led amber' : this.loaded ? 'led' : 'led muted';

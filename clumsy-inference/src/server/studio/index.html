@@ -215,16 +215,16 @@
             <div class="progress-card panel" x-show="job" x-ref="taskCard">
               <div class="task">
                 <div class="task-icon" :class="jobClass">
-                  <span class="spinner" x-show="working || isDownload"></span><span x-show="failed"><svg class="icon" aria-hidden="true"><use href="#i-CircleAlert"></use></svg></span><span x-show="onDisk"><svg class="icon" aria-hidden="true"><use href="#i-CircleCheck"></use></svg></span>
+                  <span class="spinner" x-show="working || isDownload"></span><span x-show="interrupted"><svg class="icon" aria-hidden="true"><use href="#i-CircleAlert"></use></svg></span><span x-show="onDisk"><svg class="icon" aria-hidden="true"><use href="#i-CircleCheck"></use></svg></span>
                 </div>
                 <h3 x-text="tr(jobTitle)" tabindex="-1"></h3><p class="wrap" x-text="jobName"></p>
                 <progress x-show="isDownload || working" :value="progress" max="100" :aria-label="tr(jobTitle)"></progress>
                 <p class="hint" x-text="jobDetail"></p>
                 <p class="hint" x-show="imageBusy" x-text="tr('Wait for the image to finish, or cancel it in Images.')"></p>
                 <div class="actions centered">
-                  <button class="btn" x-show="working || isDownload" @click="cancelJob" :disabled="!connected || working || pending" x-text="tr('Cancel')"></button>
-                  <button class="btn" x-show="failed || onDisk" @click="dismissJob" x-text="tr(dismissLabel)"></button>
-                  <button class="btn primary" x-show="failed || onDisk" @click="recover" :disabled="busy" x-text="tr(recoveryLabel)"></button>
+                  <button class="btn" x-show="working || isDownload" @click="cancelJob" :disabled="!canCancelJob" x-text="tr(isDownload ? 'Cancel' : 'Cancel load')"></button>
+                  <button class="btn" x-show="interrupted || onDisk" @click="dismissJob" x-text="tr(dismissLabel)"></button>
+                  <button class="btn primary" x-show="interrupted || onDisk" @click="recover" :disabled="busy" x-text="tr(recoveryLabel)"></button>
                   <button class="btn primary" x-show="(working || isDownload) && modal === 'progress'" @click="close" x-text="tr('Run in background')"></button>
                 </div>
               </div>
@@ -735,7 +735,7 @@
   <div class="panel rt-running">
     <div class="line">
       <h3><svg class="icon" aria-hidden="true"><use href="#i-Server"></use></svg><span x-text="tr('Local server')"></span></h3>
-      <span class="status"><i :class="connected && !failed && !runtimeLocked?'led':'led amber'"></i><span x-text="rtLabel" ></span></span>
+      <span class="status"><i :class="connected && !interrupted && !runtimeLocked?'led':'led amber'"></i><span x-text="rtLabel" ></span></span>
     </div>
     <dl>
       <dt x-text="tr('Address')"></dt><dd x-text="endpoint"></dd>
@@ -818,7 +818,7 @@
         </div></template>
       </div>
       <p class="hint caution" x-show="lastLoad.error" x-text="lastLoad.error"></p>
-      <button x-show="failed" class="text-btn" @click="open('progress')" x-text="tr('Resolve')"></button>
+      <button x-show="interrupted" class="text-btn" @click="open('progress')" x-text="tr('Resolve')"></button>
     </div></template>
   </details>
   <details class="panel">
@@ -1760,16 +1760,16 @@
 
       <section x-show="modal === 'progress'"><div class="task">
                 <div class="task-icon" :class="jobClass">
-                  <span class="spinner" x-show="working || isDownload"></span><span x-show="failed"><svg class="icon" aria-hidden="true"><use href="#i-CircleAlert"></use></svg></span><span x-show="onDisk"><svg class="icon" aria-hidden="true"><use href="#i-CircleCheck"></use></svg></span>
+                  <span class="spinner" x-show="working || isDownload"></span><span x-show="interrupted"><svg class="icon" aria-hidden="true"><use href="#i-CircleAlert"></use></svg></span><span x-show="onDisk"><svg class="icon" aria-hidden="true"><use href="#i-CircleCheck"></use></svg></span>
                 </div>
                 <h3 x-text="tr(jobTitle)" tabindex="-1"></h3><p class="wrap" x-text="jobName"></p>
                 <progress x-show="isDownload || working" :value="progress" max="100" :aria-label="tr(jobTitle)"></progress>
                 <p class="hint" x-text="jobDetail"></p>
                 <p class="hint" x-show="imageBusy" x-text="tr('Wait for the image to finish, or cancel it in Images.')"></p>
                 <div class="actions centered">
-                  <button class="btn" x-show="working || isDownload" @click="cancelJob" :disabled="!connected || working || pending" x-text="tr('Cancel')"></button>
-                  <button class="btn" x-show="failed || onDisk" @click="dismissJob" x-text="tr(dismissLabel)"></button>
-                  <button class="btn primary" x-show="failed || onDisk" @click="recover" :disabled="busy" x-text="tr(recoveryLabel)"></button>
+                  <button class="btn" x-show="working || isDownload" @click="cancelJob" :disabled="!canCancelJob" x-text="tr(isDownload ? 'Cancel' : 'Cancel load')"></button>
+                  <button class="btn" x-show="interrupted || onDisk" @click="dismissJob" x-text="tr(dismissLabel)"></button>
+                  <button class="btn primary" x-show="interrupted || onDisk" @click="recover" :disabled="busy" x-text="tr(recoveryLabel)"></button>
                   <button class="btn primary" x-show="(working || isDownload) && modal === 'progress'" @click="close" x-text="tr('Run in background')"></button>
                 </div>
               </div></section>

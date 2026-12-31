@@ -54,17 +54,32 @@ pub(super) async fn save_defaults(
     Ok(json_response(StatusCode::OK, snapshot))
 }
 
+async fn empty_body(request: Request<Incoming>) -> Result<(), ApiError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Empty {}
+    let _: Empty =
+        serde_json::from_slice(&body(request).await?).map_err(|error| ApiError::invalid("body", error.to_string()))?;
+    Ok(())
+}
+
+pub(super) async fn cancel_load(
+    request: Request<Incoming>,
+    controller: &Controller,
+    id: &str,
+) -> Result<Response<ResponseBody>, ApiError> {
+    empty_body(request).await?;
+    controller.cancel_load(id)?;
+    Ok(json_response(StatusCode::ACCEPTED, controller.status()))
+}
+
 pub(super) async fn unload_model(
     request: Request<Incoming>,
     controller: &Controller,
 ) -> Result<Response<ResponseBody>, ApiError> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Empty {}
     controller.can_change()?;
     let _permit = controller.admit_transport()?;
-    let bytes = body(request).await?;
-    let _: Empty = serde_json::from_slice(&bytes).map_err(|error| ApiError::invalid("body", error.to_string()))?;
+    empty_body(request).await?;
     let status = controller
         .unload()?
         .await
