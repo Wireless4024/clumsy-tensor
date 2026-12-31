@@ -1003,7 +1003,11 @@ mod tests {
             }
             w.binding = Some(InputBinding {
                 name: "w".into(),
-                gradient: Some(cut.clone()),
+                gradient: if replicated {
+                    GradientPlacement::Sharded { update: cut.clone() }
+                } else {
+                    GradientPlacement::Via(cut.clone())
+                },
                 compute: compute.clone(),
             });
             let plan = Rc::new(dry_run(mesh, [input(&[2, 2]), w], twice).await?);

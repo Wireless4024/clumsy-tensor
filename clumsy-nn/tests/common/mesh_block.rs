@@ -5,6 +5,7 @@ use clumsy_nn::*;
 use clumsy_tensor::StorageFormat;
 use clumsy_tensor::mesh::{
     Declared,
+    GradientPlacement,
     InputBinding,
     MeshAxis,
     MeshCoord,
@@ -112,7 +113,7 @@ pub fn replicated(labels: &[ValueLabel; 5]) -> [Declared; 5] {
         let label = labels[input].clone();
         let binding = (input != 0).then(|| InputBinding {
             name: NAMES[input].into(),
-            gradient: Some(label.layout.clone()),
+            gradient: GradientPlacement::Via(label.layout.clone()),
             compute: label.layout.clone(),
         });
         Declared {

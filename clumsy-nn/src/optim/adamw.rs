@@ -16,11 +16,10 @@ enum Moments {
 }
 pub(super) struct Plan {
     blocks: Option<(Held, Held)>,
-    shard: Option<(usize, Held)>,
+    shard: Option<UpdateShard>,
 }
 pub(super) struct Buffers {
-    /// Input and update ranges when the weight itself stays replicated (ZeRO-2).
-    shard: Option<(usize, Held)>,
+    shard: Option<UpdateShard>,
     moments: Moments,
     master: Option<TensorMut>,
 }
@@ -168,7 +167,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
         .map(Self)
     }
 
-    /// Build a seat's optimizer from the training row. A ZeRO-2 weight stays
+    /// Build a seat's optimizer from the training row. A ZeRO-1 or ZeRO-2 weight stays
     /// in the model; only its update ranges get moments. Use [`MomentPolicy::Dense`]
     /// and [`MasterWeights::Parameter`] for these weights. Each cut needs an
     /// active updater. Step through [`crate::mesh::Trainer`] so that every
@@ -185,15 +184,13 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
         plan.mesh().check(coord)?;
         let mut shards = BTreeMap::new();
         for input in 0..plan.inputs() {
-            if let Some(shard) = plan.update_shard(input)
-                && shard.layout.holds(coord)
-            {
+            if let Some(shard) = UpdateShard::local(plan, input, coord)? {
                 let name = &*plan.binding(input).unwrap().name;
                 ensure!(
                     parameters.get(name)?.options().enabled,
                     "no updater for {name} at {coord}"
                 );
-                shards.insert(name, (input, crate::mesh::held(&shard, coord)?));
+                shards.insert(name, shard);
             }
         }
         State::new(parameters, config, schedules, variables, Some(options), Some(shards))
@@ -202,18 +199,15 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
     }
 
     pub(crate) fn check_shard(&self, name: &str, plan: &SemanticPlan, coord: MeshCoord, input: usize) -> Result<()> {
-        let asked = plan
-            .update_shard(input)
-            .map(|label| crate::mesh::held(&label, coord))
-            .transpose()?;
+        let asked = UpdateShard::local(plan, input, coord)?;
         let held = self
             .0
             .position(name)
             .ok()
             .and_then(|i| self.0.slots[i].state.shard.as_ref());
         ensure!(
-            held.map(|(i, h)| (*i, h)) == asked.as_ref().map(|h| (input, h)),
-            "optimizer and plan disagree about the update ranges of {name} at {coord}"
+            held == asked.as_ref(),
+            "optimizer and plan disagree about the update ranges or gradient of {name} at {coord}"
         );
         Ok(())
     }
@@ -389,7 +383,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> Algorithm<T> for AdamWC
         p: &crate::SelectedParameter,
         variables: &VarBuilder,
         options: Option<AdamWOptions>,
-        shard: Option<(usize, Held)>,
+        shard: Option<UpdateShard>,
     ) -> Result<(Binding, Self::Plan)> {
         let options = options.expect("AdamW storage options");
         let variable = p.variable();
@@ -472,7 +466,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> Algorithm<T> for AdamWC
             }
             anyhow::Ok(buffer)
         };
-        let held = shard.as_ref().map(|(_, held)| held).or(variable.held());
+        let held = shard.as_ref().map(|s| &s.held).or(variable.held());
         let shape = held.map_or_else(|| variable.tensor().layout().dims().collect(), Held::dims);
         let dense = |suffix| buffer(suffix, T::DTYPE, &shape, held);
         let moments = match &binding.moment_format {
@@ -511,9 +505,11 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> Algorithm<T> for AdamWC
         Ok(Buffers { shard, moments, master })
     }
 
-    fn gradient_shard(state: &Buffers) -> Option<&Tensor> {
-        state.shard.as_ref()?;
-        let Moments::Dense { first, .. } = &state.moments else {
+    fn mesh_gradient(slot: &Slot<Buffers>) -> Option<&Tensor> {
+        if slot.state.shard.as_ref()?.replicated_gradient {
+            return Some(slot.variable.tensor());
+        }
+        let Moments::Dense { first, .. } = &slot.state.moments else {
             unreachable!("sharded updates require dense moments")
         };
         Some(first.as_tensor())
@@ -579,10 +575,10 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> Algorithm<T> for AdamWC
         };
         match (update, &mut slot.state.moments) {
             (Prepared::Dense(update), Moments::Dense { first, second }) => {
-                if let Some((input, _)) = slot.state.shard {
+                if let Some(UpdateShard { input, .. }) = slot.state.shard {
                     let (world, plan, coord, pass) = mesh.expect("checked before mutation");
-                    let mut part = plan.pack_update(input, coord, slot.variable.tensor()).await?;
-                    update.apply(&mut part, first, second, gradient).await?;
+                    let (mut part, local) = plan.pack_update(input, coord, slot.variable.tensor(), gradient).await?;
+                    update.apply(&mut part, first, second, &local).await?;
                     let whole = world.gather_update(pass, plan, coord, input, &part).await?;
                     slot.variable.mutable().set(&whole).await?;
                 } else if let Some(master) = &mut slot.state.master {

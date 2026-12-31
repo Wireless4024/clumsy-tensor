@@ -84,9 +84,9 @@ pub enum Cause {
 pub enum InputFault {
     /// A state name is empty or repeated, or its gradient view disagrees with tracking.
     Binding,
-    /// The requested view cannot be formed from the preceding one.
+    /// A requested view cannot be formed, or the update is not a cut of the replica.
     Placement,
-    /// A named input would have an empty shard in storage, gradient or compute.
+    /// A named input would have an empty shard in storage, gradient, update or compute.
     EmptyShard(MeshAxis),
     /// A sharded update would have more than one owner along this axis.
     ReplicatedUpdate(MeshAxis),

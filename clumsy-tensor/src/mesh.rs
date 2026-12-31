@@ -103,6 +103,7 @@ pub use pieces::{
 };
 pub use plan::{
     ExchangeEntry,
+    GradientPlacement,
     InputBinding,
     OpKey,
     PlannedValue,

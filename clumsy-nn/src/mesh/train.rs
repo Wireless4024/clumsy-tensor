@@ -1587,8 +1587,9 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
     /// the window takes over all its replicas, so the program weighs nothing itself. A
     /// coordinate of a replica the window has no term of sends none.
     ///
-    /// Named inputs in the agreed row identify the parameters. Each updater
-    /// keeps only its cotangent ranges. Call this once per seat and window.
+    /// Named inputs identify the parameters. Each updater retains the row's
+    /// gradient through the verdict: the whole sum for ZeRO-1, just its
+    /// ranges for ZeRO-2 or ZeRO-3. Call this once per seat and window.
     ///
     /// `gpu_gradient_budget` is the number of bytes this seat may keep on CUDA or HIP
     /// through the verdict, **in addition** to the memory needed with host staging.

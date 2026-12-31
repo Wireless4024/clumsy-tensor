@@ -72,13 +72,13 @@ their [placement](optimizers.md#values-held-in-parts). For a shared trainable
 norm, pin storage to one slice of replica 0 and replicate the compute view:
 
 ```rust,ignore
-use clumsy_tensor::mesh::{MeshAxis, MeshCoord, MeshLayout, Spread};
+use clumsy_tensor::mesh::{GradientPlacement, MeshAxis, MeshCoord, MeshLayout, Spread};
 
 let owner = MeshLayout::at(mesh, MeshCoord::ORIGIN)?;
 let compute = owner.clone()
     .across(MeshAxis::Replica, Spread::Replica)?
     .across(MeshAxis::Slice, Spread::Replica)?;
-let norm = norm.place(owner.clone(), Some(owner), compute)?;
+let norm = norm.place(owner.clone(), GradientPlacement::Via(owner), compute)?;
 ```
 
 Only the owner loads the norm, holds its moments and updates it on `Commit`.
@@ -92,37 +92,48 @@ and advances its step on `Commit`. See the [two-window CPU example](https://gith
 
 Use `Trainer::resume` to [keep a lineage](#keep-a-lineage-and-go-on-from-a-checkpoint),
 even when the seats own different parameters. An explicit data-parallel
-`InputBinding` with both storage and gradients replicated still steps a
-separate copy per replica; that is not a single updater.
+`InputBinding` using `GradientPlacement::Via` with the same replicated
+layout as storage steps a separate copy per replica.
 
 ### Shard weights across replicas
 
-Use **ZeRO-2** when every replica can hold the weights but not the whole
-gradient and optimizer state. Use **ZeRO-3** to shard the weights too.
-Both give each range of a weight one updater. For example, cut a matrix's
+Use **ZeRO-1** to split AdamW's moments when each replica can still hold
+the weights and gradients. **ZeRO-2** also splits the gradients, and
+**ZeRO-3** splits all three. Each range has one updater. For example, cut a matrix's
 columns 3:1 independently of the sample split:
 
 ```rust,ignore
+use clumsy_tensor::mesh::GradientPlacement::{Replicated, Sharded, Via};
+
 let pieces = std::sync::Arc::new(PieceMap::from_shares(width, &[3, 1])?);
-let gradient = compute.clone().across(MeshAxis::Replica, Spread::Shard {
+let update = compute.clone().across(MeshAxis::Replica, Spread::Shard {
     tensor_axis: 1, pieces,
 })?;
-let storage = if stage == 2 { compute.clone() } else { gradient.clone() };
-let gate = gate.place(storage, Some(gradient), compute)?;
+let (storage, gradient) = match stage {
+    1 => (compute.clone(), Replicated { update }),
+    2 => (compute.clone(), Sharded { update }),
+    3 => (update.clone(), Via(update)),
+    _ => unreachable!(),
+};
+let gate = gate.place(storage, gradient, compute)?;
 ```
 
 The [MLP example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/examples/zero.rs)
 uses `AdamW::for_mesh(parameters, config, schedules, options, state, &plan, coord)`
-with dense F32 moments and no master copy. For ZeRO-2, build the optimizer
+with dense F32 moments and no master copy. For stages 1 and 2 build the optimizer
 this way and step it through `Trainer`, not `AdamW::step`. The plan tells
 AdamW which ranges to keep even when the stored weight is whole.
+On `Commit`, each owner packs and steps its pieces one weight at a time,
+then gathers the updated pieces into every replica. `Skip` and `Void`
+publish nothing.
 
+- **ZeRO-1:** Backward all-reduces the gradient as in replicated training.
+  Every replica checks and retains the entire sum until the decision. Only
+  on `Commit` does it cut the gradient to match its two moment buffers.
 - **ZeRO-2:** Forward and backward read the resident weight. Immediately
   after each local derivative, a reduce-scatter sums the terms for each
   owner's range. Only those reduced pieces accumulate, even for a tied
-  weight. On `Commit`, owners pack and step their pieces one weight at a
-  time and gather the updated pieces into every replica. `Skip` and `Void`
-  publish nothing.
+  weight.
 - **ZeRO-3:** Each use gathers a weight, discards it and gathers it again
   to replay the operation for backward. The same reduce-scatter sends
   gradients to the owners. They can step the stored pieces in place.
@@ -132,20 +143,22 @@ a partial sum across replicas and match the compute layout on other axes.
 ZeRO-2 requires such uses; other operations or returning the weight as an
 output are refused. ZeRO-3 can materialize a whole replica for such a run.
 With several slices, cut the inner dimension across slices and width across
-replicas. To broadcast a scale vector from slice 0, pin storage there. Pin
-its gradient there too for ZeRO-2; for ZeRO-3 spread the gradient across
-slices so the scale shard is broadcast before the gather.
+replicas. To broadcast a scale vector from slice 0, pin storage there.
+Pin the update there too for stages 1 and 2. For ZeRO-3 spread the gradient
+across slices so the scale shard is broadcast before the gather.
 
-Both stages need every gang. A loss before the verdict voids the window;
+All three stages need every gang. Losing one before the verdict voids the window;
 the next row cannot run without the missing owner. If an exchange of
 committed weights fails, stop and resume from a complete checkpoint, not
 the partially updated stores. A checkpoint can restore under another legal cut.
 
-To compare two CPU processes, omit `--setting devices=cuda+hip` below.
-For two cards, set up [images for both](#set-replica-shares) first.
+For CPU only, omit both `--features cuda,hip` and `--setting devices=cuda+hip`.
+For two cards, set `CLUMSY_KERNEL_IMAGES` to a directory of matching
+[CUDA](../backends/cuda.md#toolchain-and-images) and [HIP](../backends/hip.md#build-images-for-your-gpu)
+images before launching the job.
 
 ```sh
-cargo build --locked -p clumsy-runtime -p clumsy-nn --features cuda,hip \
+cargo build --locked -p clumsy-runtime -p clumsy-nn --no-default-features --features cuda,hip \
   --bin clumsy-gang --example zero
 CLUMSY_DEVICE_LOCK=wait target/debug/clumsy-gang --slots 1 --gangs 2 \
   --rendezvous-deadline-ms 300000 --setting shares=1:2 --setting devices=cuda+hip \
@@ -154,37 +167,42 @@ CLUMSY_DEVICE_LOCK=wait target/debug/clumsy-gang --slots 1 --gangs 2 \
 
 Each gang prints local payload bytes, median synchronized window time
 and the largest absolute difference from replicated training over its
-weights and both moments. All three runs use the same samples and initial
-weights. Times include the forward and backward passes, communication,
-verdict and update, not initialization or reading back the comparison.
+weights, gradients and both moments. All four runs start with the same
+samples and weights. Times include forward, backward, communication, the
+verdict and update. They exclude initialization, readback and one extra
+window on the final weights that checks gradients without taking a step.
 
 One local run of the commands above, using 96 F32 rows of width 128 and
 inner width 256, gave these medians in milliseconds over nine windows
-after two warmups. The CPU columns are a two-process CPU job; the card
-columns are one job with the RTX 4080 on gang 0 and HIP `gfx1201` on gang 1.
+after two warmups. The CPU column is a two-process CPU job. The card column
+is one job with CUDA `sm_89` on gang 0 and HIP `gfx1201` on gang 1.
 
 | Gang (rows) | Mode | Parameter / gradient / dense moment bytes | CPU (ms) | Card (ms) |
 | --- | --- | ---: | ---: | ---: |
-| 0 (32) | Replicated | 393728 / 393728 / 787456 | 22.891 | 5.052 |
-| 0 (32) | ZeRO-2 | 393728 / 295296 / 590592 | 25.297 | 8.221 |
-| 0 (32) | ZeRO-3 | 295296 / 295296 / 590592 | 30.692 | 9.944 |
-| 1 (64) | Replicated | 393728 / 393728 / 787456 | 22.766 | 5.031 |
-| 1 (64) | ZeRO-2 | 393728 / 98432 / 196864 | 25.222 | 8.172 |
-| 1 (64) | ZeRO-3 | 98432 / 98432 / 196864 | 30.667 | 9.941 |
+| 0 (32) | Replicated | 393728 / 393728 / 787456 | 22.045 | 5.394 |
+| 0 (32) | ZeRO-1 | 393728 / 393728 / 590592 | 23.138 | 6.657 |
+| 0 (32) | ZeRO-2 | 393728 / 295296 / 590592 | 24.900 | 7.863 |
+| 0 (32) | ZeRO-3 | 295296 / 295296 / 590592 | 30.707 | 9.828 |
+| 1 (64) | Replicated | 393728 / 393728 / 787456 | 22.047 | 5.385 |
+| 1 (64) | ZeRO-1 | 393728 / 393728 / 196864 | 23.130 | 6.666 |
+| 1 (64) | ZeRO-2 | 393728 / 98432 / 196864 | 24.884 | 7.876 |
+| 1 (64) | ZeRO-3 | 98432 / 98432 / 196864 | 30.678 | 9.828 |
 
-The maximum absolute difference was zero for both stages on both jobs.
-This compares each owner with the corresponding replica in the same job,
-not CPU with GPU. ZeRO-2 checks the **entire** weight on each replica.
+All three stages matched replication exactly within each job. The comparison
+is not between CPU and GPU. ZeRO-1 checks all 98,432 weights and reduced
+gradients on **each** replica. Both moment buffers cover indices 0–95 on
+gang 0 and 96–127 on gang 1 along the width axis. ZeRO-2 also checks the entire weight.
 The sums here use the same gang order; a different device doing an update
 need not round identically in general.
 
 These are tensor payloads, including gradients held before the verdict,
 not peak device memory. Allow room for activations, each use's temporary
 gradient, host transfers and the current weight's packed and gathered
-pieces. On this small block ZeRO-2 saved gradient and moment space but
-took longer than replication. It avoided the per-use gathers and replay of
-ZeRO-3. These are default-profile measurements on a shared machine, not a
-throughput prediction for a decoder.
+pieces. Compared with ZeRO-2, ZeRO-1 kept an extra 98,432 gradient bytes on
+gang 0 and 295,296 on gang 1. When that space was available it took about 7%
+less time on CPU and 15% less on the cards, but replication was faster still.
+These are default-profile measurements of a small block on a shared machine,
+not a throughput prediction for a decoder.
 
 ## Qwen3.5 text on slices
 

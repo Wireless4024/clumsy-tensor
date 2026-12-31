@@ -34,6 +34,7 @@ use clumsy_tensor::mesh::{
     Declared,
     Exchange,
     ExchangeKey,
+    GradientPlacement,
     InputBinding,
     Landing,
     MeshAxis,
@@ -121,7 +122,7 @@ async fn train() -> Result<()> {
         tracked: true,
         binding: Some(InputBinding {
             name: "weight".into(),
-            gradient: Some(replicated.clone()),
+            gradient: GradientPlacement::Via(replicated.clone()),
             compute: replicated,
         }),
     };

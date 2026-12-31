@@ -16,6 +16,7 @@ use clumsy_tensor::{
     StorageFormat,
     mesh::{
         Declared,
+        GradientPlacement,
         MeshAxis::{
             Replica,
             Slice,
@@ -251,10 +252,10 @@ impl Bind {
                 }
                 _ => self.origin.clone(),
             };
-            (owner.clone(), Some(owner))
+            (owner.clone(), GradientPlacement::Via(owner))
         } else {
             // Frozen replicas read the source independently.
-            (compute.clone(), None)
+            (compute.clone(), GradientPlacement::Frozen)
         };
         let index = self.placed.len();
         self.placed.push(p.place(storage, gradient, compute)?);

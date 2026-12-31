@@ -210,12 +210,12 @@ two slices, cut the 768 columns at 256 and the five rows at two:
 
 ```rust,ignore
 use clumsy_nn::{DType, ParameterPolicy, VarStore, mesh::Parameter};
-use clumsy_tensor::mesh::dry_run;
+use clumsy_tensor::mesh::{GradientPlacement, dry_run};
 
 let gate = Parameter {
     name: "gate".into(), dims: [5, 768].into(), dtype: DType::F32,
     policy: ParameterPolicy::default(),
-}.place(columns, Some(replicated), rows)?;
+}.place(columns, GradientPlacement::Via(replicated), rows)?;
 let plan = dry_run(mesh, [samples, gate.declared()], project).await?;
 
 let model = VarStore::for_training()?;
@@ -223,16 +223,16 @@ gate.load(coord, &model, async |held| read_columns(held).await).await?;
 let parameters = model.parameters(); // Give these to AdamW on this coordinate.
 ```
 
-`gate.local(coord)` describes all three views as ranges. Only the storage
-view is persistent. For a selected weight each range has **one** updater:
+`gate.local(coord)` gives the storage, gradient, compute and update ranges.
+Only storage holds persistent weights. Each selected range has **one** updater:
 pin or shard storage on every nontrivial mesh axis, or shard the update
-instead on the replica axis for [ZeRO-2](mesh-training.md#shard-weights-across-replicas).
+instead on the replica axis for [ZeRO-1 or ZeRO-2](mesh-training.md#shard-weights-across-replicas).
 A shared scale can live on one slice and be broadcast to the others each forward. A coordinate
 without storage reads no bytes and keeps no moments for that weight. For
-a frozen weight set `policy.enabled` to `false` and use `None` for the
+a frozen weight set `policy.enabled` to `false` and use `GradientPlacement::Frozen` for the
 gradient: its operation can still send gradients to earlier inputs.
 For weights stepped where stored, `exclude_names` skips their moments and
-updates without turning off gradient tracking. A ZeRO-2 cut needs every
+updates without turning off gradient tracking. A sharded update needs every
 updater; freeze the weight instead of excluding its owners.
 
 `PlacedParameter::encode_frozen_rows()` opts a local frozen BF16 matrix into
@@ -241,9 +241,9 @@ Its compute and storage layouts must match; the local operation owns decoding.
 
 The same [mesh row](../tensors/mesh.md#going-backward) describes the views
 for one owner or many. To [share weights across gangs](mesh-training.md#bind-the-weights),
-pin storage on replica 0 or shard the gradients, with or without sharding
-the weights. `mesh::inputs` binds named inputs to the store and
-`Run::backward` returns the ranges each updater needs. For a full example see
+pin storage on replica 0 or shard the update. `mesh::inputs` binds named
+inputs to the store and `Run::backward` returns the complete reduced gradient
+for ZeRO-1 or just the owned pieces for ZeRO-2 and ZeRO-3. See
 [the CPU training fixture](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/tests/held.rs).
 
 [`Held`][held] is the dims of the whole value and the ranges of it that the
@@ -269,14 +269,14 @@ the owner before the update.
 | What | For a described value |
 | --- | --- |
 | Optimizer record | Keeps the dims of the whole value. Holders with the same named parameters write the same record regardless of their cuts |
-| Dense moments and optional master weight | Same shape and ranges as the stored parameter, except for ZeRO-2: dense moments follow the gradient cut and a separate master is not supported |
+| Dense moments and optional master weight | Same ranges as the stored parameter, except for ZeRO-1 and ZeRO-2: dense moments follow the update cut and a separate master is not supported |
 | BNB8 moments | Both U8 code arrays follow the flat element ranges. Both F32 scale arrays follow the corresponding block indices. A new cut moves these bytes without decoding or requantizing |
 | Checkpoint | The [state manifest][checkpoint] says what each tensor holds. Restoring a store's own file requires the same ranges, not just the same local shapes. A [mesh checkpoint](mesh-training.md#what-restores-and-into-what) saves each named range once and can restore it across different owners |
 | `Sgd`, `Muon`, `clip_grad_norm` | Refuse a parameter that holds a part. Muon's update and a gradient norm are functions of the whole value. All three take a value that is described as whole |
 
-AdamW updates dense moments per element and BNB8 per intact block. Only
-ZeRO-2 needs to share the updated ranges; use `AdamW::for_mesh` and the
-window driver for that case. For an optimizer that steps storage directly, hand on what
+AdamW updates dense moments per element and BNB8 per intact block. For
+ZeRO-1 and ZeRO-2, use `AdamW::for_mesh` and the window driver to share
+updated ranges. For an optimizer that steps storage directly, hand on what
 `Run::backward` returns, zeros included. Omitting a cotangent skips the
 step for that value in one process only. Every process must take the same steps.
 

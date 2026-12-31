@@ -9,6 +9,7 @@ use clumsy_compute::ops::{
 };
 use clumsy_tensor::mesh::{
     Declared,
+    GradientPlacement,
     LocalDeclaration,
     LocalOperation,
     LogicalTensor,
@@ -103,9 +104,9 @@ pub(super) async fn train(world: &World, directory: Option<&std::path::Path>) ->
         .clone()
         .across(SLICE, down.layout.spread(SLICE).unwrap().clone())?;
     let weights = [
-        norm.place(owner.clone(), Some(owner), scale.layout)?,
-        frozen.place(expand.layout.clone(), None, expand.layout)?,
-        out.place(columns.clone(), Some(columns), down.layout)?,
+        norm.place(owner.clone(), GradientPlacement::Via(owner), scale.layout)?,
+        frozen.place(expand.layout.clone(), GradientPlacement::Frozen, expand.layout)?,
+        out.place(columns.clone(), GradientPlacement::Via(columns), down.layout)?,
     ];
     let [norm, frozen, out] = weights.each_ref().map(mesh::PlacedParameter::declared);
     let inputs = [Declared::new(samples.clone(), false), norm, frozen, out];

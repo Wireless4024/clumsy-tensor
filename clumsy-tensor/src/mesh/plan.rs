@@ -50,7 +50,7 @@ use super::{
 /// reordering fields, changing the magic or what is derived beside the row.
 /// A fresh tag leaves existing rows unchanged. Like a new operation, it
 /// affects the digest through the content of rows that use it.
-const ENCODING: u32 = 4;
+const ENCODING: u32 = 5;
 
 /// The identity of an operation: its key and the version of its numerical contract.
 ///
@@ -83,35 +83,79 @@ impl OpKey {
     }
 }
 
+/// Where a named input's gradient is assembled and who steps the weight.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GradientPlacement {
+    Frozen,
+    /// Visit this view on the way back to storage. The storage owner steps
+    /// the weight (including when both views are the same ZeRO-3 shard).
+    Via(MeshLayout),
+    /// ZeRO-1: retain the full sum on each replica; cut it only at commit.
+    Replicated {
+        update: MeshLayout,
+    },
+    /// ZeRO-2: reduce directly to the owners of the update and moments.
+    Sharded {
+        update: MeshLayout,
+    },
+}
+
+impl GradientPlacement {
+    /// Complete gradient before any return to storage.
+    pub fn layout<'a>(&'a self, storage: &'a MeshLayout) -> Option<&'a MeshLayout> {
+        match self {
+            Self::Frozen => None,
+            Self::Via(layout) | Self::Sharded { update: layout } => Some(layout),
+            Self::Replicated { .. } => Some(storage),
+        }
+    }
+
+    /// A cut of a replicated weight, independent of the sample split.
+    pub fn update_shard(&self) -> Option<&MeshLayout> {
+        match self {
+            Self::Replicated { update } | Self::Sharded { update } => Some(update),
+            Self::Frozen | Self::Via(_) => None,
+        }
+    }
+
+    fn reduction_shard(&self) -> Option<&MeshLayout> {
+        match self {
+            Self::Sharded { update } => Some(update),
+            _ => None,
+        }
+    }
+
+    pub(super) fn via(&self) -> Option<&MeshLayout> {
+        match self {
+            Self::Via(layout) => Some(layout),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputBinding {
     /// Canonical name of the stored input, unique within the row.
     pub name: Box<str>,
-    /// Where the complete cotangent is assembled. Normally it then returns to
-    /// storage. For a replica with a sharded update it stays on its owner.
-    /// None for a frozen input. The input label says where storage lives.
-    pub gradient: Option<MeshLayout>,
+    pub gradient: GradientPlacement,
     /// The view passed to the region, not necessarily the view in storage.
     pub compute: MeshLayout,
 }
 
 impl InputBinding {
-    /// For a checked, replicated parameter, the cut that owns the gradient and
-    /// optimizer state. Only the replica cut differs from storage. A pin on
-    /// another axis may still feed compute by broadcast.
-    pub fn update_shard(&self, storage: &MeshLayout) -> Option<&MeshLayout> {
+    // Only the replica cut differs from storage. A pin on another axis may
+    // still feed compute by broadcast.
+    pub(super) fn valid_update(&self, storage: &MeshLayout, update: &MeshLayout) -> bool {
         let axis = MeshAxis::Replica;
-        let gradient = self.gradient.as_ref()?;
-        (storage.spread(axis) == Some(&Spread::Replica)
+        storage.spread(axis) == Some(&Spread::Replica)
             && self.compute.spread(axis) == Some(&Spread::Replica)
-            && matches!(gradient.spread(axis), Some(Spread::Shard { .. }))
+            && matches!(update.spread(axis), Some(Spread::Shard { .. }))
             && MeshAxis::ALL.into_iter().all(|at| {
                 at == axis
-                    || (slot(storage, at) == slot(gradient, at)
+                    || (slot(storage, at) == slot(update, at)
                         && (slot(storage, at) == slot(&self.compute, at)
                             || (storage.pinned(at).is_some() && self.compute.spread(at) == Some(&Spread::Replica))))
-            }))
-        .then_some(gradient)
+            })
     }
 }
 
@@ -209,14 +253,14 @@ impl SemanticPlan {
         named_view(&self.inputs, &self.steps, value).is_some()
     }
 
-    pub(super) fn update_layout(&self, input: usize) -> Option<&MeshLayout> {
-        self.binding(input)?.update_shard(&self.values[input].label.layout)
+    pub(super) fn reduction_shard(&self, input: usize) -> Option<&MeshLayout> {
+        self.binding(input)?.gradient.reduction_shard()
     }
 
     /// For a replicated input updated in parts, the weight layout stepped by
     /// the owners. Other inputs are updated where stored, or are not trained.
     pub fn update_shard(&self, input: usize) -> Option<ValueLabel> {
-        let layout = self.update_layout(input)?.clone();
+        let layout = self.binding(input)?.gradient.update_shard()?.clone();
         let label = &self.values[input].label;
         Some(ValueLabel {
             layout,
@@ -225,14 +269,15 @@ impl SemanticPlan {
         })
     }
 
-    /// Pack the part of a replica that this coordinate will step. Keep the
-    /// writable copy independent of the model until the gather succeeds.
+    /// Pack the weight and gradient for this owner after the commit decision.
+    /// Keep the writable copy independent of the model until the gather succeeds.
     pub async fn pack_update(
         &self,
         input: usize,
         coord: super::MeshCoord,
         weight: &crate::Tensor,
-    ) -> crate::Result<crate::TensorMut> {
+        gradient: &crate::Tensor,
+    ) -> crate::Result<(crate::TensorMut, crate::Tensor)> {
         let Some(shard) = self.update_shard(input) else {
             anyhow::bail!("input {input} has no sharded update");
         };
@@ -247,8 +292,25 @@ impl SemanticPlan {
             unreachable!()
         };
         let held = pieces.held_by(coord.index(axis));
+        let replicated = self.reduction_shard(input).is_none();
+        let expected = if replicated { label } else { &shard };
+        anyhow::ensure!(
+            expected
+                .local_dims(coord)
+                .is_some_and(|dims| *dims == *gradient.shape())
+                && gradient.device().same_device(&weight.device()),
+            "wrong update gradient for input {input} at {coord}"
+        );
+        let gradient = if replicated {
+            super::transit::take(&gradient.detach(), *tensor_axis, &held)
+                .await?
+                .contiguous()
+                .await?
+        } else {
+            gradient.clone()
+        };
         let part = super::transit::take(&weight.detach(), *tensor_axis, &held).await?;
-        crate::TensorMut::copy(&part).await
+        Ok((crate::TensorMut::copy(&part).await?, gradient))
     }
 
     pub fn values(&self) -> &[PlannedValue] {
@@ -303,7 +365,7 @@ impl SemanticPlan {
             return None;
         }
         let mut label = value.label.cotangent()?;
-        if let Some(shard) = self.update_layout(id.0 as usize) {
+        if let Some(shard) = self.reduction_shard(id.0 as usize) {
             label.layout = shard.clone();
         }
         Some(label)
@@ -458,15 +520,12 @@ impl PlanBuilder {
         let mut incoming = Vec::new();
         let mut pending: Vec<_> = contributions.iter().map(Vec::len).collect();
         let mut returns = BTreeMap::new();
-        // A replicated weight already has its compute data. Only the adjoint
-        // needs an exchange, immediately after each use (including tied uses).
+        // Only ZeRO-2 reduces directly to the update cut after each use
+        // (including tied uses). ZeRO-1 follows the ordinary adjoint.
         // A broadcast of a pinned weight doesn't add copies of its gradient.
         let mut owners = vec![None; self.values.len()];
         for (input, binding) in self.inputs.iter().enumerate() {
-            if let Some(layout) = binding
-                .as_ref()
-                .and_then(|b| b.update_shard(&self.values[input].label.layout))
-            {
+            if let Some(layout) = binding.as_ref().and_then(|b| b.gradient.reduction_shard()) {
                 owners[input] = Some((input, layout));
             }
         }
@@ -595,7 +654,7 @@ impl PlanBuilder {
         }
         let shard = step.operands[0];
         let layout = &self.value(shard).label.layout;
-        let gradient = named_view(&self.inputs, &self.steps, shard)?.gradient.as_ref()?;
+        let gradient = named_view(&self.inputs, &self.steps, shard)?.gradient.via()?;
         let matches = |other: &MeshLayout, at| slot(other, at) == slot(layout, at);
         if !MeshAxis::ALL.into_iter().all(|at| matches(gradient, at)) {
             return None;
@@ -684,7 +743,21 @@ impl Canon for InputBinding {
             compute,
         } = self;
         out.bytes(name.as_bytes());
-        out.put(gradient);
+        match gradient {
+            GradientPlacement::Frozen => out.u8(0),
+            GradientPlacement::Via(layout) => {
+                out.u8(1);
+                out.put(layout);
+            }
+            GradientPlacement::Replicated { update } => {
+                out.u8(2);
+                out.put(update);
+            }
+            GradientPlacement::Sharded { update } => {
+                out.u8(3);
+                out.put(update);
+            }
+        }
         out.put(compute);
     }
 }

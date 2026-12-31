@@ -190,17 +190,17 @@ with one owner, as in the [CPU fixture](https://github.com/Wireless4024/clumsy-t
 ## Going backward
 
 For a [named weight](../training/optimizers.md#values-held-in-parts),
-the input label describes storage. Ordinarily the row places the weight
-first in its gradient layout (if tracked) and then in its compute layout.
-For ZeRO-2 the gradient cut is only a backward destination; forward goes
-directly from storage to compute.
+the input label describes storage. `GradientPlacement::Via(layout)` places
+the weight first in `layout`, then in the compute view. `Frozen` goes
+directly to compute. So do `Replicated { update }` (ZeRO-1) and `Sharded
+{ update }` (ZeRO-2): neither needs the update cut to read the weight.
 An unchanged layout needs no step. A changed axis uses a broadcast from a
 pin or a gather of shards, then takes the requested pieces if needed. This
 can materialize a replica; it is not a direct shard-to-shard transfer. On
 an axis longer than one a view cannot introduce or move a pin. On a
 length-one axis a pin is equivalent to a replica and needs no exchange.
-Agreement includes the canonical name and the two layouts, even when the
-sequence of steps is the same.
+Agreement includes the name, layouts and update cut, even when the sequence
+of steps is the same.
 
 On the way back, the ordinary adjoints combine the contributions of the
 uses, assemble the specified gradient view and return only the stored
@@ -245,7 +245,9 @@ the next input. Do not update a weight there: backward may still need it,
 and [the window can still be vetoed](../training/mesh-training.md#what-the-driver-settles).
 
 `SemanticPlan::cotangent` describes the ranges each coordinate gets back:
-normally its storage ranges, but only its update ranges for a ZeRO-2 weight.
+storage ranges (the full replica for ZeRO-1), except for ZeRO-2, which
+returns only the update ranges. `SemanticPlan::update_shard` describes the
+independent cut of a replicated weight for both stages.
 AdamW trains these [values held in parts](../training/optimizers.md#values-held-in-parts)
 as one owner would train the whole.
 
@@ -275,7 +277,8 @@ forward and again before its local backward computation. ZeRO-2 keeps
 the weights resident and omits both gathers. In both cases each use sends
 a reduce-scatter straight to the gradient owners, which add only the terms
 for their pieces in gang order. Even a replica with no seed participates.
-For ZeRO-2, `World::gather_update` distributes the stepped weight pieces
+ZeRO-1 instead uses the ordinary sum on every replica. For ZeRO-1 and
+ZeRO-2, `World::gather_update` distributes the stepped weight pieces
 after a commit and before the next window.
 `World::agree` refuses other replica-axis traffic such as
 forward reductions, activation gathers and sums of activation cotangents.

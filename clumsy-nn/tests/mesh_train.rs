@@ -55,6 +55,7 @@ use clumsy_runtime::gang::{
 use clumsy_runtime::time::sleep;
 use clumsy_tensor::mesh::{
     ExchangeEntry,
+    GradientPlacement,
     MeshCoord,
     MeshLayout,
     MeshShape,
@@ -156,6 +157,13 @@ unsafe impl GlobalAlloc for Lingering {
 #[global_allocator]
 static ALLOCATOR: Lingering = Lingering;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Zero {
+    One,
+    Two,
+    Three,
+}
+
 /// What a run is asked for beside training.
 #[derive(Clone, Default)]
 struct Asked {
@@ -167,10 +175,8 @@ struct Asked {
     forgets: bool,
     /// Give each gang its own rows of the scale instead of a copy.
     shard_scale: bool,
-    /// Split only updates, leaving a copy of the weights on each replica.
-    zero2: bool,
-    /// Split every weight along the replica axis, independently of samples.
-    zero3: bool,
+    /// Split updates independently of samples, optionally gradients and weights too.
+    zero: Option<Zero>,
     /// The learning rate of the optimizer at the last coordinate before its first step and
     /// after it. The others take 1e-2 at every step.
     rates: Option<[f64; 2]>,
@@ -387,7 +393,7 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
     let labels = labels(mesh, &samples, &inner, T::DTYPE);
     let counted = counted.unwrap_or_else(|| labels[0].clone());
     let mut declared = replicated(&labels);
-    if asked.zero2 || asked.zero3 {
+    if let Some(stage) = asked.zero {
         // The width is cut 2:1:1, including disjoint ranges on replica 0.
         // Only slice 0 updates scale: other slices borrow it by broadcast.
         let pieces = Arc::new(PieceMap::new(WIDTH, 1, &[1, 2, 3], &[0, 1, 2, 0], replicas)?);
@@ -402,13 +408,11 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
             } else {
                 compute.clone()
             };
-            let (storage, gradient) = if asked.zero2 {
-                (replica.clone(), replica.across(REPLICA, split)?)
-            } else {
-                (
-                    replica.across(REPLICA, split.clone())?,
-                    compute.clone().across(REPLICA, split)?,
-                )
+            let update = replica.clone().across(REPLICA, split.clone())?;
+            let (storage, gradient) = match stage {
+                Zero::One => (replica, GradientPlacement::Replicated { update }),
+                Zero::Two => (replica, GradientPlacement::Sharded { update }),
+                Zero::Three => (update, GradientPlacement::Via(compute.clone().across(REPLICA, split)?)),
             };
             let weight = mesh::Parameter {
                 name: NAMES[input].into(),
@@ -416,7 +420,7 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
                 dtype: T::DTYPE,
                 policy: ParameterPolicy::default(),
             };
-            declared[input] = weight.place(storage, Some(gradient), compute)?.declared();
+            declared[input] = weight.place(storage, gradient, compute)?.declared();
         }
     }
     if asked.shard_scale {
@@ -436,18 +440,20 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
             dtype: T::DTYPE,
             policy: ParameterPolicy::default(),
         };
-        declared[1] = scale.place(storage.clone(), Some(storage), compute)?.declared();
+        declared[1] = scale
+            .place(storage.clone(), GradientPlacement::Via(storage), compute)?
+            .declared();
     }
     if asked.forgets {
         declared[4].binding = None;
     }
     let plan: Rc<SemanticPlan> = Rc::new(dry_run(mesh, declared, block).await?);
-    if asked.zero2 || asked.zero3 {
+    if let Some(stage) = asked.zero {
         let gathers = plan
             .forward_entries()
             .iter()
             .filter(|e| matches!(e, ExchangeEntry::Gather { .. }));
-        assert_eq!(gathers.count(), if asked.zero3 { NAMES.len() - 1 } else { 0 });
+        assert_eq!(gathers.count(), if stage == Zero::Three { NAMES.len() - 1 } else { 0 });
     }
     world.agree(&plan).await?;
 
@@ -664,7 +670,7 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
             outputs.borrow_mut().push((taken.clone(), values));
         }
         at.backward(run, [Some(output.clone())], 0).await?;
-        if asked.zero2 || asked.zero3 {
+        if asked.zero.is_some() {
             let expected: usize = (1..5)
                 .filter_map(|input| plan.cotangent(ValueId(input))?.local_dims(coord))
                 .map(|dims| dims.iter().product::<usize>() * size_of::<T>())
@@ -691,7 +697,7 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
     let mut settled = Vec::new();
     loop {
         while let Some(window) = trainer.step(until, &plan, &each).await? {
-            if (asked.shard_scale || asked.zero2 || asked.zero3) && window.verdict == Decision::Void {
+            if (asked.shard_scale || asked.zero.is_some()) && window.verdict == Decision::Void {
                 lost_shard.set(true);
             }
             let loss = window.loss.map(|(sum, count)| (sum.to_bits(), count));
@@ -706,7 +712,11 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
                         );
                     }
                 }
-                held.push(holds(&trainer).await?);
+                let current = holds(&trainer).await?;
+                if asked.zero.is_some() && window.verdict == Decision::Void {
+                    assert_eq!(held.last(), Some(&current), "a void window changed state");
+                }
+                held.push(current);
             }
             // A gang that was lost takes longer to start again than the windows that are left
             // take, so the process that would take it back waits for it.
@@ -1090,8 +1100,12 @@ fn a_member_of_a_job_that_trains() {
             after_backward: world.setting("after_backward").is_some(),
             forgets: world.setting("forgets").is_some(),
             shard_scale: world.setting("shard_scale").is_some(),
-            zero2: world.setting("zero2").is_some(),
-            zero3: world.setting("zero3").is_some(),
+            zero: world.setting("zero").map(|stage| match stage {
+                "zero1" => Zero::One,
+                "zero2" => Zero::Two,
+                "zero3" => Zero::Three,
+                _ => panic!("unknown stage {stage}"),
+            }),
             log: world.setting("log").map(PathBuf::from),
             checkpoints: world.setting("checkpoint").map_or_else(Vec::new, numbers),
             leads: world.setting("leads").is_some(),
@@ -1572,9 +1586,18 @@ fn the_gangs_that_stand_train_on_without_a_gang_that_is_lost() {
 }
 
 #[test]
+fn zero1_skips_without_publishing_any_update() {
+    skip_without_update(Zero::One);
+}
+
+#[test]
 fn zero2_skips_without_publishing_any_update() {
+    skip_without_update(Zero::Two);
+}
+
+fn skip_without_update(stage: Zero) {
     let asked = Asked {
-        zero2: true,
+        zero: Some(stage),
         poison: 7..8,
         shows: Shows::Windows,
         ..Default::default()
@@ -1583,6 +1606,11 @@ fn zero2_skips_without_publishing_any_update() {
     assert_eq!(verdicts(&left), [Commit, Skip, Commit]);
     assert_eq!(left.held[0], left.held[1]);
     assert_ne!(left.held[1], left.held[2]);
+}
+
+#[test]
+fn zero1_gangs_resume_as_replicas_with_the_same_weights_and_moments() {
+    resume_as_replicas("zero1");
 }
 
 #[test]
@@ -1599,7 +1627,7 @@ fn resume_as_replicas(stage: &str) {
     let kept = scratch(&format!("{stage}-kept"));
     let settings = [
         ("log", kept.to_str().unwrap().to_owned()),
-        (stage, String::new()),
+        ("zero", stage.to_owned()),
         ("checkpoint", "2".to_owned()),
         ("until", "2".to_owned()),
     ];
@@ -1628,10 +1656,32 @@ fn resume_as_replicas(stage: &str) {
         .unwrap()
     };
     let replicated = run(None);
+    // Compare both moment buffers at the checkpoint in global index order.
+    // The scale lives only on slice 0 and gang 0 owns disjoint columns.
+    fn moments(seats: &[Vec<Value>], partitioned: bool) -> std::collections::BTreeMap<(&str, usize), u64> {
+        let mut all = std::collections::BTreeMap::new();
+        for (store, name, indices, values) in seats.iter().flatten() {
+            if store == "state" {
+                for (&index, &value) in indices.iter().zip(values) {
+                    if let Some(old) = all.insert((name.as_str(), index), value) {
+                        assert!(!partitioned, "duplicate owner of {name}[{index}]");
+                        assert_eq!(old, value);
+                    }
+                }
+            }
+        }
+        all
+    }
+    assert_eq!(moments(&parts, true), moments(&replicated.held[1], false));
     let resumed = run(Some(kept));
     // Every seat restores the named AdamW slots from all six owners, then
     // trains another two steps. Compare the entire state, including counters.
     assert_eq!(resumed.held, replicated.held[1..]);
+}
+
+#[test]
+fn zero1_voids_the_window_and_refuses_to_train_without_an_owner() {
+    lose_owner("zero1");
 }
 
 #[test]
@@ -1645,7 +1695,11 @@ fn zero3_losing_an_owner_before_forward_prevents_the_next_row() {
 }
 
 fn lose_owner(stage: &str) {
-    let settings = [(stage, String::new()), ("dies", "1:1:1".to_owned())];
+    let settings = [
+        ("zero", stage.to_owned()),
+        ("dies", "1:1:1".to_owned()),
+        ("observe", String::new()),
+    ];
     let (end, seen) = job(&format!("lost-{stage}"), &settings, 0);
     let cause = said(&seen, 0, 0);
     assert!(cause.contains("no remaining owner of scale"), "{end:?}: {cause}");
@@ -2326,7 +2380,11 @@ async fn bnb8_checkpoint_on(device: &Device) -> Result<()> {
             dtype: DType::BF16,
             policy: ParameterPolicy::default(),
         }
-        .place(storage.clone(), Some(replica.clone()), compute.clone())?;
+        .place(
+            storage.clone(),
+            GradientPlacement::Via(replica.clone()),
+            compute.clone(),
+        )?;
         #[cfg(feature = "ggml")]
         let frozen = {
             let mut frozen = mesh::Parameter {
@@ -2338,7 +2396,7 @@ async fn bnb8_checkpoint_on(device: &Device) -> Result<()> {
                     ..Default::default()
                 },
             }
-            .place(storage.clone(), None, storage)?;
+            .place(storage.clone(), GradientPlacement::Frozen, storage)?;
             frozen.encode_frozen_rows()?;
             frozen
         };

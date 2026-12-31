@@ -1,4 +1,4 @@
-//! Compare the same AdamW windows with ZeRO-2, ZeRO-3 and full replication.
+//! Compare the same AdamW windows with ZeRO stages 1–3 and full replication.
 //! Run under `clumsy-gang --gangs 2 --slots 1 --setting devices=cuda+hip`.
 use std::{
     cell::Cell,
@@ -20,6 +20,7 @@ use clumsy_nn::mesh::{
     Seat,
     Trainer,
     held,
+    inputs,
     replica_samples,
 };
 use clumsy_nn::{
@@ -34,6 +35,7 @@ use clumsy_runtime::gang;
 use clumsy_tensor::mesh::{
     Declared,
     ExchangeEntry,
+    GradientPlacement,
     InputBinding,
     MeshAxis::{
         Replica,
@@ -75,6 +77,7 @@ const WIDTH_AXIS: [usize; 4] = [0, 1, 1, 0];
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
     Replicated,
+    Zero1,
     Zero2,
     Zero3,
 }
@@ -104,17 +107,18 @@ async fn plan(samples: &ValueLabel, cut: &Arc<PieceMap>, mode: Mode) -> Result<R
             .across(Replica, Spread::Replica)?;
         let dims = SHAPES[i].into();
         let weight = if mode != Mode::Replicated {
-            let gradient = compute.clone().across(
+            let update = compute.clone().across(
                 Replica,
                 Spread::Shard {
                     tensor_axis: WIDTH_AXIS[i],
                     pieces: cut.clone(),
                 },
             )?;
-            let storage = if mode == Mode::Zero2 {
-                compute.clone()
-            } else {
-                gradient.clone()
+            let (storage, gradient) = match mode {
+                Mode::Zero1 => (compute.clone(), GradientPlacement::Replicated { update }),
+                Mode::Zero2 => (compute.clone(), GradientPlacement::Sharded { update }),
+                Mode::Zero3 => (update.clone(), GradientPlacement::Via(update)),
+                Mode::Replicated => unreachable!(),
             };
             Parameter {
                 name: (*name).into(),
@@ -122,7 +126,7 @@ async fn plan(samples: &ValueLabel, cut: &Arc<PieceMap>, mode: Mode) -> Result<R
                 dtype: DType::F32,
                 policy: ParameterPolicy::default(),
             }
-            .place(storage, Some(gradient), compute)?
+            .place(storage, gradient, compute)?
             .declared()
         } else {
             Declared {
@@ -134,7 +138,7 @@ async fn plan(samples: &ValueLabel, cut: &Arc<PieceMap>, mode: Mode) -> Result<R
                 tracked: true,
                 binding: Some(InputBinding {
                     name: (*name).into(),
-                    gradient: Some(compute.clone()),
+                    gradient: GradientPlacement::Via(compute.clone()),
                     compute,
                 }),
             }
@@ -167,7 +171,7 @@ async fn train(
     x: &Tensor,
     shard: std::ops::Range<usize>,
     mode: Mode,
-) -> Result<Vec<Box<[f32]>>> {
+) -> Result<Vec<[Box<[f32]>; 4]>> {
     let coord = world.coords()[0];
     let model = VarStore::new();
     let width = if mode == Mode::Zero3 { shard.clone() } else { 0..WIDTH };
@@ -237,12 +241,13 @@ async fn train(
     let parameters = bytes(seat.model());
     let per_column = (1 + 3 * INNER) * size_of::<f32>();
     let owned = if mode == Mode::Replicated { WIDTH } else { shard.len() };
+    let reduced = if mode == Mode::Zero1 { WIDTH } else { owned };
     ensure!(parameters == per_column * width.len(), "unexpected weight size");
     ensure!(
-        gradients.get() == per_column * owned,
+        gradients.get() == per_column * reduced,
         "unexpected prepared gradient size"
     );
-    ensure!(bytes(seat.state()) == 2 * gradients.get(), "unexpected moment size");
+    ensure!(bytes(seat.state()) == 2 * per_column * owned, "unexpected moment size");
     println!(
         "{} {device:?} {mode:?}: parameter/gradient/AdamW bytes {parameters}/{}/{}, median window {:.3} ms",
         coord.index(Replica),
@@ -251,17 +256,46 @@ async fn train(
         windows[MEASURED / 2].as_secs_f64() * 1000.
     );
 
+    // Inspect the actual reduced gradients on the final model. This extra
+    // window has the same mean-loss seeds but never steps or enters the timer.
+    let window = if world.opens() {
+        world.open(until.version, &[]).await?
+    } else {
+        world.opened().await?.context("missing comparison window")?
+    };
+    let fed = inputs(plan, coord, seat.model(), |_| Ok(Some(x.clone())))?;
+    let run = follow(plan, coord, window.number, device, world.exchange(), fed, block).await?;
+    let seed = run.outputs()[0]
+        .as_ref()
+        .context("missing output")?
+        .detach()
+        .affine(1. / SAMPLES as f32, 0f32)
+        .await?;
+    let back = run.backward([Some(seed)]).await?;
+    let outcome = world
+        .close(&window, until.version, gang::Finding::Veto, &[], async |_| {
+            Ok(Vec::new())
+        })
+        .await?;
+    ensure!(outcome.verdict == gang::Verdict::Skip, "incomplete comparison");
+
+    let host = async |tensor: &Tensor| -> Result<Box<[f32]>> {
+        let host = tensor.to_device(&Device::Cpu).await?;
+        Ok(Box::from(&*host.as_slice::<f32>()?))
+    };
     let mut result = Vec::new();
-    for name in NAMES {
+    for (name, gradient) in NAMES.into_iter().zip(&back[1..]) {
         ensure!(
             seat.optimizer().parameter_update_count(name)? == until.version,
             "missed update"
         );
         let (m, v) = seat.optimizer().moments(name)?;
-        for tensor in [&seat.model().get(name)?, m, v] {
-            let host = tensor.to_device(&Device::Cpu).await?;
-            result.push(Box::from(&*host.as_slice::<f32>()?));
-        }
+        result.push([
+            host(&seat.model().get(name)?).await?,
+            host(gradient.as_ref().context("missing gradient")?).await?,
+            host(m).await?,
+            host(v).await?,
+        ]);
     }
     Ok(result)
 }
@@ -295,7 +329,7 @@ async fn compare() -> Result<()> {
     let full = plan(&samples, &cut, Mode::Replicated).await?;
     world.agree(&full).await?;
     let mut splits = Vec::new();
-    for mode in [Mode::Zero2, Mode::Zero3] {
+    for mode in [Mode::Zero1, Mode::Zero2, Mode::Zero3] {
         let split = plan(&samples, &cut, mode).await?;
         let gathers = split
             .forward_entries()
@@ -315,8 +349,8 @@ async fn compare() -> Result<()> {
             "unexpected weight gather count"
         );
         ensure!(
-            scatters.count() == NAMES.len(),
-            "expected one reduce-scatter per weight"
+            scatters.count() == if mode == Mode::Zero1 { 0 } else { NAMES.len() },
+            "unexpected reduce-scatter count"
         );
         world.agree(&split).await?;
         splits.push((mode, split));
@@ -329,28 +363,23 @@ async fn compare() -> Result<()> {
     let reference = train(&world, &device, &full, &x, shard.clone(), Mode::Replicated).await?;
     for (mode, split) in splits {
         let local = train(&world, &device, &split, &x, shard.clone(), mode).await?;
-        let mut largest = 0f32;
-        let mut count = 0;
+        let mut largest = [0f32; 4];
         for (i, (part, whole)) in local.iter().zip(&reference).enumerate() {
-            // Each triple is weight, first moment, second moment. Check every
-            // element of a ZeRO-2 replica, not just the columns it updated.
-            let width = if mode == Mode::Zero2 && i % 3 == 0 {
-                0..WIDTH
-            } else {
-                shard.clone()
-            };
-            let mut values = part.iter();
-            for j in indices(i / 3, width) {
-                let a = values.next().context("short local state")?;
-                let b = whole[j];
-                ensure!(a.is_finite() && b.is_finite(), "non-finite state");
-                largest = largest.max((a - b).abs());
-                count += 1;
+            for (field, (part, whole)) in part.iter().zip(whole).enumerate() {
+                let full = (field == 0 && mode != Mode::Zero3) || (field == 1 && mode == Mode::Zero1);
+                let width = if full { 0..WIDTH } else { shard.clone() };
+                let mut values = part.iter();
+                for j in indices(i, width) {
+                    let a = values.next().context("short local state")?;
+                    let b = whole[j];
+                    ensure!(a.is_finite() && b.is_finite(), "non-finite state");
+                    largest[field] = largest[field].max((a - b).abs());
+                }
+                ensure!(values.next().is_none(), "long local state");
             }
-            ensure!(values.next().is_none(), "long local state");
         }
         println!(
-            "replica {me}: {mode:?}, {} samples, max |Δ| over {count} weight and moment elements: {largest:e}",
+            "replica {me}: {mode:?}, {} samples, updates {shard:?}, max |Δ| [weight, gradient, first, second]: {largest:?}",
             rows.len()
         );
     }

@@ -1,4 +1,4 @@
-//! A logical parameter and the three views of it in a mesh program.
+//! A logical parameter and its views in a mesh program.
 use std::rc::Rc;
 
 use anyhow::{
@@ -7,6 +7,7 @@ use anyhow::{
 };
 use clumsy_tensor::mesh::{
     Declared,
+    GradientPlacement,
     InputBinding,
     MeshAxis,
     MeshCoord,
@@ -58,7 +59,7 @@ pub struct PlacedParameter {
     parameter: Parameter,
     format: StorageFormat,
     storage: MeshLayout,
-    gradient: Option<MeshLayout>,
+    gradient: GradientPlacement,
     compute: MeshLayout,
 }
 
@@ -67,24 +68,23 @@ pub struct PlacedParameter {
 pub struct LocalParameter {
     /// Persistent weights. Normally the updater owns these same ranges.
     pub storage: Option<Held>,
-    /// Complete gradient before return to storage. For ZeRO-2 these ranges
-    /// own the update and moments, and there is no return to storage.
+    /// Complete gradient before any return to storage.
     pub gradient: Option<Held>,
+    /// Ranges stepped here, also the ownership of the optimizer state.
+    pub update: Option<Held>,
     /// The view used by the region. This need not have any local persistent state.
     pub compute: Option<Held>,
 }
 
 impl Parameter {
     /// Each element of a selected weight has one updater. Pin or shard each
-    /// nontrivial storage axis, or keep a replica with a sharded gradient for
-    /// ZeRO-2. A frozen weight has no gradient layout.
-    /// Across gangs, use a replicated compute view. Pin storage on replica 0
-    /// for a broadcast or shard both storage and gradient for ZeRO-3. Both
-    /// ZeRO stages require every gang and reduce gradients per MLP use.
+    /// nontrivial storage axis, or give replicated storage a ZeRO-1 or
+    /// ZeRO-2 update cut. Both cuts require every gang. For ZeRO-3 use
+    /// the same shard for storage and `Via`, with replicated compute.
     pub fn place(
         self,
         storage: MeshLayout,
-        gradient: Option<MeshLayout>,
+        gradient: GradientPlacement,
         compute: MeshLayout,
     ) -> Result<PlacedParameter> {
         valid_name(&self.name)?;
@@ -104,7 +104,7 @@ impl Parameter {
         // requires a single updater even when it steps storage directly.
         if input.tracked
             && let Some(axis) = placed.storage.replicated_axis()
-            && input.binding.as_ref().unwrap().update_shard(&placed.storage).is_none()
+            && placed.gradient.update_shard().is_none()
         {
             anyhow::bail!(
                 "{} would have more than one updater along {axis}",
@@ -137,7 +137,7 @@ impl PlacedParameter {
     }
 
     /// Use this input in `dry_run`. The region sees the compute view, while `follow`
-    /// takes storage and `Run::backward` returns the updater's gradient.
+    /// takes storage and `Run::backward` returns the retained gradient.
     pub fn declared(&self) -> Declared {
         Declared {
             label: ValueLabel {
@@ -154,17 +154,24 @@ impl PlacedParameter {
         }
     }
 
+    fn view(&self, coord: MeshCoord, layout: &MeshLayout) -> Result<Option<Held>> {
+        layout
+            .holds(coord)
+            .then(|| ranges(layout, &self.parameter.dims, coord))
+            .transpose()
+    }
+
     pub fn local(&self, coord: MeshCoord) -> Result<LocalParameter> {
         self.storage.mesh().check(coord)?;
-        let view = |layout: &MeshLayout| {
-            layout
-                .holds(coord)
-                .then(|| ranges(layout, &self.parameter.dims, coord))
-                .transpose()
-        };
+        let view = |layout| self.view(coord, layout);
         Ok(LocalParameter {
             storage: view(&self.storage)?,
-            gradient: self.gradient.as_ref().map(view).transpose()?.flatten(),
+            gradient: self.gradient.layout(&self.storage).map(view).transpose()?.flatten(),
+            update: if self.parameter.policy.enabled {
+                view(self.gradient.update_shard().unwrap_or(&self.storage))?
+            } else {
+                None
+            },
             compute: view(&self.compute)?,
         })
     }
@@ -213,7 +220,8 @@ impl PlacedParameter {
         model: &VarStore,
         read: impl AsyncFnOnce(&Held) -> Result<TensorMut>,
     ) -> Result<()> {
-        let Some(held) = self.local(coord)?.storage else {
+        self.storage.mesh().check(coord)?;
+        let Some(held) = self.view(coord, &self.storage)? else {
             return Ok(());
         };
         let p = &self.parameter;
@@ -257,7 +265,7 @@ pub(super) fn check_owners(plan: &SemanticPlan, replicas: &[u32]) -> Result<()> 
             continue;
         };
         let stored = &plan.values()[input].label.layout;
-        let storage = binding.update_shard(stored).unwrap_or(stored);
+        let storage = binding.gradient.update_shard().unwrap_or(stored);
         // A named shard has a nonempty, distinct piece on every holder.
         // Only a copy or a surviving pin can tolerate an absent replica.
         ensure!(
