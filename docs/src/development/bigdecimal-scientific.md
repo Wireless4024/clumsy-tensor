@@ -579,6 +579,10 @@ an exported CUDA/HIP decimal kernel.
 | --- | --- | --- |
 | Add/Sub/Mul/Div | Scalar arithmetic with broadcasting | Terminal/graph VJP, JVP, Taylor |
 | Identity/Neg/Sqr/Cube | Scalar arithmetic | Terminal/graph VJP, JVP, Taylor/jet |
+| Sign/Floor/Ceil/Round | Ordered sign; all five `RoundMode` choices applied directly to the stored coefficient | Constant-zero VJP and JVP |
+| ReLU, fixed `Clamp` | Select a stored value or zero; scalar bounds must be ordered | Terminal/graph VJP and JVP; freeze the branch and retain the selected seed |
+| `clamp` with tensor bounds | Broadcast three operands; apply lower then upper, even for reversed bounds | First-order VJP only, summed to each input shape |
+| `powi(n)` | U32 exponent, left-to-right squaring with half-even rounding after each product; `0^0 = 1` | Terminal/graph VJP and JVP; constant zero for `n = 0`, identity for `n = 1` |
 | Recip/Rsqrt/Log1p/Log2/Log10/Sin/Cos/Sqrt/Cbrt/Log/Exp/Exp2/Expm1/Tanh/TanhSlope | Certified scalar elementary evaluation | Terminal/graph VJP, JVP, automatic Taylor and retained derivative graphs |
 | Gamma/LogGammaCoefficient/Polygamma/ZetaCoefficient | Certified decimal special-function evaluation | Terminal/graph VJP, JVP, automatic Taylor and retained derivative graphs |
 | Full-value bound Add/Sub/Mul/Div | Decimal parameter ABI | Terminal/graph VJP, JVP, Taylor |
@@ -605,7 +609,10 @@ The same-width gradient policy is explicit: decimal leaves keep decimal
 cotangents. An F32 cotangent override rejects. Autograd differentiates the named
 real operation at the stored values, ignoring representation rounding.
 
-Abs uses derivative zero at the origin. Min/max split ties equally between
+Abs and ReLU use derivative zero at the origin. Clamp passes the input seed
+at both endpoints. Neither clamp form supports decimal capture: scalar bounds
+have no literal codec and tensor-bound clamp rejects capture for all types.
+Binary min/max split ties equally between
 input positions, so repeated inputs accumulate a full derivative. Where keeps
 the mask fixed and differentiates both recorded value ports. Retained masks are
 included in the saved-value alias inventory before a gradient store is reused.

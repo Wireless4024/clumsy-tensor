@@ -34,11 +34,11 @@ impl Tensor {
         conj=>Conj:"Complex conjugate, negating only the imaginary component.",
         sqr=>Sqr:"Elementwise square using the existing multiplication rule.",
         cube=>Cube:"Elementwise cube, retaining the existing intermediate rounding.",
-        relu=>Relu:"Rectified linear activation. Floating backward chooses zero at the origin.",
-        sign=>Sign:"Elementwise sign. Floating backward uses the zero-gradient convention, not an STE.",
-        ceil=>Ceil:"Round toward positive infinity. Floating backward uses the zero-gradient convention.",
-        floor=>Floor:"Round toward negative infinity. Floating backward uses the zero-gradient convention.",
-        round=>Round:"Round to nearest, ties to even. Floating backward uses the zero-gradient convention.",
+        relu=>Relu:"Rectified linear activation. Backward chooses zero at the origin.",
+        sign=>Sign:"Elementwise sign. Backward uses the zero-gradient convention, not an STE.",
+        ceil=>Ceil:"Round toward positive infinity. Backward uses the zero-gradient convention.",
+        floor=>Floor:"Round toward negative infinity. Backward uses the zero-gradient convention.",
+        round=>Round:"Round to nearest, ties to even. Backward uses the zero-gradient convention.",
         sqrt=>Sqrt:"Elementwise square root with the configured default policy; use `apply(Sqrt(policy))` for an explicit choice.",
         rsqrt=>Rsqrt:"Elementwise reciprocal square root with the configured default policy; use `apply(Rsqrt(policy))` for an explicit choice.",
         recip=>Recip:"Elementwise reciprocal.",
@@ -92,6 +92,7 @@ impl Tensor {
             .await
     }
     /// Select a rounding direction; the no-argument round method remains nearest-even.
+    /// CPU decimals round the stored value directly to an integer in all modes.
     pub async fn round_with(&self, mode: clumsy_compute::ops::RoundMode) -> Result<Self> {
         self.apply(clumsy_compute::ops::Round(mode)).await
     }
@@ -146,8 +147,8 @@ impl Tensor {
     {
         self.apply(clumsy_compute::ops::UPowf(exponent)).await
     }
-    /// Power with a U32 exponent, never narrowed to the input's floating dtype.
-    /// This is the existing nonnegative integer-exponent operation.
+    /// Nonnegative integer power by squaring. The exponent stays U32; zero
+    /// gives one even at zero. CPU decimals round each product half-even.
     ///
     /// ```
     /// use clumsy_tensor::Tensor;

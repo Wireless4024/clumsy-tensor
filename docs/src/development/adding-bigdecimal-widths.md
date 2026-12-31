@@ -80,8 +80,8 @@ or fractional powers on every large scalar.
 | Owner | Registration |
 | --- | --- |
 | `clumsy-kernels/binary/src/exports.rs` | Binary arithmetic and comparisons/min/max |
-| `clumsy-kernels/unary/src/unary_exports.rs` | Unary and full-value UAdd/USub/UMul/UDiv rows, including their explicit host backward gradient storage and mapper |
-| `clumsy-kernels/ternary/src/ternary.rs` | Scalar `map` selection for U8/U16/U32/I64 masks |
+| `clumsy-kernels/unary/src/unary_exports.rs` | Unary entries, including full-width scalar bounds and the U32 power exponent, with explicit host backward gradient storage and mapper |
+| `clumsy-kernels/ternary/src/ternary.rs`, `ternary/src/clamp.rs` | Scalar `map` selection for U8/U16/U32/I64 masks and broadcast tensor clamp |
 | `clumsy-kernels/data/src/exports.rs` | Fill and copy |
 | `data/src/cast.rs`, `data/src/checked_cast.rs` | Binary conversion pairs |
 | `clumsy-kernels/reduce/src/exports.rs` | Sum entry with explicit input/accumulator widths |
@@ -233,7 +233,7 @@ kernels that are not compiled.
 | `capabilities.rs::runtime_scalars!` | Shared unary/binary scalar registration and training precision |
 | `execution.rs`, `execution/unary.rs` | Typed scalar traversal and operation admission |
 | `data.rs` | Typed constants, exact ones, copy |
-| `cast.rs`, `reduce.rs`, `selection.rs` | Family dispatch |
+| `cast.rs`, `reduce.rs`, `selection.rs`, `selection/clamp.rs` | Family dispatch |
 | `nn.rs`, `nn/backward.rs` | Portable matmul dispatch and same-width graph-capable matrix derivatives |
 | `execution/family.rs`, `autograd/leaf.rs` | Gradient services and same-width decimal cotangents |
 | `tensor_mut.rs` | Gradient accumulation |

@@ -171,8 +171,9 @@ impl BinaryOp<F8E5M2, f32> for Powf {
 /// at most 31 squares and 31 further products. Products use algebraic F32 for
 /// F32/narrow bases, or F64 for F64 (`strict-math` preserves product order and
 /// rounding); narrow conversion occurs once at the end
-/// through Powf's existing conversion path. No correctly-rounded-power or fixed
-/// ULP guarantee is implied. Exponent zero still returns one.
+/// through Powf's existing conversion path. Registered decimals round each
+/// product half-even in the base width's default context. No correctly-rounded
+/// power or fixed ULP guarantee is implied. Exponent zero still returns one.
 ///
 /// ```
 /// use clumsy_compute::{F16, ops::{BinaryOp, Powi}};
@@ -212,11 +213,11 @@ macro_rules! wide_powi {
         impl BinaryOp<$ty,u32> for Powi {
             type Output=$ty;
             const OP:Option<Binary>=Some(Binary::Powi);
-            #[inline(always)] fn scalar(&self,x:$ty,n:u32)->$ty {integer_power(x,n,1.0)}
+            #[inline(always)] fn scalar(&self,x:$ty,n:u32)->$ty {integer_power(x,n,<$ty as crate::ArithmeticIdentity>::ONE)}
         }
     )+};
 }
-wide_powi!(f32, f64);
+wide_powi!(f32, f64, crate::BigDecimal<3>, crate::BigDecimal<15>);
 macro_rules! narrow_powi {
     ($($ty:ty),+) => {$(
         impl BinaryOp<$ty,u32> for Powi {

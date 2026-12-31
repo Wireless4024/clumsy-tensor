@@ -61,7 +61,10 @@ Use `x.clamp(&lo, &hi).await?` for broadcast tensor bounds of the input dtype,
 including bounds that need gradients. It propagates NaNs and passes the full
 input gradient at either endpoint rather than splitting a tie. For fixed scalar
 bounds, use `x.apply(Clamp::new(lo, hi)?).await?` with `clumsy_tensor::Clamp`;
-this avoids allocating scalar tensors and supports unary capture.
+this avoids allocating scalar tensors. Both forms work on CPU with DECIMAL128
+and DECIMAL512. Fixed bounds must be ordered and allow retained derivatives;
+tensor bounds select the upper bound on a reversed interval and support only
+first-order backward. Only non-decimal scalar bounds support capture.
 
 `mask.where_cond(&on_true, &on_false)` broadcasts all three shapes. U8/U16/U32/I64
 masks select false for zero and true for every other value, including negative
@@ -91,6 +94,12 @@ untracked integer masks, including when their operands are tracked. Conditional
 capture is not implemented.
 
 ## Elementwise functions
+
+For F64 and both CPU Decimal widths, use `sign()`, `relu()`, `floor()`,
+`ceil()` and `round()` on the same Tensor. `round()` breaks ties to even;
+`round_with(mode)` accepts any `clumsy_compute::ops::RoundMode`. For a
+nonnegative integer power use `x.powi(n).await?` with a scalar `u32`, not
+`powf`. Decimal products round half-even at each multiplication.
 
 `erf()`, `normcdf()`, and `elu(alpha)` support F32/F64 and narrow F16/BF16 values.
 F16/BF16 use F32 working arithmetic and an F32 ELU parameter; F64 uses F64.

@@ -151,6 +151,55 @@ fn saved_outputs_independent_strides_and_destination_guards() {
     check(Recip::default(), &prepared, &x, &y, &g, |_, y, g| -(g * y) * y);
 }
 
+#[cfg(feature = "bigdecimal")]
+#[test]
+fn decimal_entries_carry_the_operation_and_its_full_parameter() {
+    use clumsy_compute::BigDecimal;
+    use clumsy_kernels_unary::UnaryArgs;
+
+    fn check<T, O>(op: O, x: [T; 4])
+    where
+        T: Copy + PartialEq + core::fmt::Debug,
+        O: BackwardKernel<T> + UnaryBackward<T, Output = T, InputGrad = T, OutputGrad = T>,
+    {
+        let mut y = x;
+        let mut dx = x;
+        let seed = [x[2]; 4];
+        let layout = DynLayout::contiguous(&[4]).unwrap();
+        let prepared = Prepared::new(&layout, &layout, &layout).unwrap();
+        // SAFETY: four disjoint dense arrays remain live across both host calls.
+        unsafe {
+            O::CONTIGUOUS.dispatch(UnaryArgs::new(x.as_ptr(), y.as_mut_ptr(), 4, op.parameter()));
+            O::BACKWARD.dispatch(prepared.bind(
+                x.as_ptr(),
+                y.as_ptr(),
+                seed.as_ptr(),
+                dx.as_mut_ptr(),
+                op.parameter(),
+                WriteMode::Overwrite,
+            ));
+        }
+        assert_eq!(y, x.map(|v| op.scalar(v)));
+        assert_eq!(dx, core::array::from_fn(|i| op.backward(x[i], y[i], seed[i])));
+    }
+    macro_rules! width {
+        ($n:literal, $($_rest:tt)*) => {{
+            type D = BigDecimal<$n>;
+            let lo = "1.00000000000000000000001".parse::<D>().unwrap();
+            let hi = "1.00000000000000000000002".parse::<D>().unwrap();
+            let x = [-D::ONE, lo, hi, "2.5".parse().unwrap()];
+            check(Sign, x);
+            check(Ceil, x);
+            check(Floor, x);
+            check(Round(RoundMode::NearestAway), x);
+            check(Relu, x);
+            check(Clamp::new(lo, hi).unwrap(), x);
+            check(UPowi(5), x);
+        }};
+    }
+    clumsy_compute::registered_decimal_widths!(width);
+}
+
 /// BF16 primals with the gradient stored as BF16 or as F32. Whichever mapper an export's table
 /// row selects, it yields the scalar BF16 rule's F32 gradient, rounded once at the gradient
 /// storage, from the saved values at their own strides. A formula, where one is given, is exact

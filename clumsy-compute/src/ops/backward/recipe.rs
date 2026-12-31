@@ -32,6 +32,7 @@ use super::super::{
     UAdd,
     UDiv,
     UMul,
+    UPowi,
     USub,
     UnaryOp,
 };
@@ -282,8 +283,48 @@ macro_rules! recipe {
         }
     };
 }
+macro_rules! basic_recipes {
+    ($ty:ty, $zero:expr) => {
+        // ReLU selects +0 on x <= 0, even for a nonfinite seed. NaN fails that
+        // comparison and selects the actual seed. Multiplying by a numeric mask
+        // would change both this isolation and the seed's continuation.
+        recipe!($ty, Relu, |_op, a, x, _y, g| {
+            let x = a.freeze(x).await?;
+            let zero = a.constant($zero).await?;
+            a.select(&a.greater_equal(&zero, &x).await?, &zero, async || Ok(g.clone()))
+                .await
+        });
+        recipe!($ty, Clamp<$ty>, |op, a, x, _y, g| {
+            let x = a.freeze(x).await?;
+            let zero = a.constant_like($zero, g).await?;
+            let below_upper = a.greater_equal(&a.constant(op.max()).await?, &x).await?;
+            let below_upper = a.select(&below_upper, g, async || Ok(zero.clone())).await?;
+            let above_lower = a.greater_equal(&x, &a.constant(op.min()).await?).await?;
+            a.select(&above_lower, &below_upper, async || Ok(zero.clone()))
+                .await
+        });
+        // These declared zero-slope rules have neither primal nor seed history.
+        // constant_like supplies shape/owner without evaluating zero * seed.
+        recipe!($ty, Sign, |_op, a, _x, _y, g| a.constant_like($zero, g).await);
+        recipe!($ty, Ceil, |_op, a, _x, _y, g| a.constant_like($zero, g).await);
+        recipe!($ty, Floor, |_op, a, _x, _y, g| a.constant_like($zero, g).await);
+        recipe!($ty, Round, |_op, a, _x, _y, g| a.constant_like($zero, g).await);
+        recipe!($ty, UPowi, |op, a, x, _y, g| {
+            match op.0 {
+                0 => a.constant_like($zero, x).await,
+                1 => Ok(g.clone()),
+                n => {
+                    // Decrement in U32, independently of coefficient rounding.
+                    let factor = a.constant(crate::Cast::conv::<$ty>(n)).await?;
+                    a.mul(g, &a.mul(&factor, &a.powi(x, n - 1).await?).await?).await
+                }
+            }
+        });
+    };
+}
 macro_rules! recipes {
     ($ty:ty) => {
+        basic_recipes!($ty, 0.);
         recipe!($ty, Identity, |_op, _a, _x, _y, g| Ok(identity(g)));
         recipe!($ty, Neg, |_op, a, _x, _y, g| a.neg(g).await);
         // Abs multiplies the seed by a frozen sign: both signed zeros and NaN
@@ -302,21 +343,6 @@ macro_rules! recipes {
                 .await?;
             a.mul(g, &factor).await
         });
-        // ReLU selects +0 on x <= 0, even for a nonfinite seed. NaN fails that
-        // comparison and selects the actual seed. Multiplying by a numeric mask
-        // would change both this isolation and the seed's continuation.
-        recipe!($ty, Relu, |_op, a, x, _y, g| {
-            let x = a.freeze(x).await?;
-            let zero = a.constant(0.).await?;
-            a.select(&a.greater_equal(&zero, &x).await?, &zero, async || Ok(g.clone()))
-                .await
-        });
-        // These declared zero-slope rules have neither primal nor seed history.
-        // constant_like supplies shape/owner without evaluating zero * seed.
-        recipe!($ty, Sign, |_op, a, _x, _y, g| a.constant_like(0., g).await);
-        recipe!($ty, Ceil, |_op, a, _x, _y, g| a.constant_like(0., g).await);
-        recipe!($ty, Floor, |_op, a, _x, _y, g| a.constant_like(0., g).await);
-        recipe!($ty, Round, |_op, a, _x, _y, g| a.constant_like(0., g).await);
         // Sqr and Rsqrt each carry two orders, and each matches the same-mode branch of
         // `clumsy_delta_norm128_bf16_f32_backward`. Default arithmetic doubles the cotangent and halves the
         // saved output, so an unoptimized instantiation rounds like that kernel; an optimized one may still
@@ -341,15 +367,6 @@ macro_rules! recipes {
         recipe!($ty, Affine<$ty>, |op, a, _x, _y, g| a
             .mul(g, &a.constant(op.mul).await?)
             .await);
-        recipe!($ty, Clamp<$ty>, |op, a, x, _y, g| {
-            let x = a.freeze(x).await?;
-            let zero = a.constant_like(0., g).await?;
-            let below_upper = a.greater_equal(&a.constant(op.max()).await?, &x).await?;
-            let below_upper = a.select(&below_upper, g, async || Ok(zero.clone())).await?;
-            let above_lower = a.greater_equal(&x, &a.constant(op.min()).await?).await?;
-            a.select(&above_lower, &below_upper, async || Ok(zero.clone()))
-                .await
-        });
         recipe!($ty, Sqrt, |_op, a, _x, y, g| a
             .div(g, &a.mul(&a.constant(2.).await?, y).await?)
             .await);
@@ -398,6 +415,7 @@ recipe!(f64, Exp, |_op, a, _x, y, g| a.mul(g, y).await);
 // Registered decimal recipes retain arithmetic and certified elementary leaves.
 macro_rules! decimal_recipes {
     ($limbs:literal, $($_rest:tt)*) => {
+        basic_recipes!(crate::BigDecimal<$limbs>, crate::BigDecimal::ZERO);
         recipe!(crate::BigDecimal<$limbs>, crate::ops::Exp2, |_op, a, _x, y, g| {
             let base = a
                 .constant(

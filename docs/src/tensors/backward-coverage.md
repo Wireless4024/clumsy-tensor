@@ -49,8 +49,8 @@ see [unary derivatives](../kernels/unary-backward.md).
 | `min`, `max` and their `operation::reduction` target-shape forms | Divide the cotangent equally among values matching the selected extreme. |
 | Real `to_dtype` | Convert the cotangent to the input's declared gradient dtype. This differentiates the real cast, not discrete rounding. |
 
-The six piecewise unary operations additionally support matching F32/F64 graph
-VJP and both JVP modes. Abs and ReLU keep their fixed input decision and
+The six piecewise unary operations support matching F32/F64 and CPU
+DECIMAL128/DECIMAL512 graph VJP and both JVP modes. Abs and ReLU keep their fixed input decision and
 the applicable seed/direction history; sign and rounding have no seed dependence.
 Abs still multiplies by its numeric factor, so a zero factor with a nonfinite
 seed produces NaN and a negative finite seed can produce -0. ReLU's inactive

@@ -10,7 +10,6 @@ use crate::ops::{
     Elu,
     Erf,
     UPowf,
-    UPowi,
 };
 
 macro_rules! recipes {
@@ -129,31 +128,6 @@ macro_rules! recipes {
                     })
                     .await
                 }
-            }
-        }
-        #[clumsy_compute_macros::scalar_recipe]
-        impl AsyncUnaryVjpRecipe<$ty> for UPowi {
-            #[inline(always)]
-            async fn evaluate<A: AsyncUnaryVjpAlgebra<$ty>>(
-                &self,
-                a: &A,
-                x: &A::Value,
-                _y: &A::Value,
-                g: &A::Value,
-            ) -> Result<A::Value, A::Error> {
-                if self.0 == 0 {
-                    return a.constant_like(0., x).await;
-                }
-                if self.0 == 1 {
-                    return Ok(g.clone());
-                }
-                // Decrement the exact integer, never its rounded float coefficient.
-                a.mul(
-                    g,
-                    &a.mul(&a.constant(self.0 as $ty).await?, &a.powi(x, self.0 - 1).await?)
-                        .await?,
-                )
-                .await
             }
         }
     };

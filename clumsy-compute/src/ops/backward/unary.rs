@@ -27,12 +27,13 @@ use crate::ops::{
 };
 
 macro_rules! rule {
-    ($ty:ty,$op:ident,|$x:ident,$y:ident,$g:ident|$value:expr) => {
+    ($ty:ty,$op:ty,|$this:ident,$x:ident,$y:ident,$g:ident|$value:expr) => {
         impl UnaryBackward<$ty> for $op {
             type InputGrad = $ty;
             type OutputGrad = $ty;
             #[inline(always)]
             fn backward(&self, $x: $ty, $y: $ty, $g: $ty) -> $ty {
+                let $this = self;
                 $value
             }
         }
@@ -40,23 +41,16 @@ macro_rules! rule {
 }
 macro_rules! recipe_rule {
     ($ty:ty,$op:ident) => {
-        impl UnaryBackward<$ty> for $op {
-            type InputGrad = $ty;
-            type OutputGrad = $ty;
-            #[inline(always)]
-            fn backward(&self, x: $ty, y: $ty, g: $ty) -> $ty {
-                super::recipe::scalar(self, x, y, g)
-            }
-        }
+        rule!($ty, $op, |op, x, y, g| super::recipe::scalar(op, x, y, g));
     };
 }
 macro_rules! real {
     ($ty:ty) => {
-        rule!($ty, Identity, |_x, _y, g| super::recipe::identity(&g));
+        rule!($ty, Identity, |_op, _x, _y, g| super::recipe::identity(&g));
         recipe_rule!($ty, Abs);
         recipe_rule!($ty, Relu);
-        rule!($ty, Sqr, |x, y, g| super::recipe::scalar(&Sqr, x, y, g));
-        rule!($ty, Cube, |x, y, g| super::recipe::scalar(&Cube, x, y, g));
+        recipe_rule!($ty, Sqr);
+        recipe_rule!($ty, Cube);
         recipe_rule!($ty, Sqrt);
         recipe_rule!($ty, Rsqrt);
         recipe_rule!($ty, Recip);
@@ -73,7 +67,7 @@ real!(f32);
 real!(f64);
 recipe_rule!(f32, Log1p);
 // Preserve the existing actual-output F32 Exp VJP in backward.rs.
-rule!(f64, Exp, |x, y, g| super::recipe::scalar(&Exp, x, y, g));
+recipe_rule!(f64, Exp);
 
 macro_rules! narrow {
     ($ty:ty;$($op:ident),+) => {$(
@@ -127,3 +121,50 @@ decimal_rule!(crate::ops::UAdd<crate::BigDecimal<N>>, |_op, _x, g| g);
 decimal_rule!(crate::ops::USub<crate::BigDecimal<N>>, |_op, _x, g| g);
 decimal_rule!(crate::ops::UMul<crate::BigDecimal<N>>, |op, _x, g| g * op.0);
 decimal_rule!(crate::ops::UDiv<crate::BigDecimal<N>>, |op, _x, g| g / op.0);
+
+macro_rules! basic_rules {
+    ($n:literal, $($_rest:tt)*) => {
+        rule!(crate::BigDecimal<$n>, Sign, |_op, _x, _y, _g| {
+            crate::BigDecimal::ZERO
+        });
+        rule!(crate::BigDecimal<$n>, Floor, |_op, _x, _y, _g| {
+            crate::BigDecimal::ZERO
+        });
+        rule!(crate::BigDecimal<$n>, Ceil, |_op, _x, _y, _g| {
+            crate::BigDecimal::ZERO
+        });
+        rule!(crate::BigDecimal<$n>, Round, |_op, _x, _y, _g| {
+            crate::BigDecimal::ZERO
+        });
+        rule!(
+            crate::BigDecimal<$n>,
+            Relu,
+            |_op, x, _y, g| if x > crate::BigDecimal::ZERO {
+                g
+            } else {
+                crate::BigDecimal::ZERO
+            }
+        );
+        rule!(
+            crate::BigDecimal<$n>,
+            crate::ops::Clamp<crate::BigDecimal<$n>>,
+            |op, x, _y, g| {
+                if op.min() <= x && x <= op.max() {
+                    g
+                } else {
+                    crate::BigDecimal::ZERO
+                }
+            }
+        );
+        rule!(
+            crate::BigDecimal<$n>,
+            crate::ops::UPowi,
+            |op, x, _y, g| match op.0 {
+                0 => crate::BigDecimal::ZERO,
+                1 => g,
+                n => g * (crate::Cast::conv::<crate::BigDecimal<$n>>(n) * crate::ops::UPowi(n - 1).scalar(x)),
+            }
+        );
+    };
+}
+crate::registered_decimal_widths!(basic_rules);

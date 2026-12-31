@@ -106,6 +106,10 @@ assert_eq!(z.as_slice::<f32>()?, &[3.0, 6.0]);
 
 - `apply(op)` owns one `UnaryOp`; `map_binary(&rhs, &op)` borrows a
   `BinaryOp`. Named methods such as `add` and `div` use the same boundary.
+- For [CPU decimals](../../../docs/src/development/bigdecimal-scientific.md#execution-and-operation-surface),
+  use `x.powi(n)` with a `u32`, and `x.apply(Clamp::new(lo, hi)?)` for fixed
+  same-width bounds. `x.clamp(&lo, &hi)` broadcasts tensor bounds and can
+  differentiate them, but only at first order. Neither form captures decimals.
 - Operators `&a + &b`, `&a * 2.0f32` and `-&a` return a `Pending` future that
   runs the named method when awaited; see
   [operator syntax](../../../docs/src/tensors/operations.md#operator-syntax-and-scalars).

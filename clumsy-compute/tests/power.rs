@@ -208,6 +208,28 @@ fn powi_preserves_working_precision_and_strict_product_order() {
 }
 
 #[test]
+fn decimal_powi_rounds_each_left_to_right_product() {
+    use clumsy_compute::BigDecimal;
+
+    // For p = 2k digits let t = 10^-k, so t² is 1/10 ulp at one.
+    // (1+t)² and then (1+t)³ drop their quadratic terms. Squaring
+    // (1+3t) then adds 9/10 ulp, which rounds to one ulp. Rounding
+    // (1+t)^6 once would add two ulps; six sequential factors add none.
+    macro_rules! check {
+        ($n:literal, $k:literal) => {{
+            let zeros = "0".repeat($k - 1);
+            let x = format!("1.{zeros}1").parse::<BigDecimal<$n>>().unwrap();
+            let expected = format!("1.{zeros}6{}1", "0".repeat($k - 2))
+                .parse::<BigDecimal<$n>>()
+                .unwrap();
+            assert_eq!(Powi.scalar(x, 6u32), expected);
+        }};
+    }
+    check!(3, 14);
+    check!(15, 72);
+}
+
+#[test]
 fn uniform_exponents_and_polynomials_map_packet_lanes_and_tails() {
     for n in 0..97 {
         let values: Vec<F16> = (0..n).map(|i| ((i % 7 + 1) as f32 * 0.25).conv()).collect();

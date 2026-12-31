@@ -8,11 +8,11 @@ Custom rules and higher-order limitations are described below.
 
 | Surface | Support |
 |---|---|
-| Compute value VJPs | F32/F64; F16, BF16, E4M3FN and E5M2 return F32 gradients where their forward operation exists |
+| Compute value VJPs | F32/F64 and [registered decimals](../development/bigdecimal-scientific.md#execution-and-operation-surface); F16, BF16, E4M3FN and E5M2 return F32 gradients where their forward operation exists |
 | Tensor CPU tape | Operation-owned typed unary rules with independent result and cotangent types; detached `backward` / `GradStore::accumulate` |
 | Tensor GPU unary tape | Plain and configured F32/F64 and narrow unary operations on CUDA/HIP and [WGPU](../features/clumsy-tensor.md#backends), subject to selected images and dtype |
 | Narrow signatures | F32 cotangents for every native F16 and BF16 unary operation and for raw FP8 `sqr`, `cube`, `powf`, `powi`. BF16 also accepts BF16 cotangents. CPU rules without native forward entries stay available on CPU. |
-| Higher-order unary tape | Same-domain F32/F64 operation-owned scalar/graph recipes, including Clamp; see the [admitted rules](../tensors/autograd.md) |
+| Higher-order unary tape | Same-domain F32/F64 and CPU decimal rules, including Clamp; see the [admitted rules](../tensors/autograd.md) |
 | Integer, bitwise, scale and quantized encoders | No fabricated real gradients or straight-through estimator |
 
 Primal storage and gradient precision are independent. Narrow first-order kernels
@@ -34,6 +34,8 @@ evaluation variants are supplied as operations to `apply`.
 `add_scalar`, `sub_scalar`, `mul_scalar`, and `div_scalar` bind a same-dtype scalar
 without a scalar Tensor. `powf` preserves the separately typed exponent: F32 for
 F32/narrow inputs and F64 for F64 inputs. `powi` takes the existing U32 exponent.
+On CPU, `powi` also accepts DECIMAL128 and DECIMAL512. Products round in the
+base's decimal context; the U32 exponent and its decrement remain exact.
 The exponent and configuration are constants, not additional gradient targets.
 
 `powf` requires a compute power capability for its exponent type. With the
@@ -85,6 +87,8 @@ one element traversal and needs no scalar Tensor operands. The same operation is
 available as `clumsy_compute::ops::Clamp::new(min, max)?` and a serializable
 `clumsy_nn::builtin::clamp(min, max)?` recipe. Bounds must have the input dtype;
 F32, F64, F16 and BF16 forward use their ordinary unary exports.
+CPU DECIMAL128 and DECIMAL512 take full-width bounds with same-width gradients,
+including retained VJP and JVP. Decimal bounds have no capture or recipe codec.
 
 NaN bounds and reversed intervals are rejected before execution, including for
 empty inputs. Infinite endpoints and `min == max` are allowed. Input NaNs and

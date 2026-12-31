@@ -151,7 +151,7 @@ operation still needs an implementation for the requested types and backend.
 | F8E8M0FNU, F4E2M1FN | Yes | Yes | Yes | Yes | `identity` and the comparisons | Casts only | Casts only |
 | U8, U16, U32, I64 | Yes | Yes | Yes | Yes | Every operation | Comparisons, `max`, `min`, `where`, sort, indexing, the convolution family, a unary subset. U8 also has `BitAnd` and `BitOr`. No `add`, `sub`, `mul` or `div` | Comparisons, `max`, `min`, `where` masks and values, casts, sorting, indexing, [convolution, pooling, columns and resize](#convolution-family), class labels and the integer unary subset. U8 also has `BitAnd` and `BitOr` |
 | I8, I16, I32, U64 | Yes | Yes | Yes | Yes | Every operation | The integer unary subset and casts | The integer unary subset and casts |
-| DECIMAL128, DECIMAL512 | Yes | Yes | Yes | CPU only | Arithmetic, comparisons, unary including the decimal-only functions, matmul, `sum`, `softmax`, `where`, Newton-CG | No | No |
+| DECIMAL128, DECIMAL512 | Yes | Yes | Yes | CPU only | Arithmetic, comparisons, unary including the decimal-only functions, both forms of `clamp`, matmul, `sum`, `softmax`, `where`, Newton-CG | No | No |
 | U24 | No | Yes | Yes | By copy | As an index or label type only | As an index or label type only | As an index or label type only |
 | `FloatExpansion32`, `FloatExpansion64`, two and four components | No | Yes | Yes | No | Casts to and from F32 and F64, and between expansions | Casts to and from F32 and F64, and between expansions | No |
 | `BigInteger`, `UBigInteger` | No | Yes | No | No | No | No | No |
@@ -213,7 +213,7 @@ hold: its column says what runs on the device, not what the last resort adds.
 | Mixed operands | `Add` of BF16 and F32, giving BF16. `Add`, `Sub`, `Mul`, `Div` of C64 with F32 or C128 with F64 in either order, giving the complex type | Same as CPU | `Add` of BF16 and F32, giving BF16 |
 | `where_cond` | Masks U8, U16, U32, I64. Values F32, F64, DECIMAL128, DECIMAL512, F16, BF16, U8, U16, U32, I64 | The same without the decimals | The same without the decimals |
 | `Fma` | F32, F64, F8E4M3FN, F8E5M2 | F32, F64 | F32, F64, F8E4M3FN, F8E5M2 |
-| `clamp` with tensor bounds | BF16, F16, F32, F64 | The same | The same |
+| `clamp` with tensor bounds | BF16, F16, F32, F64, DECIMAL128, DECIMAL512 | The same without the decimals | The same without the decimals |
 
 On WGPU an entry runs where the device grants one of its [records](../backends/spirv.md#entry-records); one that computes in F64 needs 64-bit floats.
 
@@ -355,8 +355,8 @@ backward and accumulation.
 | `sin`, `cos` | R, D | R, D | R, D | Yes | Records |
 | `log1p` | F32, D | F32, D | F32, D | Yes | Records |
 | `exp2`, `cbrt`, `expm1`, `log2`, `log10` | D | D | D | Yes | Records |
-| `relu`, `sign`, `ceil`, `floor`, `round` | R, Narrow, BF16 | R | No | Through `apply` | Records |
-| `gelu`, `gelu_erf`, `sigmoid`, `silu`, `powf`, `powi` | R, Narrow, BF16 | R | No | Through `apply` | Records |
+| `relu`, `sign`, `ceil`, `floor`, `round`, `round_with`, `powi` | R, D, Narrow, BF16 | R, D | No | Through `apply` | Records |
+| `gelu`, `gelu_erf`, `sigmoid`, `silu`, `powf` | R, Narrow, BF16 | R | No | Through `apply` | Records |
 | `erf`, `normcdf`, `elu`, `affine` | R, F16, BF16 | R | No | Through `apply` | Records |
 | `gamma`, `log_gamma`, `log_gamma_coefficient`, `digamma`, `polygamma` | D. R on the CPU only | The same | The same | Yes | Records |
 | `zeta`, `deflated_zeta`, `zeta_coefficient` | D | D | D | Yes | Records |
@@ -364,8 +364,8 @@ backward and accumulation.
 | `operation::special::zeta_coefficients` | D | D | D | No | Rejects |
 | `apply` with an operation that has no rule | No | | | Yes | Needs an `OperationConfig` |
 | `where_cond` | R, D, BF16. The mask is a constant | R, D | R, D | Yes | Rejects |
-| `clamp` with tensor bounds | R, BF16 | No | No | No | Rejects |
-| `apply(Clamp::new(min, max)?)` | R, F16, BF16 | R | No | Through `apply` | Records |
+| `clamp` with tensor bounds | R, D, BF16 | No | No | No | Rejects |
+| `apply(Clamp::new(min, max)?)` | R, D, F16, BF16 | R, D | No | Through `apply` | Records except for D |
 | `Fma` | R. F8E4M3FN and F8E5M2 with F32 cotangents on CPU and WGPU | R | R | No | Records |
 
 The piecewise operations use a zero gradient where they are flat, not a
@@ -548,7 +548,7 @@ caught by the aliased-mutation guard.
 | R unary | Yes | Yes, through native backward entries | First order for 34 F32 and 33 F64 rules, subject to [shader requirements](clumsy-kernels.md#additional-pointwise-shader-builds) |
 | BF16 unary | Yes | Yes, where a BF16 backward entry exists | 30 operations with BF16 or F32 gradients |
 | F16 and raw FP8 unary | Yes, with F32 cotangents | F32 cotangents for all 30 F16 and four raw FP8 operations per format | Same as CUDA and HIP |
-| Arithmetic, `maximum`, `minimum`, `where_cond`, tensor-bound `clamp` | R, BF16 (also decimals for operations listed above) | R, BF16 | First order for F32, F64 and BF16, including BF16 + F32. Broadcast adjoints use F32 or F64 reductions |
+| Arithmetic, `maximum`, `minimum`, `where_cond`, tensor-bound `clamp` | R, D, BF16 | R, BF16 | First order for F32, F64 and BF16, including BF16 + F32. Broadcast adjoints use F32 or F64 reductions |
 | `Fma` | R, raw FP8 | R | First order for F32, F64 and raw FP8. FP8 gradients use F32 |
 | Decimals | Yes | No | No |
 | Tracked `matmul` | Yes | Yes | [Dense products with F32 or BF16 gradients](#matmul-routes) |
@@ -578,7 +578,7 @@ parent order and graph-producing expressions keep their existing rules.
 Equal-shaped tensor-bound `clamp` fuses its predicates, selection and gradient
 publication on CPU, CUDA, HIP and WGPU for F32/F64 and BF16 with BF16/F32 cotangents.
 Each requested contribution converts before Add, and rejected branches publish
-positive zero. Broadcast reductions retain the composed rule. Tensor-bound
+positive zero. Broadcast reductions and decimals use the composed rule. Tensor-bound
 clamp's retained-derivative, JVP, Taylor and capture restrictions are unchanged;
 see the [kernel contract](clumsy-kernels.md#clamp-gradient-destinations).
 

@@ -575,6 +575,12 @@ read storage, but all must be disjoint from the dense writable destination.
 
 ## Clamp gradient destinations
 
+With `bigdecimal`, the host unary family exports `sign`, `floor`, `ceil`,
+`round`, `relu`, scalar `clamp` and `powi` in both directions for DECIMAL128
+and DECIMAL512. The ternary family exports tensor-bound clamp forward for
+both widths. Tensor composes its [first-order gradient](clumsy-tensor.md#differentiation)
+from comparisons, selection and broadcast reduction in the same precision.
+
 The ternary family's tensor-clamp backward entries read the seed and three
 saved operands, then publish one requested parent's contribution directly on
 CPU, CUDA, HIP and WGPU. F32/F64 keep their working precision. BF16 operands compare in

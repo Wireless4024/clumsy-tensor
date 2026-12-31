@@ -183,7 +183,7 @@ prototype with their own
 | `FloatExpansion32<N>`, `FloatExpansion64<N>` | `Identity`, `Neg`, `Abs`, `Sign`, `Ceil`, `Floor`, `Round`, `Trunc`, `Sqr`, `Cube`, `Sqrt`, `Rsqrt`, `Recip`, `Cbrt`, `Exp`, `Exp2`, `Expm1`, `Log`, `Log1p`, `Log2`, `Log10`, `Sin`, `Cos`, `Tan`, `Asin`, `Acos`, `Atan`, `Sinh`, `Cosh`, `Asinh`, `Acosh`, `Atanh`, `Tanh` | `Add`, `Sub`, `Mul`, `Div`, `Powf`, `Powi`, `Atan2`, `Hypot`, `Ldexp`, `Nroot`, `Pown` and the comparisons; also `Fma` |
 | `BigInteger<N>` | `Identity`, `Neg`, `Not`, `Sqr`, `Cube` | `Add`, `Sub`, `Mul`, `Div`, `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr` and the comparisons |
 | `UBigInteger<N>` | `Identity`, `Not`, `Sqr`, `Cube`, `Sqrt` | The same as `BigInteger<N>` |
-| `BigDecimal<N>` | `Identity`, `Neg`, `Abs`, `Sqr`, `Cube`, `Sqrt`, `Rsqrt`, `Recip`, `Cbrt`, `Exp`, `Exp2`, `Expm1`, `Log`, `Log1p`, `Log2`, `Log10`, `Sin`, `Cos`, `Tanh`, `Gamma`, `LogGammaCoefficient`, `Polygamma`, `ZetaCoefficient`, `TanhSlope` | `Add`, `Sub`, `Mul`, `Div`, `Maximum`, `Minimum` and the comparisons |
+| `BigDecimal<N>` | `Identity`, `Neg`, `Abs`, `Sign`, `Ceil`, `Floor`, `Round`, `Relu`, `Clamp`, `Sqr`, `Cube`, `Sqrt`, `Rsqrt`, `Recip`, `Cbrt`, `Exp`, `Exp2`, `Expm1`, `Log`, `Log1p`, `Log2`, `Log10`, `Sin`, `Cos`, `Tanh`, `Gamma`, `LogGammaCoefficient`, `Polygamma`, `ZetaCoefficient`, `TanhSlope` | `Add`, `Sub`, `Mul`, `Div`, `Powi` (U32 exponent), `Maximum`, `Minimum` and the comparisons |
 
 `Trunc`, `Cbrt`, `Exp2`, `Expm1`, `Log2`, `Tan`, `Acos`, `Atan`, `Sinh`,
 `Cosh`, the inverse hyperbolic functions, `Atan2`, `Hypot`, `Ldexp`, `Nroot`
