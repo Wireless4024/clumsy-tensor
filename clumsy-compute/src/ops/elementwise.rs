@@ -13,11 +13,12 @@ use crate::{
     FusedMulAdd,
 };
 
-/// Error function at the input's working precision. Narrow values work in F32.
+/// Error function. Narrow values work in F32; registered decimals round half-even.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Erf;
 super::configuration::unit_op!(Erf, "clumsy.math.erf", ["input"]);
-/// Standard normal CDF, evaluated as 0.5 * erfc(-x / sqrt(2)) to retain the negative tail.
+/// Standard normal CDF. Binary floats use `0.5 * erfc(-x / sqrt(2))`;
+/// registered decimals enclose the negative tail directly and round half-even.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NormCdf;
 super::configuration::unit_op!(NormCdf, "clumsy.math.normcdf", ["input"]);
@@ -73,6 +74,7 @@ narrow!(F16, BF16);
 
 /// x for x >= 0, alpha * expm1(x) otherwise. F16/BF16 inputs use an F32 alpha
 /// and F32 working arithmetic with one final narrowing; F64 is never narrowed.
+/// Registered decimals require a same-width alpha and round the product once.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Elu<T: Copy>(pub T);

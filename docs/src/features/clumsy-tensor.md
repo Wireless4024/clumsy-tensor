@@ -359,9 +359,9 @@ backward and accumulation.
 | `relu`, `sign`, `ceil`, `floor`, `round`, `round_with`, `powi` | R, D, Narrow, BF16 | R, D | No | Through `apply` | Records |
 | `powf` with a fixed exponent | R, D, Narrow, BF16 | R, D | No | Through `apply` | Records except for D |
 | `apply(Asin)`, `map_binary` with `Powf` | No | No | No | Through `apply` or `map_binary` | Records |
-| `gelu`, `gelu_erf`, `sigmoid`, `silu` | R, Narrow, BF16 | R | No | Through `apply` | Records |
-| `affine` | R, D, F16, BF16 | R, D | No | Through `apply` | Records except for D |
-| `erf`, `normcdf`, `elu` | R, F16, BF16 | R | No | Through `apply` | Records |
+| `gelu`, `gelu_erf`, `sigmoid`, `silu` | R, D, Narrow, BF16 | R, D | No | Through `apply` | Records |
+| `affine`, `elu` | R, D, F16, BF16 | R, D | No | Through `apply` | Records except for D |
+| `erf`, `normcdf` | R, D, F16, BF16 | R, D | No | Through `apply` | Records |
 | `gamma`, `log_gamma`, `log_gamma_coefficient`, `digamma`, `polygamma` | D. R on the CPU only | The same | The same | Yes | Records |
 | `zeta`, `deflated_zeta`, `zeta_coefficient` | D | D | D | Yes | Records |
 | `operation::special::log_gamma_coefficients` | D. R on the CPU only | The same | The same | No | Rejects |

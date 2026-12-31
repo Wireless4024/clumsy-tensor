@@ -275,6 +275,7 @@ separate in [BigDecimal scientific execution](bigdecimal-scientific.md).
 | General indexing/scatter | No decimal registration | No | No |
 | Decimal GEMM | Same-width matrix adjoints | Yes, with broadcast reductions | Matrix Cauchy convolution |
 | Exp, Exp2, Expm1, Tanh, TanhSlope, Sin, Cos, Sqrt, Cbrt, Log, Recip, Rsqrt, Log1p, Log2, Log10 | Stable same-width rules | Yes, including returned derivative graphs | Exact decimal degree scaling |
+| [Sigmoid, SiLU, ELU, GELU, Erf, NormCdf](bigdecimal-scientific.md#activations-and-statistics) | Same-width rules | Yes, including returned derivative graphs | No |
 | Gamma, LogGammaCoefficient, Polygamma, ZetaCoefficient | Same-width rules | Yes, including returned derivative graphs | Normalized-coefficient composition |
 | Remaining elementary functions | Not registered | Not registered | Not registered |
 

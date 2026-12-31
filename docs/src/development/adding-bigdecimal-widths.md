@@ -101,8 +101,10 @@ suffix. Generic callers use `DecimalElementary` for the elementary methods and
 For `(N,A,C)=(3,9,10)` and `(15,33,46)`, `A` is the interval/Sqrt/Rsqrt
 working coefficient width, and `C` is the separate Cbrt width. Both use I64
 working scales. These local work types do not become Tensor dtypes.
-For `Asin`, the half-angle square root must retain `A`-limb precision, so
-its integer radicand has `2*A+1` limbs. For `Powf`, the guard must hold all
+The `Asin` half-angle square root and Gaussian reciprocal square roots retain
+`A`-limb precision with `2*A+1` radicand limbs. Gaussian evaluation needs
+`A` to hold a squared raw coefficient times two and one extra decimal digit
+for exact halving. For `Powf`, the guard must hold all
 stored coefficients plus four extra bits for exact fifth-power comparisons.
 
 Cbrt's integer radicand needs at most `3*p+3` decimal digits and its floor root

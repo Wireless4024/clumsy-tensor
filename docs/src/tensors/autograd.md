@@ -1144,6 +1144,7 @@ Follow the owner for the precise arithmetic and its rationale:
 | --- | --- |
 | Elementary and piecewise recipes; scalar/graph vocabulary | [`AsyncUnaryVjpRecipe` and `recipes!`](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/ops/backward/recipe.rs) |
 | Stable activation tails and guarded inactive branches | [activation recipes](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/ops/backward/recipe/activation.rs) |
+| [Decimal activations and statistics](../development/bigdecimal-scientific.md#activations-and-statistics) | [Decimal activation recipes](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/ops/backward/recipe/decimal_activation.rs) |
 | Erf, ELU and power domain/parity choices | [smooth recipes](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/ops/backward/recipe/smooth.rs) |
 | Exponential and other derivative leaves | [recipe leaves](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/ops/backward/recipe/leaves.rs) |
 | Recorded Tensor interpretation | [unary graph adapter](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/src/autograd/unary/graph.rs) |

@@ -107,17 +107,23 @@ result rounds only once. For arcsine in radians, use `x.apply(Asin).await?`.
 Import both operations from `clumsy_compute::ops`. Only the fixed-exponent
 form supports gradients. See [domains and capture](../development/bigdecimal-scientific.md#real-powers-and-arcsine).
 
-`erf()`, `normcdf()`, and `elu(alpha)` support F32/F64 and narrow F16/BF16 values.
-F16/BF16 use F32 working arithmetic and an F32 ELU parameter; F64 uses F64.
-Normal CDF uses `0.5 * erfc(-x / sqrt(2))`, avoiding cancellation in its negative
-tail. ELU returns x for x >= 0 and `alpha * expm1(x)` otherwise.
+`erf()`, `normcdf()` and `elu(alpha)` support F32/F64, F16/BF16 and both CPU
+Decimal widths. F16/BF16 use F32 working arithmetic and an F32 ELU parameter;
+F64 and Decimal take an alpha of the input dtype. ELU is x for x >= 0 and
+`alpha * expm1(x)` otherwise. For small probabilities use `normcdf()` directly
+instead of adding one to a rounded `erf` result.
+
+On CPU, Decimal `sigmoid()`, `silu()` and all three GELU variants keep the gate
+in Decimal. See [activations and statistics](../development/bigdecimal-scientific.md#activations-and-statistics)
+for rounding, gradients and capture.
 
 `affine(mul, add)` takes constants matching the input dtype. Floating values use
 one full fused multiply-add; integers wrap, and CUDA and HIP export the integer
 form for U8, U16, U32 and I64 only. It is not two separately rounded
-Tensor operations. All four additions have F32/F64 first-order gradients on
-CPU/CUDA/HIP. ELU chooses derivative one at zero; affine differentiates only the
-input, not its scalar constants. See [backward coverage](backward-coverage.md).
+Tensor operations. `affine`, `erf`, `normcdf` and `elu` have F32/F64 first-order
+gradients on CPU/CUDA/HIP and Decimal gradients on CPU. ELU chooses derivative
+one at zero; affine differentiates only the input, not its scalar constants.
+See [backward coverage](backward-coverage.md).
 
 On CPU, DECIMAL128 and DECIMAL512 support `x.affine(mul, add).await?` and
 `operation::invoke(Fma(policy), &[x, w, b]).await?` for broadcast tensors.

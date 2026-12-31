@@ -193,6 +193,12 @@ fn decimal_entries_carry_the_operation_and_its_full_parameter() {
             check(Floor, x);
             check(Round(RoundMode::NearestAway), x);
             check(Relu, x);
+            check(Sigmoid::new(SigmoidVariant::Accurate), x);
+            check(Silu::new(SiluVariant::Accurate), x);
+            check(Gelu::new(GeluVariant::Quick), x);
+            check(Elu(hi), x);
+            check(Erf, x);
+            check(NormCdf, x);
             check(Clamp::new(lo, hi).unwrap(), x);
             check(clumsy_compute::ops::Affine { mul: lo, add: hi }, x);
             check(UPowf(hi), [D::ONE, D::TWO, lo, hi]);

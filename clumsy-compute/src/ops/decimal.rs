@@ -5,24 +5,48 @@ use super::{
     BinaryOp,
     Cbrt,
     Cos,
+    Elu,
+    Erf,
     Exp,
     Exp2,
     Expm1,
+    Gelu,
     Log,
     Log1p,
     Log2,
     Log10,
+    NormCdf,
     Powf,
     Recip,
     Rsqrt,
+    Sigmoid,
+    Silu,
     Sin,
     Sqrt,
     Tanh,
     UnaryOp,
 };
 use crate::DecimalElementary;
+macro_rules! activation {
+    ($n:literal, $op:ty, $method:ident $(, $field:tt)?) => {
+        impl UnaryOp<crate::BigDecimal<$n>> for $op {
+            type Output = crate::BigDecimal<$n>;
+            const COMPLEX: bool = true;
+            fn scalar(&self, x: Self::Output) -> Self::Output {
+                x.$method($(self.$field,)? &Self::Output::default_context())
+                    .expect(concat!("decimal ", stringify!($op), " failed"))
+            }
+        }
+    };
+}
 macro_rules! registered {
     ($n:literal, $($_rest:tt)*) => {
+        activation!($n, Sigmoid, sigmoid_with_context);
+        activation!($n, Silu, silu_with_context);
+        activation!($n, Gelu, gelu_with_context, variant);
+        activation!($n, Elu<crate::BigDecimal<$n>>, elu_with_context, 0);
+        activation!($n, Erf, erf_with_context);
+        activation!($n, NormCdf, normcdf_with_context);
         impl BinaryOp<crate::BigDecimal<$n>> for Powf {
             type Output = crate::BigDecimal<$n>;
             const OP: Option<Binary> = Some(Binary::Powf);

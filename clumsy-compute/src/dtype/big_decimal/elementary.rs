@@ -9,6 +9,7 @@ use super::{
     MathContext,
     RoundingMode,
 };
+mod activation;
 mod power;
 
 pub(super) type Work<const A: usize> = BigDecimal<A, i64>;
@@ -995,6 +996,18 @@ fn certified<const N: usize, const A: usize>(
 /// Certified elementary functions for registered decimals. Methods without a
 /// context use the width's default half-even context and panic on failure.
 pub trait DecimalElementary: super::RegisteredDecimal {
+    /// Logistic sigmoid. Both operation variants use this same decimal evaluator.
+    fn sigmoid_with_context(self, context: &MathContext) -> Result<Self, DecimalError>;
+    /// x times its logistic sigmoid, rounded once.
+    fn silu_with_context(self, context: &MathContext) -> Result<Self, DecimalError>;
+    /// Identity on nonnegative inputs, alpha * expm1(x) elsewhere.
+    fn elu_with_context(self, alpha: Self, context: &MathContext) -> Result<Self, DecimalError>;
+    /// Round the selected GELU formula, including its gate, only at the end.
+    fn gelu_with_context(self, variant: crate::ops::GeluVariant, context: &MathContext) -> Result<Self, DecimalError>;
+    /// Gaussian error function.
+    fn erf_with_context(self, context: &MathContext) -> Result<Self, DecimalError>;
+    /// Standard normal cumulative probability, including the negative tail.
+    fn normcdf_with_context(self, context: &MathContext) -> Result<Self, DecimalError>;
     /// Real power, rounded once. Negative bases require integral exponents;
     /// zero to a negative power returns DivisionByZero, and 0^0 is one.
     fn powf_with_context(self, exponent: Self, context: &MathContext) -> Result<Self, DecimalError>;
@@ -1120,6 +1133,28 @@ pub trait DecimalElementary: super::RegisteredDecimal {
 macro_rules! registered {
     ($n:literal, $a:literal, $c:literal, $_special:literal, $_tag:ident) => {
         impl DecimalElementary for BigDecimal<$n> {
+            fn sigmoid_with_context(self, context: &MathContext) -> Result<Self, DecimalError> {
+                activation::evaluate::<$n, $a, { 2 * $a + 1 }>(self, activation::Function::Sigmoid, context)
+            }
+            fn silu_with_context(self, context: &MathContext) -> Result<Self, DecimalError> {
+                activation::evaluate::<$n, $a, { 2 * $a + 1 }>(self, activation::Function::Silu, context)
+            }
+            fn elu_with_context(self, alpha: Self, context: &MathContext) -> Result<Self, DecimalError> {
+                activation::elu::<$n, $a>(self, alpha, context)
+            }
+            fn gelu_with_context(
+                self,
+                variant: crate::ops::GeluVariant,
+                context: &MathContext,
+            ) -> Result<Self, DecimalError> {
+                activation::evaluate::<$n, $a, { 2 * $a + 1 }>(self, activation::Function::Gelu(variant), context)
+            }
+            fn erf_with_context(self, context: &MathContext) -> Result<Self, DecimalError> {
+                activation::evaluate::<$n, $a, { 2 * $a + 1 }>(self, activation::Function::Erf, context)
+            }
+            fn normcdf_with_context(self, context: &MathContext) -> Result<Self, DecimalError> {
+                activation::evaluate::<$n, $a, { 2 * $a + 1 }>(self, activation::Function::NormCdf, context)
+            }
             fn powf_with_context(self, exponent: Self, context: &MathContext) -> Result<Self, DecimalError> {
                 power::evaluate::<$n, $a>(self, exponent, context)
             }

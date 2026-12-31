@@ -576,8 +576,9 @@ read storage, but all must be disjoint from the dense writable destination.
 ## Clamp gradient destinations
 
 With `bigdecimal`, the host unary family exports `sign`, `floor`, `ceil`,
-`round`, `relu`, `affine`, scalar `clamp`, `powi` and same-width `powf` in both
-directions for DECIMAL128 and DECIMAL512. It exports `asin` for forward only.
+`round`, `relu`, `affine`, scalar `clamp`, `powi`, same-width `powf`, `sigmoid`,
+`silu`, `gelu`, `elu`, `erf` and `normcdf` in both directions for DECIMAL128
+and DECIMAL512. It exports `asin` for forward only.
 The ternary family exports forward `Fma` and
 tensor-bound clamp for both widths. Tensor composes the [clamp gradient](clumsy-tensor.md#differentiation)
 from comparisons, selection and broadcast reduction in the same precision.

@@ -40,7 +40,7 @@ macro_rules! rule {
     };
 }
 macro_rules! recipe_rule {
-    ($ty:ty,$op:ident) => {
+    ($ty:ty,$op:ty) => {
         rule!($ty, $op, |op, x, y, g| super::recipe::scalar(op, x, y, g));
     };
 }
@@ -124,6 +124,12 @@ decimal_rule!(crate::ops::UDiv<crate::BigDecimal<N>>, |op, _x, g| g / op.0);
 
 macro_rules! basic_rules {
     ($n:literal, $($_rest:tt)*) => {
+        recipe_rule!(crate::BigDecimal<$n>, crate::ops::Sigmoid);
+        recipe_rule!(crate::BigDecimal<$n>, crate::ops::Silu);
+        recipe_rule!(crate::BigDecimal<$n>, crate::ops::Gelu);
+        recipe_rule!(crate::BigDecimal<$n>, crate::ops::Elu<crate::BigDecimal<$n>>);
+        recipe_rule!(crate::BigDecimal<$n>, crate::ops::Erf);
+        recipe_rule!(crate::BigDecimal<$n>, crate::ops::NormCdf);
         rule!(
             crate::BigDecimal<$n>,
             crate::ops::Affine<crate::BigDecimal<$n>>,

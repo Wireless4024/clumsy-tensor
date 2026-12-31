@@ -102,21 +102,22 @@ impl Tensor {
     }
     bound!(add_scalar=>UAdd:Add,sub_scalar=>USub:Sub,mul_scalar=>UMul:Mul,div_scalar=>UDiv:Div);
 
-    /// Error function. F32/F64 gradients; narrow forward uses F32 working arithmetic.
+    /// Error function with gradients for F32/F64 and CPU decimals. Narrow forward works in F32.
     pub async fn erf(&self) -> Result<Self> {
         self.apply(clumsy_compute::ops::Erf).await
     }
-    /// Standard normal CDF through erfc; backward is the standard normal density.
+    /// Standard normal CDF, including CPU decimals. Backward is the standard normal density.
     pub async fn normcdf(&self) -> Result<Self> {
         self.apply(clumsy_compute::ops::NormCdf).await
     }
-    /// Erf-based GELU using the existing Full variant, including its derivative.
+    /// Full GELU, `x * Phi(x)`. CPU decimals round the product once.
     pub async fn gelu_erf(&self) -> Result<Self> {
         self.apply(clumsy_compute::ops::Gelu::new(clumsy_compute::ops::GeluVariant::Full))
             .await
     }
     /// Exponential linear unit. F32/narrow inputs take F32 alpha; F64 takes F64.
-    /// F32/F64 backward selects derivative one at zero, matching the nonnegative branch.
+    /// CPU decimals take a same-width alpha, which cannot be captured.
+    /// Backward selects derivative one at zero, matching the nonnegative branch.
     pub async fn elu<P: TensorElement>(&self, alpha: P) -> Result<Self> {
         self.apply(clumsy_compute::ops::Elu(alpha)).await
     }

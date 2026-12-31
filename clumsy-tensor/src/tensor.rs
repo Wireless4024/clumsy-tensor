@@ -332,6 +332,7 @@ impl Tensor {
     }
 
     /// GELU with the configured default variant and general input domain (Tanh in source).
+    /// CPU decimals round the selected formula once and support higher derivatives.
     /// Same dtype and shape as the input. This delegates to [`Self::apply`].
     /// First-order backward retains the selected variant. BF16 inputs support BF16 or F32 cotangents.
     ///
@@ -356,6 +357,7 @@ impl Tensor {
     }
 
     /// Logistic sigmoid with the configured default variant and general input domain (Native in source).
+    /// CPU decimals use the same certified evaluation for Native and Accurate.
     /// Same dtype and shape as the input; delegates to [`Self::apply`].
     /// First-order backward retains the selected variant. BF16 inputs support BF16 or F32 cotangents.
     ///
@@ -378,6 +380,7 @@ impl Tensor {
     }
 
     /// SiLU with the configured default variant and general input domain (Native in source).
+    /// CPU decimals use the same certified evaluation for Native and Accurate.
     /// Same dtype and shape as the input; delegates to [`Self::apply`].
     /// First-order backward retains the selected variant. BF16 inputs support BF16 or F32 cotangents.
     ///

@@ -114,6 +114,10 @@ assert_eq!(z.as_slice::<f32>()?, &[3.0, 6.0]);
   differentiates the base. `x.map_binary(&p, &Powf)` and `x.apply(Asin)`
   support capture but are forward-only. Negative bases need integral powers;
   arcsine takes values in `[-1, 1]` and returns radians.
+- CPU Decimal `sigmoid`, `silu`, `gelu`, `gelu_erf`, `erf` and `normcdf`
+  support gradients and capture. `elu(alpha)` takes a same-width Decimal
+  constant and supports gradients but not capture. Use `normcdf()` directly
+  for the negative tail; adding one to rounded `erf` can lose it.
 - For a once-rounded Decimal multiply-add, use `x.affine(w, b).await?` with
   same-width constants or `operation::invoke(Fma(policy), &[x, w, b]).await?`
   with tensors. Only the tensor form can record Decimal capture.

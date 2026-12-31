@@ -65,29 +65,29 @@ impl<const N: usize> BigDecimal<N> {
 }
 
 impl<const A: usize> Bounds<A> {
-    fn point(value: Work<A>) -> Self {
+    pub(super) fn point(value: Work<A>) -> Self {
         Self { lo: value, hi: value }
     }
-    fn int(value: i64) -> Self {
+    pub(super) fn int(value: i64) -> Self {
         Self::point(integer(value))
     }
-    fn neg(self) -> Result<Self, DecimalError> {
+    pub(super) fn neg(self) -> Result<Self, DecimalError> {
         Ok(Self {
             lo: self.hi.exact_neg()?,
             hi: self.lo.exact_neg()?,
         })
     }
-    fn add(self, rhs: Self, d: &Directed) -> Result<Self, DecimalError> {
+    pub(super) fn add(self, rhs: Self, d: &Directed) -> Result<Self, DecimalError> {
         Ok(Self {
             lo: self.lo.add_with_context(rhs.lo, &d.down)?,
             hi: self.hi.add_with_context(rhs.hi, &d.up)?,
         })
     }
-    fn sub(self, rhs: Self, d: &Directed) -> Result<Self, DecimalError> {
+    pub(super) fn sub(self, rhs: Self, d: &Directed) -> Result<Self, DecimalError> {
         self.add(rhs.neg()?, d)
     }
     #[inline(never)]
-    fn mul(mut self, mut rhs: Self, d: &Directed) -> Result<Self, DecimalError> {
+    pub(super) fn mul(mut self, mut rhs: Self, d: &Directed) -> Result<Self, DecimalError> {
         if (self.lo == Work::ZERO && self.hi == Work::ZERO) || (rhs.lo == Work::ZERO && rhs.hi == Work::ZERO) {
             return Ok(Self::int(0));
         }
@@ -118,7 +118,7 @@ impl<const A: usize> Bounds<A> {
         let result = Self { lo, hi };
         if negative { result.neg() } else { Ok(result) }
     }
-    fn div(mut self, mut rhs: Self, d: &Directed) -> Result<Self, DecimalError> {
+    pub(super) fn div(mut self, mut rhs: Self, d: &Directed) -> Result<Self, DecimalError> {
         if rhs.hi < Work::ZERO {
             self = self.neg()?;
             rhs = rhs.neg()?;
@@ -155,7 +155,7 @@ impl<const A: usize> Bounds<A> {
             hi: cache.logarithm(self.hi)?.hi,
         })
     }
-    fn exp(mut self, d: &Directed) -> Result<Self, DecimalError> {
+    pub(super) fn exp(mut self, d: &Directed) -> Result<Self, DecimalError> {
         fn small<const A: usize>(x: Work<A>, d: &Directed) -> Result<Bounds<A>, DecimalError> {
             if x == Work::ZERO {
                 return Ok(Bounds::int(1));

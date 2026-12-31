@@ -155,6 +155,12 @@ differentiate the stated real function, not each rounding or compensation step.
 | GELU Full | Phi(x)+x*phi(x) |
 | GELU Tanh | derivative of x*s(2*sqrt(2/pi)*(x+0.044715*x^3)) |
 | GELU Quick | s(1.702*x)+1.702*x*s(1.702*x)*(1-s(1.702*x)) |
+| Erf | 2/sqrt(pi) * exp(-x²) |
+| NormCdf | phi(x) |
+| ELU | 1 for x>=0; alpha * exp(x) otherwise |
+
+For CPU DECIMAL128 and DECIMAL512, see [Decimal activations and statistics](../development/bigdecimal-scientific.md#activations-and-statistics).
+The following special-value and approximation rules apply to binary floats.
 
 The VJP multiplies by `g`. Actual expression order is in compute; this table is
 not a correctly-rounded promise. Root/reciprocal singularities follow the stated

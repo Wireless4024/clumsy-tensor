@@ -126,6 +126,10 @@ pub fn identity<V: Clone>(grad: &V) -> V {
 pub struct ScalarAlgebra;
 macro_rules! scalar_algebra {
     ($ty:ty) => {
+        scalar_algebra!($ty, #[crate::algebraic] crate::Division::div_full,
+            |x| x.is_sign_negative(), |op, x| op.scalar(*x));
+    };
+    ($ty:ty, $(#[$attr:meta])? $divide:path, |$s:ident| $negative:expr, |$op:ident, $x:ident| $exp:expr) => {
         #[clumsy_compute_macros::scalar_recipe]
         impl AsyncUnaryVjpAlgebra<$ty> for ScalarAlgebra {
             type Value = $ty;
@@ -159,14 +163,14 @@ macro_rules! scalar_algebra {
             async fn mul(&self, lhs: &$ty, rhs: &$ty) -> Result<$ty, Infallible> {
                 Ok(Mul.scalar(*lhs, *rhs))
             }
-            #[crate::algebraic]
+            $(#[$attr])?
             #[inline(always)]
             async fn div(&self, lhs: &$ty, rhs: &$ty) -> Result<$ty, Infallible> {
                 Ok(*lhs / *rhs)
             }
             #[inline(always)]
             async fn div_full(&self, lhs: &$ty, rhs: &$ty) -> Result<$ty, Infallible> {
-                Ok(crate::Division::div_full(*lhs, *rhs))
+                Ok($divide(*lhs, *rhs))
             }
             #[inline(always)]
             async fn mul_add(&self, lhs: &$ty, rhs: &$ty, addend: &$ty) -> Result<$ty, Infallible> {
@@ -206,12 +210,12 @@ macro_rules! scalar_algebra {
                     &op,
                     *value,
                     op.scalar(*value),
-                    1.,
+                    <$ty as crate::ArithmeticIdentity>::ONE,
                 ))
             }
             #[inline(always)]
-            async fn derivative_exp(&self, value: &$ty, op: DerivativeExp) -> Result<$ty, Infallible> {
-                Ok(op.scalar(*value))
+            async fn derivative_exp(&self, $x: &$ty, $op: DerivativeExp) -> Result<$ty, Infallible> {
+                Ok($exp)
             }
             #[inline(always)]
             async fn normcdf(&self, value: &$ty) -> Result<$ty, Infallible> {
@@ -226,8 +230,8 @@ macro_rules! scalar_algebra {
                 Ok(super::super::UPowi(exponent).scalar(*value))
             }
             #[inline(always)]
-            async fn is_sign_negative(&self, value: &$ty) -> Result<bool, Infallible> {
-                Ok(value.is_sign_negative())
+            async fn is_sign_negative(&self, $s: &$ty) -> Result<bool, Infallible> {
+                Ok($negative)
             }
             #[inline(always)]
             async fn less(&self, lhs: &$ty, rhs: &$ty) -> Result<bool, Infallible> {
@@ -255,6 +259,18 @@ macro_rules! scalar_algebra {
 }
 scalar_algebra!(f32);
 scalar_algebra!(f64);
+// Decimal division and exponential have one numerical policy, and no signed zero.
+macro_rules! decimal_algebra {
+    ($n:literal, $($_rest:tt)*) => {
+        scalar_algebra!(
+            crate::BigDecimal<$n>,
+            core::ops::Div::div,
+            |x| *x < crate::BigDecimal::ZERO,
+            |_op, x| Exp.scalar(*x)
+        );
+    };
+}
+crate::registered_decimal_widths!(decimal_algebra);
 #[inline(always)]
 pub fn scalar<T: Copy, Op: UnaryVjpRecipe<T>>(op: &Op, input: T, output: T, grad: T) -> T
 where
@@ -283,6 +299,7 @@ macro_rules! recipe {
         }
     };
 }
+mod decimal_activation;
 macro_rules! basic_recipes {
     ($ty:ty, $zero:expr) => {
         recipe!($ty, Affine<$ty>, |op, a, _x, _y, g| a

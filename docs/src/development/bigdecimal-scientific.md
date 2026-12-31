@@ -166,7 +166,7 @@ corresponding `*_with_context` methods. Tensor exposes `recip()`, `rsqrt()`,
 `powf(p)`, `apply(Asin)`, configured `Recip`/`Rsqrt`/`Sqrt`/`Tanh` and
 `apply(clumsy_compute::ops::TanhSlope)`. Both decimal Recip/Rsqrt/Sqrt policies
 and both decimal Tanh variants use certified evaluation; primitive
-configuration and arithmetic stay unchanged.
+configuration and arithmetic stay unchanged. See also [activations and statistics](#activations-and-statistics).
 
 Each successful scalar result is correctly rounded at the requested precision
 and rounding mode. Half-even remains the default. All seven ordinary rounding
@@ -303,6 +303,38 @@ not an automatic Taylor rule. Decimal scalar exponents have no capture codec.
 Tensor-exponent `Powf` and `Asin` record capture but reject tracked inputs.
 Recompute their directed MPFR references with
 `python3 clumsy-compute/tests/big_decimal_power_mpfr.py`.
+
+### Activations and statistics
+
+Use `x.sigmoid()`, `x.silu()`, `x.elu(alpha)`, `x.gelu()`, `x.gelu_erf()`,
+`x.erf()` or `x.normcdf()` on CPU with either Decimal width. Each returns a
+future and preserves shape and dtype. The ELU constant must match the input
+width. All these operations record capture except ELU: the scalar codec cannot
+store a Decimal alpha.
+
+Both `Native` and `Accurate` sigmoid and SiLU use the same certified Decimal
+evaluation. GELU variants select different functions. `gelu_erf()` computes
+`x * Phi(x)` (Full); `gelu()` follows the configured default (Tanh in source).
+Use `x.apply(Gelu::new(GeluVariant::Quick))` for `x * sigmoid(1.702*x)`.
+The Tanh formula uses the exact decimal cubic coefficient `0.044715` and a
+directed enclosure of `sqrt(2/pi)`. Gates and products round together once.
+The Gaussian functions evaluate small tails directly, including when `erf`
+at the corresponding argument would already round to minus one.
+
+For checked scalar results import `DecimalElementary` and call
+`sigmoid_with_context`, `silu_with_context`, `elu_with_context`,
+`gelu_with_context`, `erf_with_context` or `normcdf_with_context`. Pass alpha
+or `GeluVariant` before the context. A nonzero tail outside the scale range
+returns `ScaleOverflow`, not zero. Default Tensor arithmetic panics on
+numerical failure.
+
+Use detached backward for first derivatives or retain a VJP or JVP graph for
+higher derivatives. These operations do not support automatic Taylor.
+ELU selects unit slope at zero.
+Logistic slopes use `sech²(x/2)/4` to retain saturated tails and small
+curvatures near zero. Derivative intermediates round at the input width and must
+fit its scale range. Regenerate the independent value, slope and curvature
+references with `python3 clumsy-compute/tests/big_decimal_activation_mpfr.py --write`.
 
 ### Square-root and logarithm references
 
@@ -615,6 +647,7 @@ an exported CUDA/HIP decimal kernel.
 | `powi(n)` | U32 exponent, left-to-right squaring with half-even rounding after each product; `0^0 = 1` | Terminal/graph VJP and JVP; constant zero for `n = 0`, identity for `n = 1` |
 | `powf(p)` | Same-width constant, one final rounding | Terminal/graph VJP and JVP for the base |
 | `map_binary` with `Powf`, `apply(Asin)` | [Certified real powers and arcsine](#real-powers-and-arcsine) | Forward only |
+| Sigmoid/SiLU/ELU/GELU/Erf/NormCdf | [Certified activations and statistics](#activations-and-statistics) | Terminal/graph VJP and JVP, retained derivative graphs |
 | Recip/Rsqrt/Log1p/Log2/Log10/Sin/Cos/Sqrt/Cbrt/Log/Exp/Exp2/Expm1/Tanh/TanhSlope | Certified scalar elementary evaluation | Terminal/graph VJP, JVP, automatic Taylor and retained derivative graphs |
 | Gamma/LogGammaCoefficient/Polygamma/ZetaCoefficient | Certified decimal special-function evaluation | Terminal/graph VJP, JVP, automatic Taylor and retained derivative graphs |
 | Full-value bound Add/Sub/Mul/Div | Decimal parameter ABI | Terminal/graph VJP, JVP, Taylor |

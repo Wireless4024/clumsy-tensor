@@ -424,6 +424,12 @@ macro_rules! decimal_basic {
                 [<clumsy_ceil_ $tag>]: (Ceil, clumsy_compute::BigDecimal<$n>, ()), () => Ceil, self => (); unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
                 [<clumsy_round_ $tag>]: (Round, clumsy_compute::BigDecimal<$n>, Round), value => value, self => *self; unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
                 [<clumsy_relu_ $tag>]: (Relu, clumsy_compute::BigDecimal<$n>, ()), () => Relu, self => (); unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
+                [<clumsy_sigmoid_ $tag>]: (Sigmoid, clumsy_compute::BigDecimal<$n>, Sigmoid), value => value, self => *self; unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
+                [<clumsy_silu_ $tag>]: (Silu, clumsy_compute::BigDecimal<$n>, Silu), value => value, self => *self; unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
+                [<clumsy_gelu_ $tag>]: (Gelu, clumsy_compute::BigDecimal<$n>, Gelu), value => value, self => *self; unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
+                [<clumsy_elu_ $tag>]: (Elu<clumsy_compute::BigDecimal<$n>>, clumsy_compute::BigDecimal<$n>, clumsy_compute::BigDecimal<$n>), value => Elu(value), self => self.0; unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
+                [<clumsy_erf_ $tag>]: (Erf, clumsy_compute::BigDecimal<$n>, ()), () => Erf, self => (); unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
+                [<clumsy_normcdf_ $tag>]: (NormCdf, clumsy_compute::BigDecimal<$n>, ()), () => NormCdf, self => (); unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
                 [<clumsy_clamp_ $tag>]: (Clamp<clumsy_compute::BigDecimal<$n>>, clumsy_compute::BigDecimal<$n>, Clamp<clumsy_compute::BigDecimal<$n>>), value => value, self => *self; unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
                 [<clumsy_asin_ $tag>]: (clumsy_compute::ops::Asin, clumsy_compute::BigDecimal<$n>, ()), () => clumsy_compute::ops::Asin, self => (); unswitch, none, forward_only;
                 [<clumsy_powf_ $tag>]: (UPowf<clumsy_compute::BigDecimal<$n>>, clumsy_compute::BigDecimal<$n>, clumsy_compute::BigDecimal<$n>), value => UPowf(value), self => self.0; unswitch, none, backward ["" => clumsy_compute::BigDecimal<$n> => map];
