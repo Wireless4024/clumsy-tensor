@@ -40,6 +40,35 @@ The `--no-default-features` recipes select CPU arithmetic
 without requesting native kernel images. Setting `CLUMSY_DEVICE` chooses the
 execution owner; Cargo features enable backend support. Both matter.
 
+## Compare CPU precisions at a fixed timestep
+
+Run one Verlet rollout with F64, DECIMAL128 and DECIMAL512. The checker needs
+Python 3.10 or later and only the standard library. Use an optimized build for
+the timing comparison:
+
+```sh
+CLUMSY_DEVICE=cpu cargo run --release --locked -p clumsy-tensor \
+  --no-default-features --example decimal_precision | \
+  python3 clumsy-tensor/examples/verify_decimal_precision.py
+```
+
+The 64 independent oscillators start at `q = 1/64, 2/64, …, 1`, `p = 0`.
+All three precisions represent these inputs and the timestep `h = 1/32` exactly.
+After 32 steps the checker compares every position and momentum with an
+independent calculation rounded at each operation. It reports maximum absolute
+errors against the exact rational Verlet map (**rounding**) and the continuous
+solution (**total**). The map itself differs from the continuous solution by
+about `8.07e-5` (**discretization**). More digits reduce rounding, but they
+cannot shrink that timestep error.
+
+Times cover a batch from the prepared tensors to the returned state, without
+gradient recording, input conversion or verification. After one warm-up per
+dtype, the example varies the order over 12 rounds. It reports median time and
+the median of same-round ratios to F64. Add `input_bytes` to `pool_bytes` for
+the tensor data retained between runs of that dtype. The latter counts reusable
+buffers after releasing the result. Neither figure measures transient allocations,
+metadata or process peak memory.
+
 ## Gravity and a two-state quantum system
 
 ```sh

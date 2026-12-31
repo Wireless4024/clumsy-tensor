@@ -7,7 +7,7 @@ execution is CPU-only with the repository's kernel catalogues. Shared arithmetic
 NN, optimizers and transform admission remain available, but CUDA/HIP family
 builds do not export decimal entries. Missing native entries fail at lookup;
 see [build configuration](../kernels/build-configuration.md).
-The linked guides provide current startup instructions.
+To separate arithmetic rounding from timestep error, [compare all three CPU precisions on the same Verlet rollout](../getting-started/scientific-examples.md#compare-cpu-precisions-at-a-fixed-timestep).
 
 The registered decimal names describe the **complete stored value**, including
 its I32 decimal scale.
