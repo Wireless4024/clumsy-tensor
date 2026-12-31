@@ -27,7 +27,7 @@ outside this path.
 Image conversations currently require BF16 KV state. Automatic KV selection
 chooses BF16 for image-enabled loads; an explicit FP8, Q8 or TurboQuant choice
 is rejected before loading weights. If a saved profile selects one of those
-formats, open **Advanced configuration → Advanced settings** and use **Use automatic** for KV
+formats, open **Advanced configuration → Hardware & memory** and use **Use automatic** for KV
 format, or clear **Use inherited value** and select BF16. This permits complete host
 checkpoints for templates that rewrite earlier assistant delimiters. Text-only loads retain
 their ordinary KV selection policy.

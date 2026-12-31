@@ -146,7 +146,7 @@ beside `model`, not inside `overrides`. In Clumsy Studio, review the model and c
 ordinary text loads do not acquire visual weights or processor assets. Check the
 ready instance's `configuration.capabilities.image_input.supported` flag.
 Image loads require BF16 KV: select `--kv-format bf16`, or use **Use automatic** or
-an explicit BF16 value under **Advanced settings** in the configuration form.
+an explicit BF16 value under **Advanced configuration → Hardware & memory**.
 Automatic chooses BF16, but a saved explicit non-BF16 preference
 must be overridden before loading.
 
@@ -345,8 +345,12 @@ executor's thread. There is no Tensor-specific nested wrapper.
 ## Confirm readiness and one streamed response
 
 Clumsy Studio opens **Chat**. Choose **Use a local model** or **Download a model**,
-review the source, then load it. For a custom file set, open **Model library →
-Advanced source**. Use explicit `@alias` references in text, image, speech or adapter settings.
+review the source, then load it. Type `/` for local directory suggestions. Under
+**Advanced configuration → Generation**, distinguish the inspected model limit
+from the automatic capacity and the running model's `max_seq_len`. Context and
+sampling controls retain exact number inputs alongside sliders. For a custom
+file set, open **Model library → Advanced source**. Use explicit `@alias`
+references in text, image, speech or adapter settings.
 Repository inspection lets users choose GGUF variants or component files before
 acquisition; exact GGUF paths skip the chooser. The
 [model library guide](../../../docs/src/inference/model-library.md) owns the

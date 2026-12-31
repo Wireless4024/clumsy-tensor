@@ -181,8 +181,10 @@ document.addEventListener('alpine:init', () => {
       plCaption(d) {
         return d.title + (d.selector === 'cpu' ? '' : ' · ' + d.selector.split('(')[0].toUpperCase());
       },
-      get wideDialog() {
-        return ['review', 'sourceLibrary', 'retainedReview', 'info', 'remove', 'bindAsset'].includes(this.modal);
+      get dialogClass() {
+        if (this.modal === 'appearance') return 'theme-dialog';
+        if (this.modal === 'review') return 'model-dialog';
+        return ['sourceLibrary', 'retainedReview', 'info', 'remove', 'bindAsset'].includes(this.modal) ? 'review-dialog' : '';
       },
 
       get chatSelectionHint() {

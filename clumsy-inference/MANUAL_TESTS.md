@@ -935,8 +935,9 @@ checks, not an arbitrary trained checkpoint. Such a run does not establish
 numerical correctness or model quality. The script owns a disposable
 server on `127.0.0.1:0`, creates tiny tokenizer/profile fixtures under a unique
 `target/dashboard-browser-*` directory, and stops the server and browser at exit.
-The runner checks the server schema and CSP, local first chat, temporary and
-saved options, placement, workspace drafts, keyboard navigation, narrow Thai
+The runner checks the server schema and CSP, local completion and first chat,
+model-bound context and sampling controls, temporary and saved options, placement,
+workspace drafts, keyboard navigation, English and Thai desktop, tablet and phone
 layout, interrupted streams before and after commit, reconnection, stopping,
 session selection/deletion, media setup and unavailable training. It does not
 qualify trained checkpoints or GPUs. Set `CLUMSY_IMAGE_MODEL` to a compatible

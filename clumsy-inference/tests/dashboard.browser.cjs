@@ -156,10 +156,23 @@ async function main() {
     await nav('Chat');
     assert.equal(await composer.inputValue(), 'draft across workspaces');
     await button('Use a local model Open a model file or folder.').click();
-    await page.locator('#local-source').fill(parent);
+    const local = page.locator('#local-source');
+    // Observe the first slash without reading the machine's root directory.
+    const slash = `${base}/api/sources/complete?q=%2F&scope=local`;
+    await page.route(slash, (route) => route.abort());
+    await local.and(page.locator(':focus')).waitFor();
+    await Promise.all([page.waitForRequest(slash), local.press('/')]);
+    await local.fill(root + '/');
+    await page.locator('#local-source-suggestions').getByText('models', { exact: true }).click();
+    assert.equal(await local.inputValue(), parent + '/');
+    await local.fill(parent);
     await button('Review model', dialog).click();
     await dialog.getByText('Advanced configuration', { exact: true }).click();
     await wait(() => !!Alpine.$data(document.body).inspection);
+    const context = page.locator('#text-overrides-max_seq_len');
+    const capacity = page.locator('#text-overrides-max_seq_len-slider');
+    assert.equal(await capacity.count(), 0, 'the parent directory alone has no model limit');
+    assert(await context.isVisible());
     for (const id of [
       'offline',
       'generation',
@@ -172,21 +185,74 @@ async function main() {
     }
     await page.locator('#text-offline-inherit').uncheck();
     await page.locator('#text-offline').check();
+    const temperature = page.locator('#text-generation-temperature-slider');
+    const topP = page.locator('#text-generation-top_p-slider');
+    assert(await temperature.isDisabled());
     await page.locator('#text-generation-inherit').uncheck();
-    await page.locator('#text-generation-temperature').fill('0');
+    await page.locator('#text-generation-temperature').fill('3.125');
+    await page.locator('#text-generation-top_p').fill('0.0000001');
+    await button('Check settings', dialog).click();
+    await wait(() => !Alpine.$data(document.body).resolving);
+    assert.deepEqual(posts.findLast((p) => p.path === '/api/models/resolve').body.generation, {
+      temperature: 3.125, top_p: 1e-7,
+    });
+    await temperature.press('Home');
+    assert.equal(await page.locator('#text-generation-temperature').inputValue(), '0');
     await page.locator('#text-generation-top_p').fill('0.875');
+    assert.equal(await topP.inputValue(), '0.875');
     await button('Save defaults', dialog).click();
     await dialog.getByText('Defaults saved', { exact: true }).waitFor();
     assert.equal((await status()).ready, false);
     // The inherited values belong to the parent profile, not the child alias.
     await page.locator('#text-generation-inherit').check();
     await setField(page, 'text-overrides-subfolder', 'small');
+    await button('Check settings', dialog).click();
+    await capacity.waitFor();
+    const caps = await page.evaluate(() => Alpine.$data(document.body).inspection.capabilities);
+    assert.equal(await capacity.getAttribute('min'), '2');
+    assert.equal(await capacity.getAttribute('max'), String(caps.model_max_seq_len));
+    assert.equal(await context.inputValue(), String(caps.default_max_seq_len));
+    assert(await capacity.isDisabled());
+    const inheritContext = page.locator('#text-overrides-max_seq_len-inherit');
+    await inheritContext.uncheck();
+    await capacity.press('Home');
+    assert.equal(await context.inputValue(), '2');
+    await capacity.press('End');
+    assert.equal(await context.inputValue(), String(caps.model_max_seq_len));
+    await page.locator('#text-overrides-max_seq_len-automatic').click();
+    assert(await capacity.isDisabled());
+    await inheritContext.check();
+    await dialog.locator('.schema-advanced[open] > summary').click();
+    const panels = dialog.locator('.schema-section');
+    await dialog.evaluate((el) => { el.scrollTop = 0; });
+    await screenshot('review-overview');
+    for (const language of ['en', 'th']) {
+      await page.evaluate((lang) => Alpine.$data(document.body).changeLanguage(lang), language);
+      for (const [width, count] of [[1440, 3], [900, 2], [390, 1]]) {
+        await page.setViewportSize({ width, height: 960 });
+        const anchor = count === 1 ? panels.nth(1) : dialog.locator('.eng-advanced > summary');
+        await anchor.evaluate((el) => el.scrollIntoView({ block: 'start' }));
+        const columns = await panels.evaluateAll((els) => els.map((el) => el.offsetLeft));
+        assert.equal(new Set(columns).size, count, `${language} review at ${width}px`);
+        assert(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth));
+        await screenshot(`review-${language}-${width}`);
+      }
+    }
+    await page.evaluate(() => Alpine.$data(document.body).changeLanguage('en'));
+    await page.setViewportSize({ width: 1440, height: 960 });
+    const search = dialog.getByRole('searchbox');
+    await search.fill('Host cache bytes');
+    await page.locator('#text-overrides-max_host_bytes-inherit').uncheck();
+    assert.equal(await dialog.locator('.schema-section:visible').count(), 1);
+    await page.locator('#text-overrides-max_host_bytes-inherit').check();
+    await search.fill('');
     await button('Load for chat', dialog).click();
     await wait(() => Alpine.$data(document.body).server.ready);
     assert.equal(posts.find((p) => p.path === '/api/library').body.subfolder, 'small');
     const load = posts.find((p) => p.path === '/api/models/load').body;
     assert.deepEqual(load, posts.findLast((p) => p.path === '/api/models/resolve').body);
     assert.equal(load.generation, undefined);
+    assert.equal(load.overrides.max_seq_len, undefined);
     const loaded = await status();
     assert.equal(loaded.model, '@models');
     assert.equal(loaded.configuration.requested.offline, true);
@@ -215,6 +281,20 @@ async function main() {
     await close();
     await button('Reply settings').click();
     assert.equal(await input('options.tokens').inputValue(), '1024');
+    const replyTemperature = dialog.getByRole('slider', { name: 'Temperature' });
+    const replyTopP = dialog.getByRole('slider', { name: 'Top p' });
+    assert.equal(await replyTopP.inputValue(), '0.875');
+    assert.equal(await input('options.topP').inputValue(), '');
+    await replyTemperature.press('End');
+    await replyTopP.press('Home');
+    assert.equal(await input('options.temp').inputValue(), '2');
+    assert.equal(await input('options.topP').inputValue(), '0.001');
+    await button('Reset', dialog).click();
+    assert.equal(await input('options.temp').inputValue(), '');
+    assert.equal(await input('options.topP').inputValue(), '');
+    assert.equal(await replyTemperature.inputValue(), '0');
+    assert.equal(await replyTopP.inputValue(), '0.875');
+    await screenshot('reply-settings');
     await input('options.tokens').fill('16');
     await button('Apply', dialog).click();
     // A lost response after server commit must not offer the submitted draft again.

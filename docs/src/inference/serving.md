@@ -1377,9 +1377,10 @@ request (`text`) and image profile request (`image`), plus `image_enabled` and
 `hub_enabled` build facts. Builds with `audio-io` also include the speech profile
 request (`speech`). Schemars derives these from the Rust request types;
 custom wire representations and static bounds are annotated beside their owners.
-Studio's text, image and speech forms share a schema renderer. Common
-fields appear first; other fields remain available under **Advanced settings**.
-There is no separate handwritten list of settings for each model editor.
+Studio's text, image and speech forms share a schema renderer. The server
+determines which fields are available. Studio groups the text settings by
+purpose, with **Advanced settings** in each section. The image and speech
+forms each have one **Advanced settings** group below the common fields.
 
 The form distinguishes inheritance, explicit values and supported resets. A checked
 **Use inherited value** box omits a property; clearing it copies the current

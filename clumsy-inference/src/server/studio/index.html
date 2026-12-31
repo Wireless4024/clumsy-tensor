@@ -1438,7 +1438,7 @@
       </div>
     </main>
   </div>
-  <dialog x-ref="modal" :class="modal === 'appearance' ? 'theme-dialog' : wideDialog ? 'review-dialog' : ''" aria-labelledby="modal-title" @cancel.prevent="close" @click.self="outside">
+  <dialog x-ref="modal" :class="dialogClass" aria-labelledby="modal-title" @cancel.prevent="close" @click.self="outside">
     <div class="modal-body">
       <div class="modal-head">
         <button class="icon-btn" x-show="backTo" @click="back" :aria-label="tr('Back')"><svg class="icon" aria-hidden="true"><use href="#i-ArrowLeft"></use></svg></button>
@@ -1522,64 +1522,75 @@
 
       <section x-show="modal === 'review'">
         <form @submit.prevent="commit">
-          <div class="inset">
-            <p class="hint caution" role="alert" x-show="candidate.profileChanged" x-text="tr('The downloaded files use different defaults. Review the settings before loading.')"></p>
-            <div class="line"><strong class="wrap" x-text="candidate.name"></strong><span class="size" x-text="size(candidate)"></span></div>
-            <small class="wrap" x-text="candidate.source"></small>
-            <div class="status"><i class="led muted" x-show="candidate.saved"></i><span x-text="tr(reviewState)"></span></div>
+          <p class="hint caution" role="alert" x-show="candidate.profileChanged" x-text="tr('The downloaded files use different defaults. Review the settings before loading.')"></p>
+          <div class="review-overview">
+            <div class="inset">
+              <div class="line"><strong class="wrap" x-text="candidate.name"></strong><span class="size" x-text="size(candidate)"></span></div>
+              <small class="wrap" x-text="candidate.source"></small>
+              <div class="status"><i class="led muted" x-show="candidate.saved"></i><span x-text="tr(reviewState)"></span></div>
+              <p class="hint wrap" x-text="inspectionNote"></p>
+            </div>
+            <div x-show="needsAlias || !candidate.saved || directSource && candidate.origin === 'hub'">
+              <label class="field" x-show="needsAlias"><span x-text="tr('Library name')"></span>
+                <input x-model="alias" maxlength="80" placeholder="my-chat" spellcheck="false">
+              </label>
+              <p class="hint" x-show="directSource && candidate.origin === 'hub'" x-text="tr('Uses model settings, not a library alias. Check settings after changing files.')"></p>
+              <label class="check" x-show="!candidate.saved && !overrides.offline"><input type="checkbox" x-model="autoLoad"><span x-text="tr('Load for chat after download')"></span></label>
+            </div>
+            <div>
+              <details x-ref="loadDetails" x-show="autoLoad || candidate.saved">
+                <summary><span x-text="tr('Load settings')"></span><span class="pl-summary" x-text="device"></span></summary>
+                <label class="field"><span x-text="tr('Device')"></span><select x-model="device" @change="advSimple('device',$event)">
+                  <option value="auto" x-text="tr('Inherit')+' · '+device"></option>
+                  <template x-for="d in plDeviceOptions" :key="d.id"><option :value="d.id" x-text="deviceCaption(d)"></option></template>
+                </select></label>
+                <label class="check"><input type="checkbox" x-model="vision" @change="advSimple('vision',$event)"><span x-text="tr('Enable image attachments')"></span></label>
+                <p class="hint" x-text="tr('Changing these settings requires a model reload. Conversations stay in place.')"></p>
+              </details>
+              <details x-show="files.length && !directSource" class="files" x-ref="files">
+                <summary x-text="tr('Files to use')"></summary>
+                <template x-for="file in files" :key="file"><small class="wrap" x-text="file"></small></template>
+              </details>
+            </div>
           </div>
-          <details x-show="files.length && !directSource" class="files" x-ref="files">
-            <summary x-text="tr('Files to use')"></summary>
-            <template x-for="file in files" :key="file"><small class="wrap" x-text="file"></small></template>
-          </details>
-          <label class="field" x-show="needsAlias"><span x-text="tr('Library name')"></span>
-            <input x-model="alias" maxlength="80" placeholder="my-chat" spellcheck="false">
-          </label>
-          <p class="hint" x-show="directSource && candidate.origin === 'hub'" x-text="tr('Uses model settings, not a library alias. Check settings after changing files.')"></p>
-          <label class="check" x-show="!candidate.saved && !overrides.offline"><input type="checkbox" x-model="autoLoad"><span x-text="tr('Load for chat after download')"></span></label>
-          <details x-ref="loadDetails" x-show="autoLoad || candidate.saved">
-            <summary x-text="tr('Load settings')"></summary>
-            <label class="field"><span x-text="tr('Device')"></span><select x-model="device" @change="advSimple('device',$event)">
-              <option value="auto" x-text="tr('Inherit')+' · '+device"></option>
-              <template x-for="d in plDeviceOptions" :key="d.id"><option :value="d.id" x-text="deviceCaption(d)"></option></template>
-            </select></label>
-            <label class="check" ><input type="checkbox" x-model="vision" @change="advSimple('vision',$event)" ><span x-text="tr('Enable image attachments')"></span></label>
-            <p class="hint" x-text="tr('Changing these settings requires a model reload. Conversations stay in place.')"></p>
-          </details>
           <div x-show="autoLoad || candidate.saved">
 <details class="eng-advanced" x-ref="advDetails">
   <summary><span x-text="tr('Advanced configuration')"></span><span class="pl-summary" x-text="advOverrideCount+' '+tr(advOverrideCount===1?'override':'overrides')"></span></summary>
-  <p class="hint" x-text="tr('Inherit reads saved settings. Auto uses the current model default. Custom overrides a single setting.')"></p>
-  <label class="search">
-    <svg class="icon" aria-hidden="true"><use href="#i-Search"></use></svg><input type="search" :placeholder="tr('Find a setting')" :aria-label="tr('Find a setting')" x-model="advQuery" @input="filterFields($event.target.value)" @keydown.enter.prevent>
-  </label>
-  <div x-ref="textFields" class="schema-fields"></div>
-  <div class="actions"><button type="button" class="btn compact" @click="advTuning('observe')" x-text="tr('Observe')"></button><button type="button" class="btn compact" @click="advTuning('prepare')" x-text="tr('Prepare')"></button></div>
-  <details class="eng-fieldset"><summary x-text="tr('Phase budgets')"></summary>
-    <p class="hint" x-text="tr('Only shared phase memory is supported. Per-phase values are for planning only.')"></p>
-    <template x-for="phase in phases" :key="phase.name"><label class="field"><span x-text="tr(phase.name)+' · MiB'"></span><input type="number" min="0" x-model="phase.value"></label></template>
-  </details>
-  <details class="eng-fieldset">
-    <summary x-text="tr('Placement profile · JSON')"></summary>
-    <label class="field"><span x-text="tr('Placement source')"></span>
-      <select :value="advPlaceMode" @change="advChoosePlacement($event.target.value)">
-        <option value="visual" :disabled="!plCount" x-text="tr('Visual device placement')"></option>
-        <option value="inherit" x-text="tr('Inherit saved placement')"></option>
-        <option value="auto" x-text="tr('Automatic placement')"></option>
-        <option value="raw" x-text="tr('Custom JSON')"></option>
-      </select>
+  <div class="review-search">
+    <p class="hint" x-text="tr('Inherit reads saved settings. Auto uses the current model default. Custom overrides a single setting.')"></p>
+    <label class="search">
+      <svg class="icon" aria-hidden="true"><use href="#i-Search"></use></svg><input type="search" :placeholder="tr('Find a setting')" :aria-label="tr('Find a setting')" x-model="advQuery" @input="filterFields($event.target.value)" @keydown.enter.prevent>
     </label>
-    <p class="hint" x-show="advPlaceMode === 'visual'" x-text="tr('Use the visual editor below or copy its rules into JSON.')"></p>
-    <button type="button" class="text-btn" @click="advUseVisual" x-show="advPlaceMode !== 'raw'" :disabled="!plCount" x-text="tr('Copy visual rules to JSON')"></button>
-    <p class="hint" x-show="!plCount && !advRaw" x-text="tr('Load this model to discover layer groups. You can also edit placement JSON.')"></p>
-    <p class="hint" x-show="advPlaceMode === 'inherit' && !advSavedProfile" x-text="tr('No saved profile. The loader will use its default device.')"></p>
-    <pre class="eng-json" x-show="advPlaceMode === 'inherit' && advSavedProfile" x-text="advSavedJSON"></pre>
-    <label class="field" x-show="advPlaceMode === 'raw'">
-      <span>clumsy.placement.v1</span>
-      <textarea rows="10" class="eng-code" x-model="advJson" spellcheck="false"></textarea>
-    </label>
-    <p class="hint" x-show="advHasProfile" x-text="tr('The profile takes priority over visual rules. Only the loader can resolve every group and memory policy.')"></p>
-  </details>
+  </div>
+  <div x-ref="textFields" class="schema-fields review-grid"></div>
+  <div class="review-grid review-tools">
+    <div class="actions"><button type="button" class="btn compact" @click="advTuning('observe')" x-text="tr('Observe')"></button><button type="button" class="btn compact" @click="advTuning('prepare')" x-text="tr('Prepare')"></button></div>
+    <details class="eng-fieldset"><summary x-text="tr('Phase budgets')"></summary>
+      <p class="hint" x-text="tr('Only shared phase memory is supported. Per-phase values are for planning only.')"></p>
+      <template x-for="phase in phases" :key="phase.name"><label class="field"><span x-text="tr(phase.name)+' · MiB'"></span><input type="number" min="0" x-model="phase.value"></label></template>
+    </details>
+    <details class="eng-fieldset">
+      <summary x-text="tr('Placement profile · JSON')"></summary>
+      <label class="field"><span x-text="tr('Placement source')"></span>
+        <select :value="advPlaceMode" @change="advChoosePlacement($event.target.value)">
+          <option value="visual" :disabled="!plCount" x-text="tr('Visual device placement')"></option>
+          <option value="inherit" x-text="tr('Inherit saved placement')"></option>
+          <option value="auto" x-text="tr('Automatic placement')"></option>
+          <option value="raw" x-text="tr('Custom JSON')"></option>
+        </select>
+      </label>
+      <p class="hint" x-show="advPlaceMode === 'visual'" x-text="tr('Use the visual editor below or copy its rules into JSON.')"></p>
+      <button type="button" class="text-btn" @click="advUseVisual" x-show="advPlaceMode !== 'raw'" :disabled="!plCount" x-text="tr('Copy visual rules to JSON')"></button>
+      <p class="hint" x-show="!plCount && !advRaw" x-text="tr('Load this model to discover layer groups. You can also edit placement JSON.')"></p>
+      <p class="hint" x-show="advPlaceMode === 'inherit' && !advSavedProfile" x-text="tr('No saved profile. The loader will use its default device.')"></p>
+      <pre class="eng-json" x-show="advPlaceMode === 'inherit' && advSavedProfile" x-text="advSavedJSON"></pre>
+      <label class="field" x-show="advPlaceMode === 'raw'">
+        <span>clumsy.placement.v1</span>
+        <textarea rows="10" class="eng-code" x-model="advJson" spellcheck="false"></textarea>
+      </label>
+      <p class="hint" x-show="advHasProfile" x-text="tr('The profile takes priority over visual rules. Only the loader can resolve every group and memory policy.')"></p>
+    </details>
+  </div>
   <div class="eng-actions">
     <button type="button" class="btn compact" :disabled="resolving || pending" @click="advValidate"><svg class="icon" aria-hidden="true"><use href="#i-ListChecks"></use></svg><span x-text="tr('Check settings')"></span></button>
     <button type="button" class="text-btn" @click="advRestore" x-text="tr('Reset overrides')"></button>
@@ -1607,6 +1618,67 @@
   <p class="hint eng-good" role="status" x-show="advMessage" x-text="tr(advMessage)"></p>
 </details>
 
+<div class="review-grid review-extras">
+<details class="extras"  x-ref="adapterPanel">
+  <summary><span x-text="tr('LoRA adapter')"></span><small x-text="chosenAdapter ? tr('Attached') : tr('Off')"></small></summary>
+  <label class="field"><span x-text="tr('Adapter for this model')"></span>
+    <select :value="adapterId" @change="pickAdapter($event.target.value)">
+      <option value="" :selected="!adapterId" x-text="tr('Off')"></option>
+      <template x-for="item in matchingAdapters" :key="item.id"><option :value="item.id" :selected="item.id === adapterId" x-text="item.name || tr('Assistant')"></option></template>
+    </select>
+  </label>
+</details>
+<details x-ref="specPanel" class="extras">
+  <summary><span x-text="tr('Speculative decoding')"></span><small class="ell" x-text="draftSummary"></small></summary>
+  <label class="field"><span x-text="tr('Drafter')"></span>
+    <select :value="draftId" @change="pickDrafter($event.target.value)">
+      <option value="inherit" x-text="tr('Inherit')"></option><option value="draft-mtp" x-text="tr('Built-in MTP')"></option>
+      <option :selected="draftId === 'auto'" value="auto" x-text="tr('Auto · built-in head if available')"></option>
+      <option :selected="draftId === 'none'" value="none" x-text="tr('Off')"></option>
+      <template x-for="item in matchingDrafters" :key="item.id"><option :selected="draftId === '@' + item.id" :value="'@' + item.id" x-text="'@' + item.id"></option></template>
+    </select>
+  </label>
+  <p class="hint" x-show="!matchingDrafters.length" x-text="tr('No separate drafter for this model yet.')"></p>
+  <div x-show="chosenDraft">
+    <label class="field"><span x-text="tr('Proposals per step') + ' · 1–' + draftLimit"></span>
+      <input type="number" min="1" :max="draftLimit" :disabled="!chosenDraft" x-model.number="draftTokens" @change="setDraftTokens($event.target.value)">
+    </label>
+    <p class="hint" x-text="tr('Compatibility is checked by the loader. Use a resident KV cache.')"></p>
+  </div>
+  <button type="button" class="text-btn draft-toggle" @click="toggleDraftChooser" :disabled="draftBlocked" :aria-expanded="draftChooser"><svg class="icon" aria-hidden="true"><use href="#i-Plus"></use></svg><span x-text="draftChooser ? tr('Hide sources') : tr('Get a drafter')"></span></button>
+  <div class="inset" x-show="draftChooser"><div class="draft-add">
+  <div x-show="!draftTransfer">
+    <div class="line">
+      <strong x-text="tr('Add a drafter')"></strong>
+      <button type="button" class="text-btn"  @click="draftExample" x-text="tr('Use example')"></button>
+    </div>
+    <p class="hint" x-text="tr('Architecture and target choices stay on this page until reload. The loader checks compatibility.')"></p>
+    <div class="draft-grid">
+      <label class="field"><span x-text="tr('Architecture')"></span>
+        <select x-model="draftType"><option value="draft-dspark">DSpark</option><option value="draft-mtp" x-text="tr('MTP donor')"></option></select>
+      </label>
+      <label class="field"><span x-text="tr('Target model')"></span>
+        <select x-show="modal !== 'review'" :value="draftTarget" @change="draftTarget = $event.target.value">
+          <template x-for="family in draftTargets" :key="family"><option :value="family" :selected="family === draftTarget" x-text="family"></option></template>
+        </select>
+        <span x-show="modal === 'review'" class="frozen-target wrap" x-text="candidate.family"></span>
+      </label>
+    </div>
+    <label class="field"><span x-text="tr('Hugging Face repository, URL or local path')"></span>
+      <input type="text" spellcheck="false" x-model="draftSource" @input="draftIssue = ''" @keydown.enter.prevent="getDrafter" placeholder="org/repo">
+    </label>
+    <p class="hint" x-text="tr('Compatibility is checked by the loader. Use a resident KV cache.')"></p>
+    <p class="inline-error" role="alert" x-show="draftIssue" x-text="tr(draftIssue)"></p>
+    <div class="actions"><button type="button" class="btn primary compact" :disabled="!connected || !draftSource.trim()" @click="getDrafter"><svg class="icon" aria-hidden="true"><use href="#i-Download"></use></svg><span x-text="draftAction"></span></button></div>
+  </div>
+  <div x-show="draftTransfer" class="draft-progress">
+    <div class="line"><strong class="wrap" x-text="draftStatus"></strong><button type="button" class="btn compact" @click="cancelDraft" x-text="tr('Cancel')"></button></div>
+    <progress :value="draftProgress" max="100" :aria-label="tr('Drafter download')"></progress>
+</div>
+
+</div>
+</div>
+</details>
 <details class="pl-editor" x-show="!advRaw" x-ref="placementDetails">
   <summary><span x-text="tr('Device placement')"></span><span class="pl-summary" x-text="plSummary"></span></summary>
   <label class="check"><input type="checkbox" x-model="placementEnabled" @change="placementMode($event)" :disabled="!plCount && !placementEnabled"><span x-text="tr('Assign layers and groups to devices')"></span></label>
@@ -1666,69 +1738,8 @@
     </details>
   </div>
 </details>
-
-<details x-ref="specPanel" class="extras">
-  <summary><span x-text="tr('Speculative decoding')"></span><small class="ell" x-text="draftSummary"></small></summary>
-  <label class="field"><span x-text="tr('Drafter')"></span>
-    <select :value="draftId" @change="pickDrafter($event.target.value)">
-      <option value="inherit" x-text="tr('Inherit')"></option><option value="draft-mtp" x-text="tr('Built-in MTP')"></option>
-      <option :selected="draftId === 'auto'" value="auto" x-text="tr('Auto · built-in head if available')"></option>
-      <option :selected="draftId === 'none'" value="none" x-text="tr('Off')"></option>
-      <template x-for="item in matchingDrafters" :key="item.id"><option :selected="draftId === '@' + item.id" :value="'@' + item.id" x-text="'@' + item.id"></option></template>
-    </select>
-  </label>
-  <p class="hint" x-show="!matchingDrafters.length" x-text="tr('No separate drafter for this model yet.')"></p>
-  <div x-show="chosenDraft">
-    <label class="field"><span x-text="tr('Proposals per step') + ' · 1–' + draftLimit"></span>
-      <input type="number" min="1" :max="draftLimit" :disabled="!chosenDraft" x-model.number="draftTokens" @change="setDraftTokens($event.target.value)">
-    </label>
-    <p class="hint" x-text="tr('Compatibility is checked by the loader. Use a resident KV cache.')"></p>
-  </div>
-  <button type="button" class="text-btn draft-toggle" @click="toggleDraftChooser" :disabled="draftBlocked" :aria-expanded="draftChooser"><svg class="icon" aria-hidden="true"><use href="#i-Plus"></use></svg><span x-text="draftChooser ? tr('Hide sources') : tr('Get a drafter')"></span></button>
-  <div class="inset" x-show="draftChooser"><div class="draft-add">
-  <div x-show="!draftTransfer">
-    <div class="line">
-      <strong x-text="tr('Add a drafter')"></strong>
-      <button type="button" class="text-btn"  @click="draftExample" x-text="tr('Use example')"></button>
-    </div>
-    <p class="hint" x-text="tr('Architecture and target choices stay on this page until reload. The loader checks compatibility.')"></p>
-    <div class="draft-grid">
-      <label class="field"><span x-text="tr('Architecture')"></span>
-        <select x-model="draftType"><option value="draft-dspark">DSpark</option><option value="draft-mtp" x-text="tr('MTP donor')"></option></select>
-      </label>
-      <label class="field"><span x-text="tr('Target model')"></span>
-        <select x-show="modal !== 'review'" :value="draftTarget" @change="draftTarget = $event.target.value">
-          <template x-for="family in draftTargets" :key="family"><option :value="family" :selected="family === draftTarget" x-text="family"></option></template>
-        </select>
-        <span x-show="modal === 'review'" class="frozen-target wrap" x-text="candidate.family"></span>
-      </label>
-    </div>
-    <label class="field"><span x-text="tr('Hugging Face repository, URL or local path')"></span>
-      <input type="text" spellcheck="false" x-model="draftSource" @input="draftIssue = ''" @keydown.enter.prevent="getDrafter" placeholder="org/repo">
-    </label>
-    <p class="hint" x-text="tr('Compatibility is checked by the loader. Use a resident KV cache.')"></p>
-    <p class="inline-error" role="alert" x-show="draftIssue" x-text="tr(draftIssue)"></p>
-    <div class="actions"><button type="button" class="btn primary compact" :disabled="!connected || !draftSource.trim()" @click="getDrafter"><svg class="icon" aria-hidden="true"><use href="#i-Download"></use></svg><span x-text="draftAction"></span></button></div>
-  </div>
-  <div x-show="draftTransfer" class="draft-progress">
-    <div class="line"><strong class="wrap" x-text="draftStatus"></strong><button type="button" class="btn compact" @click="cancelDraft" x-text="tr('Cancel')"></button></div>
-    <progress :value="draftProgress" max="100" :aria-label="tr('Drafter download')"></progress>
-</div>
-
 </div>
 </div>
-</details>
-<details class="extras"  x-ref="adapterPanel">
-  <summary><span x-text="tr('LoRA adapter')"></span><small x-text="chosenAdapter ? tr('Attached') : tr('Off')"></small></summary>
-  <label class="field"><span x-text="tr('Adapter for this model')"></span>
-    <select :value="adapterId" @change="pickAdapter($event.target.value)">
-      <option value="" :selected="!adapterId" x-text="tr('Off')"></option>
-      <template x-for="item in matchingAdapters" :key="item.id"><option :value="item.id" :selected="item.id === adapterId" x-text="item.name || tr('Assistant')"></option></template>
-    </select>
-  </label>
-</details>
-</div>
-          <p class="hint wrap" x-text="inspectionNote"></p>
           <p class="hint" x-show="!candidate.saved && candidate.id" x-text="tr('The library downloads the registered file selection. Use a new source to change its revision or cache.')"></p>
           <div class="actions">
             <button type="button" class="btn" x-show="needsAlias" @click="saveOnly" :disabled="resolving || pending || !connected" x-text="tr('Add only')"></button>
@@ -1950,8 +1961,16 @@
           <p x-text="tr('These settings apply to your next reply only. Leave a field blank to use the model default.')"></p>
           <p class="hint" x-show="draftAttached" x-text="tr('Temperature 0 enables drafting. Other values use the target alone.')"></p>
           <div class="two-fields">
-            <label class="field"><span x-text="tr('Temperature')"></span><input type="number" min="0" step="any" :placeholder="tr('Model default')" x-model="options.temp"></label>
-            <label class="field"><span x-text="tr('Top p')"></span><input type="number" min="0" max="1" step="any" :placeholder="tr('Model default')" x-model="options.topP"></label>
+            <div class="field">
+              <label for="reply-temperature" x-text="tr('Temperature')"></label>
+              <input type="number" id="reply-temperature" min="0" step="any" :placeholder="tr('Model default')" x-model="options.temp">
+              <input type="range" :aria-label="tr('Temperature')" x-effect="replySlider($el, 'temperature', options.temp)" @input="options.temp = $event.target.value">
+            </div>
+            <div class="field">
+              <label for="reply-top-p" x-text="tr('Top p')"></label>
+              <input type="number" id="reply-top-p" min="0" max="1" step="any" :placeholder="tr('Model default')" x-model="options.topP">
+              <input type="range" :aria-label="tr('Top p')" x-effect="replySlider($el, 'top_p', options.topP)" @input="options.topP = $event.target.value">
+            </div>
             <label class="field"><span x-text="tr('Seed')"></span><input type="number" min="0" max="9007199254740991" :placeholder="tr('Random')" x-model="options.seed"></label>
             <label class="field"><span x-text="tr('Max output tokens')"></span><input type="number" min="16" max="4294967295" placeholder="1024" x-model="options.tokens"></label>
           </div>

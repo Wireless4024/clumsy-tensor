@@ -39,8 +39,17 @@ survive a reload.
   run, cancel one or register its results.
 
 Review a model to change how it loads. **Load settings** offers the device and
-image input. **Advanced configuration** uses the server schema, including offline
-loading, sampling defaults, context, KV, memory, streaming, scheduling and tuning.
+image input. **Advanced configuration** groups the server's settings into
+**Model & loading**, **Generation** and **Hardware & memory**. Open **Advanced
+settings** in a section for more options, or search across sections.
+
+Under **Generation**, clear **Use inherited value** to edit context capacity
+or sampling defaults. When inspection reports a model limit, the context slider
+runs from two tokens to that limit. **Automatic** can be smaller. Without a
+known limit, enter a token count directly. Temperature and top p also have
+sliders, both here and in **Reply settings**. Use the number boxes for exact
+values, including temperatures above 2 or top p below 0.001.
+
 Use the drafter controls for built-in MTP or a separate draft checkpoint, and
 **LoRA adapter** for an acquired adapter. The loader checks compatibility.
 **Edit placement** in Runtime uses the loaded model's actual groups. You can also

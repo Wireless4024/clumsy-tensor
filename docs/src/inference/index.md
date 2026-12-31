@@ -36,7 +36,8 @@ The executable needs the backend and media features for the tasks you choose;
 Choose a source in **Chat**:
 
 - **Use a local model**: enter the full path to a file or folder on the server
-  and choose **Review model**. In Docker use the path *inside* the container.
+  and choose **Review model**. Type `/` to start browsing server directories.
+  In Docker use the path *inside* the container.
 - **Download a model**: enter `Qwen/Qwen3.5-0.8B` for a small first model, or
   paste a Hugging Face repository or file URL. Choose **Review source**. If
   offered several GGUF versions, pick one. Studio keeps split parts together.

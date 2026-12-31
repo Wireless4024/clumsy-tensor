@@ -165,7 +165,7 @@ const Operations = () => {
           api(sourceCompletionUrl(query, scope, id === 'advanced-source' ? this.libRevision : '', prefix), { signal });
         pickers.push(
           new SourcePicker(document.getElementById(id), complete, {
-            minLength: 2,
+            minLength: scope === 'local' ? 1 : 2,
             cooldownKey: (q) => sourceSearchKey(q, scope),
             tr: (s) => this.tr(s),
           }),

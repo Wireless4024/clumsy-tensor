@@ -404,6 +404,10 @@ const Conversations = () => {
       this.toolOptions = { ...this.toolPrefs, artifacts: this.currentToolsAllowed && this.toolPrefs.artifacts };
       this.open('reply');
     },
+    replySlider(input, key, value) {
+      const current = value === '' ? this.server.configuration?.effective?.generation?.[key] : value;
+      Object.assign(input, samplingRanges[key], { value: current ?? '' });
+    },
     resetOptions() {
       this.options = replyDefaults(this.active.settings?.max_output_tokens);
       this.toolOptions = toolDefaults();

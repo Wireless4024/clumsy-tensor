@@ -303,13 +303,32 @@ const Catalog = () => {
         () => this.textEdited(),
         'text',
         {
-          common: ['overrides.max_seq_len', 'offline', 'generation'],
+          sections: [
+            {
+              title: 'Model & loading',
+              common: ['overrides.device', 'offline', 'images'],
+              advanced: [
+                'overrides.revision', 'overrides.subfolder', 'overrides.spec_type', 'overrides.spec_draft_model',
+                'overrides.spec_draft_n_max', 'adapter', 'adapter_revision', 'cache_dir', 'chat_assets', 'served_model_name',
+              ],
+            },
+            {
+              title: 'Generation',
+              common: ['overrides.max_seq_len', 'generation'],
+              advanced: [
+                'overrides.compaction_max_tokens', 'overrides.lanes', 'overrides.max_batch_tokens',
+                'overrides.max_queued_tokens', 'overrides.prefill_chunk_size', 'overrides.tuning',
+              ],
+            },
+            { title: 'Hardware & memory', common: ['overrides.kv_format', 'overrides.cache_mode'] },
+          ],
           hidden: ['overrides.placement'],
           discovery: this.discovery,
           tr: (s) => this.tr(s),
         },
       );
       form.setCapabilities(this.inspection?.capabilities);
+      form.filter(this.advQuery);
       this.textEdited();
     },
     textEdited() {
@@ -349,10 +368,7 @@ const Catalog = () => {
       this.editSettings({ 'overrides.tuning': { ...form.draft.resolved.overrides?.tuning, mode } });
     },
     filterFields(q) {
-      const el = this.$refs.textFields;
-      for (const field of el.querySelectorAll('.schema-field,.schema-group'))
-        field.hidden = !field.textContent.toLowerCase().includes(q.toLowerCase());
-      if (q) for (const details of el.querySelectorAll('details')) details.open = true;
+      form?.filter(q);
     },
     get advOverrideCount() {
       return (

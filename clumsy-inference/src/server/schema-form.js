@@ -4,6 +4,13 @@
 // which structuredClone deliberately rejects; JSON copying also handles those.
 function copyJson(value) { return value === undefined ? undefined : JSON.parse(JSON.stringify(value)); }
 
+// Convenient drag ranges, not validation limits. The number input owns the
+// exact value, including temperatures above 2 and very small positive top p.
+const samplingRanges = {
+  temperature: { min: 0, max: 2, step: 0.01 },
+  top_p: { min: 0.001, max: 1, step: 0.001 },
+};
+
 // A draft stores only explicit intent. Resolved values are display hints, never
 // silently copied into overrides when a different setting changes.
 class SchemaDraft {
@@ -123,6 +130,7 @@ class SchemaForm {
   }
   reveal(input) {
     for (let parent = input.parentElement; parent; parent = parent.parentElement) {
+      if (parent.matches(".schema-field, .schema-group, .schema-section")) parent.hidden = false;
       if (parent.tagName === "DETAILS") parent.open = true;
     }
   }
@@ -146,17 +154,20 @@ class SchemaForm {
       for (const detail of this.element.querySelectorAll("details[id]")) disclosures.set(detail.id, detail.open);
       for (const input of this.element.querySelectorAll("input, textarea, select")) {
         if (!input.disabled && input.validity && !input.validity.valid) {
-          unfinished.set(input.id, { value: input.value, checked: input.checked, error: input.validationMessage });
+          // Let the browser re-evaluate native validity against the new model's limits.
+          const error = input.validity.customError ? input.validationMessage : "";
+          unfinished.set(input.id, { value: input.value, checked: input.checked, error });
         }
       }
     }
     this.destroy(); this.element.replaceChildren(); this.lists = []; this.pickers = [];
-    if (Array.isArray(this.options.common)) this.grouped();
+    if (this.options.sections || this.options.common) this.grouped();
     else this.object(this.element, this.draft.schema, [], false);
     this.refreshChoices();
     for (const detail of this.element.querySelectorAll("details[id]")) {
       if (disclosures.has(detail.id)) detail.open = disclosures.get(detail.id);
     }
+    if (this.query) this.filter(this.query);
     for (const input of this.element.querySelectorAll("input, textarea, select")) {
       const previous = unfinished.get(input.id);
       if (previous && !input.disabled) {
@@ -184,26 +195,78 @@ class SchemaForm {
       }
     };
     collect(this.draft.schema, []);
+    if (!this.options.sections) return this.section(this.element, fields, this.prefix, this.options.common);
+    const sections = this.options.sections.map(({ title, common, advanced }) => {
+      const panel = this.node("section", null, "schema-section");
+      panel.append(this.node("h3", title));
+      this.element.append(panel);
+      return { panel, common, advanced, fields: [] };
+    });
+    // The last section catches unlisted fields, including new server options.
+    for (const field of fields) {
+      const section = sections.find(s => !s.advanced || s.common.includes(field.key) || s.advanced.includes(field.key));
+      section.fields.push(field);
+    }
+    sections.forEach(({ panel, fields, common }, i) => this.section(panel, fields, `${this.prefix}-${i}`, common));
+  }
+  section(parent, fields, prefix, keys) {
     const selected = new Set(), common = this.node("div", null, "schema-common-fields");
-    for (const key of this.options.common) {
+    for (const key of keys) {
       for (const field of fields) {
         if ((field.key === key || field.key.startsWith(key + ".")) && !selected.has(field.key)) {
           this.field(common, field.raw, field.path, field.required, false); selected.add(field.key);
         }
       }
     }
-    if (selected.size) this.element.append(common);
+    if (selected.size) parent.append(common);
     const advanced = fields.filter(field => !selected.has(field.key));
     if (!advanced.length) return;
     const disclosure = this.node("details", null, "schema-advanced");
-    disclosure.id = this.prefix + "-advanced";
+    disclosure.id = prefix + "-advanced";
     const summary = this.node("summary", "Advanced settings");
     const custom = advanced.filter(field => !this.isInherited(this.draft.shape(field.raw), this.draft.get(field.path))).length;
     if (custom) summary.append(this.node("span", custom + " " + this.tr(custom === 1 ? "override" : "overrides"), "schema-override-count"));
     disclosure.append(summary);
     const contents = this.node("div", null, "schema-advanced-fields");
     for (const field of advanced) this.field(contents, field.raw, field.path, field.required, false);
-    disclosure.append(contents); this.element.append(disclosure);
+    disclosure.append(contents); parent.append(disclosure);
+  }
+  filter(query) {
+    this.query = query.toLowerCase();
+    for (const section of this.element.querySelectorAll(".schema-section")) {
+      const matchesSection = section.querySelector("h3").textContent.toLowerCase().includes(this.query);
+      const fields = section.querySelectorAll(":is(.schema-common-fields,.schema-advanced-fields) > *");
+      for (const field of fields) field.hidden = !matchesSection && !field.textContent.toLowerCase().includes(this.query);
+      section.hidden = !Array.from(fields).some(field => !field.hidden);
+      const advanced = section.querySelector("details");
+      if (advanced && query && advanced.querySelector(".schema-advanced-fields > :not([hidden])")) advanced.open = true;
+    }
+  }
+  number(parent, input, path, title) {
+    const context = path.join(".") === "overrides.max_seq_len";
+    let range;
+    if (context && this.capabilities?.model_max_seq_len >= Number(input.min)) {
+      input.max = Math.min(this.capabilities.model_max_seq_len, input.max || Infinity);
+      range = { min: input.min, max: input.max, step: input.step };
+    } else if (path[0] === "generation") range = samplingRanges[path[1]];
+    if (!range) return parent.append(input);
+
+    const pair = this.node("div", null, "number-slider");
+    const slider = this.node("input");
+    slider.type = "range"; slider.id = input.id + "-slider"; slider.disabled = input.disabled;
+    slider.setAttribute("aria-label", this.tr(title));
+    Object.assign(slider, range, { value: input.value });
+    input.addEventListener("input", () => { slider.value = input.value; });
+    slider.addEventListener("input", () => {
+      input.value = slider.value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    pair.append(slider, input); parent.append(pair);
+    if (context) {
+      const limit = this.tr("Model limit: {max}").replace("{max}", input.max);
+      const automatic = this.capabilities.default_max_seq_len;
+      parent.append(this.node("small", automatic == null ? limit : `${limit} · ${this.tr("Automatic")}: ${automatic}`));
+    }
   }
   object(parent, raw, path, disabled) {
     const schema = this.draft.shape(raw);
@@ -214,7 +277,9 @@ class SchemaForm {
     }
   }
   field(parent, raw, path, required, disabled) {
-    const schema = this.draft.shape(raw), title = schema.title || path.at(-1).replaceAll("_", " ").replace(/^./, c => c.toUpperCase());
+    const schema = this.draft.shape(raw);
+    const title = schema.title || (path[0] === "generation" && path.length === 1 ? "Sampling defaults"
+      : path.at(-1).replaceAll("_", " ").replace(/^./, c => c.toUpperCase()));
     const explicit = this.draft.get(path), inherited = this.draft.get(path, true);
     const automaticValue = this.automaticValue(schema), inheritedValue = inherited ?? automaticValue;
     const nullMeaning = schema["x-null"];
@@ -295,7 +360,8 @@ class SchemaForm {
         heading.id = `${id}-label`; input.setAttribute("aria-labelledby", heading.id);
         const valueLabel = this.node("label", null, "checkbox schema-boolean"); valueLabel.htmlFor = id;
         valueLabel.append(input, this.node("span", "Enabled")); wrapper.append(valueLabel);
-      } else wrapper.append(input);
+      } else if (input.type === "number") this.number(wrapper, input, path, title);
+      else wrapper.append(input);
       if (typeof SourcePicker !== "undefined" && ["source", "device"].includes(schema["x-widget"])) {
         const device = schema["x-widget"] === "device";
         const request = device ? async query => (this.discovery?.devices || []).filter(item =>
