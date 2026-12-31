@@ -43,8 +43,12 @@ For an opt-in BF16 training projection over F32 parameters, use the
 [projection autocast scope](../../../docs/src/tensors/precision-contracts.md#opt-in-bf16-projection-autocast)
 around forward and loss, not backward or the optimizer step.
 
-Native eligible GGML activation products share Tensor's `do_tuning` scope with
-F32 GEMM. Follow [packed GGML selection](../../../docs/src/kernels/packed-ggml.md)
+Use Tensor's `do_tuning` for eligible native GGML products, binary maps and
+[dense GEMM](../../../docs/src/kernels/autotune.md#dense-matrix-products).
+On CUDA and HIP, Clumsy can time F16, BF16, raw FP8 and explicitly permitted
+TF32 products. The default `Heuristic` reuses a saved winner or selects a
+kernel without timing.
+Follow [packed GGML selection](../../../docs/src/kernels/packed-ggml.md)
 for complete pack/compute/reduction recipes and route-specific numerical checks.
 Keep physical F32 reconstruction, format/layout admission and cotangent fallback
 explicit. `without_tuning` bypasses enrollment; effort 0 may reuse a saved winner.

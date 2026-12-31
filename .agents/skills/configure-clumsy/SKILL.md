@@ -68,23 +68,19 @@ dots is different from nested objects. Follow the existing Cargo
 | `clumsy.math.policy` | `Full` / `Approx` default operation policy in [ops.rs](../../../clumsy-compute/src/ops.rs) |
 | `clumsy.math.sqrt.policy` | Operation-specific policy with declared fallback in [ops/sqrt.rs](../../../clumsy-compute/src/ops/sqrt.rs) |
 | `clumsy.numerical.policy` | `Pytorch` / `Accuracy` / `Fast` algorithm selection; distinct from Full/Approx |
-| `clumsy.gemm.mode` | `Mma` / `Alu` custom dense GEMM selection in [nn.rs](../../../clumsy-compute/src/nn.rs) |
 | `clumsy.layout.inline_rank` | Inline metadata capacity in [dynamic.rs](../../../clumsy-compute/src/dynamic.rs), not maximum Tensor rank |
 | `clumsy.transfer.cache_mib` | Retained host MiB per CUDA/HIP owner in [staging.rs](../../../clumsy-tensor/src/device/staging.rs); [rebuild the host](../../../docs/src/kernels/build-configuration.md#ordinary-gpu-transfer-cache) |
 
-For a focused CPU setting/behavior check:
+To check that a build accepts a setting:
 
 ```sh
-CLUMSY_CONFIG_SET='clumsy.gemm.mode=Alu' \
-  cargo test --locked -j 2 -p clumsy-tensor \
-  --no-default-features --test gemm_policy -- --nocapture
+CLUMSY_CONFIG_SET='clumsy.fp16.fma.policy=Approx' \
+  cargo check --locked -p clumsy-compute
 ```
 
-[gemm_policy.rs](../../../clumsy-tensor/tests/gemm_policy.rs) reports
-`GEMM_BUILD_CONFIG` and checks a rounding witness. This is CPU evidence, not
-native Alu/Mma performance. An Approx selection only uses an approximate leaf
-where implemented; `Mma` does not grant reduced precision. Explicit API flags,
-vendor-library features and `strict-math` have their own documented precedence.
+An Approx selection only uses an approximate leaf where implemented. Explicit
+API flags, vendor-library features and `strict-math` have their own documented
+precedence.
 
 ## Generate a catalog only when useful
 

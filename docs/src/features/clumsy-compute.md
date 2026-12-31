@@ -293,9 +293,8 @@ Two Cargo features do the same kind of thing:
 | `strict-math` | F32 and F64 `Add`, `Sub` and `Mul` and every formula the source marks algebraic, the default activation formulas among them, are evaluated as written. On HIP an F32-to-F16 conversion no longer fuses with the arithmetic before it. Forces `clumsy.math.algebraic_on_accurate` off |
 | `vendor-math` | Selects the vendor column of the [routing](#routing) table on HIP and, unless `CLUMSY_CUDA_PORTABLE_MATH=1` or `CLUMSY_CUDA_PORTABLE=1`, on CUDA. The host is unchanged |
 
-`clumsy.gemm.mode`, `clumsy.quantization.strategy` and
-`clumsy.layout.inline_rank` are compute settings too, but they choose a GEMM
-implementation, a scale search and a layout size, not the result of a scalar
+`clumsy.quantization.strategy` and `clumsy.layout.inline_rank` are compute
+settings too, but they choose a scale search and a layout size, not the result of a scalar
 operation. The build configuration chapter can
 [generate the full catalogue](../kernels/build-configuration.md#generate-a-configuration-catalog).
 
@@ -456,32 +455,73 @@ The [subgroup](../kernels/subgroup.md) chapter and the
 [SPIR-V workgroup memory](../backends/spirv.md#workgroup-memory-and-barriers)
 section explain the mechanisms.
 
+## Matrix tiles
+
+`nn::tile` separates panel loads (`Stage`), arithmetic (`Tile`), combining
+partial products (`Reduction`) and the transformation before the store (`Epilogue`).
+`Accumulate` carries the same fragment across panels. [Scaled FP8](../kernels/alu-gemm.md#scaled-fp8)
+starts each K32 product from zero, even when two products share a K64 panel.
+The epilogue can operate across
+the workgroup and then on each complete register fragment.
+
+On CPU, `Decimal` implements both `Tile` and `Epilogue`. `Identity` stages
+DECIMAL128 or DECIMAL512 values unchanged. Each dot product keeps its
+[wider coefficient and scale](../development/bigdecimal-scientific.md#portable-gemm-contract) local.
+
+Binary [dense products](../kernels/alu-gemm.md) use `Registers` to share row
+and column operands across a grid of `Atom`s. Each lane of `Fma` updates
+a packet of adjacent columns, one scalar FMA per column and K term.
+`mma::Mma<F16>` and `mma::Mma<BF16>` produce a 16×16 F32 tile. With
+[matrix instructions](#instruction-gates), a CUDA warp uses two 16×8 MMA
+instructions and a gfx12 wave32 uses one 16×16 WMMA instruction per 16 K terms.
+For K-contiguous 16-bit B, `mma::Mma<T, f32, true>` reads swizzled K16
+columns. `Identity` normally copies 16 bytes at a time. With a 4-byte
+aligned pitch, `Identity::words` can stage pairs along K, padding missing
+columns, or along N for row-major B, padding whole missing pairs.
+`Identity::masked_words` can also zero the missing half of a final pair.
+HIP can load four K pairs together and interleaves row-major B rows for WMMA.
+On gfx12 wave32, `Mma<BF16>::column_words` forms a B fragment from
+word-aligned row-major pairs directly in registers, without staging.
+`mma::Mma<F16, F16>` uses the same layout with half accumulators. Other
+CUDA and HIP images use `Fma` with 16-bit panels and F32 or F16 register
+fragments, one K term at a time. The CPU emulates the wave32 layout. On
+SPIR-V the entire workgroup cooperates on one BF16 tile; F16 is not exported.
+
+`mma::Mma<f32>` is the TF32 step, not full F32. CUDA uses two 16×8
+instructions per eight K terms. SM8.x rounds both inputs to nearest with
+ties away from zero unless `strict-math` is enabled. The CPU, strict builds
+and later CUDA targets round ties to even. Accumulators remain F32.
+For transposed B on CPU and CUDA, `mma::Mma<f32, f32, true>` and
+`mma::Mma<F16, F16, true>` keep K16 groups contiguous within each column.
+The TF32 matrix load preserves each 32-bit word before input rounding.
+
+For [raw](../kernels/alu-gemm.md#raw-fp8) and scaled FP8, `mma::Mma<T, A>` consumes
+32 K terms of `F8E4M3FN` or `F8E5M2` per GPU step. Each column of B is
+staged in K16 packets. On CUDA and CPU, transposed B tiles that stage K64
+use `mma::Mma<T, A, true>` to group four packets per column in a swizzled
+row. CUDA supports F32 and F16 accumulators at the PTX levels below. HIP uses
+two K16 instructions with F32 accumulators. CPU emulates the packed layout
+in K16 steps with either accumulator.
+Widening GEMM images stage F16 instead and use the ordinary F16 step:
+`mma::Mma<F16, A>` on CUDA and HIP with matching half matrix instructions,
+`Fma` otherwise. This includes F16 WMMA for raw FP8 with F16 sums on
+gfx12 wave32.
+
 ## Matrix atoms
 
-One dense multiply-accumulate step on packed operands. The Software atom is a
-layout and arithmetic reference, not a fast path.
+[Paged attention](../tensors/paged-attention.md), pointwise convolution and
+[weight-only MXFP8](../kernels/alu-gemm.md#weight-only-fp8-and-mxfp8) also use
+packed matrix arithmetic outside `nn::tile`. The `mma` atoms have these
+instruction gates; a software atom follows the same fragment layout.
 
 | Input to accumulator | CUDA | HIP | CPU, SPIR-V |
 | --- | --- | --- | --- |
-| F16 to F32 | Native: `sm_80+` | Software ¹ | Software |
+| F16 to F32 | Native: `sm_80+` | Software | Software |
 | F16 to F16 | Native: `sm_80+` | Software | Software |
-| BF16 to F32 | Native: `sm_80+` | Native: `gfx1200`, `gfx1201` in wave32 | Software ² |
+| BF16 to F32 | Native: `sm_80+` | Native: `gfx1200`, `gfx1201` in wave32 | Software |
 | TF32 | Native: `sm_80+` | Software | Software |
 | FP8 to F32 | Native: `sm_89+` with PTX 8.4 | Native: `gfx1200`, `gfx1201` in wave32 | Software |
 | FP8 to F16 | Native: `sm_89+` with PTX 8.7. With PTX 8.4 to 8.6 the F32 instruction runs and the result is rounded to F16 | Software | Software |
-
-1. The HIP F16 dense product uses whole gfx12 matrix tiles instead of this
-   atom.
-2. The [SPIR-V BF16 GEMM](../backends/spirv.md#bf16-cooperative-matrices) can
-   use KHR cooperative matrices instead. Its opaque subgroup accumulator
-   supports a whole-tile store, not `MatrixEngine`'s per-lane coordinates.
-
-The shared dense worker accepts incomplete activation-row tiles through
-`GemmConfig<Mma<STAGES, true>, ...>`. It zero-fills unavailable A rows and masks
-output stores, retaining full N/K panels, dense supported layouts and alignment.
-`Mma<STAGES>` requires complete M tiles. Native automatic selection additionally
-checks the arithmetic mode, available image entry and device resources; see
-[built-in GEMM routes](clumsy-kernels.md#gemm-routes).
 
 ## Instruction gates
 

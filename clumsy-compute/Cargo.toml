@@ -42,7 +42,7 @@ serde_json.workspace = true
 clumsy-gpu-intrinsics.workspace = true
 
 [features]
-# Compile the CPU GEMM worker without optimization to shorten host builds.
+# Read by no compute source now; dependent manifests still forward it.
 fast-cpu-compile = []
 default = []
 # Opt in to ordinary evaluation of algebraic expressions and preserve AMD F32-to-F16 boundaries.

@@ -46,6 +46,7 @@ fn transformer_inventory() -> Result<()> {
 #[ignore = "requires the all-generated NN inventory and embedded bundle"]
 fn inventory() -> Result<()> {
     use clumsy_kernels::nn::{
+        gemm,
         paged,
         rotary,
         spectral,
@@ -100,6 +101,17 @@ fn inventory() -> Result<()> {
             "clumsy_turboquant_output",
             "blocked: TurboQuant attention lacks the tiled producer",
         ),
+        (
+            gemm::clumsy_gemm_bf16_f32_16x16::TYPED.name(),
+            "kernel only: BF16 product with F32 output",
+        ),
+        (gemm::clumsy_gemm_f32_32x32::TYPED.name(), "matmul and GEMM"),
+        (gemm::clumsy_gemm_f32_64x64::TYPED.name(), "matmul and GEMM"),
+        (gemm::clumsy_gemm_shader_bf16::TYPED.name(), "matmul and GEMM"),
+        (gemm::clumsy_gemm_shader_bf16_coop::TYPED.name(), "matmul and GEMM"),
+        (gemm::clumsy_gemm_shader_f16::TYPED.name(), "matmul and GEMM"),
+        (gemm::clumsy_gemm_shader_e4m3fn::TYPED.name(), "matmul and GEMM"),
+        (gemm::clumsy_gemm_shader_e5m2::TYPED.name(), "matmul and GEMM"),
     ] {
         routes.insert(name.into(), route);
     }
@@ -113,67 +125,11 @@ fn inventory() -> Result<()> {
             }
         }
     }
-    products(&mut routes);
+    encoded_products(&mut routes);
     coverage::verify(&clumsy_kernels::NN, routes, &[], exclusions())
 }
 
-// Count the closed set of product alternatives, not every future export
-// whose name happens to start with matmul. Dense GEMM belongs to #101.
-fn products(routes: &mut Routes<Box<str>>) {
-    routes.insert(
-        "clumsy_matmul_bias_bf16".into(),
-        "blocked: the BF16 bias epilogue lacks shader launch admission (#101)",
-    );
-    let dense = "matmul and GEMM alternatives (#101)";
-    for name in [
-        "gemm_alu_direct_a_bt_f32",
-        "gemm_alu_direct_a_overlap2_f32",
-        "gemm_alu_direct_a_s1_f32",
-        "gemm_alu_shared64_fma_f32",
-        "gemm_alu_splitk_64x128_f32",
-        "gemm_alu_splitk_reduce_f32",
-        "gemm_simt_frag4_64_f32",
-        "gemv_bf16_f32_inline",
-        "gemv_rows_bf16_f32_bt",
-        "matmul_f32",
-        "matmul_f32_f32",
-        "matmul_f32_f32_inline",
-        "matmul_f64",
-        "matmul_f64_f64",
-        "matmul_bf16_f32_coop_inline",
-    ] {
-        routes.insert(format!("clumsy_{name}").into(), dense);
-    }
-    for pair in [
-        "bf16_f32",
-        "f16_f16",
-        "f16_f32",
-        "f8e4m3fn_f16",
-        "f8e4m3fn_f32",
-        "f8e5m2_f16",
-        "f8e5m2_f32",
-        "tf32_f32",
-    ] {
-        let suffixes: &[&str] = match pair {
-            "tf32_f32" => &[],
-            "f16_f32" => &["", "_bt_small", "_inline"],
-            "bf16_f32" | "f8e4m3fn_f32" | "f8e5m2_f32" => &["", "_bt", "_bt_small", "_inline"],
-            _ => &["", "_bt", "_bt_small"],
-        };
-        for suffix in suffixes {
-            routes.insert(format!("clumsy_matmul_{pair}{suffix}").into(), dense);
-        }
-        for tile in ["compact", "deep", "large", "wide", "wide_s1", "wide_u32"] {
-            if (tile == "wide_s1" && !matches!(pair, "bf16_f32" | "f16_f32"))
-                || (tile == "wide_u32" && pair != "bf16_f32")
-            {
-                continue;
-            }
-            for tail in ["", "_m_tail"] {
-                routes.insert(format!("clumsy_matmul_mma_{pair}_{tile}{tail}").into(), dense);
-            }
-        }
-    }
+fn encoded_products(routes: &mut Routes<Box<str>>) {
     for lhs in ["f32", "bf16", "f16"] {
         for weights in ["scaled_f8e4m3fn", "scaled_f8e5m2", "block_scaled_f8e4m3fn"] {
             for decoded in ["f32", "bf16", "f16"] {
@@ -229,14 +185,6 @@ fn exclusions() -> Routes<Box<str>> {
             );
         }
     }
-    for lhs in ["bf16", "f16", "f32"] {
-        for rhs in ["e4m3fn", "e5m2"] {
-            exclude(
-                &format!("matmul_scaled_fp8_{lhs}_{rhs}"),
-                "scaled FP8 GEMM requires the FP8 matrix engine",
-            );
-        }
-    }
     for kind in ["masked", "paged"] {
         exclude(
             &format!("{kind}_backward_bf16"),
@@ -254,10 +202,6 @@ fn exclusions() -> Routes<Box<str>> {
         "dQ conversion requires the producing BF16 matrix engine's fragment layout",
     );
     exclude("fp8_kv_append", "FP8 page append requires a trap on nonfinite input");
-    exclude(
-        "gemm_alu_splitk_fused_vec4_unroll8_f32",
-        "fused split-K requires device-scope release/acquire completion flags",
-    );
     exclude(
         "matmul_bf16_mxfp8_bf16_matrix",
         "MXFP8 requires the BF16 matrix engine and launch-owned scratch",

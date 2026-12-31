@@ -27,7 +27,7 @@ with `rust-src` and `llvm-tools`, and the
 with a C++ compiler. The SDK needs `llvm-link`, `opt` and `llc` with the SPIR-V
 backend. Rustc and the SDK must both use LLVM major 23. Install SPIR-V Tools
 providing `spirv-opt` and `spirv-val` as well.
-For the NN family's BF16 cooperative matrix entry both tools must understand
+A module using BF16 cooperative matrices needs both tools to understand
 `SPV_KHR_bfloat16` (tested with v2026.1; v2025.1 rejects the capability).
 
 `LLVM_CONFIG` selects the SDK configuration tool, defaulting to `llvm-config-23`;
@@ -71,12 +71,10 @@ cargo run --locked -p clumsy-kernels-artifact --features spirv -- \
   --entry clumsy_spirv_tally_atomic_u32 \
   --entry clumsy_spirv_subgroup_exchange_u32 \
   --entry clumsy_spirv_workgroup_workers_u32 \
-  --entry clumsy_matmul_bf16_f32_inline \
   --entry clumsy_rmsnorm_f32_workgroup \
   --entry clumsy_rmsnorm_bf16_workgroup \
   --entry clumsy_sum_all_f32_inline \
   --workgroup-size 64,1,1 \
-  --entry-workgroup-size clumsy_matmul_bf16_f32_inline=256,1,1 \
   --entry-workgroup-size clumsy_rmsnorm_f32_workgroup=256,1,1 \
   --entry-workgroup-size clumsy_rmsnorm_bf16_workgroup=256,1,1 \
   --target-dir "$PWD/target/spirv-example/build" \
@@ -96,7 +94,7 @@ command logs remain under `--target-dir`.
 
 Without an entry filter, the builder discovers every generated wrapper whose packet
 has a shader form. `#[kernel(shader_workgroup = [256, 1, 1])]` declares an
-entry's fixed workgroup size beside its implementation. The matrix product and
+entry's fixed workgroup size beside its implementation. The
 RMSNorm entries above declare 256 invocations; full sum declares 512.
 The number of active workers can be smaller.
 `--entry-workgroup-size ENTRY=X,Y,Z` remains a diagnostic override for a
@@ -179,7 +177,7 @@ An entry is published as an ordered list of records, most native first. Each
 record is one SPIR-V module with its own `requirements`: the SPIR-V version,
 [workgroup storage](#workgroup-memory-and-barriers), the capabilities and
 extensions the module declares, its execution modes other than the workgroup
-size and, for a [BF16 cooperative matrix](#bf16-cooperative-matrices), its
+size and, for a module using [BF16 cooperative matrices](#bf16-cooperative-matrices), its
 `bf16_mma` dimensions `[M, N, K]`. Every record of an entry computes the same
 function over the same bindings, and the
 [WGPU provider](wgpu.md#shader-ownership-and-extension) runs the first one
@@ -201,8 +199,6 @@ lowering follows as the last record, `<entry>.1.spv`, for a device that
 refuses the first. Either form may be missing: `SPIRV_BUILD_NO_PORTABLE` names
 why an entry runs only where its preferred record is granted, and
 `SPIRV_BUILD_NO_PREFERRED` why an entry kept the portable record alone.
-The BF16 matrix entry deliberately emits only a preferred record. Its
-fallback is a separate inline GEMM entry with a different workgroup size.
 
 Receipts record the Int64 policy, preferred capability mask and each record's
 `lowering` profile (`preferred` or `portable`) separately from the requirements
@@ -483,13 +479,10 @@ touches only the selected allocation. Unsupported roots, pointer-recursive
 cycles, dynamic allocations and escaping objects remain outside the profile.
 
 The WASM32 donor can carry `[f32; 2]` as one I64 value. The compiler exposes
-its lane bits and lowers supported loop-carried graphs to words, so
-[`Widen`](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/nn/gemm/arithmetic.rs)
-uses the same `[A; 2]` accumulator on every target. This bit transport does
-not make general I128 arithmetic or arbitrary helper boundaries legal.
-Ordinary U64/U128 storage transport is supported separately. GEMM's four-half
-transfer uses its ordinary U64 load/store on every target; software records
-lower the packing and signed bit extraction to words.
+its lane bits and lowers supported loop-carried graphs to words. This bit
+transport does not make general I128 arithmetic or arbitrary helper boundaries
+legal. Ordinary U64/U128 storage transport is supported separately; software
+records lower the packing and signed bit extraction to words.
 
 ## Pointers chosen between two resources
 
@@ -918,63 +911,21 @@ lane-local callbacks are written as for the other devices. The example's
 `clumsy_spirv_workgroup_workers_u32` entry runs both types with each power of
 two from 1 to 64 workers in a workgroup of 64.
 
-The nn family's `clumsy_matmul_<type>_f32_inline` entries for `f32`, `bf16`,
-`f16`, `f8e4m3fn` and `f8e5m2` accumulate matrix products in F32 with the
-[dense GEMM](../kernels/alu-gemm.md)'s staged tile. A workgroup of 256
-workers owns one 64 by 128 tile of the output, stages 16 terms of the
-contraction at a time in 3,328 bytes (FP8), 6,400 bytes (F16 or BF16) or 12,544 bytes (F32) of
-workgroup memory and keeps its sums
-in F32 until the store. The native entries size that scratch at launch; a
-shader declares it with `shared_memory!`, since its workgroup storage is
-fixed when it is built. The tile takes one product whose left operand is
-dense and row-major and whose right operand is dense and either row-major or
-transposed, stored `[n, k]` as a weight kept `[out, in]` is. It stages the
-transposed form only under an output of at least one whole tile, the bound
-the shared tile sets for that form. A batch or any other layout takes the
-reference worker, one output element to an invocation, in the same shader.
-Its packet,
-[`InlineMatmulArgs`](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/nn/src/arguments.rs),
-holds 32-bit dimensions and strides and up to four batch axes inline, where
-the native packet keeps them in a table of 64-bit words that a shader packet
-cannot carry. `PreparedMatmul::bind_inline` binds a batch in its simplest
-form: an axis of one matrix is dropped, neighbouring axes that are
-contiguous in both operands become one, and a stack of rows against one
-shared matrix becomes a single product with more rows, which takes the tile
-when that matrix is one the tile reads. The admission refuses an empty
-output, batch axes kept in a table, more than four of them, an axis of no
-matrices, a batch count the axes do not hold and an output or operand extent
-of 2^31 bytes or more. The first BF16 record declares `SignedZeroInfNanPreserve` for
-32-bit floats and the second is portable; both convert BF16 through the
-shared codec, with its integer representation lowered by the compiler.
-
-Under `Fast`, Tensor can instead bind that packet to `clumsy_gemv_bf16_f32_inline`
-for a single activation row against transposed weights. This entry shares the
-[cooperative BF16 GEMV](../kernels/alu-gemm.md#cooperative-bf16-gemv) reduction,
-so F32 additions need not follow K order. If either view fails its alignment
-check or the provider lacks the entry, the ordinary inline product still applies.
-
-For an [encoded right operand](../features/clumsy-tensor.md#matmul-routes),
-Tensor first reconstructs the weight with a GGML or scaled FP8 decoder.
-When the reconstruction and activation dtypes differ, the product widens
-both to F32, then converts the result to the activation dtype. This path
-does not multiply the packed codes.
-
 ### BF16 cooperative matrices
 
-Under `Fast`, `clumsy_matmul_bf16_f32_coop_inline` can take one nonempty
-dense `[M,K]` activation matrix and transposed weights stored as `[N,K]`
-after batch simplification. All three dimensions must be multiples of 16,
-both inputs 16-byte aligned and the output 4-byte aligned. A 64-invocation
-workgroup computes up to two 16×16 tiles using whole hardware subgroups.
-Each subgroup holds its F32 accumulator across the K panels. The workgroup
-rounds the results to BF16 once, using 2 KiB of scratch. The device chooses
-the order of accumulation, so the result can differ from the ALU product.
+The builder reflects a non-saturating subgroup BF16 × BF16 + F32 → F32
+operation from validated SPIR-V, including its dimensions, and publishes them
+as the record's `bf16_mma` requirement; `#[kernel]` needs no feature list. Such
+a record has no WGSL translation. The [dense products](../kernels/alu-gemm.md)
+`clumsy_gemm_bf16_f32_16x16` and `clumsy_gemm_shader_bf16_coop` require
+the 16×16×16 shape. One hardware
+subgroup performs each step on the staged panels. The workgroup exchanges
+the accumulator through shared memory because KHR leaves its lane layout
+unspecified. No particular mapping of invocation IDs to lanes is required.
 
-The builder reflects one non-saturating subgroup BF16 × BF16 + F32 → F32
-operation from the validated SPIR-V, including its dimensions; `#[kernel]`
-needs no feature list. This record has no WGSL translation. Without a
-[matching Vulkan device](wgpu.md#shader-ownership-and-extension), or when
-the packet does not fit, Tensor keeps the ordinary inline route.
+Use SPIRV-Tools with `SPV_KHR_bfloat16` support for these entries. Version
+2026.1 works; 2025.1 rejects capability 5116. Set `SPIRV_OPT` and `SPIRV_VAL`
+to select the matching optimizer and validator.
 
 ### RMSNorm workgroups
 
@@ -1077,7 +1028,7 @@ into scoped atomic instructions.
 | `Memory` atomics on U32 words | Load, store and read-modify-write on writable storage and workgroup words; see [atomics](#atomics) |
 | `SubgroupValue` collectives | 32 logical lanes: hardware subgroup operations in the record lowered for `subgroup`, workgroup memory and barriers in the portable record; see [logical and hardware subgroups](#logical-and-hardware-subgroups) |
 | `workgroup::Workgroup` and `WorkgroupValue` | One item's state, or one logical subgroup's local value, in each invocation; see [work-items and workgroup values](#work-items-and-workgroup-values) |
-| Matrix product | [Shared ALU workers](../features/clumsy-kernels.md#shared-execution-shader-builds), [NN MMA tiles](../features/clumsy-kernels.md#additional-nn-matrix-shader-builds) and [GGML packed products](../features/clumsy-kernels.md#ggml-shader-entries). Each record retains its arithmetic capabilities, storage requirements and packet/tile contract; standalone qualification does not enable Tensor WGPU routes |
+| Matrix product | [Dense F32 and BF16 products](../features/clumsy-kernels.md#additional-nn-matrix-shader-builds) and [GGML packed products](../features/clumsy-kernels.md#ggml-shader-entries). Each record retains its arithmetic capabilities, storage requirements and packet/tile contract; standalone qualification does not enable Tensor WGPU routes. |
 | GGML decode | Blocks of every GGML format to dense F32, F16 or BF16 values, with flat or inline axes, through the ggml family's dequantize entries |
 | Random fills, dropout and FP8 codecs | [Data shader entries](../features/clumsy-kernels.md#data-shader-entries), workgroup requirements and WGSL limits. For Tensor WGPU see [random fills and dropout](../features/clumsy-tensor.md#random-numbers) and [scaled FP8 encoding and decoding](../features/clumsy-tensor.md#quantized-storage) |
 | Compare-exchange, eight-byte atomics, `SubgroupValue::sync` and the raw scalar `subgroup::*` collectives | Explicit unsupported markers, rejected by final validation |
@@ -1219,19 +1170,6 @@ The test `workgroup_workers_and_values_run_in_both_records` runs both records
 under the same conditions. It compares the six words of every invocation of
 three rows with a plain loop, for 1, 2, 4, 8, 16, 32 and 64 workers, with a
 tail and a workgroup past the rows that may write nothing.
-
-The matrix product's test, `matmul_bf16_inline_matches_a_scalar_product_in_both_records`, hands the driver each of
-the entry's two records as built. It compares every output byte, with guard
-elements before and after, against a fused multiply-add in the contraction's
-order rounded once to BF16: products that fill one tile, overhang it in each
-direction, fit inside a fragment of one and span several, then an exact
-tile, overhanging edges and several tiles with a transposed right operand,
-then a transposed operand under an output smaller than a tile, padded rows and an empty contraction through the reference
-worker.
-Batches follow through the packet's inline axes: one in both operands, one
-that shares each operand in turn, and two axes of which each operand follows
-one. Each runs with one workgroup, with three and with the grid its admission
-asks for, since either worker strides over its work.
 
 A passthrough module keeps the binding numbers it was built with, while WGPU
 numbers the entries of a Vulkan bind group layout densely. A layout for such a

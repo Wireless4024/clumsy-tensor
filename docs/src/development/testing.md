@@ -159,8 +159,8 @@ naming the cases; that is not a suite pass.
 On a CUDA card from `sm_80` to `sm_88`, `cuda-math` runs without the tests that
 need `sm_89` and is reported unverified when the rest pass: an image for an
 older processor
-[does not export](../kernels/alu-gemm.md#native-mma-policy-and-launch-tuning)
-FP8 attention or the larger FP8 matrix tiles. Among the targets this case runs,
+[does not export FP8 attention](../tensors/paged-attention.md#scaled-fp8-attention).
+Among the targets this case runs,
 a CUDA device test that calls them carries `cuda_sm89_` in its name, which is
 what the suite skips, and the `fp8_attention` target has no other CUDA device
 test. Below `sm_80` the case does not run and is reported unverified: its

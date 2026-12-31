@@ -374,6 +374,7 @@ pub unsafe fn clumsy_turboquant_output(args: TransformArgs<f32, BF16>) {
 }
 
 #[clumsy_compute::kernel(launch=tiled_transform_plan, max_threads=128, min_blocks=4,
+                        cuda_requires=cfg(target_feature="sm_80"),
                         shader_exclude="tiled rotation requires the native TF32 matrix engine")]
 /// # Safety
 /// Same mapped-region requirements as clumsy_turboquant_query. Native calls
@@ -386,6 +387,7 @@ pub unsafe fn clumsy_turboquant_query_tiled(args: TransformArgs<BF16, f32>) {
 }
 
 #[clumsy_compute::kernel(launch=tiled_transform_plan, max_threads=128, min_blocks=4,
+                        cuda_requires=cfg(target_feature="sm_80"),
                         shader_exclude="tiled rotation requires the native TF32 matrix engine")]
 /// # Safety
 /// Same mapped-region, launch and TF32 arithmetic contract as the tiled query

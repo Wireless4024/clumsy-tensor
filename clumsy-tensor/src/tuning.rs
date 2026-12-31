@@ -13,8 +13,6 @@ pub use clumsy_kernels::autotune::profile::{
 };
 
 mod profiles;
-#[cfg(any(feature = "cuda", feature = "hip"))]
-pub(crate) use profiles::execute;
 pub use profiles::{
     FamilyProfileReport,
     ModelProfile,
@@ -47,6 +45,11 @@ pub(crate) use profiles::{
     current_profile_site,
     observe,
     unenrolled,
+};
+#[cfg(any(feature = "cuda", feature = "hip"))]
+pub(crate) use profiles::{
+    dense_outcome,
+    execute,
 };
 
 #[cfg(all(feature = "ggml", any(feature = "cuda", feature = "hip")))]

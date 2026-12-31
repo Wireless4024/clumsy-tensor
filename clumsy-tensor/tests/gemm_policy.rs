@@ -23,35 +23,6 @@ fn numerical_flags_do_not_narrow_unrelated_dtypes() {
     assert_eq!(settings.mode(DType::F8E5M2), Some(GemmMode::FP8F16));
 }
 
-#[test]
-fn gemm_build_selection_is_reachable_without_a_file() {
-    if let Ok(sets) = std::env::var("CLUMSY_CONFIG_SET") {
-        for setting in sets.split(',') {
-            let Some((key, value)) = setting.trim().split_once('=') else {
-                continue;
-            };
-            match key.trim() {
-                "clumsy.gemm.mode" => assert_eq!(
-                    clumsy_compute::nn::GEMM_MODE,
-                    if value.trim() == "Alu" {
-                        clumsy_tensor::GemmKernelMode::Alu
-                    } else {
-                        clumsy_tensor::GemmKernelMode::Mma
-                    },
-                    "CLUMSY_CONFIG_SET must rebuild custom GEMM selection"
-                ),
-                "clumsy.math.ftz" => assert_eq!(
-                    clumsy_compute::math::FTZ,
-                    value.trim() == "On",
-                    "CLUMSY_CONFIG_SET must apply multiple independent keys"
-                ),
-                _ => {}
-            }
-        }
-    }
-    println!("GEMM_BUILD_CONFIG mode={:?}", clumsy_compute::nn::GEMM_MODE);
-}
-
 #[clumsy_compute_macros::test]
 async fn cpu_fp32_uses_canonical_fma() {
     // (-1*1) + ((1+eps)*(1-eps)) rounds to zero under two-step mul/add,
@@ -214,7 +185,7 @@ async fn native_cuda_dispatch_selects_tf32_once_or_falls_back() {
             "TF32 excessive error for shape ({m},{n},{k})"
         );
     }
-    // Non-tile-aligned shapes fall back to full-F32 arithmetic without OOB reads.
+    // Exact inputs agree with full F32 even at a tile boundary.
     let a = Tensor::from_slice(&vec![1f32; 96 * 96], &[96, 96])
         .unwrap()
         .to_device(&cuda)

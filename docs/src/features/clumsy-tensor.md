@@ -462,7 +462,7 @@ the saved left operand's transpose, including eligible genuine batches. This
 preparation applies on CUDA without `cublaslt` and HIP without `hipblaslt`, when
 the saved operand and working cotangent have row-major matrix axes and enough
 useful output work for the queried device. The activation-sized temporary opens
-the existing Shared64 route; its recorded Tensor copy preserves graph-gradient
+the row-major GEMM path; its recorded Tensor copy preserves graph-gradient
 dependencies. Batch reductions and retained-gradient publication remain with
 their existing owners. The same preparation owner defines the layout and work
 boundary.
@@ -477,7 +477,7 @@ contraction panels, batched products and smaller work retain the established
 encoded-entry or decoded fallback and final cotangent conversion.
 
 F32 contractions with dense row-major A and dense row-major or transposed B
-can use the native [batched Shared64 route](clumsy-kernels.md#batched-f32-policy),
+can use [batched GEMM](../kernels/alu-gemm.md#launch-packet),
 including eligible activation adjoints. Their existing batch metadata supplies
 distinct or broadcast operand origins and preserves the logical batch shape.
 
@@ -665,17 +665,21 @@ BF16 path the epilogue adds bias before output conversion. Otherwise the
 contracts both apply. Encoding, decoding and packed byte I/O live in
 `clumsy_tensor::quantized`.
 
-[`Linear::with_activation`](../models/modules.md#sequential-models) uses
-`operation::Projection`. Untracked dense F32/F64 CPU products can apply column
-bias and activation before the output store. Other routes use the underlying
-matrix, bias and activation operations with their usual support limits.
+On CUDA and HIP, dense BF16 `matmul` and `gemm` can use
+[`Fast` split K](../kernels/alu-gemm.md#split-k-for-bf16) when not using a
+vendor library. The device retains F32 workspace on its stream. Regrouping
+can change the result, with or without bias. Warm the product before native
+graph capture to reuse that workspace on replay.
 
-WGPU accepts four batch axes after simplification. Dense operands whose
-strides prevent merging can pack on the device without expanding broadcasts.
-Alternating broadcasts that still need more than four axes are unsupported.
-Under `Fast`, aligned BF16 products with transposed weights can use
+[`Linear::with_activation`](../models/modules.md#sequential-models) uses
+`operation::Projection`, which applies the activation after the matrix
+product and any bias, with the usual support limits of each operation.
+
+WGPU reads batch sizes and strides from a separate buffer, so alternating
+broadcasts do not need to fit an inline axis list. Under `Fast`, BF16
+products with an even output width and word-aligned output can use
 [Vulkan cooperative matrices](../backends/spirv.md#bf16-cooperative-matrices)
-instead of the inline ALU product. Accumulation order can differ.
+instead of the portable product. Accumulation order can differ.
 WGPU records dense products when the required casts, transposed
 products and batch reductions fit the device. Gradients default to F32.
 An explicit BF16 gradient rounds **after** the F32 product and batch reduction.
@@ -1048,7 +1052,7 @@ There is no nested `vmap` and no `vmap` over an arbitrary closure.
 | Family | CPU | CUDA and HIP | WGPU |
 | --- | --- | --- | --- |
 | Binary maps | Not tuned | Tuned | Not tuned |
-| F32 matmul, without batch axes | Not tuned | Tuned | Not tuned |
+| [Dense matmul](../kernels/alu-gemm.md) | Not tuned | [F16, BF16, raw FP8, opt-in TF32 when available](../kernels/autotune.md#dense-matrix-products), after vendor routing | Not tuned |
 | Packed GGML matmul, with `ggml` | Not tuned | Tuned | Not tuned |
 | BF16 RMSNorm | Not tuned | Not tuned | [Multirow SPIR-V with pass timestamps](../backends/wgpu.md#bf16-rmsnorm-tuning) |
 | Everything else | Not tuned | Not tuned | Not tuned |

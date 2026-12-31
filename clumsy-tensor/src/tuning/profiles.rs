@@ -49,26 +49,24 @@ pub struct ProfileSite {
     group: usize,
 }
 
-/// The numerical path actually reached. `Matmul` describes a successful matrix
-/// operation without an enrolled GEMM/packed selection, not an alternative tuner.
+/// The numerical path actually reached. `Matmul` includes dense products and
+/// other matrix operations without an enrolled packed selection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(usize)]
 pub enum ProfileFamily {
     Unary,
     Binary,
     Matmul,
-    GemmF32,
     PackedMatmul,
     Reduce,
     Data,
     Other,
 }
-const FAMILY_COUNT: usize = 8;
+const FAMILY_COUNT: usize = 7;
 const FAMILIES: [ProfileFamily; FAMILY_COUNT] = [
     ProfileFamily::Unary,
     ProfileFamily::Binary,
     ProfileFamily::Matmul,
-    ProfileFamily::GemmF32,
     ProfileFamily::PackedMatmul,
     ProfileFamily::Reduce,
     ProfileFamily::Data,
@@ -875,8 +873,7 @@ fn update(context: &ProfileContext, family: ProfileFamily, change: impl Fn(&mut 
 fn mark_selection(family: ProfileFamily) {
     INVOCATION.try_with(|invocation| {
         if invocation.family == family
-            || (invocation.family == ProfileFamily::Matmul
-                && matches!(family, ProfileFamily::GemmF32 | ProfileFamily::PackedMatmul))
+            || (invocation.family == ProfileFamily::Matmul && family == ProfileFamily::PackedMatmul)
         {
             invocation.selection.set(Some(family));
         }
@@ -899,6 +896,12 @@ fn record_selection_at(
         state.prediction_coordinate = matches!(provenance, ProfileProvenance::Prediction { .. }).then_some(coordinate);
     });
     mark_selection(family);
+}
+#[cfg(any(feature = "cuda", feature = "hip"))]
+pub(crate) fn dense_outcome(provenance: ProfileProvenance) {
+    if let Some(context) = active_context() {
+        record_selection(&context, ProfileFamily::Matmul, provenance);
+    }
 }
 #[cfg(all(feature = "ggml", any(feature = "cuda", feature = "hip")))]
 pub(super) fn packed_outcome(provenance: ProfileProvenance) {

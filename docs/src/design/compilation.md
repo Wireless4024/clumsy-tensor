@@ -104,7 +104,7 @@ This separates three stages:
 | Device/module setup | GPU facts and resource usage of the actual compiled kernel. |
 | Submission | The host evaluates the export-owned policy for the requested work and validates the resulting launch. |
 
-For example, `GemmConfig<E, T, const SHAPE: Shape>` specializes tile dimensions
+For example, [dense GEMM](../kernels/alu-gemm.md#tiled-products) specializes tile dimensions
 and shared-memory requirements at compilation. Export wrappers fix that shape;
 it is not a device-side runtime argument. The host launch policy is a separate
 calculation and can still use the workload and actual GPU resources.

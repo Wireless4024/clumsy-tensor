@@ -291,8 +291,8 @@ single kernel's tuning result does not qualify a default for every family.
 
 ## Lessons from shared attention
 
-- Keep loop-unrolling policy independent of inlining. The shared
-  `MatrixEngine::for_each` / `for_each_mut` traversal policy does not require
+- Keep loop-unrolling policy independent of inlining. A shared
+  `const UNROLL: bool` traversal policy does not require
   outlining the implementation or its callback adapters. AMD's PV loop can stay
   rolled while CUDA retains full unrolling, without duplicating the algorithm.
 - An AMD storage fix need not improve CUDA. Check its effect when CUDA hardware

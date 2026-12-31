@@ -172,17 +172,12 @@ for backend selection, numerical behavior and inference boundaries.
 | Plain E4M3FN/E5M2 FP8 | No effect | Selects F16 rather than F32 accumulation |
 | BF16 | No effect | No effect |
 
-The dense FP16/plain-FP8 `linalg::gemm` modes are dispatched on CPU, CUDA and HIP;
-[ALU GEMM](../kernels/alu-gemm.md#native-mma-policy-and-launch-tuning) owns the
-accumulator policy.
-Custom F32 TF32 uses `cvt.rn.tf32.f32` with `mma.sync.m16n8k8...f32` and FP32 output,
-not an IEEE-exact or TF32x3 GEMM. Vendor TF32 uses its native conversion. Eligible dense rank-two CUDA shapes are
-routed to one statically specialized 64x64 or 64x128 tiled kernel; other
-shapes/backends use the original full-F32 reference. Tile shape is chosen on
-the host from a measured SM89 policy, not inside the per-K MMA loop. The same
-MMA atom has a CPU oracle. The optimized Tensor path records a first-order
-gradient for tracked inputs; inside a capture session the product takes the
-full-F32 route instead.
+The [dense GEMM kernels](../kernels/alu-gemm.md) implement F16 and raw FP8
+accumulator selection on CPU, CUDA and HIP. The custom CUDA path uses TF32
+when the loaded image supplies it; cuBLASLt uses its own input conversion.
+TF32 retains F32 accumulation, not the full precision of F32 inputs. CPU,
+HIP, WGPU and captured products keep full F32 inputs. The reduced-precision
+Tensor route supports first-order gradients.
 
 ```rust
 use clumsy_tensor::{Gemm, Result, Tensor};

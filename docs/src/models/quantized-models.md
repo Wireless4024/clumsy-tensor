@@ -608,7 +608,7 @@ Linear weights stored as tensorwide-scaled E4M3FN or E5M2 on supported execution
 owners, using AbsMax activation scaling. CUDA devices below SM89 retain
 weight-only matmul by default; an explicit
 [`operation::linalg::scaled_mm`](../tensors/scaled-fp8.md#fp8-weight-computation) runs
-there on software atoms. Each FP8 activation receives the weight's FP8
+there by widening FP8 codes to F16. Each FP8 activation receives the weight's FP8
 format at that matrix boundary; the result keeps the activation dtype. Other
 Linear weights retain their existing arithmetic, including the converter's dense
 tied LM head. The converter's `fp8` option above emits E4M3FN; the execution policy
@@ -617,7 +617,7 @@ also accepts a store prepared with scaled E5M2 weights.
 Imported HF fine-grained configurations select DynamicRows for tensorwide
 E4M3FN weights or DynamicGroups for 128x128 blocks through `Placement::builder`. These explicit
 policies require FP8 execution support and do not use the dequantized
-weight-only fallback; on a CUDA device below SM89 they run software atoms.
+weight-only fallback; on a CUDA device below SM89 they widen FP8 codes to F16.
 Compressed-tensors MXFP8 uses 1x32 weights with ordinary
 matmul and dense activations, including after native state reload.
 

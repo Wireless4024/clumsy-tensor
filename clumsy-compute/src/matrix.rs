@@ -32,11 +32,6 @@ pub use row::{
     Rdna3Bf16,
     Rdna4Bf16,
 };
-#[cfg(any(clumsy_host, clumsy_hip))]
-pub(crate) use row::{
-    HalfOperand,
-    Rdna4Half,
-};
 
 #[inline(always)]
 fn for_each_index<const UNROLL: bool>(len: usize, mut f: impl FnMut(usize)) {

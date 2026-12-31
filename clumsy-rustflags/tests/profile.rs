@@ -224,6 +224,7 @@ fn emitted_cross_backend_capabilities_keep_portable_targets_portable() {
         ("nvptx64", "sm_89", "sm_70,sm_89", "+ptx81", true, true),
         ("nvptx64", "sm_103a", "", "+ptx88", false, false),
         ("amdgpu", "gfx1201", "", "+wavefrontsize32", true, true),
+        ("amdgpu", "gfx1201", "", "+wavefrontsize64", true, true),
         (
             "amdgpu",
             "gfx1201",
@@ -254,7 +255,14 @@ fn emitted_cross_backend_capabilities_keep_portable_targets_portable() {
         let emitted = TargetProfile::from_rustflags(arch, &flags, features, false)
             .emit_cfgs()
             .to_string();
-        for (name, expected) in [("clumsy_half_arithmetic", half), ("clumsy_ocp_fp8_conversion", fp8)] {
+        for (name, expected) in [
+            ("clumsy_half_arithmetic", half),
+            ("clumsy_ocp_fp8_conversion", fp8),
+            (
+                "clumsy_gfx12_wave32_wmma",
+                cpu == "gfx1201" && overrides.starts_with("+wavefrontsize32"),
+            ),
+        ] {
             assert_eq!(
                 emitted.lines().any(|line| line == format!("cargo::rustc-cfg={name}")),
                 expected,

@@ -43,6 +43,21 @@ use clumsy_kernels::nn::paged::{
     },
 };
 
+// CUDA emits the tiled rotations only with native TF32. A filtered image
+// can contain the rotations without any dense matrix-product entries.
+#[cfg(feature = "cuda")]
+struct TiledRotation;
+
+#[cfg(feature = "cuda")]
+impl clumsy_kernels::ImageFact for TiledRotation {
+    type Value = bool;
+
+    fn read(image: &clumsy_kernels::ImageReader<'_>) -> Result<bool> {
+        Ok(image.has_export(c"clumsy_turboquant_query_tiled")?
+            && image.has_export(c"clumsy_turboquant_output_tiled")?)
+    }
+}
+
 /// TurboQuant-MSE paged KV with independent K/V plans, initially K8/V8.
 /// Accepts BF16 model projections. Q is rotated without normalization; centroid
 /// times norm is rounded to BF16 at the matrix-operand boundary. FA2 retains F32
@@ -463,12 +478,7 @@ impl TurboQuantPagedKv {
                     input.numel() as u64,
                     self.dim,
                     device.gpu(),
-                ) && device.with_module(&MODULE, |runtime| {
-                    Ok(runtime
-                        .image_fact::<clumsy_kernels::gemm::DenseMma>()?
-                        .tf32
-                        .uses_matrix())
-                })?
+                ) && device.with_module(&MODULE, |runtime| Ok(*runtime.image_fact::<TiledRotation>()?))?
             }
             _ => false,
         };

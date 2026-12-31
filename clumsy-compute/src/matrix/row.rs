@@ -124,10 +124,8 @@ impl Format for Cdna {
 pub struct RowEngine<F, const L: usize, const HARDWARE: bool>(PhantomData<F>);
 pub type Rdna3Bf16 = RowEngine<Rdna3, 32, true>;
 pub type Rdna4Bf16 = RowEngine<Rdna4, 32, true>;
-#[cfg(any(clumsy_host, clumsy_hip))]
-pub(crate) type Rdna4Half<T> = RowEngine<Rdna4<T>, 32, true>;
 
-#[cfg(any(clumsy_host, clumsy_hip))]
+#[cfg(clumsy_hip)]
 #[inline(always)]
 unsafe fn load_k_packet_lane<const K_FIRST: bool>(
     source: &impl Memory<u8>,
@@ -143,90 +141,6 @@ unsafe fn load_k_packet_lane<const K_FIRST: bool>(
             .offset_elements(offset)
             .load_aligned::<crate::Simd128<u32>>()
             .into_buffer()
-    }
-}
-
-#[cfg(any(clumsy_host, clumsy_hip))]
-impl<T: HalfOperand> Rdna4Half<T> {
-    /// Load eight consecutive K values per lane, for A or column-major B.
-    /// `K_FIRST` selects `[k, column]` rather than `[row, k]` in the byte map.
-    ///
-    /// # Safety
-    /// The complete 16×16 fragment is visible. Each eight-element K group is
-    /// contiguous and 16-byte aligned after applying the byte mapping.
-    #[inline(always)]
-    pub(crate) unsafe fn load_k_packet<const K_FIRST: bool>(
-        source: &impl Memory<u8>,
-        layout: impl Mapping<Input = [usize; 2], Output = usize>,
-        [outer, k]: [usize; 2],
-    ) -> SubgroupValue<[u32; 4], 32> {
-        SubgroupValue::from_fn(
-            #[inline(always)]
-            |lane| unsafe { load_k_packet_lane::<K_FIRST>(source, &layout, [outer, k], lane) },
-        )
-    }
-
-    /// Four interleaved N fragments: lane `x` fetches columns `4*x..4*x+4`
-    /// of each K row. Their accumulator columns must use the same permutation.
-    ///
-    /// # Safety
-    /// The complete 16×64 B panel is visible. Every four-column group is
-    /// contiguous and 8-byte aligned even after applying the LDS mapping.
-    #[inline(always)]
-    pub(crate) unsafe fn load_b_interleaved4(
-        source: &impl Memory<u8>,
-        layout: impl Mapping<Input = [usize; 2], Output = usize>,
-        [k, col]: [usize; 2],
-    ) -> [SubgroupValue<[u32; 4], 32>; 4] {
-        #[inline(always)]
-        fn column<const J: usize>(rows: [u64; 8]) -> [u32; 4] {
-            #[inline(always)]
-            fn pair<const J: usize>(lo: u64, hi: u64) -> u32 {
-                let lo = (lo >> (32 * (J / 2))) as u32;
-                let hi = (hi >> (32 * (J / 2))) as u32;
-                cfg_if::cfg_if! {
-                    if #[cfg(clumsy_hip)] {
-                        // Bytes 0..3 select lo, 4..7 select hi. Each selector packs
-                        // one unchanged halfword from each row into a K pair.
-                        // SAFETY: the native engine requires gfx12 WMMA, which
-                        // also supports this lane-local byte permutation.
-                        unsafe {
-                            clumsy_gpu_intrinsics::amdgpu::perm(
-                                hi,
-                                lo,
-                                if J % 2 == 0 { 0x05040100 } else { 0x07060302 },
-                            )
-                        }
-                    } else {
-                        if J % 2 == 0 { (lo & 0xffff) | (hi << 16) } else { (lo >> 16) | (hi & 0xffff0000) }
-                    }
-                }
-            }
-            [
-                pair::<J>(rows[0], rows[1]),
-                pair::<J>(rows[2], rows[3]),
-                pair::<J>(rows[4], rows[5]),
-                pair::<J>(rows[6], rows[7]),
-            ]
-        }
-        let rows = SubgroupValue::<_, 32>::from_fn(
-            #[inline(always)]
-            |lane| {
-                let x = col + 4 * (lane as usize % 16);
-                let k = k + 8 * (lane as usize / 16);
-                let load = |i| unsafe {
-                    let offset = layout.map_unchecked([k + i, x]);
-                    source.offset_elements(offset).load_aligned::<u64>()
-                };
-                [load(0), load(1), load(2), load(3), load(4), load(5), load(6), load(7)]
-            },
-        );
-        [
-            rows.map(column::<0>),
-            rows.map(column::<1>),
-            rows.map(column::<2>),
-            rows.map(column::<3>),
-        ]
     }
 }
 

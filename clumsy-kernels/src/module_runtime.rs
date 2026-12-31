@@ -362,14 +362,6 @@ impl<'a> ModuleRuntime<'a> {
             Err(e) => Err(e.into()),
         }
     }
-    /// # Safety
-    /// `address` is writable for `words` aligned u32s on this stream.
-    pub(crate) unsafe fn zero_u32(&mut self, address: u64, words: usize) -> Result<()> {
-        // SAFETY: the caller supplies this stream's live, aligned writable
-        // extent; memset enqueues exactly the promised number of u32 cells.
-        dispatch!(self, |_, stream| unsafe { stream.memset_d32(address, 0, words)? });
-        Ok(())
-    }
 }
 
 pub(crate) enum Scratch {

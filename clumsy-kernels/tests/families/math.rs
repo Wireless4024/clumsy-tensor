@@ -1,12 +1,8 @@
-//! NN random generation and matmul, the AdamW optimizer step and a unary VJP on
+//! NN random generation, the AdamW optimizer step and a unary VJP on
 //! the native owners, held against the shared CPU entries and closed forms.
 use super::*;
 use clumsy_compute::memory::Global;
 use clumsy_compute::rng;
-use clumsy_kernels_nn::arguments::{
-    MatmulKernel,
-    WideMatmulArgs,
-};
 use clumsy_kernels_optim::{
     AdamWConfig,
     arguments::AdamWArgs,
@@ -140,132 +136,6 @@ where
         }
     }
     Ok(samples)
-}
-
-fn matmul<T: MatmulKernel + Copy>(
-    runner: &mut Runner,
-    convert: impl Fn(f64) -> T,
-    wide: impl Fn(T) -> f64,
-) -> Result<()> {
-    let width = size_of::<T>();
-    let prefix = 16 + width;
-    for case in 0..6 {
-        let (m, n, k, dims) = match case {
-            0 => (2usize, 2usize, 3usize, vec![]),
-            1 => (3, 7, 5, vec![]),
-            2 => (3, 23, 5, vec![2u64, 2, 2, 1, 1]),
-            3 => (3, 171, 0, vec![]),
-            4 => (0, 7, 5, vec![]),
-            _ => (1, 1, 1, vec![]),
-        };
-        let batches = dims.iter().product::<u64>() as usize;
-        let len = batches * m * n;
-        let lhs_strides = if case == 1 { [1, 5] } else { [k as u64, 1] };
-        let rhs_strides = if case == 1 { [11, 1] } else { [n as u64, 1] };
-        let lhs_span =
-            (m.saturating_sub(1) * lhs_strides[0] as usize + k.saturating_sub(1) * lhs_strides[1] as usize + 1).max(1);
-        let rhs_span =
-            (k.saturating_sub(1) * rhs_strides[0] as usize + n.saturating_sub(1) * rhs_strides[1] as usize + 1).max(1);
-        let mut lhs_batch = vec![0u64; dims.len()];
-        let mut rhs_batch = lhs_batch.clone();
-        if case == 2 {
-            lhs_batch[0] = lhs_span as u64;
-            rhs_batch[1] = rhs_span as u64;
-        }
-        let mut a: Vec<f64> = (0..lhs_span * 2).map(|i| (i % 11) as f64 - 5.).collect();
-        let mut b: Vec<f64> = (0..rhs_span * 2).map(|i| (i % 7) as f64 + 1.).collect();
-        if case == 0 {
-            a[..6].copy_from_slice(&[1., 2., 3., 4., 5., 6.]);
-            b[..6].copy_from_slice(&[7., 8., 9., 10., 11., 12.]);
-        }
-        if case == 5 {
-            a[0] = 0.;
-            b[0] = f64::INFINITY;
-        }
-        let mut expected = Vec::new();
-        for batch in 0..batches {
-            let mut coordinate = batch;
-            let mut a_base = 0;
-            let mut b_base = 0;
-            for axis in (0..dims.len()).rev() {
-                let index = coordinate % dims[axis] as usize;
-                coordinate /= dims[axis] as usize;
-                a_base += index * lhs_batch[axis] as usize;
-                b_base += index * rhs_batch[axis] as usize;
-            }
-            for row in 0..m {
-                for column in 0..n {
-                    let mut sum = 0.;
-                    for inner in 0..k {
-                        sum += a[a_base + row * lhs_strides[0] as usize + inner * lhs_strides[1] as usize]
-                            * b[b_base + inner * rhs_strides[0] as usize + column * rhs_strides[1] as usize];
-                    }
-                    expected.push(sum);
-                }
-            }
-        }
-        if case == 0 {
-            assert_eq!(expected, [58., 64., 139., 154.]);
-        }
-        let a = bytes(&a.into_iter().map(&convert).collect::<Vec<_>>());
-        let b = bytes(&b.into_iter().map(&convert).collect::<Vec<_>>());
-        let mut lhs = padded(prefix + a.len() + 17, 0x53);
-        lhs[prefix..prefix + a.len()].copy_from_slice(&a);
-        let mut rhs = padded(prefix + b.len() + 17, 0x67);
-        rhs[prefix..prefix + b.len()].copy_from_slice(&b);
-        let initial = padded(prefix + len * width + 17, 0xa7);
-        let metadata = bytes(&[dims.clone(), lhs_batch, rhs_batch].concat());
-        let args = WideMatmulArgs::<T> {
-            lhs: Global::new(std::ptr::null()),
-            rhs: Global::new(std::ptr::null()),
-            output: Global::new_mut(std::ptr::null_mut()),
-            len: len as u64,
-            m: m as u64,
-            n: n as u64,
-            k: k as u64,
-            lhs_strides,
-            rhs_strides,
-            axes: Global::new(std::ptr::null()),
-            batch_rank: dims.len() as u64,
-        };
-        let output = runner.dispatch(
-            &clumsy_kernels::NN,
-            T::KERNEL,
-            &[(0, lhs.clone()), (1, rhs.clone()), (2, initial.clone())],
-            &metadata,
-            &[Step { work: len as u64 }],
-            |_, p, axes| WideMatmulArgs {
-                lhs: Global::new((p[0] + prefix) as *const T),
-                rhs: Global::new((p[1] + prefix) as *const T),
-                output: Global::new_mut((p[2] + prefix) as *mut T),
-                axes: Global::new(axes as *const u64),
-                ..args
-            },
-        )?;
-        runner.bytes(&output[0], &lhs, "matmul lhs");
-        runner.bytes(&output[1], &rhs, "matmul rhs");
-        runner.bytes(&output[2][..prefix], &initial[..prefix], "matmul prefix");
-        runner.bytes(
-            &output[2][prefix + len * width..],
-            &initial[prefix + len * width..],
-            "matmul suffix",
-        );
-        for (actual, expected) in output[2][prefix..prefix + len * width]
-            .chunks_exact(width)
-            .zip(expected)
-        {
-            runner.close(
-                wide(read::<T>(actual)),
-                expected,
-                0.,
-                "matmul independent scalar oracle",
-            );
-            if k == 0 {
-                runner.bytes(actual, &bytes(&[convert(0.)]), "empty K positive zero");
-            }
-        }
-    }
-    Ok(())
 }
 
 fn adamw(runner: &mut Runner) -> Result<()> {
@@ -452,8 +322,6 @@ pub fn run(runner: &mut Runner) -> Result<()> {
         normal64,
         2e-12,
     )?;
-    matmul::<f64>(runner, |x| x, |x| x)?;
-    matmul::<f32>(runner, |x| x as f32, f64::from)?;
     adamw(runner)?;
     backward(runner)
 }

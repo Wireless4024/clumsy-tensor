@@ -14,6 +14,7 @@ use clumsy_gpu_driver::{
     DeviceOptions,
 };
 use clumsy_kernels::ModuleRuntime;
+use clumsy_kernels::autotune::ModuleTuning;
 use clumsy_kernels::cuda::{
     CudaContext,
     CudaSlice,
@@ -23,18 +24,8 @@ use clumsy_kernels::{
     Module,
     Modules,
 };
-use clumsy_kernels::{
-    autotune::{
-        ModuleTuning,
-        TuningCache,
-    },
-    gemm::GemmImpl,
-};
 use std::{
-    cell::{
-        OnceCell,
-        RefCell,
-    },
+    cell::RefCell,
     collections::HashMap,
     rc::Rc,
 };
@@ -45,11 +36,12 @@ use std::{
 pub struct CudaDevice(Rc<CudaState>);
 struct CudaState {
     modules: RefCell<Modules<clumsy_gpu_driver::Cuda>>,
+    dense: RefCell<clumsy_kernels::gemm::DenseGemm<clumsy_gpu_driver::Cuda>>,
     layout_axes: RefCell<HashMap<Box<[u64]>, CudaSlice<u64>>>,
     binary_tuning: super::binary::BinaryTuning,
-    gemm_tuning: OnceCell<Rc<RefCell<TuningCache<GemmImpl>>>>,
     #[cfg(feature = "ggml")]
-    packed_tuning: OnceCell<Rc<RefCell<TuningCache<clumsy_kernels::ggml::PackedRecipe>>>>,
+    packed_tuning:
+        std::cell::OnceCell<Rc<RefCell<clumsy_kernels::autotune::TuningCache<clumsy_kernels::ggml::PackedRecipe>>>>,
     staging: super::staging::Staging<clumsy_gpu_driver::Cuda>,
     #[cfg(feature = "cublaslt")]
     cublaslt: RefCell<Option<clumsy_gpu_driver::cublaslt::Handle>>,
@@ -119,11 +111,11 @@ impl CudaDevice {
             #[cfg(feature = "cublaslt")]
             cublaslt: RefCell::new(None),
             modules: RefCell::new(modules),
+            dense: RefCell::new(clumsy_kernels::gemm::DenseGemm::new(stream.clone())),
             layout_axes: RefCell::default(),
             binary_tuning: super::binary::BinaryTuning::default(),
-            gemm_tuning: OnceCell::new(),
             #[cfg(feature = "ggml")]
-            packed_tuning: OnceCell::new(),
+            packed_tuning: std::cell::OnceCell::new(),
             staging: super::staging::Staging::new(stream.clone()),
             stream,
             context,
@@ -229,6 +221,9 @@ impl CudaDevice {
     pub(crate) fn modules(&self) -> &RefCell<Modules<clumsy_gpu_driver::Cuda>> {
         &self.0.modules
     }
+    pub(crate) fn dense_gemm(&self) -> &RefCell<clumsy_kernels::gemm::DenseGemm<clumsy_gpu_driver::Cuda>> {
+        &self.0.dense
+    }
     /// Resolve the module and access its typed tuning records on this thread.
     pub fn module_tuning(&self, module: &Module) -> Result<ModuleTuning> {
         self.modules().borrow_mut().module_tuning(module)
@@ -284,35 +279,6 @@ impl CudaDevice {
             crate::tuning::execute(crate::tuning::ProfileFamily::Binary, rt, cache, &invocation, level)
         })
         .map(|choice| choice.recipe())
-    }
-    pub(crate) unsafe fn gemm_f32(
-        &self,
-        args: &clumsy_kernels::nn::arguments::WideMatmulArgs<f32>,
-    ) -> Result<GemmImpl> {
-        let level = match crate::tuning::requested_policy() {
-            crate::TuningPolicy::Bypass => {
-                // SAFETY: the caller guards the current inputs and disjoint
-                // output; the heuristic prepares and runs one valid NN choice.
-                return self.with_module(&clumsy_kernels::NN, |rt| unsafe {
-                    clumsy_kernels::autotune::execute_heuristic::<GemmImpl>(rt, args)
-                });
-            }
-            crate::TuningPolicy::Enabled(level) => level,
-        };
-        // Resolve the logical NN/family bucket before borrowing the module
-        // runtime. Failed initialization leaves the cell available for retry.
-        let cache = match self.0.gemm_tuning.get() {
-            Some(cache) => cache,
-            None => {
-                let cache = self.module_tuning(&clumsy_kernels::NN)?.cache::<GemmImpl>();
-                self.0.gemm_tuning.get_or_init(|| cache)
-            }
-        };
-        // SAFETY: the caller guards both inputs and the disjoint output on this stream;
-        // all eligible NN candidates compute the same nonbatched F32 product.
-        self.with_module(&clumsy_kernels::NN, |rt| unsafe {
-            crate::tuning::execute(crate::tuning::ProfileFamily::GemmF32, rt, cache, args, level)
-        })
     }
     /// Submit an eligible packed GGML recipe, or leave the product to the caller.
     /// # Safety
@@ -398,7 +364,7 @@ impl CudaDevice {
     #[cfg(feature = "cublaslt")]
     pub(crate) unsafe fn gemm_vendor<T: clumsy_compute::Scalar>(
         &self,
-        args: &clumsy_kernels::nn::arguments::WideMatmulArgs<T>,
+        args: &clumsy_kernels::nn::gemm::GemmArgs<T>,
         metadata: &[u64],
         operation: crate::Gemm,
     ) -> Result<bool> {
@@ -416,7 +382,7 @@ impl CudaDevice {
     #[cfg(feature = "cublaslt")]
     pub(crate) unsafe fn gemm_vendor_bias(
         &self,
-        args: &clumsy_kernels::nn::arguments::WideMatmulArgs<crate::BF16>,
+        args: &clumsy_kernels::nn::gemm::GemmArgs<crate::BF16>,
         bias: *const crate::BF16,
         metadata: &[u64],
     ) -> Result<bool> {
@@ -439,19 +405,19 @@ impl CudaDevice {
         }
     }
     #[cfg(feature = "cublaslt")]
-    pub(crate) unsafe fn gemm_vendor_fp8<T: clumsy_compute::Scalar>(
+    pub(crate) unsafe fn gemm_vendor_fp8<A, T: clumsy_compute::Scalar>(
         &self,
-        args: &clumsy_kernels::nn::fp8::Fp8MatmulArgs<T>,
+        args: &clumsy_kernels::nn::gemm::ScaledFp8Args<A, T>,
         metadata: &[u64],
         format: crate::QuantizedFormat,
     ) -> Result<bool> {
-        if args.len == 0 || args.k == 0 {
+        if args.gemm.len == 0 || args.gemm.k == 0 {
             return Ok(false);
         }
         self.prepare_cublaslt()?;
         let mut owner = self.0.cublaslt.borrow_mut();
         let handle = owner.as_mut().unwrap();
-        // SAFETY: the caller (nn/fp8.rs execute) builds args with Fp8MatmulArgs::new_encoded over
+        // SAFETY: the caller (nn/fp8.rs execute) builds args with encoded views over
         // read-guarded same-device encoded inputs and a fresh output; scales point at those inputs'
         // headers (matmul_scaled_fp8 rejects null/misaligned ones), and the handle uses this stream.
         unsafe { super::vendor::fp8_batches(args, metadata, format, |product| Ok(handle.matmul_scaled_fp8(product)?)) }

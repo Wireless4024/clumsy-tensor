@@ -147,9 +147,9 @@ Repeated growth is not equivalent to quantizing a completed page once.
 
 A CUDA image built for SM89 or later feeds FP8 shared-memory operands to FP8
 matrix instructions when its
-[PTX level](../kernels/alu-gemm.md#native-mma-policy-and-launch-tuning) has them.
-An image for an older processor or level runs the same entries on software
-atoms: slower, and not refused. The shared algorithm
+[PTX level](../features/clumsy-compute.md#instruction-gates) has them.
+An older PTX level on such a processor runs the same entries on software
+atoms. Images for older processors omit these entries. The shared algorithm
 prefers two staging buffers and uses one when shared-memory limits require it.
 The HIP F32 matrix adapter selects
 native E4M3FN WMMA for gfx1200/gfx1201 wave32 code objects with WMMA enabled.

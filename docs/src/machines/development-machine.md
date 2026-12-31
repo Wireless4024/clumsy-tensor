@@ -20,7 +20,7 @@ per second**. All three benchmarks used a Clumsy release build based on
 `cfaf4ecc` with
 [paired recurrent slots](../models/decoding.md#native-decode-replay),
 [RMSNorm with Q8_1 packing](../models/transformers.md#qwen35-native-decode-paths)
-and [cooperative BF16 GEMV for 1–7 rows](../kernels/alu-gemm.md#cooperative-bf16-gemv).
+and cooperative BF16 GEMV for 1–7 rows.
 
 `auto_bench` and `clumsy-inference` used Clumsy's `Fast` numerical policy
 and the same 22 embedded kernel archives. The NVIDIA driver compiled the

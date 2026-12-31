@@ -1,13 +1,14 @@
-//! Reference matrix kernels with one shared CPU/device numerical path.
+//! Neural network kernels with one shared CPU/device numerical path.
 #![no_std]
 #![feature(adt_const_params)]
 #![allow(incomplete_features)]
 #![feature(stmt_expr_attributes)]
 #![cfg_attr(clumsy_cuda, feature(abi_ptx, asm_experimental_arch, loop_hints))]
 #![cfg_attr(clumsy_hip, feature(abi_gpu_kernel, asm_experimental_arch, loop_hints))]
+#![cfg_attr(clumsy_spirv, feature(loop_hints))]
 #![cfg_attr(clumsy_hip, allow(improper_gpu_kernel_arg))]
 
-clumsy_compute::device_runtime!(capabilities = matmul::mma::IMAGE_CAPABILITIES);
+clumsy_compute::device_runtime!();
 
 // Caller-owned CPU arrays retain the packet alignment of GPU shared storage.
 #[cfg(clumsy_host)]
@@ -15,9 +16,7 @@ clumsy_compute::device_runtime!(capabilities = matmul::mma::IMAGE_CAPABILITIES);
 pub(crate) struct Aligned<T>(pub T);
 
 pub mod arguments;
-pub mod exports;
-pub mod fp8;
-pub mod matmul;
+pub mod gemm;
 pub mod paged;
 pub mod quantized;
 pub mod rotary;

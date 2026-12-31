@@ -18,9 +18,9 @@ use clumsy_compute::{
     },
     mma::{
         MmaAtom,
+        Tf32,
         TiledMma,
     },
-    nn::gemm::mma::DenseTf32,
     workgroup::{
         WorkItemDomain,
         WorkgroupValue,
@@ -54,7 +54,7 @@ pub(super) unsafe fn run<I: MemoryValue + CastImpl<f32>, O: MemoryValue, const T
     let columns = dim.div_ceil(COLUMNS);
     let tiles = rows.div_ceil(ROWS) * columns;
     let linear_rows = args.strides[1].checked_mul(u64::from(args.heads)) == Some(args.strides[0]);
-    let mma = TiledMma::<DenseTf32, 2, 4>::new();
+    let mma = TiledMma::<Tf32, 2, 4>::new();
     let al = Layout::strided_bytes([ROWS, PANEL], [PANEL * 4, 4]).then(XorSwizzle::<2, 4, 3>);
     let bl = if TRANSPOSE {
         Layout::strided_bytes([PANEL, COLUMNS], [COLUMNS * 4, 4])
@@ -130,13 +130,13 @@ pub(super) unsafe fn run<I: MemoryValue + CastImpl<f32>, O: MemoryValue, const T
                         let r = (subgroup / 2 * 32) as usize;
                         let n = (subgroup % 2 * 32) as usize;
                         #[cfg_attr(clumsy_cuda, rustc_unroll(full))]
-                        for k in 0..PANEL / DenseTf32::K {
+                        for k in 0..PANEL / Tf32::K {
                             unsafe {
-                                let a = mma.load_a_mapped(&sa, al, [r, k * DenseTf32::K]);
+                                let a = mma.load_a_mapped(&sa, al, [r, k * Tf32::K]);
                                 let b = if TRANSPOSE {
-                                    mma.load_b_mapped::<false>(&sb, bl, [k * DenseTf32::K, n])
+                                    mma.load_b_mapped::<false>(&sb, bl, [k * Tf32::K, n])
                                 } else {
-                                    mma.load_b_mapped::<true>(&sb, bl, [k * DenseTf32::K, n])
+                                    mma.load_b_mapped::<true>(&sb, bl, [k * Tf32::K, n])
                                 };
                                 mma.accumulate(c, a, b);
                             }
@@ -157,12 +157,12 @@ pub(super) unsafe fn run<I: MemoryValue + CastImpl<f32>, O: MemoryValue, const T
                             c[m][j].for_each(
                                 #[inline(always)]
                                 |lane, fragment| {
-                                    let values = DenseTf32::output(fragment);
+                                    let values = Tf32::output(fragment);
                                     #[cfg_attr(clumsy_cuda, rustc_unroll(full))]
                                     for i in 0..4 {
-                                        let [mr, nr] = DenseTf32::c_cell(lane, i);
-                                        let row = r + m * DenseTf32::M + mr as usize;
-                                        let col = n + j * DenseTf32::N + nr as usize;
+                                        let [mr, nr] = Tf32::c_cell(lane, i);
+                                        let row = r + m * Tf32::M + mr as usize;
+                                        let col = n + j * Tf32::N + nr as usize;
                                         let index = row * dim + col;
                                         if row < rows && col < dim && index < args.len as usize {
                                             unsafe { args.output.set(index, values[i as usize].conv::<O>()) };

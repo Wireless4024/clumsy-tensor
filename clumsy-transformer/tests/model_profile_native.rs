@@ -1,4 +1,4 @@
-//! Native model profiles over Q8 SwiGLU, residuals and the observed F32 GEMM path.
+//! Native model profiles over Q8 SwiGLU, residuals and image-selected dense matmul.
 #![cfg(all(feature = "ggml", feature = "fastrace", any(feature = "cuda", feature = "hip")))]
 
 #[path = "../examples/support/axis_profile_mlp.rs"]
@@ -8,7 +8,6 @@ use clumsy_kernels::{
     GGML,
     NN,
     autotune::profile::ProfileProvenance,
-    gemm::GemmImpl,
     ggml::PackedRecipe,
 };
 use clumsy_nn::{
@@ -255,27 +254,20 @@ async fn hip_model_profile_coordinates() -> Result<()> {
 }
 
 async fn exercise_dense_profile(device: Device) -> Result<()> {
-    anyhow::ensure!(
-        std::env::var_os("CLUMSY_KERNEL_AUTOTUNE_CACHE_DIR").is_none(),
-        "unset disk caching for a fresh dense model-profile observation"
-    );
-    let choices = match &device {
+    match &device {
         #[cfg(feature = "cuda")]
         Device::Cuda(owner) => {
             owner.inspect_image(&NN, |source, image| {
                 assert_eq!(source, clumsy_kernels::cuda::ModuleSource::SuppliedCubin);
                 assert!(!image.is_empty());
             })?;
-            owner.module_tuning(&NN)?.cache::<GemmImpl>()
         }
         #[cfg(feature = "hip")]
         Device::Hip(owner) => {
             owner.inspect_image(&NN, |image| assert!(!image.is_empty()))?;
-            owner.module_tuning(&NN)?.cache::<GemmImpl>()
         }
         _ => unreachable!("dense profile acceptance requires a native device"),
-    };
-    choices.borrow_mut().clear();
+    }
 
     let (m, n, k) = (128, 128, 512);
     let rhs = Tensor::from_slice_on(
@@ -293,82 +285,49 @@ async fn exercise_dense_profile(device: Device) -> Result<()> {
     }
     let profile = ModelProfile::new();
     let context = profile.context().child("dense");
+    let check_profile = |unenrolled| {
+        let report = profile.report();
+        assert_eq!(report.groups.len(), 1);
+        let group = &report.groups[0];
+        assert_eq!(group.name, "dense");
+        assert_eq!(group.families.len(), 1);
+        let product = &group.families[0];
+        assert_eq!(product.family, ProfileFamily::Matmul);
+        assert_eq!(
+            product.counts,
+            ProfileCounts {
+                unenrolled,
+                ..Default::default()
+            }
+        );
+        assert_eq!(product.last, None);
+        assert_eq!(product.prediction_coordinate, None);
+        assert!(report.workloads.is_empty());
+        assert_eq!((report.packed_profiles, report.packed_observations), (0, 0));
+    };
 
     let before = tuning_counters();
-    let cold = without_tuning(|| lhs[0].matmul(&rhs, None)).await?;
-    assert_eq!(tuning_counters(), before, "unprofiled bypass must not enter tuning");
+    let cold = context.scope(|| without_tuning(|| lhs[0].matmul(&rhs, None))).await?;
     assert!(profile.report().groups.is_empty());
 
-    let before = tuning_counters();
-    let measured = do_tuning(TuningLevel::Plans, || context.scope(|| lhs[1].matmul(&rhs, None))).await?;
-    assert!(
-        tuning_counters()[9] > before[9],
-        "dense Plans must time native alternatives"
-    );
-    let report = profile.report();
-    assert_eq!(report.groups.len(), 1);
-    assert_eq!(report.groups[0].name, "dense");
-    assert_eq!(
-        report.groups[0].families.len(),
-        1,
-        "Matmul must not duplicate the observed GEMM"
-    );
-    let selected = &report.groups[0].families[0];
-    assert_eq!(selected.family, ProfileFamily::GemmF32);
-    assert_eq!(
-        selected.counts,
-        ProfileCounts {
-            measured: 1,
-            ..Default::default()
-        }
-    );
-    assert_eq!(
-        selected.last,
-        Some(ProfileProvenance::Measured {
-            searched_level: TuningLevel::Plans
-        })
-    );
-
-    // The prior operands remain live: exact reuse must bind these different
-    // input buffers, not any addresses retained while measuring the recipe.
-    let before = tuning_counters();
-    let exact = context.scope(|| lhs[2].matmul(&rhs, None)).await?;
-    no_measurements(before);
-    let report = profile.report();
-    assert_eq!(report.groups.len(), 1);
-    assert_eq!(report.groups[0].families.len(), 1);
-    let selected = &report.groups[0].families[0];
-    assert_eq!(selected.family, ProfileFamily::GemmF32);
-    assert_eq!(
-        selected.counts,
-        ProfileCounts {
-            measured: 1,
-            exact_cache: 1,
-            ..Default::default()
-        }
-    );
-    assert_eq!(
-        selected.last,
-        Some(ProfileProvenance::ExactCache {
-            searched_level: TuningLevel::Plans
-        })
-    );
-    assert!(report.workloads.is_empty());
-    assert_eq!((report.packed_profiles, report.packed_observations), (0, 0));
-
-    let before_report = format!("{report:?}");
-    let before = tuning_counters();
+    // Tuning effort does not enroll full F32 products. Keep all input buffers
+    // live to catch reuse of an address instead of the current operands.
+    let plans = do_tuning(TuningLevel::Plans, || context.scope(|| lhs[1].matmul(&rhs, None))).await?;
+    check_profile(1);
+    let ordinary = context.scope(|| lhs[2].matmul(&rhs, None)).await?;
+    check_profile(2);
     let bypassed = context.scope(|| without_tuning(|| lhs[3].matmul(&rhs, None))).await?;
+    check_profile(2);
     assert_eq!(
         tuning_counters(),
         before,
-        "profiled bypass must skip every tuning lookup and timer"
+        "full F32 products must skip every tuning lookup and timer, even under Plans"
     );
-    assert_eq!(format!("{:?}", profile.report()), before_report);
 
     // Row/column-varying operands produce exactly representable F32 results
     // for every eligible schedule, with no numerical tolerance or timing gate.
-    for (base, output) in [(1f32, cold), (3., measured), (5., exact), (7., bypassed)] {
+    for (base, output) in [(1f32, cold), (3., plans), (5., ordinary), (7., bypassed)] {
+        assert!(output.device().same_device(&device.as_ref()));
         assert_eq!(output.layout().dims().collect::<Vec<_>>(), [m, n]);
         let output = output.to_device(&Device::Cpu).await?;
         for (index, &value) in output.as_slice::<f32>()?.iter().enumerate() {
@@ -378,9 +337,7 @@ async fn exercise_dense_profile(device: Device) -> Result<()> {
             assert_eq!(value, expected, "base={base}, row={row}, column={column}");
         }
     }
-    println!(
-        "DENSE_MODEL_PROFILE_NATIVE_PASS measured=Plans reused=ExactCache current_inputs=true bypass_unchanged=true"
-    );
+    println!("DENSE_MODEL_PROFILE_NATIVE_PASS family=Matmul unenrolled=2 current_inputs=true bypass_unchanged=true");
     Ok(())
 }
 

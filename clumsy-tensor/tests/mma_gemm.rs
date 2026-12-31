@@ -318,22 +318,19 @@ async fn tf32_input_rounding(device: &Device, native: bool) -> Result<()> {
     .await?;
     for row in 0..64 {
         for col in 0..64 {
-            let expected = if !native
-                || (!cfg!(feature = "cublaslt")
-                    && clumsy_compute::nn::GEMM_MODE == clumsy_compute::nn::GemmKernelMode::Alu)
-            {
-                av[row * 32].to_bits()
+            // Exact halfway inputs. SM8 uses the native ties-away conversion
+            // outside strict math. Other TF32 paths round ties to even.
+            #[cfg(feature = "cuda")]
+            let ties_away = !clumsy_compute::math::STRICT_MATH
+                && matches!(device, Device::Cuda(d) if d.gpu().compute_capability.0 == 8);
+            #[cfg(not(feature = "cuda"))]
+            let ties_away = false;
+            let expected = if !native {
+                values[row % 4]
+            } else if ties_away {
+                [0x3f802000, 0x3f804000, 0xbf802000, 0xbf804000][row % 4]
             } else {
-                let round: fn(f32) -> u32 = clumsy_compute::mma::Tf32Rne::convert;
-                #[cfg(feature = "cuda")]
-                let round = if !clumsy_compute::math::STRICT_MATH
-                    && matches!(device, Device::Cuda(d) if d.gpu().compute_capability.0 == 8)
-                {
-                    clumsy_compute::mma::Tf32Rna::convert
-                } else {
-                    round
-                };
-                round(av[row * 32])
+                [0x3f800000, 0x3f804000, 0xbf800000, 0xbf804000][row % 4]
             };
             let actual = output.as_slice::<f32>()?[row * 64 + col];
             if native && cfg!(feature = "cublaslt") {
@@ -347,87 +344,6 @@ async fn tf32_input_rounding(device: &Device, native: bool) -> Result<()> {
             }
         }
     }
-    Ok(())
-}
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "requires SM80+ and the current NN CUDA image"]
-fn cuda_dynamic_shared_optin_preserves_requested_grid() -> Result<()> {
-    use clumsy_compute::launch::LaunchDecision;
-    use clumsy_kernels::nn::matmul::mma::{
-        MmaLaunch,
-        MmaMatmulKernel,
-        MmaTile,
-    };
-    let Device::Cuda(device) = cuda()? else { unreachable!() };
-    let kernel = F16::mma_kernel(Gemm::default(), MmaTile::Deep).unwrap();
-    let bytes = MmaTile::Deep.shared_bytes::<F16>();
-    assert_eq!(bytes, 72 << 10);
-    let resources = device.set_max_dynamic_shared_bytes(&clumsy_kernels::NN, &kernel, bytes)?;
-    assert!(resources.max_dynamic_shared_bytes >= bytes);
-    let layout = DynLayout::contiguous(&[128, 128])?;
-    let prepared = clumsy_kernels::nn::PreparedMatmul::new(&layout, &layout)?;
-    let args = prepared.bind::<F16>(core::ptr::null(), core::ptr::null(), core::ptr::null_mut());
-    let LaunchDecision::Run(plan) =
-        device.plan(&clumsy_kernels::NN, &kernel, &args, &MmaLaunch { workgroup_count: 7 })?
-    else {
-        panic!()
-    };
-    assert_eq!(plan.config.workgroup_count, [7, 1, 1]);
-    assert_eq!(plan.config.workgroup_size, [128, 1, 1]);
-    assert_eq!(plan.config.dynamic_shared_bytes, bytes);
-    Ok(())
-}
-#[cfg(all(feature = "cuda", not(feature = "cublaslt")))]
-#[clumsy_compute_macros::test]
-#[ignore = "requires SM80+, custom MMA mode and the current NN CUDA image"]
-async fn cuda_dense_gemm_falls_back_from_a_resource_limited_tile() -> Result<()> {
-    use clumsy_kernels::nn::{
-        PreparedMatmul,
-        matmul::{
-            GemmLaunch,
-            MatmulChoice,
-            mma::{
-                MmaMatmulKernel,
-                MmaTile,
-            },
-        },
-    };
-    let device = cuda()?;
-    let Device::Cuda(cuda) = &device else { unreachable!() };
-    // Cover at least one Large tile per SM, so that geometry prefers it.
-    let (m, n, k) = (512, 128 * (cuda.gpu().compute_unit_count as usize).div_ceil(4), 4096);
-    let layout = |rows, cols| DynLayout::contiguous(&[rows, cols]);
-    let prepared = PreparedMatmul::new(&layout(m, k)?, &layout(k, n)?)?;
-    let args = prepared.bind::<F16>(core::ptr::null(), core::ptr::null(), core::ptr::null_mut());
-    let op = Gemm::default();
-    let selected = || {
-        cuda.with_module(&clumsy_kernels::NN, |rt| {
-            Ok(match rt.dense_kernel(&args, op)? {
-                Some(MatmulChoice::Mma { tile, .. }) => Some(tile),
-                _ => None,
-            })
-        })
-    };
-    let large = F16::mma_kernel(op, MmaTile::Large).unwrap();
-    assert_eq!(selected()?, Some(MmaTile::Large));
-    cuda.set_max_dynamic_shared_bytes(&clumsy_kernels::NN, &large, 40 << 10)?;
-    let err = cuda
-        .plan(&clumsy_kernels::NN, &large, &args, &GemmLaunch::default())
-        .unwrap_err();
-    assert!(matches!(
-        err.downcast_ref(),
-        Some(clumsy_compute::launch::LaunchError::InvalidGeometry(_))
-    ));
-    assert_eq!(selected()?, Some(MmaTile::Wide));
-    let ones = |len| vec![F16::from_f32(1.); len];
-    let a = Tensor::from_slice_on(&ones(m * k), &[m, k], &device).await?;
-    let b = Tensor::from_slice_on(&ones(k * n), &[k, n], &device).await?;
-    let out = clumsy_tensor::operation::linalg::gemm(&a, &b, op)
-        .await?
-        .to_device(&Device::Cpu)
-        .await?;
-    assert!(out.as_slice::<F16>()?.iter().all(|&v| v == F16::from_f32(k as f32)));
     Ok(())
 }
 #[clumsy_compute_macros::test]

@@ -429,15 +429,15 @@ impl DeviceRef<'_> {
     /// scaled-FP8 operand GEMM on this execution owner; `clumsy_nn::Linear`
     /// asks for its tensorwide default. `crate::operation::linalg::scaled_mm` does not ask, so
     /// explicit calls and the DynamicRows and DynamicGroups policies run on a
-    /// CUDA processor below SM89 too, on software atoms. Tensor dtypes, shapes
+    /// CUDA processor below SM89 too, widening FP8 inputs to F16. Tensor dtypes, shapes
     /// and loaded kernel resources are checked separately.
     pub fn selects_fp8_matmul(&self) -> bool {
         match self {
             Self::Cpu => true,
             #[cfg(feature = "cuda")]
-            Self::Cuda(device) => clumsy_kernels::nn::fp8::selects_gpu(device.gpu()),
+            Self::Cuda(device) => device.gpu().compute_capability >= (8, 9) && device.gpu().subgroup_size == 32,
             #[cfg(feature = "hip")]
-            Self::Hip(device) => clumsy_kernels::nn::fp8::selects_gpu(device.gpu()),
+            Self::Hip(device) => device.gpu().lanes().is_ok(),
             #[cfg(feature = "dynamic")]
             Self::Dynamic(_) => false,
         }

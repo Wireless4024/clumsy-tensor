@@ -50,20 +50,16 @@ use clumsy_kernels::{
     binary,
     nn::{
         PreparedMatmul,
-        arguments::InlineMatmulArgs,
-        matmul::alu::{
-            InlineMatmulKernel,
-            admit_inline,
-            clumsy_gemv_bf16_f32_inline,
+        gemm::{
+            self,
+            GemmArgs,
         },
-        matmul::cooperative::clumsy_matmul_bf16_f32_coop_inline,
     },
 };
 use futures_util::FutureExt;
 use futures_util::future::LocalBoxFuture;
 
-/// Only DATA copy takes external axes through a shader binding. For a
-/// pointwise entry whose inline packet is too small, pack the *broadcast*
+/// For a pointwise entry whose inline packet is too small, pack the *broadcast*
 /// views on their owner and run the ordinary contiguous entry.
 async fn pack(input: &Tensor, dims: &[usize]) -> Result<Tensor> {
     crate::data::packed(&input.broadcast_unrecorded(dims)?).await
@@ -716,51 +712,68 @@ fn matmul_operation<'a>(
 /// The catalogue module that holds the nn family's entries.
 const NN: clumsy_kernels::Module = clumsy_kernels::Module::registered("nn");
 
-type InlineEntry<T> = clumsy_compute::TypedKernel<InlineMatmulArgs<T>>;
+type MatrixEntry<T> = clumsy_compute::TypedKernel<GemmArgs<T>>;
 enum FamilyMatmul {
-    BF16(InlineEntry<BF16>),
-    F8E4M3FN(InlineEntry<F8E4M3FN>),
-    F8E5M2(InlineEntry<F8E5M2>),
-    F16(InlineEntry<F16>),
-    F32(InlineEntry<f32>),
+    BF16(MatrixEntry<BF16>),
+    F8E4M3FN(MatrixEntry<F8E4M3FN>),
+    F8E5M2(MatrixEntry<F8E5M2>),
+    F16(MatrixEntry<F16>),
+    F32(MatrixEntry<f32>),
 }
 
-/// Check the same typed packet for dense operands and the values a decode
-/// will produce. Extents are limited in bytes, not in elements.
-fn inline_matmul(
+// With no batch axes the descriptor still needs a readable resource. The
+// rank-zero worker never reads it, so reuse the left binding at its base.
+fn matrix_resources(prepared: &PreparedMatmul) -> [usize; 4] {
+    if prepared.metadata().is_empty() {
+        [0, 1, 2, 0]
+    } else {
+        [0, 1, 3, 2]
+    }
+}
+fn matrix_entry(
     device: &DynamicDevice,
     dtype: DType,
     prepared: &PreparedMatmul,
     policy: Gemm,
     tracked: bool,
 ) -> Result<FamilyMatmul> {
-    fn entry<T: InlineMatmulKernel>(
+    fn entry<T: TensorElement>(
         device: &DynamicDevice,
         prepared: &PreparedMatmul,
         tracked: bool,
-    ) -> Result<InlineEntry<T>> {
-        let refusal = || unsupported(device, NO_FAMILY_MATMUL);
-        let args = prepared
-            .bind_inline::<T>(core::ptr::null(), core::ptr::null(), core::ptr::null_mut())
-            .ok_or_else(refusal)?;
-        if !prepared.output_layout().is_empty() {
-            admit_inline(&args).map_err(|_| refusal())?;
+        select: impl FnOnce(&GemmArgs<T>) -> MatrixEntry<T>,
+    ) -> Result<MatrixEntry<T>> {
+        let mut args = prepared
+            .gemm(core::ptr::null(), core::ptr::null(), core::ptr::null_mut())
+            .map_err(|_| unsupported(device, NO_FAMILY_MATMUL))?;
+        args.axes = clumsy_compute::memory::Global::new(core::ptr::null());
+        let kernel = select(&args);
+        let elements = prepared.output_layout().numel();
+        if elements != 0 {
+            planned_kernel::<T, _>(device, &NN, kernel, args, &matrix_resources(prepared), elements)?;
         } else if tracked {
-            // No launch will check the entry. A provider that declined the
-            // semantic product still needs a family route to record it.
-            let packet = KernelPacket::new(&args, &[0, 1, 2])?;
-            admit(device, &packet.operation(Some(&NN), T::INLINE.name(), 0))?;
+            let packet = KernelPacket::new(&args, &matrix_resources(prepared))?;
+            admit(device, &packet.operation(Some(&NN), kernel.name(), 0))?;
         }
-        Ok(T::INLINE)
+        Ok(kernel)
     }
-    // TF32 is permission, not a requirement. An F16 accumulator, on the
-    // other hand, cannot be replaced by one of these F32 entries.
+    // TF32 is permission, not a requirement. Never replace F16 accumulation.
     match (policy.mode(dtype), dtype) {
-        (Some(GemmMode::F32 | GemmMode::Tf32), _) => entry(device, prepared, tracked).map(FamilyMatmul::F32),
-        (Some(GemmMode::BF16F32), _) => entry(device, prepared, tracked).map(FamilyMatmul::BF16),
-        (Some(GemmMode::F16F32), _) => entry(device, prepared, tracked).map(FamilyMatmul::F16),
-        (Some(GemmMode::FP8F32), DType::F8E4M3FN) => entry(device, prepared, tracked).map(FamilyMatmul::F8E4M3FN),
-        (Some(GemmMode::FP8F32), DType::F8E5M2) => entry(device, prepared, tracked).map(FamilyMatmul::F8E5M2),
+        (Some(GemmMode::F32 | GemmMode::Tf32), _) => {
+            entry(device, prepared, tracked, gemm::select_f32_tiled).map(FamilyMatmul::F32)
+        }
+        (Some(GemmMode::BF16F32), _) => {
+            entry(device, prepared, tracked, |_| gemm::clumsy_gemm_shader_bf16::TYPED).map(FamilyMatmul::BF16)
+        }
+        (Some(GemmMode::F16F32), _) => {
+            entry(device, prepared, tracked, |_| gemm::clumsy_gemm_shader_f16::TYPED).map(FamilyMatmul::F16)
+        }
+        (Some(GemmMode::FP8F32), DType::F8E4M3FN) => {
+            entry(device, prepared, tracked, |_| gemm::clumsy_gemm_shader_e4m3fn::TYPED).map(FamilyMatmul::F8E4M3FN)
+        }
+        (Some(GemmMode::FP8F32), DType::F8E5M2) => {
+            entry(device, prepared, tracked, |_| gemm::clumsy_gemm_shader_e5m2::TYPED).map(FamilyMatmul::F8E5M2)
+        }
         _ => Err(unsupported(device, NO_FAMILY_MATMUL)),
     }
 }
@@ -772,50 +785,21 @@ fn family_matmul(
     rhs: &Tensor,
     prepared: &PreparedMatmul,
     policy: Gemm,
-) -> Result<(FamilyMatmul, Option<PreparedMatmul>)> {
+) -> Result<FamilyMatmul> {
     if lhs.quantization().is_some() || rhs.quantization().is_some() || lhs.dtype() != rhs.dtype() {
         return Err(unsupported(device, NO_FAMILY_MATMUL));
     }
     let tracked = crate::autograd::recording() && (lhs.requires_grad() || rhs.requires_grad());
-    // A stepped batch can have too many independent strides for the packet.
-    // Pack the original views, not their broadcast expansion. Alternating
-    // broadcasts that still do not fit have no such route.
-    let packed = if prepared
-        .bind_inline::<u8>(core::ptr::null(), core::ptr::null(), core::ptr::null_mut())
-        .is_none()
-        && (!lhs.layout().is_contiguous() || !rhs.layout().is_contiguous())
-    {
-        let layout = |value: &Tensor| {
-            if value.layout().is_contiguous() {
-                Ok(value.layout().clone())
-            } else {
-                DynLayout::contiguous(value.layout())
-            }
-        };
-        Some(PreparedMatmul::new(&layout(lhs)?, &layout(rhs)?)?)
-    } else {
-        None
-    };
-    let route = inline_matmul(
-        device,
-        lhs.dtype(),
-        packed.as_ref().unwrap_or(prepared),
-        policy,
-        tracked,
-    )?;
-    if packed.is_some() {
-        crate::data::packing_offered(device, lhs)?;
-        crate::data::packing_offered(device, rhs)?;
-    }
+    let route = matrix_entry(device, lhs.dtype(), prepared, policy, tracked)?;
     if tracked {
         crate::nn::matmul_gradients_offered(device, lhs, rhs, prepared.output_layout())?;
     }
-    Ok((route, packed))
+    Ok(route)
 }
 
 /// The refusal of a product that neither the provider nor the family entry
 /// computes.
-const NO_FAMILY_MATMUL: &str = "matrix product outside the inline packet's precision, extent, stride or batch limits";
+const NO_FAMILY_MATMUL: &str = "matrix product outside the shader packet's precision, extent or stride limits";
 
 /// Whether this device multiplies dense operands of `dtype` in these layouts,
 /// the left one from `origin`, asked before either operand exists there:
@@ -838,7 +822,7 @@ pub(crate) fn dense_matmul_offered(
     if device.erased().supports(&operation)? {
         return Ok(());
     }
-    inline_matmul(device, dtype, &prepared, Gemm::default(), false).map(drop)
+    matrix_entry(device, dtype, &prepared, Gemm::default(), false).map(drop)
 }
 
 /// The fresh, possibly broadcast result of an F32 adjoint contraction.
@@ -847,12 +831,20 @@ pub(crate) fn adjoint_product(device: &DynamicDevice, lhs: TensorSpec<'_>, rhs: 
     let operation = matmul_operation(lhs, rhs, &prepared, Gemm::default());
     if !device.erased().supports(&operation)? {
         let origin = |value: TensorSpec<'_>| core::ptr::null::<f32>().wrapping_add(value.logical_offset);
-        let args = prepared
-            .bind_inline(origin(lhs), origin(rhs), core::ptr::null_mut())
-            .ok_or_else(|| unsupported(device, NO_FAMILY_MATMUL))?;
+        let mut args = prepared
+            .gemm(origin(lhs), origin(rhs), core::ptr::null_mut::<f32>())
+            .map_err(|_| unsupported(device, NO_FAMILY_MATMUL))?;
+        args.axes = clumsy_compute::memory::Global::new(core::ptr::null());
         let elements = prepared.output_layout().numel();
         if elements != 0 {
-            planned_kernel::<f32, _>(device, &NN, f32::INLINE, args, &[0, 1, 2], elements)?;
+            planned_kernel::<f32, _>(
+                device,
+                &NN,
+                gemm::select_f32_tiled(&args),
+                args,
+                &matrix_resources(&prepared),
+                elements,
+            )?;
         }
     }
     Ok(prepared.into_output_layout())
@@ -974,31 +966,43 @@ async fn matmul_by_entry<T: TensorElement>(
     lhs: &Tensor,
     rhs: &Tensor,
     prepared: &PreparedMatmul,
-    route: InlineEntry<T>,
-    cooperative: &[InlineEntry<T>],
+    route: MatrixEntry<T>,
+    cooperative: &[MatrixEntry<T>],
 ) -> Result<Allocation> {
     use super::family::{
         Family,
         launch_dynamic,
         output_bytes,
     };
-    // SAFETY: both entries read just the two admitted operands, write the
-    // entire fresh product and need no scratch allocation.
+    let axes;
+    let mut operands = vec![lhs, rhs];
+    if !prepared.metadata().is_empty() && !prepared.output_layout().is_empty() {
+        axes = Tensor::from_slice_on(
+            prepared.metadata(),
+            &[prepared.metadata().len()],
+            &lhs.device().to_owned(),
+        )
+        .await?;
+        operands.push(&axes);
+    }
+    // SAFETY: the entry reads the admitted views and the complete broadcast
+    // metadata, and initializes every element of a fresh dense product.
     let ([output], _) = unsafe {
         launch_dynamic(
             Family::Nn,
             device,
-            &[lhs, rhs],
+            &operands,
             [(T::DTYPE, prepared.output_layout())],
             (T::DTYPE, &[]),
             |inputs, outputs, _| {
-                let args = prepared
-                    .bind_inline(
-                        inputs[0].dense::<T>()?,
-                        inputs[1].dense::<T>()?,
-                        outputs[0].dense::<T>()?,
-                    )
-                    .ok_or_else(|| anyhow::anyhow!("the admitted product has an inline packet"))?;
+                use clumsy_compute::memory::Global;
+                let left = inputs[0].dense::<T>()?;
+                let mut args = prepared.gemm(left, inputs[1].dense::<T>()?, outputs[0].dense::<T>()?)?;
+                args.axes = Global::new(if let Some(table) = inputs.get(2) {
+                    table.dense()?
+                } else {
+                    left.wrapping_sub(inputs[0].logical_offset()).cast()
+                });
                 // Only binding knows the actual alignment, including the
                 // storage region's origin as well as the Tensor's offset.
                 let mut entry = route;
@@ -1008,16 +1012,16 @@ async fn matmul_by_entry<T: TensorElement>(
                     };
                     // Provider queries take offsets relative to their resources,
                     // not the stand-in addresses used to check alignment.
-                    use clumsy_compute::memory::Global;
                     let relative =
                         |i: usize| Global::new(core::ptr::null::<T>().wrapping_add(inputs[i].logical_offset()));
-                    let packet = InlineMatmulArgs {
+                    let packet = GemmArgs {
+                        axes: Global::new(core::ptr::null()),
                         lhs: relative(0),
                         rhs: relative(1),
                         output: Global::new_mut(core::ptr::null_mut()),
                         ..args
                     };
-                    let packet = KernelPacket::new(&packet, &[0, 1, 2])?;
+                    let packet = KernelPacket::new(&packet, &matrix_resources(prepared))?;
                     let bytes = output_bytes(prepared.output_layout().numel(), size_of::<T>())?;
                     if device
                         .erased()
@@ -1042,25 +1046,11 @@ pub(crate) async fn matmul(lhs: &Tensor, rhs: &Tensor, prepared: &PreparedMatmul
     if let crate::DeviceRef::Dynamic(device) = lhs.device()
         && !provider_multiplies(device, lhs, rhs, prepared, policy)?
     {
-        let (route, packed) = family_matmul(device, lhs, rhs, prepared, policy)?;
-        let operands;
-        let (lhs, rhs, prepared) = if let Some(ref dense) = packed {
-            let _leases = [lhs.storage().read()?, rhs.storage().read()?];
-            operands = [crate::data::packed(lhs).await?, crate::data::packed(rhs).await?];
-            (&operands[0], &operands[1], dense)
-        } else {
-            (lhs, rhs, prepared)
-        };
-        return match route {
+        return match family_matmul(device, lhs, rhs, prepared, policy)? {
             FamilyMatmul::F32(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry, &[]).await,
             FamilyMatmul::BF16(entry) => {
-                // Both reductions change F32 addition order. Admission sees the
-                // folded row count and actual byte origins after binding.
-                let candidates: &[InlineEntry<BF16>] = match NumericalPolicy::default() {
-                    NumericalPolicy::Fast => &[
-                        clumsy_gemv_bf16_f32_inline::TYPED,
-                        clumsy_matmul_bf16_f32_coop_inline::TYPED,
-                    ],
+                let candidates: &[MatrixEntry<BF16>] = match NumericalPolicy::default() {
+                    NumericalPolicy::Fast => &[gemm::clumsy_gemm_shader_bf16_coop::TYPED],
                     _ => &[],
                 };
                 matmul_by_entry(device, lhs, rhs, prepared, entry, candidates).await

@@ -165,8 +165,8 @@ when scalarization itself creates excessive live state.
 
 ## Separate loop policy from inlining
 
-`MatrixEngine::for_each` and `for_each_mut` take `const UNROLL: bool` for full
-versus disabled tile/value-loop unrolling. Their implementations and callback
+Give a shared tile traversal a `const UNROLL: bool` parameter for full
+versus disabled tile/value-loop unrolling. Keep its implementation and callback
 adapters remain always-inline. Inlining exposes the operations; unrolling decides
 how much loop work is expanded. Changing one is not a substitute for the other.
 

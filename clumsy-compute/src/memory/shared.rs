@@ -224,18 +224,11 @@ impl<T, A: Access> Memory<T> for SharedMemory<T, A> {
 }
 impl<T, A: Writable> SharedMemory<T, A> {
     #[inline(always)]
-    unsafe fn copy_from<const GLOBAL: bool>(
-        &self,
-        source: *const u8,
-        bytes: usize,
-        valid_bytes: usize,
-        hint: L2Prefetch,
-    ) {
+    unsafe fn copy_from<const GLOBAL: bool>(&self, src: *const u8, bytes: usize, valid_bytes: usize, hint: L2Prefetch) {
         crate::device_assume!(bytes.is_multiple_of(4) && valid_bytes <= bytes, "cp_async::extent");
         if bytes == 0 {
             return;
         }
-        let src = if valid_bytes == 0 { core::ptr::null() } else { source };
         crate::device_assume!(bytes <= u32::MAX as usize, "cp_async::size");
         cfg_if::cfg_if! {
             if #[cfg(debug_assertions)] {

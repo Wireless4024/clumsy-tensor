@@ -605,11 +605,7 @@ mod tests {
     #[test]
     #[ignore = "requires gfx1201 and CLUMSY_CAP_NN_HSA / CLUMSY_CAP_GGML_HSA containing current family images"]
     fn family_capabilities_come_from_the_loaded_image() {
-        use clumsy_compute::image::{
-            DenseMma,
-            I8Mmq,
-            MmaImplementation,
-        };
+        use clumsy_compute::image::I8Mmq;
         let context = HipContext::new(0).unwrap();
         let gfx = context.gfx_arch().unwrap();
         assert_eq!(gfx, "gfx1201");
@@ -631,20 +627,7 @@ mod tests {
                 .image_fact::<crate::image_fact::ManifestRecord<0>>(&module)
                 .unwrap()
                 .0;
-            let dense = if mmq == I8Mmq::None {
-                DenseMma {
-                    f16_f32: MmaImplementation::Native,
-                    bf16_f32: MmaImplementation::Native,
-                    e4m3_f32: MmaImplementation::Native,
-                    e5m2_f32: MmaImplementation::Native,
-                    ..DenseMma::NONE
-                }
-            } else {
-                DenseMma::NONE
-            };
-            assert_eq!(record.capabilities.dense, dense);
             assert_eq!(record.capabilities.mmq, mmq);
-            assert_eq!(*modules.image_fact::<crate::gemm::DenseMma>(&module).unwrap(), dense);
             assert_eq!(
                 *modules.image_fact::<crate::packed_ggml::NativeI8Mmq>(&module).unwrap(),
                 mmq != I8Mmq::None
@@ -760,7 +743,7 @@ mod tests {
             modules
                 .module_tuning(&Module::new(name).with_variant(Variant::new(BackendKey::HIP).with_hsaco(images)))
                 .unwrap()
-                .cache::<crate::gemm::GemmImpl>()
+                .cache::<crate::binary_tuning::BinaryImpl<f32, clumsy_compute::ops::Add>>()
         };
         let a = cache("external_a");
         assert!(!Rc::ptr_eq(&a, &cache("external_b")));
@@ -819,10 +802,6 @@ mod tests {
                 Ok((image.bytes().len(), image.has_export(c"clumsy_add_f32_contiguous")?))
             }
         }
-        assert_eq!(
-            *modules.image_fact::<crate::gemm::DenseMma>(&module).unwrap(),
-            clumsy_compute::image::DenseMma::NONE
-        );
         assert!(!*modules.image_fact::<crate::packed_ggml::NativeI8Mmq>(&module).unwrap());
         let &(image_bytes, exports_add) = modules.image_fact::<BinaryExport>(&module).unwrap();
         assert!(image_bytes > 0 && exports_add);

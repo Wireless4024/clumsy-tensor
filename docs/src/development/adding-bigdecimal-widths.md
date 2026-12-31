@@ -85,7 +85,7 @@ or fractional powers on every large scalar.
 | `clumsy-kernels/data/src/exports.rs` | Fill and copy |
 | `data/src/cast.rs`, `data/src/checked_cast.rs` | Binary conversion pairs |
 | `clumsy-kernels/reduce/src/exports.rs` | Sum entry with explicit input/accumulator widths |
-| `clumsy-kernels/nn/src/matmul/decimal.rs`, `nn/src/exports.rs` | Decimal MatmulKernel and host exports backed by the shared worker |
+| `clumsy-compute/src/nn/tile.rs`, `clumsy-kernels/nn/src/gemm/decimal.rs` | `Decimal` tile and epilogue, host GEMM entries for registered widths |
 
 Kernel names identify complete stored width, for example
 `clumsy_sum_to_decimal512`. Rebuild artifacts when changing the width behind
@@ -305,6 +305,7 @@ reductions; actual seeds; selection; and graph Jacobians.
 ```sh
 cargo test -p clumsy-compute --test big_decimal --test big_decimal_conversion --test big_decimal_gemm --test big_decimal_elementary
 cargo test -p clumsy-compute --test big_decimal_constants --test big_decimal_trig --test big_decimal_sqrt_log
+cargo test -p clumsy-kernels-nn --features std,alloc,bigdecimal --test decimal
 cargo test -p clumsy-tensor --no-default-features \
   --test big_decimal --test big_decimal_conversion --test big_decimal_scientific \
   --test big_decimal_widths --test big_decimal_higher_order --test big_decimal_gemm

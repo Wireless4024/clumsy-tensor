@@ -1074,7 +1074,7 @@ selection counts. Measured, exact-cache, predicted, heuristic and unenrolled
 operations are distinct. Executed preparation cases alone do not establish that
 every family was tuned or that a model became faster. See the
 [library preparation contract](../models/decoding.md#prepare-inference-before-serving)
-and [tuning cache](../kernels/alu-gemm.md) for numerical and replay limits.
+and [tuning cache](../kernels/autotune.md#compatibility-and-persistence) for numerical and replay limits.
 
 ### GPU completion
 

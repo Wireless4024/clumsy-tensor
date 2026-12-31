@@ -120,7 +120,7 @@ change packing, native context scheduling or allocation policy. See
 | Load models and bound weight residency | [Transformer loading](../docs/src/models/transformers.md), [streaming](../docs/src/models/streaming.md) |
 | Preflight additional allocations on shared GPUs | [Persistent allocation preflight](../docs/src/models/resource-preflight.md), [`memory`](src/memory.rs) |
 | Inspect host and GPU operation time | [Trace client](examples/trace_probe.rs), [profiling guide](../docs/src/development/profiling.md#fastrace-host-spans-and-gpu-durations) |
-| Tune enrolled operations or bypass tuning | [Shared autotuning](../docs/src/kernels/autotune.md), [GEMM selection](../docs/src/kernels/alu-gemm.md), [packed GGML recipes](../docs/src/kernels/packed-ggml.md) |
+| Choose a dense product or tune enrolled operations | [GEMM selection](../docs/src/kernels/alu-gemm.md), [shared autotuning](../docs/src/kernels/autotune.md), [packed GGML recipes](../docs/src/kernels/packed-ggml.md) |
 | Reuse sparse activation-row samples | [Shape profiles](../docs/src/kernels/autotune.md#sparse-shape-profiles), [packed profile example](examples/packed_profile.rs) |
 | Run the complete chat service | [Inference quickstart](../clumsy-inference/README.md), [current limitations](../docs/src/inference/limitations.md) |
 | Select native execution | [CUDA](../docs/src/backends/cuda.md), [HIP](../docs/src/backends/hip.md), [environment reference](../docs/src/getting-started/environment.md) |

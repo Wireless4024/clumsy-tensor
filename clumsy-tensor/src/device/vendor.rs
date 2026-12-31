@@ -13,9 +13,9 @@ use clumsy_gpu_driver::blaslt::{
     Matmul,
     ScaledFp8Matmul,
 };
-use clumsy_kernels::nn::{
-    arguments::WideMatmulArgs,
-    fp8::Fp8MatmulArgs,
+use clumsy_kernels::nn::gemm::{
+    GemmArgs,
+    ScaledFp8Args,
 };
 fn batch_stride(dims: &[u64], strides: &[u64]) -> Option<u64> {
     let mut step = None;
@@ -33,7 +33,7 @@ fn batch_stride(dims: &[u64], strides: &[u64]) -> Option<u64> {
     Some(step.unwrap_or(0))
 }
 pub(super) unsafe fn batches<T: Scalar>(
-    args: &WideMatmulArgs<T>,
+    args: &GemmArgs<T>,
     metadata: &[u64],
     operation: Gemm,
     mut enqueue: impl FnMut(&Matmul) -> Result<bool>,
@@ -43,10 +43,7 @@ pub(super) unsafe fn batches<T: Scalar>(
         rank.checked_mul(3) == Some(metadata.len()),
         "vendor GEMM batch metadata length mismatch"
     );
-    let matrix = args
-        .m
-        .checked_mul(args.n)
-        .ok_or_else(|| anyhow::anyhow!("vendor GEMM output matrix extent overflow"))?;
+    let matrix = u64::from(args.m) * u64::from(args.n);
     if matrix == 0 || args.k == 0 {
         return Ok(false);
     }
@@ -67,9 +64,9 @@ pub(super) unsafe fn batches<T: Scalar>(
             output: args.output.as_ptr().cast_mut().cast(),
             dtype: T::DTYPE,
             operation,
-            shape: [args.m, args.n, args.k],
-            lhs_strides: args.lhs_strides,
-            rhs_strides: args.rhs_strides,
+            shape: [args.m, args.n, args.k].map(u64::from),
+            lhs_strides: args.lhs_strides.map(u64::from),
+            rhs_strides: args.rhs_strides.map(u64::from),
             batch_count: count,
             batch_strides: [left, right],
         };
@@ -108,9 +105,9 @@ pub(super) unsafe fn batches<T: Scalar>(
                 .cast(),
             dtype: T::DTYPE,
             operation,
-            shape: [args.m, args.n, args.k],
-            lhs_strides: args.lhs_strides,
-            rhs_strides: args.rhs_strides,
+            shape: [args.m, args.n, args.k].map(u64::from),
+            lhs_strides: args.lhs_strides.map(u64::from),
+            rhs_strides: args.rhs_strides.map(u64::from),
             batch_count: 1,
             batch_strides: [0; 2],
         };
@@ -123,13 +120,14 @@ pub(super) unsafe fn batches<T: Scalar>(
     Ok(true)
 }
 
-pub(super) unsafe fn fp8_batches<T: Scalar>(
-    args: &Fp8MatmulArgs<T>,
+pub(super) unsafe fn fp8_batches<A, T: Scalar>(
+    scaled: &ScaledFp8Args<A, T>,
     metadata: &[u64],
     format: QuantizedFormat,
     mut enqueue: impl FnMut(&ScaledFp8Matmul) -> Result<bool>,
 ) -> Result<bool> {
-    if !args.lhs_scale_layout.scalar() || !args.rhs_scale_layout.scalar() {
+    let args = &scaled.gemm;
+    if scaled.lhs.columns != 0 || scaled.rhs.columns != 0 {
         return Ok(false);
     }
     let dtype = match format {
@@ -142,10 +140,7 @@ pub(super) unsafe fn fp8_batches<T: Scalar>(
         rank.checked_mul(3) == Some(metadata.len()),
         "scaled FP8 vendor batch metadata length mismatch"
     );
-    let matrix = args
-        .m
-        .checked_mul(args.n)
-        .ok_or_else(|| anyhow::anyhow!("scaled FP8 vendor output extent overflow"))?;
+    let matrix = u64::from(args.m) * u64::from(args.n);
     if matrix == 0 || args.k == 0 || args.len == 0 {
         return Ok(false);
     }
@@ -166,34 +161,24 @@ pub(super) unsafe fn fp8_batches<T: Scalar>(
     } else {
         [0; 2]
     };
-    let payload_offset = |offset: u64| -> Result<usize> {
-        let bytes = usize::try_from(offset)?;
-        anyhow::ensure!(
-            bytes <= isize::MAX as usize,
-            "scaled FP8 vendor payload offset overflow"
-        );
-        Ok(bytes)
-    };
-    let lhs = args.lhs.as_ptr();
-    let rhs = args.rhs.as_ptr();
     let product = ScaledFp8Matmul {
         product: Matmul {
-            lhs: lhs.wrapping_add(payload_offset(args.lhs_offset)?).cast(),
-            rhs: rhs.wrapping_add(payload_offset(args.rhs_offset)?).cast(),
+            lhs: args.lhs.as_ptr().cast(),
+            rhs: args.rhs.as_ptr().cast(),
             output: args.output.as_ptr().cast_mut().cast(),
             dtype,
             operation: Gemm::default(),
-            shape: [args.m, args.n, args.k],
-            lhs_strides: args.lhs_strides,
-            rhs_strides: args.rhs_strides,
+            shape: [args.m, args.n, args.k].map(u64::from),
+            lhs_strides: args.lhs_strides.map(u64::from),
+            rhs_strides: args.rhs_strides.map(u64::from),
             batch_count: count,
             batch_strides,
         },
         output_dtype: T::DTYPE,
         // Logical views move only the payload cursor. The decode scale remains
         // the first device F32 in the allocation's shared tensor-wide header.
-        lhs_scale: args.lhs_scales.as_ptr(),
-        rhs_scale: args.rhs_scales.as_ptr(),
+        lhs_scale: scaled.lhs.values.as_ptr(),
+        rhs_scale: scaled.rhs.values.as_ptr(),
     };
     enqueue(&product)
 }

@@ -15,12 +15,24 @@ description: >-
    Reuse a matching baseline. Follow the [numerical reference policy](../../../AGENTS.md#numerical-parity-and-available-hardware);
    time the reference on the **same device and backend**. Use the agreed workload
    target or the [repository defaults](../../../AGENTS.md#aten-first-optimization-and-performance-targets).
-2. **Test one explanation.** Compare useful work or bytes with what the kernel
-   executes; count duplicated logical work before tuning its instructions.
-   Name one suspected cause and an observation that would rule it out.
+2. **Model the dispatch.** From the bound packet and selected worker, separate
+   independent outputs, the reduction or recurrence per output, and inputs reused
+   across outputs. Write down what one workgroup owns, how many useful jobs reach
+   the SMs/CUs and which addresses neighboring lanes read. Count duplicated
+   work and bytes against the useful minimum. Compare with the reference's
+   partition, not just its thread count. In attention, count visible keys per
+   query head, not cache capacity; a long history makes a row expensive without
+   creating another independent row.
+3. **Test one explanation.** Name what to reduce: idle units in the last pass,
+   padded arithmetic, repeated input reads, scattered transactions or exposed
+   load waits. Estimate the saving and the tradeoff (e.g. more jobs but less
+   reuse). State an observation that would rule out the suspected cause.
    Pick the cheapest check below that distinguishes it; don't run every probe.
    Change one cause at its owner and [rebuild the affected image](../build-and-verify/SKILL.md).
-3. **Decide on output, then time.** Check output against the reference, including
+   If a change of stride also selects a different worker, first compare both
+   layouts on a common legal worker. Otherwise a dispatch change can look like
+   a memory problem.
+4. **Decide on output, then time.** Check output against the reference, including
    affected tails, layouts and memory guards. Reject incorrect results. Time warmed
    baseline and trial outside the profiler, interleaving both orders on the same
    allocations when possible. Summarize paired rounds, not a ratio of unrelated
@@ -29,7 +41,7 @@ description: >-
    When changing ownership and input reuse together, compare the new ownership
    with the original computation before crediting caching or collectives. Keep
    the simplest winning version; discard layers the control shows are unnecessary.
-4. **Stop or qualify.** For a large isolated regression among useful gains,
+5. **Stop or qualify.** For a large isolated regression among useful gains,
    [diagnose the outlier](#diagnose-a-large-outlier) before rejecting the approach.
    Drop the losing version; retry only if noise could change the decision or new
    evidence changes the hypothesis. Check required cases before
@@ -38,10 +50,10 @@ description: >-
    tradeoff, retain its regressions alongside its gains. Stop when the target is
    verified or no evidence supports another experiment.
 
-For dense GEMM, read [GEMM diagnosis and transfer](references/gemm.md) before
-changing tile order, staging, launch geometry or a dtype policy. It covers exact
-vendor contracts, paired measurements, native scheduling evidence and backend
-occupancy/power-mode pitfalls. Keep commands in the owning backend guides.
+For dense GEMM, start with the [M, N, K work and traffic model](references/gemm.md#map-the-dispatch-to-work-and-reads).
+For a long contraction with few output tiles, [balance split K against panel reuse](references/gemm.md#balance-split-k-against-panel-reuse).
+The same reference covers individual reads, vendor contracts, paired measurements,
+native scheduling and dtype transfer. Keep commands in the owning backend guides.
 
 **For an ATen port:** Trace the specialization the reference actually ran: who
 owns each tile, who loads each operand, how long it is reused and where partials

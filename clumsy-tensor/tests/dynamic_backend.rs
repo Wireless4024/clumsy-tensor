@@ -547,7 +547,7 @@ async fn mixed_matmul_rejects_oversized_host_output_before_transfer() -> Result<
 
 #[clumsy_compute_macros::test]
 async fn empty_matmul_checks_tracking_before_moving_the_weight() -> Result<()> {
-    use clumsy_kernels::nn::matmul::alu::InlineMatmulKernel;
+    use clumsy_kernels::nn::gemm::clumsy_gemm_f32_32x32;
 
     // The example provider declines batched products and has no family entries.
     // A zero-row forward launches nothing. dW needs a contraction, while dX
@@ -563,7 +563,7 @@ async fn empty_matmul_checks_tracking_before_moving_the_weight() -> Result<()> {
     ] {
         assert_eq!(
             error.downcast_ref::<UnsupportedOperation>().unwrap().operation,
-            f32::INLINE.name()
+            clumsy_gemm_f32_32x32::TYPED.name()
         );
     }
     assert_eq!(counts(), before);

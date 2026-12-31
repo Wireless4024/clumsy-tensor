@@ -115,7 +115,9 @@ impl CpAsync {
     }
 
     /// Stage copies with workgroup-shared ordering between issue and consume.
-    /// Completion waits, execution barriers and slot reuse match [`Self::staged`].
+    /// With `UNIFORM` and multiple slots, wait before issuing the next group.
+    /// One barrier then publishes this slot and releases the previous one.
+    /// The final barrier still releases the last slot before return.
     /// # Safety
     /// All of `staged`'s requirements apply. In addition, neither callback may
     /// rely on these barriers to order cross-work-item global-memory accesses,
@@ -123,13 +125,13 @@ impl CpAsync {
     /// Cross-work-item handoffs and reuse ordered here must be in workgroup-shared
     /// storage. The HIP target requires the shared-memory lowering plugin.
     #[inline(always)]
-    pub unsafe fn staged_shared<const STAGES: usize>(
+    pub unsafe fn staged_shared<const STAGES: usize, const UNIFORM: bool>(
         steps: usize,
         issue: impl FnMut(usize, usize),
         consume: impl FnMut(usize, usize),
     ) {
         unsafe {
-            Self::staged_index::<STAGES, true, _>(steps, issue, consume);
+            run::<Self, STAGES, true, UNIFORM, _>(steps, issue, consume);
         }
     }
 
@@ -142,7 +144,7 @@ impl CpAsync {
         consume: impl FnMut(C, usize),
     ) {
         unsafe {
-            run::<Self, STAGES, SHARED_ONLY, C>(steps, issue, consume);
+            run::<Self, STAGES, SHARED_ONLY, false, C>(steps, issue, consume);
         }
     }
 }
@@ -150,7 +152,7 @@ impl CpAsync {
 // The completion primitive is replaceable in tests so they can inspect group
 // ordering without pretending synchronous CPU copies detect missing waits.
 #[inline(always)]
-unsafe fn run<G: GroupOps, const STAGES: usize, const SHARED_ONLY: bool, C: LoopIndex>(
+unsafe fn run<G: GroupOps, const STAGES: usize, const SHARED_ONLY: bool, const UNIFORM: bool, C: LoopIndex>(
     steps: C,
     mut issue: impl FnMut(C, usize),
     mut consume: impl FnMut(C, usize),
@@ -163,33 +165,77 @@ unsafe fn run<G: GroupOps, const STAGES: usize, const SHARED_ONLY: bool, C: Loop
     }
     let zero = C::from_size(0);
     let one = C::from_size(1);
+    let mut produce = #[inline(always)]
+    |step, slot| {
+        issue(step, slot);
+        unsafe { G::commit_raw() };
+    };
+    let barrier = #[inline(always)]
+    || unsafe {
+        if SHARED_ONLY {
+            crate::workgroup::shared_barrier()
+        } else {
+            crate::workgroup::barrier()
+        }
+    };
     if steps == zero {
+        return;
+    }
+    if UNIFORM && STAGES > 1 {
+        produce(zero, 0);
+        let mut next = one;
+        if STAGES == 3 && next < steps {
+            produce(next, 1);
+            next += one;
+        }
+        // Keep one slot free until the barrier retires its last reader.
+        // The other slots hold the oldest batch and up to one newer batch.
+        #[cfg_attr(clumsy_cuda, rustc_unroll(2))]
+        while next < steps {
+            if STAGES == 3 {
+                unsafe { G::wait_group::<1>() };
+            } else {
+                unsafe { G::wait_group::<0>() };
+            }
+            barrier();
+            let write = next.size() % STAGES;
+            produce(next, write);
+            consume(next - C::from_size(STAGES - 1), (write + 1) % STAGES);
+            next += one;
+        }
+        let last = steps - one;
+        if STAGES == 3 && last != zero {
+            unsafe { G::wait_group::<1>() };
+            barrier();
+            let prior = last - one;
+            consume(prior, prior.size() % STAGES);
+        }
+        unsafe { G::wait_group::<0>() };
+        barrier();
+        consume(last, last.size() % STAGES);
+        barrier();
         return;
     }
     let mut issued = zero;
     while issued < steps && issued < C::from_size(STAGES - 1) {
-        issue(issued, issued.size());
-        unsafe {
-            G::commit_raw();
-        }
+        produce(issued, issued.size());
         issued += one;
     }
     let mut write = issued.size();
     let mut read = 0;
     let mut step = zero;
     while step < steps {
-        if issued < steps {
-            issue(issued, write);
-            unsafe {
-                G::commit_raw();
-            }
+        // Keep the uniform single-slot path straight-line: a conditional
+        // here prevents HIP from scheduling those panel loads together.
+        if (UNIFORM && STAGES == 1) || issued < steps {
+            produce(issued, write);
             issued += one;
             write += 1;
             if write == STAGES {
                 write = 0;
             }
         }
-        // At this point issued = min(steps, step + STAGES), mathematically.
+        // We have produced min(steps, step + STAGES) groups, mathematically.
         // The newer-group count is min(steps - step - 1, STAGES - 1).
         // Select its bounded wait without relying on a relation between the
         // issued/step counters or narrowing a potentially wide remaining count.
@@ -203,14 +249,6 @@ unsafe fn run<G: GroupOps, const STAGES: usize, const SHARED_ONLY: bool, C: Loop
                 G::wait_group::<2>();
             }
         }
-        let barrier = #[inline(always)]
-        || unsafe {
-            if SHARED_ONLY {
-                crate::workgroup::shared_barrier()
-            } else {
-                crate::workgroup::barrier()
-            }
-        };
         barrier();
         consume(step, read);
         barrier();
@@ -246,9 +284,9 @@ cfg_if::cfg_if! {
             }
         }); }
     }
-    fn check<const S:usize>(n:usize) {
+    fn check<const S:usize, const UNIFORM:bool>(n:usize) {
         TRACE.with(|t|*t.borrow_mut()=Trace::default());
-        unsafe { run::<Recorded,S,false,_>(n,|step,slot|TRACE.with(|t| {
+        unsafe { run::<Recorded,S,false,UNIFORM,_>(n,|step,slot|TRACE.with(|t| {
             let mut t=t.borrow_mut();assert_eq!(step,t.commits);assert_eq!(slot,step%S);
             assert!(t.issued.is_none() && t.ready[slot].is_none());
             assert!(!t.pending.iter().any(|&(_,s)|s==slot));
@@ -260,13 +298,17 @@ cfg_if::cfg_if! {
         })); }
         TRACE.with(|t| { let t=t.borrow();assert_eq!((t.commits,t.consumed),(n,n));
             assert!(t.pending.is_empty() && t.issued.is_none() && t.ready.iter().all(Option::is_none));
-            for (step,&wait) in t.waits.iter().enumerate() { assert_eq!(wait,(n-step-1).min(S-1)); }
+            let pending = if UNIFORM { S.saturating_sub(2) } else { S-1 };
+            for (step,&wait) in t.waits.iter().enumerate() { assert_eq!(wait,(n-step-1).min(pending)); }
             assert_eq!(t.waits.len(),n);
         });
     }
     #[test]
     fn groups_prefill_drain_and_reuse_without_dummy_stages() {
-        for n in 0..130 { check::<1>(n);check::<2>(n);check::<3>(n); }
+        for n in 0..130 {
+            check::<1,false>(n);check::<2,false>(n);check::<3,false>(n);
+            check::<1,true>(n);check::<2,true>(n);check::<3,true>(n);
+        }
     }
 }
     }

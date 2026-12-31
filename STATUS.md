@@ -5,6 +5,13 @@ was written unsupervised and is a prototype that happens to work. This page says
 what is not supported and what is planned, so nobody has to find out by
 tripping over it.
 
+[Dense GEMM kernels](docs/src/kernels/alu-gemm.md) cover F64, F32, TF32,
+F16, BF16, raw and scaled FP8 and, on CPU only, DECIMAL128 and DECIMAL512.
+The [weight-only kernels](docs/src/kernels/alu-gemm.md#weight-only-fp8-and-mxfp8)
+also support MXFP8.
+For Tensor support, see [matrix products](docs/src/features/clumsy-tensor.md#matmul-routes)
+and [paged attention](docs/src/tensors/paged-attention.md).
+
 ## How settled each crate is
 
 | Label | What it means |
@@ -117,9 +124,6 @@ depends on its target.
 - **Numerical Tensor operations are async, and `Tensor` is thread-local.**
   Keep tensors on their owning thread. An async call does not make a running CPU
   kernel preemptible. See [async execution and transfers](docs/src/design/async-execution.md).
-- **Dense matrix multiplication depends on the target, dtype and layout.** See
-  [built-in coverage and fallbacks](docs/src/kernels/alu-gemm.md#built-in-coverage-and-scalar-fallbacks)
-  and the optional [cuBLASLt and hipBLASLt paths](docs/src/kernels/alu-gemm.md).
 
 ## Not supported
 
@@ -130,6 +134,10 @@ one CPU fallback, for a dynamic-provider device such as WGPU, is off until you
 - **Decimal Tensor arithmetic on a GPU.** The CUDA and HIP kernel catalogues
   have no decimal entries. Use the CPU; no feature flag is needed. See the
   [decimal Li example](clumsy-tensor/examples/decimal_li.rs).
+- **Reduced-precision accumulation on WGPU.** [Dense matrix shaders](docs/src/features/clumsy-kernels.md#additional-nn-matrix-shader-builds)
+  accumulate in F32. They decline F16 accumulation and use full F32 inputs even
+  when TF32 is permitted. Scaled FP8 GEMM has no
+  shader entry. Tensor decodes weight-only FP8 on WGPU.
 - **FP8 paged attention on CUDA cards below SM89.** An image for such a
   processor [exports no FP8 attention](docs/src/tensors/paged-attention.md#scaled-fp8-attention),
   so `Fp8PagedKv`, `sdpa_fp8` and `--kv-format fp8` fail at the first attention

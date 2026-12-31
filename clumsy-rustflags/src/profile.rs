@@ -504,6 +504,7 @@ impl fmt::Display for Cfgs<'_> {
             ("clumsy_device", self.0.is_device()),
             ("clumsy_wide_packets", self.0.wide_packets()),
             ("clumsy_half_arithmetic", capabilities.half_arithmetic()),
+            ("clumsy_gfx12_wave32_wmma", capabilities.amdgpu().gfx12_wave32_wmma),
             (
                 "clumsy_ocp_fp8_conversion",
                 capabilities.cuda(CudaCapability::OcpFp8Conversion) || capabilities.amdgpu().ocp_fp8_conversion,

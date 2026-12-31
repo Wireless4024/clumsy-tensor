@@ -1,7 +1,7 @@
 # Clumsy's Kernels
 
 This page covers selected shader entries, gradient destinations, accumulation,
-selection adjoints and the built-in dense and packed GEMM routes. Native
+selection adjoints and the built-in GEMM routes. Native
 selection requires a compatible loaded image and a launch that fits the
 device's reported resources.
 
@@ -299,38 +299,23 @@ encoding and TF32 tiled rotations are not shader exports.
 
 ## Additional NN matrix shader builds
 
-For weight-only and biased products in `nn`, bind the batch dimensions and
-both stride planes in a separate U64 buffer. Weight-only products take the **whole**
-encoded allocation, including its scale header. `rhs_offset` and both RHS
-strides count decoded elements, not compressed bytes.
+The `nn` [dense products](../kernels/alu-gemm.md#launch-packet) require
+the output length and each input matrix span to be below 2³¹ elements.
+Biased, scaled FP8 and split-K products are not available. The separate
+[weight-only products](../kernels/alu-gemm.md#weight-only-fp8-and-mxfp8)
+bind the batch dimensions and both stride planes in a U64 buffer, and
+take the **whole** encoded allocation including its scale header. `rhs_offset`
+and both RHS strides count decoded elements, not compressed bytes.
 
 | Entry | Values and launch contract | Workgroup X |
 | --- | --- | --- |
+| `clumsy_gemm_f32_32x32` | F32 inputs and output. One group per 32×32 tile, 4 KiB per group. | 128 |
+| `clumsy_gemm_f32_64x64` | F32 inputs and output. One group per 64×64 tile, 8 KiB per group. | 128 |
+| `clumsy_gemm_bf16_f32_16x16` | BF16 inputs, F32 accumulation and output. One group per 16×16 tile, 2 KiB per group. Requires [16×16×16 subgroup cooperative matrices](../backends/spirv.md#bf16-cooperative-matrices). No portable record. | 64 |
+| `clumsy_gemm_shader_{bf16,f16,e4m3fn,e5m2}` | Matching inputs and output, F32 sums. One group per 32×32 tile. | 128 |
+| `clumsy_gemm_shader_bf16_coop` | BF16 inputs and output, F32 sums. One group per 16×16 tile, same cooperative requirement as the F32-output entry. Writes pairs of BF16 values; the output must be word aligned with an even column count. | 64 |
 | Weight-only MMVQ / MMQ | F32, BF16 or F16 activations and output. Scalar-scaled E4M3FN or E5M2, or grid-scaled E4M3FN weights. Decode to F32, BF16 or F16 before F32 accumulation. | 32 / 128 |
-| Biased product | BF16 inputs, column bias and output. Add bias before conversion; empty K copies the bias. | 64 |
-| MMA three-stage: Compact (64×64), Wide and Deep (64×128), Large (128×128) | TF32 and BF16 with F32 accumulation; F16, E4M3FN and E5M2 with F32 or F16 accumulation. | 128 |
-| MMA Wide single-stage (64×128) | BF16 or F16 with F32 accumulation. | 128 |
-| Split-K: partials, then reduction | Aligned row-major F32. Full 64×128 tiles, 1–32 equal partitions of whole K16 panels. Make all partial planes visible before the second dispatch. | 256; 64 |
-| Unit-lower solve | Dense F32, implicit diagonal. Reserve 16 KiB per workgroup. Shader admission counts one group per eight RHS columns per batch through 256 rows, then one invocation per column per batch. [Tensor's adjoint](clumsy-tensor.md#matmul-routes) reuses this entry. | 256 |
-
-The MMA entries use software matrix arithmetic, not a hardware matrix
-instruction. Supply one nonempty, dense product with 16-byte-aligned inputs,
-either B orientation, complete N tiles and whole K panels (128 bytes for
-Deep, 64 otherwise). For an incomplete M tile use `_m_tail`. The dense FP8
-inputs differ from encoded weight-only products. BF16 Wide also has a
-`_wide_u32` entry for packets with 32-bit dimensions.
-
-For standalone WGSL, check `SPIRV_BUILD_WGSL_LIMIT` as well as the device's
-workgroup storage. Full-tile TF32 Compact fits both
-[reported limits](../backends/spirv.md#entry-records). Single-stage BF16 Wide
-with `_m_tail` exceeds the guaranteed 8192 bytes of function variables.
-Naga accepts it; other compilers may not.
-
-Compare each record's [`workgroup_bytes`](../backends/spirv.md#workgroup-memory-and-barriers)
-with the device grant. For example, BF16 Wide needs 36 KiB with hardware
-subgroups and 37 KiB with software subgroups. Single-stage Wide needs only
-12 or 13 KiB, while Deep needs 72 or 73 KiB. The fused last-workgroup split-K
-route remains excluded because it needs device-wide completion ordering.
+| Unit-lower solve | Dense F32, implicit diagonal. Reserve 16 KiB per workgroup. Shader admission counts one group per eight RHS columns per batch through 256 rows, then one invocation per column per batch. | 256 |
 
 ## Optimizer shader builds
 
@@ -361,17 +346,6 @@ decoding a shader packet does not replace the host algorithm's validation.
 | Entry | Values | Workgroup X |
 | --- | --- | --- |
 | LayerNorm vector | F32, groups of four columns with 16-byte aligned input, weight, bias and output origins. Writes the output and both statistics; otherwise use [moments and affine](#reduction-shader-builds). | 128 |
-| Ordinary ALU matrix product | F32, including declared external batch metadata | 256 |
-| Inline ALU matrix product | F32, BF16, F16, E4M3FN or E5M2 storage and F32 accumulation, up to four simplified batch axes | 256 |
-| Inline [cooperative GEMM](../backends/spirv.md#bf16-cooperative-matrices) | `Fast`, aligned dense BF16 input and transposed weights, whole 16×16×16 tiles, subgroup BF16/F32 KHR matrix support; no WGSL | 64 |
-| Inline cooperative GEMV | BF16 storage, F32 reduction, one input row and dense transposed weights under the [GEMV conditions](../kernels/alu-gemm.md#cooperative-bf16-gemv) | 256 |
-| F64 ALU matrix product | F64 with native Float64; shader K8 panels, edges and both B orientations | 256 |
-| Direct-A ALU matrix product | F32; row-major or physically transposed B; full 64×128×16 tiles | 256 |
-| Two-stage overlap matrix product | F32; full 64×128×16 tiles, staged in shader K8 panels | 256 |
-| Two-stage fragment matrix product | F32; full 64×64×8 tiles | 256 |
-| Shared FMA matrix product | F32; matrix edges, K tails and declared external batch metadata | 256 |
-| Wide-stride ALU matrix products | BF16/F32 BT, F16/F32, F16/F16 BT, and E4M3FN/E5M2 with F32 or F16 accumulation BT | 256 |
-| Small transposed ALU matrix product | BF16 storage, F32 accumulation | 32 |
 | [Real FFT/STFT](../tensors/spectral.md) | F32 forward; supported radix lengths through 1024. One workgroup per frame with 16 KiB of scratch. | 128 |
 | Heap argsort | U8, U16, F16, BF16, U32 and I64 keys, U32 indices | 64 |
 | Heap keys-only sort | U32, I64 | 64 |
@@ -386,30 +360,6 @@ their write ownership or launch-sized scratch contracts differ. Tensor uses
 for narrow sorted values on WGPU. CPU, CUDA and HIP use packed comparison
 networks for 2–128 columns, radix tiles for 129–4096 and sorted
 runs with ordered merges for wider rows across all eight supported key types.
-
-The F64 ALU and F32 overlap shaders each use 12,544 bytes of workgroup storage.
-Their K8 panels keep the ordered contraction and fit the 16 KiB default;
-CPU/CUDA/HIP retain K16 panels. The overlap entry still requires complete K16
-input tiles. F64 retains its Float64 and float-control requirements and has no
-portable record or WGSL translation.
-
-Here BT denotes the entry supporting a transposed right operand. The wide-stride
-BF16/F32, F16/F32 and FP8/F32 builds include a portable record
-using software wide integers. Their F16-accumulating counterparts currently
-require native Float16 and Float64 and have no WGSL translation. The four
-F32-accumulating builds publish WGSL accepted by Naga, but exceed WGSL's
-guaranteed function-variable budget; another implementation may refuse them.
-These requirements are independent of native Int64.
-
-The direct-A and fragment workers have native checks in both records for
-single and multiple panels, multiple output tiles, and idle workgroups in an
-oversized dispatch. Their raw entries require the nonempty full-tile domains
-accepted by their host plans; these checks do not extend that admission to
-zero-sized matrices.
-
-The shared F32 worker separately has native checks in both records for
-matrix edges, empty contractions, panel boundaries, transposed B and gapped
-or broadcast batch operands. Its empty-output return remains supported.
 
 ## Data shader entries
 
@@ -623,129 +573,108 @@ The [paired state kernels](../models/decoding.md#native-decode-replay) for
 the same decode step belong to `transformer`. These CPU/CUDA/HIP paths
 are separate from the standalone shader tables.
 
-An ALU selection is not necessarily a scalar dot: GEMV, staged ALU, Shared64,
-MMVQ and MMQ cooperate across lanes. The reference worker assigns one output to a
-logical lane and iterates K serially. The following are the remaining common
-boundaries after a vendor route declines or is disabled. `BT` means logical
-B[K,N] backed by dense B[N,K], with strides [1,K].
+The `nn` family exports [dense GEMM](../kernels/alu-gemm.md) on CPU, CUDA
+and HIP. F64 uses 16×16 or 32×32. F16 with F16 sums and opt-in TF32 with
+F32 sums use 32×32, with [packet tiles](../kernels/alu-gemm.md#tiled-products)
+up to 128×128 on CPU and CUDA `sm_80+`. TF32 is available on those targets;
+otherwise F32 stays full precision. F32, F16 and BF16 default to F32 sums.
+F16 and BF16 inputs can store
+F32 or the input type. BF16 output supports an optional strided column bias
+added before rounding. See [NN matrix shaders](#additional-nn-matrix-shader-builds)
+for the SPIR-V cooperative and portable SPIR-V/WGSL products.
+CUDA and HIP support [optional measurement](../kernels/autotune.md#dense-matrix-products)
+for F16, BF16, raw FP8 and available TF32 modes, separate from full F32.
+The default CPU/CUDA/HIP selectors use 32×32 or 64×64, with 128×64 for
+complete aligned 16-bit products. CPU and native images with
+[matrix instructions](clumsy-compute.md#matrix-tiles) also offer 128×256.
+With F16 or BF16 output and F32 sums they can copy packets in either B
+orientation, including a 128×128 tile for transposed B.
+For BF16 inputs and F32 output, `Fast` on CUDA and HIP matrix images can
+also copy transposed B directly. The 32×32 and 64×64 tiles accept even
+column pitches in elements and partial K panels. The 128×128 tile requires
+complete tiles, K32 panels and a 16-byte aligned pitch.
+Other CUDA and HIP images, including HIP wave64, widen 16-bit operands in
+registers for F32 sums and keep them in F16 for F16 sums. Under `Fast`,
+CPU, CUDA and HIP can instead use `clumsy_gemv_f32`,
+`clumsy_gemv_f16_f32`, `clumsy_gemv_bf16_f32`, `clumsy_gemv_f16` or `clumsy_gemv_bf16` for
+[short rows and vectors](../kernels/alu-gemm.md#short-rows-and-vectors).
+All five use 128 workers, no shared scratch and F32 lane sums. `clumsy_gemv_f64`
+uses the same worker count and scratch contract, with F64 lane sums and reduction.
 
-| Product or condition | Current built-in route | Coverage opportunity |
+CPU also exports [`clumsy_gemm_decimal128` and `clumsy_gemm_decimal512`](../kernels/alu-gemm.md#decimal-on-cpu).
+Both take and store the same decimal width, with wider products and sums.
+
+With BF16 matrix instructions, CUDA and HIP also offer
+[`Fast` split K](../kernels/alu-gemm.md#split-k-for-bf16) for BF16 inputs and
+F32 or BF16 output. The first pass writes two or four F32 planes, or up to
+eight for BF16 output on either backend. `clumsy_gemm_bf16_f32_parts` uses
+masked 32×32 tiles. `clumsy_gemm_bf16_f32_packed_parts` supports aligned
+inputs in either B order.
+`clumsy_gemm_bf16_f32_bt_word_parts` accepts K-contiguous B with a column
+pitch divisible by 4 bytes. `clumsy_gemm_bf16_f32_edge_parts` handles
+incomplete K panels and odd N with a 4-byte aligned pitch in either B order.
+All three packet workers use 24 KiB per group on CUDA.
+On HIP, 32×32 tiles use 2 KiB for K-contiguous B and 4 KiB for row-major B.
+Pairing column tiles (32×64) uses 6 KiB in either B order.
+HIP gfx12 wave32 also offers `clumsy_gemm_bf16_f32_wave_parts` for complete
+16×16 tiles with whole K16 steps. One wave loads the operands directly into
+registers, without shared storage. Transposed B needs a 16-byte column pitch
+alignment; row-major B needs a 4-byte row pitch alignment.
+The [split planner](../kernels/alu-gemm.md#split-k-for-bf16) can prefer
+this entry to a partially filled 32×64 tile for tightly packed row-major B.
+`clumsy_gemm_sum_f32` and `clumsy_gemm_sum_bf16` sum the planes in F32.
+The latter adds any column bias before conversion. Widening images omit
+all split-K entries.
+
+The `nn` [raw FP8 entries](../kernels/alu-gemm.md#raw-fp8) take and return
+E4M3FN or E5M2 on CPU, CUDA and HIP. Each format has separate F32 and F16
+accumulator exports for [cooperative GEMV](../kernels/alu-gemm.md#short-rows-and-vectors)
+and tiled products. Widening images provide GEMV and the masked 32×32
+tile for that accumulator. On gfx12 wave32 the F16-sum tile widens the
+inputs and uses F16 WMMA. CPU and images with native FP8 instructions
+for the requested accumulator also provide specialized tiles.
+Sizes are shared storage per workgroup.
+
+| Output tile | CUDA and CPU: workers / KiB | HIP: workers / KiB |
 | --- | --- | --- |
-| Native BF16/F16/FP8, or permitted TF32, with an M edge and complete N/K panels | Native `_m_tail` when the image and mode support it | Covered by guarded matrix entries |
-| BF16 BT after MMA rejection | [Cooperative GEMV](../kernels/alu-gemm.md#cooperative-bf16-gemv) for 1–7 rows under `Fast` with long, aligned inputs; staged ALU `_bt` at M>=64 and N>=128; `_bt_small` when the [packed small-tile policy](#packed-small-bt-policy) fits | Other small outputs retain reference; native N/K edges remain open |
-| F16/F32 BT below M64 or N128 after MMA rejection | Separate `_bt_small` under the [packed small-tile policy](#packed-small-bt-policy), retaining F32 accumulation; larger BT tails use the ordinary staged ALU entry | Tiny outputs, short K and scalar-copy small tiles retain reference |
-| F16/F16 BT after MMA rejection | Separate `_bt` under the [packed wide policy](#packed-wide-f16f16-policy), or `_bt_small` under the [packed small-tile policy](#packed-small-bt-policy), retaining F16 accumulation | Underfilled wide outputs, tiny outputs, short K and scalar-copy panels retain reference |
-| Dense FP8 BT after MMA rejection | Dedicated staged ALU `_bt`, or `_bt_small` under the [packed small-tile policy](#packed-small-bt-policy), retaining the selected F32/F16 accumulation | Tiny outputs, short K and scalar-copy small tiles retain reference |
-| Explicit TF32 BT when MMA is unavailable or N/K does not fit | Full-F32 reference through the NN-only export | Route through an existing full-F32 BT worker |
-| Ordinary nonbatched F32 BT below M64 under the heuristic | Reference; broader tuning can consider Shared64 | Qualify small-output choices before widening the heuristic |
-| Ordinary F32 N<32 or K<32 | Reference under the shared shortlist | Qualify existing workers excluded by that performance gate |
-| Prepared native product whose batch axes are all singleton | Existing single-matrix routes after execution-axis normalization; logical output shape is retained | Covered under the same layout, numerical-mode, image and resource gates |
-| Ordinary native F32 product with real batches, dense row-major A and dense row-major or transposed B | Shared64 under the [batched F32 policy](#batched-f32-policy) | Small work and other matrix layouts retain reference |
-| Other native dense packets with batch axes remaining | Reference | Qualify cooperative traversal for each remaining product/layout; manually bound packets retain their supplied metadata |
-| Padded or transposed A, or B outside supported dense orientations | Reference | Add stride-aware staging or explicit packing |
-| Q2_K with F32 activation and M5–7 under a cold heuristic | Can decode to dense even though packed recipes exist | Select an eligible existing packed recipe |
-| Dynamic/WGPU inline BT after batch simplification | Under `Fast`, prefer [cooperative GEMV](../kernels/alu-gemm.md#cooperative-bf16-gemv) for one eligible BF16 row or [cooperative GEMM](../backends/spirv.md#bf16-cooperative-matrices) for eligible BF16 tiles if offered | Otherwise use ordinary inline dispatch: reference below M64 or N128 or with distinct batches remaining |
+| GEMV | 128 / 0 | 128 / 0 |
+| 32×32 | 128 / 2 | 128 / 2 |
+| 32×32, row-major B, masked rows, K64 | 128 / 8 (CPU only) | 128 / 8 (F32 sums) |
+| 16×16, transposed B, masked rows | 32 / 0 (CPU only) | 32 / 0 (F32 sums) |
+| 32×64, transposed B, masked rows | 128 / 18 | — |
+| 64×64 | 128 / 8 | 128 / 4 |
+| 64×64, transposed B | 128 / 24 | 128 / 4 |
+| 128×64 | 128 / 12 | 128 / 6 |
+| 128×64, transposed B, K64 | 128 / 36 | — |
+| 128×128 | 128 / 32 (CUDA: F32 sums only; CPU: either) | 256 / 8 (F32 sums) |
+| 256×128 | 256 / 48 (F32 sums) or 24 (F16 sums) | 256 / 12 |
 
-FP64 BT has the same M64/N128 staged-ALU threshold; capture retains its
-reference route. Empty output skips, while K0 requires only zero publication.
-Those empty cases do not need a matrix kernel.
+The [scaled FP8 entries](../kernels/alu-gemm.md#scaled-fp8) take two encoded
+inputs on CPU, CUDA and HIP. `clumsy_gemm_scaled_f8e4m3fn_` and
+`clumsy_gemm_scaled_f8e5m2_` each have `f32`, `f16` and `bf16` output suffixes.
+All use F32 sums. Both formats support tensorwide scales; E4M3FN also
+supports row and block scales. The base entries mask all edges and can
+widen to F16. The additional suffixes require native FP8 matrix steps on
+GPU. CPU can exercise every tile. Figures are workers / shared KiB.
 
-The BF16, F16/F16 and raw-FP8 `_bt` entries use the existing 64x128x16 ALU worker.
-Their low-level plans accept N/K tails and element-aligned views that cannot
-use packed loads. Selection
-checks exports in the actual selected executable and validates its launch
-resources. An older image without these entries uses the original ALU export;
-the original names retain their NN and reference behavior in newer images.
+| Additional suffix | Output tile | CUDA | HIP |
+| --- | --- | --- | --- |
+| None | 32×32, general | 128 / 4 | 128 / 4 |
+| `_bt_16x16` | 16×16, transposed B, up to 64 rows, direct register loads | — | 32 / 0 |
+| `_bt_32x32` | 32×32, transposed B, masked M | 128 / 12 | 128 / 2 |
+| `_64x64` | 64×64, full | 128 / 8 | 128 / 4 |
+| `_bt_64x64` | 64×64, transposed B, full | 128 / 16 | 128 / 4 |
+| `_bt_128x128` | 128×128, transposed B, full | — | 256 / 8 |
 
-### Batched F32 policy
+The [weight-only entries](../kernels/alu-gemm.md#weight-only-fp8-and-mxfp8)
+take F32, BF16 or F16 activations and output, with F32 sums. MMVQ and MMQ
+cover all three activation and reconstruction types for tensor-scaled E4M3FN,
+tensor-scaled E5M2 and grid-scaled E4M3FN on CPU, CUDA, HIP and in the
+[standalone shaders](#additional-nn-matrix-shader-builds). For BF16 activations
+and BF16 reconstruction of Row32 weights, CPU, CUDA and HIP can also use
+`clumsy_matmul_bf16_mxfp8_bf16_matrix` (32×64 output, four subgroups).
 
-Tensor's ordinary CUDA/HIP F32 matmul can offer Shared64 for genuine batches
-when each A matrix has strides `[K,1]` and each B matrix has strides `[N,1]`
-or `[1,K]` (transposed). Neither orientation needs a packing pass.
-Automatic selection requires M, N and K at least 32 and total useful output
-`batches * M * N >= 2048 * physical compute units`. This keeps at least half
-of the 64-row tile useful and provides a minimum amount of parallel output
-work. The budget is not a live-residency estimate or a fastest-kernel guarantee.
-
-The shared worker traverses batch/tile pairs using the existing independent
-operand origins. It supports broadcast batch axes, batch gaps, nonzero input
-offsets and matrix tails, with contiguous output. Its 64x64 tile, K32 panels,
-256 participants and full-F32 fused accumulation are shared with the
-single-matrix worker. The loaded entry and launch resources must accept the
-packet; missing optional entries and resource rejection retain the reference
-route. See the [planner and entry](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/nn/src/matmul/fallback.rs)
-and [Tensor admission](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/src/nn.rs).
-
-The F32 autotuner still handles only nonbatched packets. Both B layouts have
-CPU shared-worker and native SM89 coverage for batched products. On gfx1201
-wave32, only row-major B has been checked. Tensor capture/replay and other
-native architectures have not been qualified for this route.
-
-### Packed wide F16/F16 policy
-
-After native MMA declines, automatic F16/F16 wide staging requires dense
-unbatched BT with M>=64 and N>=128, K>=64 divisible by four, and both input
-views aligned to eight bytes. It also requires M×N >= 8192×physical compute
-units: one useful 64x128 output-tile equivalent per distribution unit. The
-budget counts useful output area, not rounded-up tiles containing masked rows
-or columns. It is a conservative parallel-work budget, not an occupancy guarantee
-or an optimal crossover for every shape.
-
-`matmul::alu::wide_parallel_work` owns this admission rule. It avoids reducing
-an underfilled output to a few long-running workgroups. Low-level explicit
-launches retain the worker's wider legality, including odd K and element-aligned
-views. This wide policy leaves the ordinary F16/F16 entry and F16/F32 wide path unchanged.
-
-### Packed small BT policy
-
-After native MMA declines, BF16/F32, F16/F32, F16/F16 and raw E4M3FN/E5M2 with F32 or F16
-accumulation can use separate `_bt_small` entries. These stage 8x16x16 tiles
-with 32 work-items. Automatic selection requires all of the following:
-
-- Dense unbatched A with strides `[K,1]` and B with strides `[1,K]`, below the
-  existing M64/N128 wide-tile boundary.
-- M>=8, N>=16 and K>=64, with K divisible by four and both input views aligned
-  for four storage elements (eight bytes for BF16/F16, four for FP8).
-- At least four useful 8x16 tile equivalents per physical compute unit (M×N >= 512×units).
-  BF16 with N>=32 and K divisible by 16 needs only two (M×N >= 256×units).
-  Count actual output elements, not rounded-up tiles.
-- The entry exists in the selected executable and its exact workgroup and scratch plan
-  fits the loaded function's resources.
-
-The policy is owned by `matmul::alu::small_parallel_work`; low-level explicit
-small-entry launches also support odd K and element-aligned inputs, but those
-cases are outside automatic selection. The full logical tile grid is used by
-default, bounded by the device grid limit. An explicit smaller grid retains
-grid-stride traversal. Scratch is 1,024 bytes for BF16/F16 or 640 bytes for FP8.
-The same worker executes on CPU. It uses workgroup barriers without a native subgroup
-width requirement; execution has been qualified on SM89 and gfx1201 wave32.
-The lower BF16 work threshold has been measured on SM89 only.
-
-Missing optional entries retain the ordinary ALU route. Empty K, distinct
-batches, other storage modes and dynamic/WGPU dispatch keep their existing
-coverage. F32 accumulation preserves ascending K order; the half-accumulator
-modes still round each fused operation to F16 before final storage conversion.
-
-### Other packed and dynamic routes
-
-Explicit scaled-FP8 GEMM already masks M/N/K and supports batches. Weight-only
-FP8 has cooperative MMVQ or SIMT MMQ coverage when K is contiguous and at least
-64. BF16 activation with BF16 reconstruction of Row32 block-scaled E4M3FN also
-has a matrix-worker specialization for M>=16 under the same K/stride predicate.
-Short or strided exclusions can decode to dense. Packed GGML
-matrix/vector workers cover all registered formats for their admitted physical
-F32 reconstruction contracts, including output tails and batches. Decoding
-each weight to BF16/F16 is a different numerical contract and cannot be
-replaced by physical-F32 scaling solely by relaxing the selector.
-
-Native preparation omits the batch table only when every output batch dimension
-is one. It retains the full logical output shape and leaves real or zero batches
-intact. Existing packed-GGML row packing can also use these single-matrix packets.
-The inline shader packet additionally drops individual singleton axes and can
-fold activation batches into M when they share one weight matrix. Native wide
-packets do not fold real batches into rows. A configured frozen GGUF `Linear` can
-use its physical-scale packed view even when an ordinary logical-BF16 matmul
-would decode. Diagnose the actual caller before classifying that fallback.
-
-See [GEMM workers and selection](../kernels/alu-gemm.md#native-mma-policy-and-launch-tuning)
-for the worker geometry, numerical policies and image contracts.
+Packed GGML matrix and vector
+workers still cover every registered format for their admitted physical-F32
+reconstruction contracts, including output tails and batches; see
+[GGML shader entries](#ggml-shader-entries) and [packed GGML](../kernels/packed-ggml.md).

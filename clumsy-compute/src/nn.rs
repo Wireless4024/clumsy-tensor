@@ -10,9 +10,8 @@ use core::ops::{
     Add,
     Mul,
 };
-pub mod fp8;
-pub mod gemm;
 pub mod quantized;
+pub mod tile;
 
 /// Element offsets of a flattened, last-axis-fastest batch in the two operands.
 /// Rank zero reads nothing; zero strides independently broadcast either operand.
@@ -22,7 +21,7 @@ pub mod quantized;
 /// and RHS strides. `batch` is in range; metadata indices, values and accumulated
 /// offsets fit `usize`. Matrix origins and within-matrix strides belong to the caller.
 #[inline(always)]
-unsafe fn batch_offsets(axes: impl Memory<u64>, rank: usize, mut batch: usize) -> (usize, usize) {
+pub unsafe fn batch_offsets(axes: impl Memory<u64>, rank: usize, mut batch: usize) -> (usize, usize) {
     let (mut left, mut right) = (0, 0);
     for axis in (0..rank).rev() {
         let dim = unsafe { core::num::NonZeroUsize::new_unchecked(axes.get(axis) as usize) }.get();
@@ -34,21 +33,43 @@ unsafe fn batch_offsets(axes: impl Memory<u64>, rank: usize, mut batch: usize) -
     (left, right)
 }
 
-/// Preferred custom GEMM implementation, independent of numerical precision.
-/// Mma permits a qualified native matrix kernel; unsupported work stays ALU.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GemmKernelMode {
-    Alu,
-    Mma,
+/// The storage-independent matrix view of a matrix product. A concrete
+/// NN kernel argument supplies its fields, but no kernel ABI is required here.
+#[allow(
+    clippy::len_without_is_empty,
+    reason = "kernel matrix descriptor, not a collection API"
+)]
+pub trait Dense<T> {
+    /// Logical M/N/K coordinates, independent of storage lengths and strides.
+    type Dim: Copy;
+    type LhsMemory: Memory<T>;
+    type RhsMemory: Memory<T>;
+    type OutputMemory: Memory<T, Access: crate::memory::Writable>;
+    type AxesMemory: Memory<u64>;
+    fn lhs(&self) -> Self::LhsMemory;
+    fn rhs(&self) -> Self::RhsMemory;
+    fn output(&self) -> Self::OutputMemory;
+    fn len(&self) -> u64;
+    fn m(&self) -> Self::Dim;
+    fn n(&self) -> Self::Dim;
+    fn k(&self) -> Self::Dim;
+    fn lhs_strides(&self) -> [u64; 2];
+    fn rhs_strides(&self) -> [u64; 2];
+    fn axes(&self) -> Self::AxesMemory;
+    fn batch_rank(&self) -> u64;
+    /// Element offsets of matrix `batch` in the two operands, counting
+    /// matrices in the flattened batch order with the last axis fastest. A
+    /// packet that keeps its batch axes anywhere but in `axes` answers from
+    /// where it keeps them.
+    ///
+    /// # Safety
+    /// `batch` is in range and the packet's batch metadata is readable and
+    /// describes both operands.
+    #[inline(always)]
+    unsafe fn batch_offsets(&self, batch: usize) -> (usize, usize) {
+        unsafe { batch_offsets(self.axes(), self.batch_rank() as usize, batch) }
+    }
 }
-pub const GEMM_MODE: GemmKernelMode = crate::clumsy_config_select! {
-    /// Custom dense GEMM implementation. Mma never enables reduced precision
-    /// by itself; explicit Gemm precision flags still apply.
-    "clumsy.gemm.mode";
-    Alu=>{GemmKernelMode::Alu},
-    #[default]
-    Mma=>{GemmKernelMode::Mma},
-};
 
 /// Sum a strided dot product in increasing reduction order, accumulating in T.
 /// No numerical-zero shortcut is taken; empty products return positive zero.

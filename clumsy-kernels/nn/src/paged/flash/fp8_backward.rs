@@ -193,7 +193,7 @@ unsafe fn run<const D: usize, const DR: usize, const DKR: usize, const SW: u32, 
             clumsy_compute::workgroup::shared_barrier();
         }
         unsafe {
-            CpAsync::staged_shared::<STAGES>(
+            CpAsync::staged_shared::<STAGES, false>(
                 finish.saturating_sub(begin) as usize,
                 #[cfg_attr(any(clumsy_cuda, clumsy_hip), inline(always))]
                 |step, stage| {

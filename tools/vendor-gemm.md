@@ -3,18 +3,10 @@
 ## Scope and selection
 
 The Tensor GEMM route supports optional cuBLASLt and hipBLASLt adapters.
-The custom implementation is selected at build time by
-`clumsy.gemm.mode=Alu|Mma`, with `Mma` as the default.
-
-Selection order:
-
-1. The existing FP32 bit-exact override selects the historical FP32 arithmetic.
-2. An enabled vendor feature tries the matching storage/accumulator combination.
-3. Unsupported vendor dtype, layout, alignment or algorithm uses the custom
-   selector. `Mma` prefers a qualified native matrix kernel and otherwise uses
-   ALU; `Alu` selects the storage-specific ALU kernel.
-
-`Mma` does not enable reduced input precision. Full FP32 remains full FP32.
+An enabled vendor feature tries the requested storage and accumulator types.
+Unsupported dtype, layout, alignment or algorithm falls back to the
+[custom selector](../docs/src/kernels/alu-gemm.md) for the loaded image.
+Full FP32 remains full FP32.
 TF32 requires `Gemm { reduced_precision: true, ..Gemm::default() }`.
 On AMD, that flag permits the existing full-FP32 fallback; it does not imply
 gfx1201 TF32 hardware. Explicit low-level kernel exports retain their own
@@ -22,17 +14,13 @@ contracts and are not redirected by this setting.
 
 ```sh
 # Custom implementations; omit vendor features for a direct comparison.
-CLUMSY_CONFIG_SET='clumsy.gemm.mode=Alu' cargo build -p clumsy-tensor --features cuda,hip
-CLUMSY_CONFIG_SET='clumsy.gemm.mode=Mma' cargo build -p clumsy-tensor --features cuda,hip
+cargo build -p clumsy-tensor --features cuda,hip
 
 # Prefer the corresponding vendor library, retaining custom fallback.
 cargo build -p clumsy-tensor --features cublaslt
 cargo build -p clumsy-tensor --features hipblaslt
 cargo build -p clumsy-tensor --features cublaslt,hipblaslt
 ```
-
-The setting is compile-time, not a runtime environment switch after compilation.
-The existing configuration file and `CLUMSY_CONFIG_SET` mechanisms both apply.
 
 ## Scratch ownership
 
@@ -159,7 +147,7 @@ Runtime library overrides:
 
 The Tensor adapter submits the original operands directly to cuBLASLt. Vendor
 TF32 uses its native conversion; custom TF32 follows the
-[image's rounding policy](../docs/src/kernels/alu-gemm.md#native-mma-policy-and-launch-tuning). A TF32 permission
+[image's rounding policy](../docs/src/features/clumsy-compute.md#matrix-tiles). A TF32 permission
 can retain full F32 when the selected backend or geometry requires it. There
 are no separate parity-only packing launches, copies or temporary matrices.
 
@@ -177,7 +165,7 @@ cp target/kernels/nn/gfx1201/release/nn.gfx1201.hsaco target/vendor-gemm/images/
 export CLUMSY_GEMM_IMAGES="$PWD/target/vendor-gemm/images"
 
 cargo test -p clumsy-compute --features alloc --test operation_scratch
-cargo test -p clumsy-kernels-nn --features std,alloc --test mma_gemm
+cargo test -p clumsy-kernels-nn --features std,alloc --test gemm
 cargo test -p clumsy-gpu-driver --features cublaslt,hipblaslt --lib blaslt::tests
 cargo test -p clumsy-tensor --no-default-features --test gemm_policy
 
@@ -185,7 +173,7 @@ cargo test --release -p clumsy-tensor --no-default-features \
   --features cublaslt,hipblaslt \
   --test mma_gemm --test vendor_gemm -- --include-ignored --test-threads=1 --nocapture
 
-CLUMSY_CONFIG_SET='clumsy.gemm.mode=Alu' cargo test --release \
+cargo test --release \
   -p clumsy-tensor --no-default-features --features cuda,hip \
   --test mma_gemm -- --include-ignored --test-threads=1
 
@@ -198,8 +186,7 @@ cargo run --release -p clumsy-tensor --no-default-features \
 The acceptance suite covers all storage/precision modes, row-major/transposed
 views, changing allocations with cached plans, broadcasting, unsupported strides,
 a later-batch alignment fallback, empty/K=0 work, TF32 conversion error, output
-guards and unsupported capture modes. Dense first-order autograd follows the
-[dense GEMM backward contract](dense-gemm-backward.md). Scratch coverage
+guards and unsupported capture modes. Scratch coverage
 includes uninitialized/dirty external storage, a non-Copy descriptor whose raw
 pointer method panics, packet reuse and 128-limb scalar loops.
 CUDA FP64 preflight also permits implicit input transfer in a vendor-only build

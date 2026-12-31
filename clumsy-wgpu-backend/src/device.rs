@@ -741,7 +741,7 @@ pub(crate) mod tests {
         let product = nn
             .entries
             .iter()
-            .find(|entry| entry.name == "clumsy_matmul_bf16_f32_inline")
+            .find(|entry| entry.name == "clumsy_gemm_shader_bf16")
             .expect("the BF16 product is published");
         assert_eq!(asks(product), [(strided_capabilities, keeps_nan), nothing]);
         // These named entries promise portable fallbacks. Source discovery can
@@ -853,7 +853,7 @@ pub(crate) mod tests {
             (crate::binary_module(), &["clumsy_add_f16_contiguous"]),
             (crate::data_module(), &["clumsy_fill_u32", "clumsy_uniform_f32"]),
             (crate::ggml_module(), &["clumsy_dequantize_q8_0_bf16"]),
-            (crate::nn_module(), &["clumsy_matmul_bf16_f32_inline"]),
+            (crate::nn_module(), &["clumsy_gemm_shader_bf16"]),
             (crate::reduce_module(), &["clumsy_rmsnorm_f32_workgroup"]),
             (crate::ternary_module(), &["clumsy_fma_f32_contiguous"]),
             (
@@ -889,7 +889,7 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "requires a reserved Vulkan adapter with subgroup BF16/F32 16×16×16 support"]
     fn bf16_matrix_device_compiles_the_khr_record() -> Result<()> {
-        let name = "clumsy_matmul_bf16_f32_coop_inline";
+        let name = "clumsy_gemm_shader_bf16_coop";
         let (grants, records) = compiled(crate::nn_module(), &selected("features=all")?, &[name])?;
         let grant = grants.bf16_mma.context("no logical BF16 matrix grant")?;
         eprintln!("WGPU_BF16_MATRIX {grant:?}");
@@ -903,7 +903,7 @@ pub(crate) mod tests {
     fn native_a_device_runs_the_first_record_it_grants() -> Result<()> {
         let cases: [(clumsy_kernels::Module, &[&str]); 4] = [
             (crate::binary_module(), &["clumsy_add_f16_contiguous"]),
-            (crate::nn_module(), &["clumsy_matmul_bf16_f32_inline"]),
+            (crate::nn_module(), &["clumsy_gemm_shader_bf16"]),
             (crate::reduce_module(), &["clumsy_rmsnorm_f32_workgroup"]),
             (
                 crate::unary_module(),
@@ -1091,7 +1091,7 @@ pub(crate) mod tests {
                 (crate::binary_module(), "clumsy_add_f32_contiguous"),
                 (crate::data_module(), "clumsy_fill_u32"),
                 (crate::ggml_module(), "clumsy_dequantize_q8_0_bf16"),
-                (crate::nn_module(), "clumsy_matmul_bf16_f32_inline"),
+                (crate::nn_module(), "clumsy_gemm_shader_bf16"),
                 (crate::reduce_module(), "clumsy_rmsnorm_f32_workgroup"),
                 (crate::ternary_module(), "clumsy_where_u8_f32_contiguous"),
                 (crate::unary_module(), "clumsy_erf_f32_contiguous"),

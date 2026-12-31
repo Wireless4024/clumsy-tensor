@@ -20,6 +20,16 @@ use core::marker::PhantomData;
 mod narrow;
 pub use narrow::FloatMma;
 
+cfg_if::cfg_if! {
+    if #[cfg(all(clumsy_cuda, target_feature = "sm_80", not(target_feature = "sm_90"), not(feature = "strict-math")))] {
+        /// SM8.x has native nearest-away conversion; strict images require nearest-even.
+        pub use Tf32Rna as Tf32;
+    } else {
+        /// TF32 atom with nearest-even conversion.
+        pub use Tf32Rne as Tf32;
+    }
+}
+
 /// Fixed logical32 atom with one unambiguous operand/accumulator representation.
 /// A kernel selects a concrete atom rather than implicitly narrowing inputs.
 pub trait MmaAtom: Copy {
@@ -526,26 +536,6 @@ impl<I: MmaAtom, const MR: usize, const NR: usize> TiledMma<I, MR, NR> {
     ) where
         I::Output: CastImpl<O>,
     {
-        unsafe { self.store_rows::<false, _>(c, output, pitch, origin, usize::MAX) }
-    }
-    /// Store a fragment tile with an optional upper bound on output rows.
-    /// # Safety
-    /// The obligations of store() apply to every unmasked destination.
-    #[inline(always)]
-    #[allow(
-        clippy::needless_range_loop,
-        reason = "explicit unrolled fragment-to-output address mapping"
-    )]
-    pub(crate) unsafe fn store_rows<const MASK_M: bool, O: MemoryValue>(
-        &self,
-        c: &[[SubgroupValue<I::C>; NR]; MR],
-        output: &impl Memory<O, Access: Writable>,
-        pitch: usize,
-        origin: [usize; 2],
-        rows: usize,
-    ) where
-        I::Output: CastImpl<O>,
-    {
         #[cfg_attr(any(clumsy_cuda, clumsy_spirv), rustc_unroll(full))]
         for m in 0..MR {
             #[cfg_attr(any(clumsy_cuda, clumsy_spirv), rustc_unroll(full))]
@@ -558,13 +548,11 @@ impl<I: MmaAtom, const MR: usize, const NR: usize> TiledMma<I, MR, NR> {
                         for i in 0..4 {
                             let [r, col] = I::c_cell(lane, i);
                             let row = origin[0] + m * I::M + r as usize;
-                            if !MASK_M || row < rows {
-                                unsafe {
-                                    output.set(
-                                        row * pitch + origin[1] + n * I::N + col as usize,
-                                        values[i as usize].conv::<O>(),
-                                    );
-                                }
+                            unsafe {
+                                output.set(
+                                    row * pitch + origin[1] + n * I::N + col as usize,
+                                    values[i as usize].conv::<O>(),
+                                );
                             }
                         }
                     },

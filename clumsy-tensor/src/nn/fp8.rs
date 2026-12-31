@@ -14,21 +14,21 @@ use crate::{
     TensorMut,
 };
 use anyhow::ensure;
+use clumsy_compute::Cast;
 use clumsy_compute::encoding::{
     ScaledF8E4M3FN,
     ScaledF8E5M2,
 };
-use clumsy_compute::{
-    Cast,
-    Scalar,
-};
+#[cfg(any(feature = "cuda", feature = "hip"))]
+use clumsy_compute::memory::Global;
 #[cfg(any(feature = "cuda", feature = "hip"))]
 use clumsy_kernels::NN;
 use clumsy_kernels::nn::{
     PreparedMatmul,
-    fp8::{
-        Fp8MatmulArgs,
-        Fp8MatmulKernel,
+    gemm::{
+        Fp8Scales,
+        ScaledFp8,
+        ScaledFp8Args,
     },
 };
 
@@ -141,7 +141,12 @@ pub async fn scaled_mm(lhs: &Tensor, rhs: &Tensor, activation_scale: Fp8Scale) -
                         .into_tensor();
                     Ok::<_, anyhow::Error>((output, None))
                 } else {
-                    let (output, activation) = multiply::<$ty>(lhs, rhs, activation_scale).await?;
+                    let (output, activation) = match rhs.quantization() {
+                        Some(QuantizedFormat::ScaledF8E5M2) => {
+                            multiply::<crate::F8E5M2, $ty>(lhs, rhs, activation_scale).await?
+                        }
+                        _ => multiply::<crate::F8E4M3FN, $ty>(lhs, rhs, activation_scale).await?,
+                    };
                     Ok((output, Some(activation)))
                 }
             }};
@@ -161,11 +166,14 @@ pub async fn scaled_mm(lhs: &Tensor, rhs: &Tensor, activation_scale: Fp8Scale) -
     Ok(output)
 }
 
-async fn multiply<T: TensorElement + Scalar + Fp8MatmulKernel>(
+async fn multiply<A: TensorElement, T: TensorElement>(
     lhs: &Tensor,
     rhs: &Tensor,
     activation_scale: Fp8Scale,
-) -> Result<(Tensor, Tensor)> {
+) -> Result<(Tensor, Tensor)>
+where
+    ScaledFp8Args<A, T>: ScaledFp8,
+{
     let activation = match rhs.quantization().expect("validated FP8 RHS") {
         QuantizedFormat::ScaledF8E4M3FN => {
             if matches!(activation_scale, Fp8Scale::DynamicRows) {
@@ -181,7 +189,7 @@ async fn multiply<T: TensorElement + Scalar + Fp8MatmulKernel>(
     // Encoding makes activation storage contiguous; prepare its actual strides.
     let prepared = PreparedMatmul::new(activation.layout(), rhs.layout())?;
     lhs.device().cooperate().await;
-    let allocation = execute::<T>(&activation, rhs, &prepared)?;
+    let allocation = execute::<A, T>(&activation, rhs, &prepared)?;
     // SAFETY: empty outputs and k = 0 took the zero-fill branch, so the nonempty FP8 GEMM in `execute` writes all
     // `numel * size_of::<T>()` bytes, synchronously on CPU or enqueued on the owner's stream.
     let output = Tensor::from_storage(
@@ -192,14 +200,25 @@ async fn multiply<T: TensorElement + Scalar + Fp8MatmulKernel>(
     Ok((output, activation))
 }
 
-fn execute<T: TensorElement + Scalar + Fp8MatmulKernel>(
+fn execute<A: TensorElement, T: TensorElement>(
     lhs: &Tensor,
     rhs: &Tensor,
     prepared: &PreparedMatmul,
-) -> Result<Allocation> {
+) -> Result<Allocation>
+where
+    ScaledFp8Args<A, T>: ScaledFp8,
+{
     let format = rhs.quantization().expect("validated FP8 RHS");
     let lhs_format = lhs.quantization().expect("encoded FP8 activation");
-    let kernel = T::kernel(format).expect("registered scaled FP8 output type");
+    let bind = |left: *const u8, right: *const u8, output: *mut T| -> Result<ScaledFp8Args<A, T>> {
+        let (a, lhs) = Fp8Scales::operand(left, lhs_format, lhs.start_offset())?;
+        let (b, rhs) = Fp8Scales::operand(right, format, rhs.start_offset())?;
+        Ok(ScaledFp8Args {
+            gemm: prepared.gemm(a, b, output)?,
+            lhs,
+            rhs,
+        })
+    };
     let bytes = prepared
         .output_layout()
         .numel()
@@ -221,19 +240,11 @@ fn execute<T: TensorElement + Scalar + Fp8MatmulKernel>(
                 let (a, _a_guard) = $a.read();
                 let (b, _b_guard) = $b.read();
                 let (out, _out_guard) = output.write();
-                let args = Fp8MatmulArgs::new_encoded(
-                    prepared.bind(core::ptr::null(), core::ptr::null(), out as *mut T),
-                    a as *const u8,
-                    b as *const u8,
-                    lhs.start_offset(),
-                    rhs.start_offset(),
-                    lhs_format,
-                    format,
-                )?;
+                let mut args = bind(a as *const u8, b as *const u8, out as *mut T)?;
                 let used_vendor = {
                     #[cfg(feature = $vendor)]
                     {
-                        // SAFETY: `new_encoded` bound the payload and scale pointers of both encodings under the guards
+                        // SAFETY: `bind` bound the payload and scale pointers of both encodings under the guards
                         // above and a fresh disjoint output; `false` leaves the whole output to the custom kernel.
                         unsafe { device.gemm_vendor_fp8(&args, prepared.metadata(), format)? }
                     }
@@ -253,12 +264,18 @@ fn execute<T: TensorElement + Scalar + Fp8MatmulKernel>(
                         Some(data) => data.device_ptr(stream)?,
                         None => (0, UseGuard::empty()),
                     };
-                    let args = args.with_metadata(axes as *const u64);
+                    args.gemm.axes = Global::new(axes as *const u64);
+                    let mut modules = device.modules().borrow_mut();
+                    let image =
+                        modules.image_fact::<clumsy_kernels::nn::gemm::ScaledFp8Image<ScaledFp8Args<A, T>>>(&NN)?;
+                    let kernel = args
+                        .select(Some(image))
+                        .ok_or_else(|| anyhow::anyhow!("no matching scaled FP8 GEMM in the loaded image"))?;
                     // SAFETY: `kernel` matches the RHS format and `multiply` encoded the activation for it;
                     // `scaled_mm` checked K128 block alignment, both views lie in their encoded storages, the output
                     // is fresh, and guards outlive the enqueue.
                     unsafe {
-                        device.modules().borrow_mut().launch(&NN, stream, &kernel, &args, &())?;
+                        modules.launch(&NN, stream, &kernel, &args, &())?;
                     }
                 }
             }
@@ -269,15 +286,8 @@ fn execute<T: TensorElement + Scalar + Fp8MatmulKernel>(
     match (&*left, &*right) {
         (Allocation::Cpu(a), Allocation::Cpu(b)) => {
             let mut output = CpuAllocation::new(bytes, 64)?;
-            let args = Fp8MatmulArgs::new_encoded(
-                prepared.bind(core::ptr::null(), core::ptr::null(), output.as_mut_ptr().cast::<T>()),
-                a.as_ptr().cast(),
-                b.as_ptr().cast(),
-                lhs.start_offset(),
-                rhs.start_offset(),
-                lhs_format,
-                format,
-            )?;
+            let args = bind(a.as_ptr().cast(), b.as_ptr().cast(), output.as_mut_ptr().cast())?;
+            let kernel = args.select(None).expect("registered scaled FP8 output type");
             // SAFETY: `kernel` matches the RHS format and `multiply` encoded the activation for it; `scaled_mm`
             // checked K128 block alignment, both views lie in their borrowed encoded storages, and the output is fresh.
             unsafe {

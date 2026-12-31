@@ -67,7 +67,7 @@ A CPU pass does not establish GPU barrier correctness or native availability.
 | Packed values and SIMD | [Packed values](../docs/src/kernels/packed-values.md), [SIMD](../docs/src/kernels/simd.md) | [packed representations](src/packed.rs), [SIMD](src/simd.rs) |
 | Encoded storage and caller-owned codec scratch | [Storage blocks](../docs/src/kernels/encoding.md) | [`Block`, `Decode`, `Encode`](src/encoding.rs), [format registry](src/encoding/format.rs) |
 | Subgroup collectives, shared scratch and staged work | [Subgroup and cooperative copies](../docs/src/kernels/subgroup.md) | [subgroup](src/subgroup.rs), [workgroup](src/workgroup.rs), [memory adapters](src/memory.rs) |
-| Dense matrix multiplication | [GEMM](../docs/src/kernels/alu-gemm.md) | [shared GEMM](src/nn/gemm.rs) |
+| Dense matrix multiplication | [GEMM](../docs/src/kernels/alu-gemm.md) | [shared tile interface](src/nn/tile.rs) |
 | Build-time implementation and math selection | [Build configuration](../docs/src/kernels/build-configuration.md), [arithmetic policy](../docs/src/kernels/arithmetic-policy.md) | [configuration macros](../clumsy-compute-macros/src/lib.rs), [`Policy`](src/ops.rs) |
 
 Byte maps and element strides have different units. Copying a memory handle does
