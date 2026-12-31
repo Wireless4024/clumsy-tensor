@@ -4,10 +4,8 @@ use super::MeshCoord;
 
 /// Names one payload handed from one coordinate to another.
 ///
-/// The name is logical. It is made of the pass the payload belongs to, the plan entry that moves
-/// it and the two mesh coordinates, never of a device, a process or the order of calls. Two
-/// passes in flight at once therefore never match each other's payloads, and a sender and its
-/// receiver derive the same key without talking first.
+/// The sender and receiver derive the same key from the pass, the entry within that pass
+/// and the ordered pair of coordinates, never from a device, a process or the order of calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ExchangeKey {
     pass: u64,
@@ -26,13 +24,13 @@ impl ExchangeKey {
         }
     }
 
-    /// The run the payload belongs to. The forward and the backward exchanges of one run share
-    /// its pass number and differ by entry.
+    /// The pass shared by forward and backward. In a training window this is its number.
     pub const fn pass(self) -> u64 {
         self.pass
     }
 
-    /// The position of the exchange among the entries of the plan.
+    /// Plan entry for a transition. Pipelines use `microbatch * legs + leg`;
+    /// together with the ordered coordinates this identifies the boundary and direction.
     pub const fn entry(self) -> u32 {
         self.entry
     }

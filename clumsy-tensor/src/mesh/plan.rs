@@ -3,10 +3,7 @@
 //! A row names no coordinate. Every coordinate that runs the region derives it from the same
 //! labels, so two rows can be compared before anything is exchanged.
 
-use std::collections::{
-    BTreeMap,
-    BinaryHeap,
-};
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use clumsy_compute::ops::Operation;
@@ -247,8 +244,6 @@ impl SemanticPlan {
         self.inputs.get(input)?.as_ref()
     }
 
-    // Called by `cohort` only, which `wasm32` leaves out.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn named_view(&self, value: ValueId) -> bool {
         named_view(&self.inputs, &self.steps, value).is_some()
     }
@@ -344,7 +339,8 @@ impl SemanticPlan {
         &self.entries[self.backward_start()..]
     }
 
-    /// The entry of the exchange step `step` performs, or `None` when it performs none.
+    /// First exchange performed at `step`. A local operation can gather several
+    /// weights; its gathers are consecutive, in the same order on replay.
     pub fn forward_entry(&self, step: u32) -> Option<u32> {
         let entry = self.forward_entries().iter().position(|entry| match entry {
             ExchangeEntry::Forward { step: at } => *at == step,
@@ -438,6 +434,24 @@ pub(super) struct PlanBuilder {
     steps: Vec<Step>,
 }
 
+// A ZeRO-2 weight lives on every replica and has a separate update cut.
+// A ZeRO-3 weight lives on the cut itself and needs a gather before use.
+struct WeightUse<'a> {
+    used: Use,
+    shard: ValueId,
+    contribution: MeshLayout,
+    update: Option<&'a MeshLayout>,
+}
+
+impl WeightUse<'_> {
+    fn gather(&self) -> Option<ExchangeEntry> {
+        self.update.is_none().then_some(ExchangeEntry::Gather {
+            used: self.used,
+            shard: self.shard,
+        })
+    }
+}
+
 impl PlanBuilder {
     pub(super) fn new(mesh: MeshShape, inputs: Box<[Option<InputBinding>]>, values: Vec<PlannedValue>) -> Self {
         Self {
@@ -519,7 +533,7 @@ impl PlanBuilder {
         let mut entries = Vec::new();
         let mut incoming = Vec::new();
         let mut pending: Vec<_> = contributions.iter().map(Vec::len).collect();
-        let mut returns = BTreeMap::new();
+        let mut returns: Vec<Vec<WeightUse<'_>>> = self.steps.iter().map(|_| Vec::new()).collect();
         // Only ZeRO-2 reduces directly to the update cut after each use
         // (including tied uses). ZeRO-1 follows the ordinary adjoint.
         // A broadcast of a pinned weight doesn't add copies of its gradient.
@@ -548,7 +562,12 @@ impl PlanBuilder {
                 ) {
                     owners[self.inputs.len() + step] = Some((input, layout));
                 } else if self.partial_weight(used, &sent, &self.values[value].label.layout) {
-                    returns.insert(step, (used, ValueId(input as u32), sent, Some(layout)));
+                    returns[step].push(WeightUse {
+                        used,
+                        shard: ValueId(input as u32),
+                        contribution: sent,
+                        update: Some(layout),
+                    });
                 } else {
                     return Err(invalid());
                 }
@@ -563,17 +582,21 @@ impl PlanBuilder {
                 // The gather is a logical view. Its uses will send each sum
                 // straight to the shard, not through a whole cotangent here.
                 for (used, layout) in contributions[value].drain(..) {
-                    returns.insert(used.step as usize, (used, shard, layout, None));
+                    returns[used.step as usize].push(WeightUse {
+                        used,
+                        shard,
+                        contribution: layout,
+                        update: None,
+                    });
                 }
             } else if matches!(&step.class, OpClass::Transition(t) if t.exchanges()) {
                 entries.push(ExchangeEntry::Forward { step: index as u32 });
             }
-            if let Some((used, shard, _, None)) = returns.get(&index) {
-                entries.push(ExchangeEntry::Gather {
-                    used: *used,
-                    shard: *shard,
-                });
-            }
+            // A local operation can take several weights. Gather them all before
+            // the VJP, then return their gradients before any ZeRO-2 operands.
+            let weights = &mut returns[index];
+            weights.sort_unstable_by_key(|w| (w.update.is_some(), w.used.operand));
+            entries.extend(weights.iter().filter_map(WeightUse::gather));
         }
         // Seed all outputs first. Each operand is ready as soon as its last
         // reachable use has run, even when it is an input (or a chain of
@@ -600,12 +623,21 @@ impl PlanBuilder {
                 incoming.push(layout);
             }
             if let Some(step) = value.checked_sub(self.inputs.len()) {
-                if let Some((used, shard, layout, update)) = returns.remove(&step) {
-                    let stored = update.unwrap_or(&self.value(shard).label.layout);
-                    if update.is_none() {
-                        entries.push(ExchangeEntry::Gather { used, shard });
-                        incoming.push(stored.clone());
+                let weights = &mut returns[step];
+                for weight in weights.iter() {
+                    if let Some(entry) = weight.gather() {
+                        entries.push(entry);
+                        incoming.push(self.value(weight.shard).label.layout.clone());
                     }
+                }
+                for WeightUse {
+                    used,
+                    shard,
+                    contribution,
+                    update,
+                } in weights.drain(..)
+                {
+                    let stored = update.unwrap_or(&self.value(shard).label.layout);
                     let axis = MeshAxis::Replica;
                     let Some(Spread::Shard { tensor_axis, pieces }) = stored.spread(axis) else {
                         unreachable!()
@@ -619,7 +651,7 @@ impl PlanBuilder {
                         },
                         uses: Arc::from([used]),
                     });
-                    incoming.push(layout);
+                    incoming.push(contribution);
                 }
                 for operand in &self.steps[step].operands {
                     let index = operand.0 as usize;
@@ -644,12 +676,13 @@ impl PlanBuilder {
         })
     }
 
-    // A data-parallel binary step has at most one such operand: the other
-    // supplies the sample cut. Keep the ordinary gather for a view handed out
-    // as a result or used by anything we cannot replay from its row alone.
+    // Keep the ordinary gather for a view handed out as a result or used
+    // by anything we cannot replay from its row and local ports alone.
     fn borrowed(&self, step: &Step, contributions: &[(Use, MeshLayout)]) -> Option<ValueId> {
         let axis = MeshAxis::Replica;
-        if step.class != OpClass::Transition(Transition::AllGather { axis }) {
+        // A sole replica already holds the whole weight. Keep its local leaf
+        // for both halves of a split backward instead of gathering per use.
+        if self.mesh.extent(axis) == 1 || step.class != OpClass::Transition(Transition::AllGather { axis }) {
             return None;
         }
         let shard = step.operands[0];
@@ -668,7 +701,7 @@ impl PlanBuilder {
     fn partial_weight(&self, used: Use, sent: &MeshLayout, layout: &MeshLayout) -> bool {
         matches!(
             self.steps[used.step as usize].class,
-            OpClass::Add | OpClass::Mul | OpClass::MatMul { rhs_transposed: true }
+            OpClass::Add | OpClass::Mul | OpClass::MatMul { rhs_transposed: true } | OpClass::Local(_)
         ) && sent.spread(MeshAxis::Replica) == Some(&Spread::Partial(ReduceKind::Sum))
             && MeshAxis::ALL
                 .into_iter()

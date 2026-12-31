@@ -237,17 +237,8 @@ pub async fn local<Op: LocalOperation>(operation: &Op, inputs: &[&MeshValue]) ->
     let local = match computing(&recorded) {
         Some((seat, step)) => {
             let units = resolved.held(seat.coord);
-            let tensors = inputs
-                .iter()
-                .enumerate()
-                .map(|(i, input)| seat.operand(step, i, payload(&input.0)?))
-                .collect::<Result<Box<[_]>>>()?;
-            Some(
-                seat.compute(step, async {
-                    crate::cast::wide_bf16_cotangent(bound.forward(&tensors, &units).await?)
-                })
-                .await?,
-            )
+            let tensors = inputs.iter().map(|input| input.0.local.as_ref());
+            Some(seat.local(step, bound, units, tensors).await?)
         }
         None => None,
     };

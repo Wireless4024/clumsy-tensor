@@ -91,7 +91,7 @@ impl Carrier {
 ///
 /// A program that changes a state in steps runs each step in a window. One process
 /// [opens](Self::open) a window, the others wait for it to be [opened](Self::opened), every
-/// process follows its row under the window's number as the pass, and each
+/// process uses the window's number as its pass, and each
 /// [closes](Self::close) the window with what it found, to learn whether the window's
 /// results are to be applied. In a job of several gangs each gang runs one replica of the
 /// mesh. One gang runs the entire mesh. A process alone opens and decides its own windows.
@@ -446,9 +446,9 @@ impl World {
     }
 
     /// Open the next window on the state of version `state`, with a `note` on it whose
-    /// meaning is the program's. The process that [opens the windows](Self::opens) does this,
-    /// and every process then follows its row under the window's number as the pass. A window
-    /// carries one run, and is [closed](Self::close) before the next is opened.
+    /// meaning is the program's. Only the process that [opens the windows](Self::opens)
+    /// calls this. The window carries one pass: one run per coordinate or, within one gang,
+    /// one agreed pipeline schedule covering all its microbatches.
     ///
     /// In a job the window is sealed with the gangs this process knows to stand and those it
     /// [took back](Self::admit) since the last one. A gang it knows to be lost is left out,

@@ -17,18 +17,43 @@ restricted budgets on the pair exercise both resident and host-staged updates
 on each card. With `ggml` a separate run also checks frozen Q8_0 rows. Omit
 `ggml` to skip only that run.
 
+`cuda_and_hip_decoder_replicas` uses a tied table. It compares one CUDA
+process with one gang of two tensor slices (CUDA, HIP) and separately with
+two one-slot gangs (CUDA gang 0, HIP gang 1) at ZeRO stages 1, 2 and 3.
+It prints stored weights, prepared gradients by location and dense moments
+in bytes, not peak allocations. The synchronized window includes input
+creation, logit and loss readback, backward, decision and update. Sum the
+launcher records' **sent** bytes across both processes for payload volume;
+the received bytes count the same transfers again.
+
 Point `CLUMSY_KERNEL_IMAGES` at the runtime images for both cards. For the
 Q8_0 case build **both** `nn` and `ggml` with `--ggml` on each backend.
-The [HIP build](../../../docs/src/backends/hip.md#build-images-for-your-gpu)
-checks the embedded images separately. If those two code objects and their
-receipts are outside the default store, set `CLUMSY_AMDGPU_NN` and
-`CLUMSY_AMDGPU_GGML` to the corresponding `.hsaco` paths before running:
+These tests load [CUDA](../../../docs/src/backends/cuda.md#toolchain-and-images)
+and [HIP](../../../docs/src/backends/hip.md#build-images-for-your-gpu) images
+at runtime; the command need not embed them.
 
 ```sh
 CLUMSY_DEVICE_LOCK=wait RUST_TEST_THREADS=1 \
   cargo test --locked --no-default-features -p clumsy-transformer \
-  --features built-in,cuda,hip,ggml --lib --test qwen3_5_mesh -- --ignored --exact \
-  qwen::qwen3_5::mesh::tests::native_declared_operations cuda_and_hip_decoder_training --nocapture
+  --features cuda,hip,ggml --lib --test qwen3_5_mesh -- --ignored --exact \
+  qwen::qwen3_5::mesh::tests::native_declared_operations cuda_and_hip_decoder_training \
+  cuda_and_hip_decoder_replicas --nocapture
+```
+
+## Qwen3.5 on two stages
+
+Use the [same runtime images](#qwen35-on-two-slices) for the
+[pipeline comparison](../../../docs/src/training/mesh-training.md#qwen35-text-on-stages).
+The six-layer fixture trains the same eleven sequences with a CUDA owner,
+then 1F1B and DualPipeV on CUDA and HIP (five pairs and a final singleton).
+The log includes the partition trace, retained tapes, host hand-off time and
+device allocation peaks. Each rank counts both sends and receives: halve
+the sum for total payload.
+
+```sh
+CLUMSY_DEVICE_LOCK=wait CLUMSY_AUTO_TRANSFER=0 RUST_TEST_THREADS=1 \
+  cargo test --locked --no-default-features -p clumsy-transformer \
+  --features cuda,hip,ggml --test qwen3_5_mesh -- --ignored --exact pipeline::cuda_and_hip --nocapture
 ```
 
 ## Qwen3.5 image training

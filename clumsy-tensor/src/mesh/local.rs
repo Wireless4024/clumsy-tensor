@@ -39,6 +39,12 @@ use crate::{
 /// every numerical setting there, never a tensor, device or source of per-coordinate state.
 /// The configuration must round-trip through JSON; use bits for exact floating-point settings.
 pub trait LocalOperation: OperationConfig<Config: PartialEq> + Sized {
+    /// Keep only the declared ports and recompute the operation for its VJP.
+    /// A borrowed replica shard always requires replay: the gathered weight
+    /// lives for one local operation, never until backward. Keep `forward`
+    /// repeatable and free of nested checkpoints in either case.
+    const CHECKPOINT: bool = false;
+
     /// Validate the logical inputs in `Operation::INPUTS` order, without running any math.
     /// The result for each unit may depend only on that unit of each carrying input and
     /// the shared inputs. Check that promise against one owner, including every gradient.

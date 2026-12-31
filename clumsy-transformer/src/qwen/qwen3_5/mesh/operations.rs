@@ -94,24 +94,23 @@ impl<K: Kernel> OperationConfig for Op<K> {
 }
 
 impl<K: Kernel> LocalOperation for Op<K> {
+    const CHECKPOINT: bool = true;
+
     fn declare(&self, inputs: &[LogicalTensor]) -> Result<LocalDeclaration> {
         self.0.declare(inputs)
     }
     async fn forward(self, inputs: &[Tensor], units: &[PieceSet]) -> Result<Tensor> {
-        // Keep the declared ports, never the decoded matrices or the
-        // interior activations. Replay only the local math, not exchanges.
-        let units: Box<[_]> = units.into();
-        let [value] = clumsy_nn::activation_checkpoint::inferred_region(inputs, async move |ports| {
-            let mut dense: Box<[_]> = ports.into();
-            for weight in &mut dense {
-                if weight.quantization().is_some() {
-                    *weight = clumsy_tensor::quantized::dequantize::<clumsy_nn::BF16>(weight).await?;
-                }
+        // The mesh replays these ports, including any temporary decodes.
+        if !inputs.iter().any(|weight| weight.quantization().is_some()) {
+            return self.0.apply(inputs, units).await;
+        }
+        let mut dense: Box<[_]> = inputs.into();
+        for weight in &mut dense {
+            if weight.quantization().is_some() {
+                *weight = clumsy_tensor::quantized::dequantize::<clumsy_nn::BF16>(weight).await?;
             }
-            Ok([self.0.clone().apply(&dense, &units).await?])
-        })
-        .await?;
-        Ok(value)
+        }
+        self.0.apply(&dense, units).await
     }
 }
 

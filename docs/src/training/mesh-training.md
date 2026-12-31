@@ -3,7 +3,8 @@
 A [mesh program](../tensors/mesh.md) that trains runs each step in a window:
 every process computes its part, and the step is applied by all of them or by
 none. `clumsy_nn::mesh::Trainer` uses the same window protocol on one owner,
-on the slices of one gang and in a [job of several gangs](../runtime/gangs.md#run-several-gangs-as-one-job).
+on the slices or [stages](#qwen35-text-on-stages) of one gang and in a
+[job of several gangs](../runtime/gangs.md#run-several-gangs-as-one-job).
 In the last case each gang runs one replica. [Where the weights can live](#bind-the-weights)
 depends on which exchanges the processes support.
 
@@ -54,7 +55,7 @@ The driver calls `each` once for every coordinate
 the process runs, all of them together, because a coordinate waits for its
 peers inside the row. Inside it the program follows its row under `at.pass()`
 on the samples of `at.samples()`, and hands the run and its seeds to
-`at.backward`.
+`at.backward`. A pipeline calls `Pipeline::run` instead, once for the window.
 
 Bind parameters when declaring the inputs, not again on the way back.
 `at.inputs` looks them up in this seat's store and calls the closure only
@@ -138,8 +139,9 @@ publish nothing.
   to replay the operation for backward. The same reduce-scatter sends
   gradients to the owners. They can step the stored pieces in place.
 
-The block's `linear`, `linear_partial`, `mul` and `add` uses each contribute
-a partial sum across replicas and match the compute layout on other axes.
+The block's `linear`, `linear_partial`, `mul` and `add` uses and the decoder's
+[`local` operations](../tensors/mesh.md#declaring-a-local-operation) contribute
+a partial sum across replicas and match the weight's compute layout on other axes.
 ZeRO-2 requires such uses; other operations or returning the weight as an
 output are refused. ZeRO-3 can materialize a whole replica for such a run.
 With several slices, cut the inner dimension across slices and width across
@@ -214,27 +216,46 @@ each delta key takes its value heads, including their sections in the packed
 projection and convolution. The decoder adds an output bias or residual only
 after summing the slices. A tied head uses the embedding's parameter and cut.
 
+Split sequences between gangs independently of the weights. For example,
+give two gangs one and two sequences, but three quarters and one quarter
+of the hidden width to update. Use `MatrixPlacement::Zero1`, `Zero2` or
+`Zero3` for the [three stages](#shard-weights-across-replicas):
+
 ```rust,ignore
-let policy = Weights { selection, ..Default::default() };
+let samples = PieceMap::from_shares(3, &[1, 2])?;
+let width = PieceMap::from_shares(config.embedding.hidden_size, &[3, 1])?;
+let policy = Weights {
+    selection,
+    matrices: Some(MatrixPlacement::Zero3(width.into())),
+    ..Default::default()
+};
 let decoder = Training::declare(config, &archive, mesh, samples, length, &cuts, &policy).await?;
 world.agree(decoder.plan()).await?;
 let weights = decoder.load(coord, &mut archive, &device).await?;
 ```
 
 The declaration checks the ordinary decoder inventory and resolves `FullRank`
-without reading payloads. Each seat loads only its storage ranges, including
-columns of output projections. Trainable ranges live on replica 0; frozen
-copies load where they compute. Use `AdamW::for_seat` and `Trainer::new` or
-`Trainer::resume` with `decoder.samples()`.
+without reading payloads. Each seat loads only its storage ranges. The matrix
+cut applies to **selected** projections and tables, including small matrices.
+It splits input columns for Q/K/V, gate/up and vocabulary tables, and output
+rows for down and attention output projections. Every replica needs a piece;
+the declaration rejects an invalid cut or a cut with no selected matrix.
+Frozen copies load where they compute and get no optimizer state.
 
-The decoder keeps each selected parameter of at most 256 elements on slice 0
-of replica 0. It fits in one [BNB8 block](optimizers.md#values-held-in-parts),
-so there is no legal split between updaters. This placement also applies with
-dense moments. The **compute** cut is unchanged: for example, two slices can
-each use 16 entries of a 32-entry `A_log` or `dt_bias`. Their gradients return
-to the one owner. For larger sharded weights, choose cuts that keep whole
-blocks together when using BNB8. AdamW rejects a split block rather than
-switching to dense moments.
+Use `AdamW::for_mesh` and `Trainer::new` or `Trainer::resume` with
+`decoder.samples()`. The fixture uses BF16 matrices and F32 gradients and
+dense moments, without a master copy. Stages 1 and 2 require dense moments
+and no separate master for the replicated matrices. At stage 3 the ordinary
+[moment policy](optimizers.md#values-held-in-parts) applies: BNB8 needs whole
+global blocks in each storage cut. A width cut through a block fails at
+optimizer construction; it does not switch to dense moments.
+
+With `matrices: None` (the default), trainable state lives on replica 0.
+This also applies to vectors and the convolution kernel with a matrix cut.
+Outside the matrix cut, a selected parameter of at most 256 elements has one
+updater on slice 0 even with dense moments, so one BNB8 block stays intact.
+The **compute** cut is unchanged: two slices can each use 16 entries of a
+32-entry `A_log` or `dt_bias` and return their gradients to the same owner.
 
 `Weights` keeps the source precision by default. With `ggml`, set
 `q8_frozen_rows: true` to encode frozen BF16 input projections of the decoder
@@ -254,23 +275,62 @@ the driver averages **sequences**, not unmasked tokens across the batch.
 
 Each tracked local operation keeps its ports and replays its ordinary forward
 for backward, including decoding any frozen rows to BF16. It does not retain
-those decoded matrices or interior activations between operations. Exchanges
-and residual joins are outside the replay. Gradients flow through a frozen
+those decoded matrices, gathered weights or interior activations between
+operations. The mesh gathers the stage-3 ports again before replay and
+returns each gradient after one local backward pass. A tied table contributes
+at lookup and at the head but steps once. Gradients flow through a frozen
 block to selected layers before it.
 
 See the [small training window](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/tests/qwen3_5_mesh.rs):
 
 ```sh
-cargo test --locked --no-default-features -p clumsy-transformer --lib -- qwen3_5::mesh::tests::declared_operations
-cargo test --locked --no-default-features -p clumsy-transformer --features ggml --test qwen3_5_mesh
+cargo test --locked --no-default-features -p clumsy-transformer --test qwen3_5_mesh -- --exact decoder_across_gangs_of_slices --nocapture
 ```
 
-The CPU checks compare individual operations and a training window with
-dense F32 moments on one owner, two slices and two gangs of two slices. A
-separate BNB8 check trains the gated-delta weights on one owner and on two
-slices, comparing decoded moments and updated weights. Neither setup uses a
-master weight. The [CUDA + HIP checks](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/manual-tests/qwen/qwen3_5.md#qwen35-on-two-slices)
-compare the pair with CUDA alone. Split BF16 sums [round differently](../tensors/mesh.md#limits).
+This CPU test compares the resident decoder, one mesh owner, two slices
+and two gangs of two slices. The last runs all three ZeRO stages. It checks
+the loss over three sequences, all 19,136 selected elements, both moments
+and counters. With AdamW's `beta1` set to zero the first moment is the
+applied mean gradient. A veto leaves the committed state intact; a stage-3
+checkpoint restores exactly on one owner, which takes the next step.
+Run the whole target with `--features ggml` for the two-sequence comparisons
+including untied projections, BNB8 and frozen Q8_0 rows.
+
+Splitting BF16 sums changes [where rounding happens](../tensors/mesh.md#limits).
+Even a small gradient difference can reverse a near-zero component. In a
+three-sequence variant of the untied CPU fixture, a key norm gradient of
+`1.68e-5` on one owner became `-9.75e-6` on two slices. AdamW stepped in
+opposite directions: a `0.00195` difference, or 2.27% relative L2 for that
+eight-element weight, above the two-sequence test's 2% bound.
+
+### Two-card decoder window
+
+The [native fixture](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/manual-tests/qwen/qwen3_5.md#qwen35-on-two-slices)
+uses the same three sequences and tied table. It tests TP and DP separately,
+with one process per slot. TP uses slots 0 and 1 in gang 0. DP uses slot 0
+in gangs 0 and 1. In each pair the first process uses CUDA:0 (sm89) and
+the second uses HIP:0 (gfx1201).
+
+| Run | CUDA bytes: weights / gradients / moments | HIP bytes: weights / gradients / moments | Payload sent, both ways (bytes) | Window (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| CUDA owner | 55856 / 76544 / 153088 | — | 0 | 516.475 |
+| TP | 23856 / 33024 / 66048 | 32160 / 43520 / 87040 | 53232 | 584.406 |
+| DP ZeRO-1 | 55856 / 76544 / 115712 | 54944 / 74752 / 37376 | 191376 | 635.785 |
+| DP ZeRO-2 | 55856 / 57856 / 115712 | 54944 / 18688 / 37376 | 120720 | 620.608 |
+| DP ZeRO-3 | 46512 / 57856 / 115712 | 26912 / 18688 / 37376 | 162192 | 654.696 |
+
+Weights include frozen copies. Gradients include host staging; these are
+retained tensors, not peak allocations. Time is the slower member's first
+synchronized window in the default test profile, including logit and loss
+readback, not a throughput benchmark. All three DP runs matched the CUDA
+owner's updated weights exactly. The largest absolute mean-gradient
+difference was below `4.48e-8` for DP and `0.00313` for TP.
+
+The CPU fixture combines two replicas with two tensor slices. A separate
+correctness check with a temporary launcher also passed that layout on
+ZeRO stages 1–3 with four processes sharing the two cards. Gang 0 ran
+slices 0 and 1 on CUDA and HIP respectively; gang 1 reversed the order.
+This checks joint DP × TP, not four-card scaling.
 
 This path does not run cached generation, vision or draft heads. It materializes
 all-row logits. Budget for the boundary activations, live gradient contributions,
@@ -327,6 +387,144 @@ to 64). Read stdout as JSON lines, with slices in slot order:
 - Trust the run only on successful exit with `verified_updates: 4`. Outside
   the timer the members check finite weights and moment scales, optimizer
   counters and byte preservation of frozen weights, including Q8_0 rows.
+
+## Qwen3.5 text on stages
+
+To put consecutive decoder layers on different devices, launch **one gang**
+with one process per rank. For `R ≥ 2` ranks use `MeshShape::new(1, R, 1)`:
+one replica and one tensor slice. Keep `Training` for [one stage](#qwen35-text-on-slices).
+Use dense HF text weights and an **untied** head. The embedding belongs
+to partition 0; the final norm, head and loss belong to the last partition.
+Tied weights are refused before loading even if both partitions are local.
+
+Choose `PipelineCuts.schedule` from `clumsy_nn::mesh::PipelineSchedule`.
+With `M = ceil(samples / microbatch)`:
+
+| Schedule | Layer partitions | Owners in layer order for two ranks | Window |
+| --- | ---: | --- | --- |
+| `OneFOneB` | `R` | 0 → 1 | Any `M ≥ 1`, including `M < R` |
+| `DualPipeV` | `2R` | 0 → 1 → 1 → 0 | `M ≥ 2R`; for a shorter window explicitly use a 1F1B cut instead |
+
+The number of microbatches times the number of legs (one or two) must fit
+in `u32` for the transfer keys.
+
+1. Give [`Pipeline::declare`](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/src/qwen/qwen3_5/mesh/pipeline.rs)
+   the same config, `FullRank` selection and `PipelineCuts` in every process.
+   `boundaries` lists the first layer of each partition after partition 0.
+   Use strictly increasing indices inside the stack, one fewer than the
+   partition count. For six layers, `&[3]` gives each rank three layers in
+   1F1B. With DualPipeV, `&[1, 3, 5]` gives `0..1` and `5..6` to rank 0,
+   `1..3` and `3..5` to rank 1. No second copy of the decoder is loaded.
+   `samples` counts full sequences in one optimizer window; `microbatch`
+   limits each forward; `length` includes masked tokens. All three are positive.
+2. Declaration agrees on each partition's row, including a separate row
+   for a shorter last microbatch. `load` reads only local weights. Use `plan()`
+   for `AdamW::for_mesh` and `Trainer::step`, `samples()` with axis 0 for
+   `Trainer::new` or `Trainer::resume`, then start the `World`.
+3. Inside `step`, call `pipeline.run(at, data, gpu_gradient_budget, observe)`.
+   `data` is `[tokens, labels]`, each `Some(&tensor)` at its owner and
+   `None` elsewhere. Supply the whole window's `[samples, length]` U24
+   tokens at the embedding and unshifted U24 labels at the loss (both on
+   rank 0 with DualPipeV). The loss seeds each sequence with `1 / samples`
+   **once**, including the short final microbatch. Local gradients
+   accumulate on the compute device; the [budget](#what-the-driver-settles)
+   applies to completed gradients held for the one verdict after drain.
+
+`OneFOneB` fills the pipeline, alternates a forward with the oldest pending
+backward, then drains. With three sequences in batches of two and one:
+
+| Rank = partition | Operations (zero-based microbatches) | Live forward tapes after each |
+| --- | --- | --- |
+| 0 | F0 F1 B0 B1 | 1 2 1 0 |
+| 1 | F0 B0 F1 B1 | 1 0 1 0 |
+
+Rank `r` holds at most `min(M, R-r)` tapes for `M` microbatches, even if
+`M < R`. Backward consumes the tape, including its weight-gradient work.
+
+[DualPipeV](https://github.com/deepseek-ai/DualPipe#dualpipev) sends a wave
+of forwards out and back, then pairs forwards with backwards on opposite
+legs. Clumsy interleaves the pair on one rank, not on two compute streams.
+A split backward returns the input gradient (`X`) before the remaining
+weight work (`W`). Checkpointed operations can cost an extra replay.
+During fill and drain the schedule puts these passes in separate slots.
+Count `live + deferred` in `PipelineEvent`: at most `2R + 1` retained tapes
+per rank. `X` moves a tape between counts. Only `B` (combined backward)
+or `W` retires it. An untracked input leaves the entire backward for `W`.
+
+Both schedules progress sends during other work, retaining each payload
+until its send completes. Each direction queues at most two packets per
+neighbor. An interior rank may receive one extra outward activation during
+fill, before its first returning gradient. The turn itself is local. No
+gradient travels back into a fully frozen prefix.
+
+Run the [small fixture](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/tests/qwen3_5_mesh/pipeline.rs)
+without downloading weights:
+
+```sh
+CLUMSY_DEVICE=cpu RUST_TEST_THREADS=1 cargo test --locked --no-default-features \
+  -p clumsy-transformer --test qwen3_5_mesh -- pipeline:: --nocapture
+```
+
+The CPU recovery test checkpoints version 1 at cursor 3. A late nonfinite
+loss vetoes the next update on **both** stages. A new epoch deliberately
+exits the loss process before B1: expect a failed child, no decision in
+that epoch and a passing parent test. The next epoch restores the checkpoint
+with `boundaries: &[2]`, moving a trained layer and its moments, and commits
+version 2 at cursor 6. Separate tests cover one microbatch with a frozen
+prefix and two microbatches across three stages with a frozen middle layer.
+The three-rank folded test runs exactly six microbatches and checks a late
+veto from the turn rank after its final `W`. A two-rank request with three
+microbatches is rejected before loading weights.
+
+### Two-stage decoder window
+
+`pipeline::same_window` and the
+[CUDA + HIP test](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/manual-tests/qwen/qwen3_5.md#qwen35-on-two-stages)
+compare the two cuts above with a single owner (CPU or CUDA). Both train
+all six layers, final norm and head on eleven six-token sequences in batches
+of 2+2+2+2+2+1. The embedding is frozen. Both matched all 54,912 updated
+elements, counters and the reference loss sum exactly (`38.69736075` CPU,
+`38.69736004` native). With `beta1 = 0`, the first moment is the applied
+mean gradient. Summing gradients per microbatch changes F32 rounding:
+maximum absolute error `1.49e-8` on CPU and `1.86e-8` on the cards, and
+`5.46e-12` for the second moment on both.
+
+| Ranks 0 / 1 | Schedule | Window (ms) | Hand-offs by rank (ms) | Sent (bytes) | Peaks by rank |
+| --- | --- | ---: | ---: | ---: | ---: |
+| CPU / CPU | 1F1B | 1949.497 | 540.781 / 121.485 | 12672 | 118024 / 105308 KiB RSS |
+| CPU / CPU | DualPipeV | 2419.664 | 1379.064 / 82.005 | 25344 | 118032 / 103312 KiB RSS |
+| CUDA:0 sm89 / HIP:0 gfx1201 | 1F1B | 1109.746 | 378.345 / 481.957 | 12672 | 2070330 / 462166 B device |
+| CUDA:0 sm89 / HIP:0 gfx1201 | DualPipeV | 1331.741 | 639.183 / 562.302 | 25344 | 1971608 / 611120 B device |
+
+Folding **took longer on both pairs**. It doubled boundary traffic and
+raised peak retained tape counts from 2 / 1 to 5 / 5. CPU rank 1 waited
+less, but rank 0 waited more. The folded cut puts four layers on rank 1
+instead of three. These are first windows in the default test profile,
+not steady-state throughput or a comparison at equal per-rank work.
+
+Window time is the slower rank's `Trainer::step` through device sync,
+including loss reads, verdict and update, with inputs already on device.
+Hand-offs measure stage stall time on the host: receiving, copying, waiting
+for send credit and draining **outside local work**, not device idle time.
+Work can include progress on previous sends. Sent bytes count each BF16
+activation and F32 cotangent once. CPU peak is process `VmHWM` through the
+window, including setup. Device peaks are allocator highs for the window.
+
+Read the trace as `operation partition:microbatch` (zero-based). Each
+`@end+work/wait` gives a Unix timestamp and durations in microseconds;
+`[live,deferred,sending]` counts tapes and outstanding packets. Here are
+the folded ranks, with one steady iteration and the end of the drain:
+
+| Rank | Fill | Paired work | End of drain |
+| --- | --- | --- | --- |
+| 0 | F0:0 F0:1 F0:2 F3:0 X3:0 W3:0 F3:1 | F0:3 B3:1 F3:2 B0:0 | X0:4 W0:4 X0:5 W0:5 |
+| 1 | F1:0 F2:0 F1:1 F2:1 | F1:2 B2:0 F2:2 B1:0 | X2:5 X1:5 W2:5 W1:5 |
+
+On the cards, `X1:5` left rank 1 with `[0,2,1]`. Rank 0 finished `W0:5`
+16.9 ms later, before rank 1 finished `W2:5` at +23.3 ms and `W1:5` at
++46.1 ms. This shows the upstream rank used the gradient before weight
+work finished. A pending send alone shows no such progress. Neither the
+queue nor the host trace measures concurrent GPU copies and kernels.
 
 ## What the driver settles
 
@@ -739,8 +937,8 @@ window, and a launcher ends the job without starting a gang again:
   directory;
 - when keeping a lineage, incompatible optimizer bindings, incomplete coverage
   on restore, or an unsupported cut of an encoded value;
-- a step with a plan for another mesh, or a coordinate that does not call
-  `at.backward` exactly once with a run of that plan;
+- a step with a plan for another mesh, or a coordinate that does not submit
+  gradients exactly once via `at.backward` or `PipelinePlan::run`;
 - a binding that disagrees with the store's name, ranges, selection or
   format, a tracked parameter the optimizer does not hold, or two inputs
   named as one parameter. Errors from the program's operand closure keep
@@ -910,7 +1108,8 @@ lists them.
   gang's name. A job that loses the gang that opens the windows starts every
   gang again under the next epoch and a new file, from its last checkpoint or
   else from the start.
-- A window carries one run of one row at each coordinate.
+- A window carries one ordinary run per coordinate or one agreed
+  [pipeline schedule](#qwen35-text-on-stages). Stages do not split the sample count.
 - Version 3 has been tested on CPU, CUDA and HIP. On each device, one process
   restored a trained BF16 matrix with a different cut across two slices,
   moving whole BNB8 blocks including a short final block. The weights, moment

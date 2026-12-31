@@ -53,8 +53,8 @@ impl Landing<'_> {
 
 /// Carries payloads between coordinates under their logical keys.
 ///
-/// A payload is the logical values of a tensor in row-major order, with no header: the plan
-/// entry its key names says what they are, and the receiver states it as a [`Landing`]. What
+/// A payload is the logical values of a tensor in row-major order, with no header. The
+/// receiver derives the [`Landing`] from the agreed row or schedule for that key. What
 /// arrives is fresh storage that shares nothing with the sender's tensor, so nothing the
 /// sender does afterwards reaches the receiver. A key carries one payload, and one receiver
 /// waits for it.
@@ -127,18 +127,21 @@ pub trait Exchange {
 }
 
 /// Poisons the exchange of a pass that does not reach its end.
-pub(super) struct Underway {
+/// Keep one guard across the gaps between local runs and transfers when
+/// several of them form one ordered pass. Call [`Self::end`] on completion.
+#[must_use]
+pub struct Underway {
     exchange: Rc<dyn Exchange>,
     ended: bool,
 }
 
 impl Underway {
-    pub(super) fn new(exchange: Rc<dyn Exchange>) -> Self {
+    pub fn new(exchange: Rc<dyn Exchange>) -> Self {
         Self { exchange, ended: false }
     }
 
     /// The pass ended as `outcome` says. A failure poisons the exchange with its cause.
-    pub(super) fn end<T>(mut self, outcome: Result<T>) -> Result<T> {
+    pub fn end<T>(mut self, outcome: Result<T>) -> Result<T> {
         self.ended = true;
         if let Err(error) = &outcome {
             self.exchange.poison(&format!("{error:#}"));

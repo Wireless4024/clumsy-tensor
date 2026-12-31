@@ -224,13 +224,8 @@ async fn operations(devices: [Device; 2]) -> Result<()> {
 
 #[clumsy_compute_macros::test]
 async fn local_replay_keeps_only_the_declared_ports() -> Result<()> {
-    use clumsy_tensor::autograd::{
-        BackwardMode,
-        backward,
-    };
     use clumsy_tensor::mesh::{
         LocalDeclaration,
-        LocalOperation,
         PieceSet,
         UnitFamily,
     };
@@ -259,16 +254,32 @@ async fn local_replay_keeps_only_the_declared_ports() -> Result<()> {
             hidden.mul(&hidden).await
         }
     }
-    let x = Tensor::from_slice(&[2f32], &[1])?.with_grad()?;
-    let y = Op(Probe).forward(std::slice::from_ref(&x), &[]).await?;
+    let x = Tensor::from_slice(&[2f32], &[1])?;
+    let label = ValueLabel {
+        dims: [1].into(),
+        format: x.format(),
+        layout: MeshLayout::world_of_one(),
+    };
+    let region = async |[x]: [MeshValue; 1]| Ok([local(&Op(Probe), &[&x]).await?.into()]);
+    let plan = Rc::new(dry_run(MeshShape::ONE, [Declared::new(label, true)], region).await?);
+    let run = follow(
+        &plan,
+        MeshCoord::ORIGIN,
+        0,
+        &Device::Cpu,
+        Rc::new(LocalExchange::new()),
+        [Some(x)],
+        region,
+    )
+    .await?;
     let original = INTERIORS.take();
     assert_eq!(original.len(), 1);
     assert!(original[0].is_storage_unique());
-    let gradients = backward(&y, None, BackwardMode::Detached).await?;
+    let [gradient] = run.backward([Some(Tensor::from_slice(&[1f32], &[1])?)]).await?;
     let replay = INTERIORS.take();
     assert_eq!(replay.len(), 1);
     assert!(replay[0].is_storage_unique());
-    assert_eq!(gradients.get(&x)?.unwrap().as_slice::<f32>()?, &[32.]);
+    assert_eq!(gradient.unwrap().as_slice::<f32>()?, &[32.]);
     Ok(())
 }
 

@@ -3,12 +3,17 @@
 //! What is tracked is the row's to say, never the caller's tensors or the recording mode around
 //! the run. A fresh leaf at each step keeps one local VJP from chasing a whole
 //! model through Tensor autograd. After the last use the row collects the
-//! contributions, runs that step's VJP once, and releases its local history.
+//! contributions and releases the local history. A split stage can replay
+//! a checkpoint separately for its activation and weight gradients.
 
 use core::cell::RefCell;
 use std::rc::Rc;
 
 use anyhow::Context as _;
+use futures_util::future::{
+    FutureExt,
+    LocalBoxFuture,
+};
 
 use super::handoff::Underway;
 use super::refusal::{
@@ -19,9 +24,11 @@ use super::refusal::{
 use super::scope::Seat;
 use super::{
     ExchangeEntry,
+    LocalOperation,
     MeshAxis,
     MeshCoord,
     OpClass,
+    PieceSet,
     ReduceKind,
     RegionInputs,
     SemanticPlan,
@@ -53,19 +60,124 @@ pub(super) struct Tape {
     ports: Box<[Option<Tensor>]>,
 }
 
-#[derive(Clone)]
 enum Producer {
     Recorded(Tensor),
-    // Only the other operand. Saving the result's history here would also
-    // save the whole weight, defeating the point of gathering it on demand.
-    Replay(Tensor),
+    Replay(Replay),
+    Weights(Replay, Tensor),
+}
+
+// Only the declared ports survive forward, with shards instead of their
+// gathered views. Erase a whole local operation, not each of its kernels.
+enum Replay {
+    Binary([Tensor; 2]),
+    Local(Box<[Tensor]>, Box<dyn LocalMath>),
+}
+
+trait LocalMath {
+    fn apply<'a>(&'a self, inputs: &'a [Tensor]) -> LocalBoxFuture<'a, Result<Tensor>>;
+}
+
+impl<Op: LocalOperation> LocalMath for (Op, Box<[PieceSet]>) {
+    fn apply<'a>(&'a self, inputs: &'a [Tensor]) -> LocalBoxFuture<'a, Result<Tensor>> {
+        async move {
+            let op = Op::from_config(self.0.config())?;
+            crate::cast::wide_bf16_cotangent(op.forward(inputs, &self.1).await?)
+        }
+        .boxed_local()
+    }
+}
+
+impl Producer {
+    // A split row has whole weights. Their leaves and placement ports are
+    // available until the second walk, just like the activation leaves here.
+    async fn split(
+        self,
+        plan: &SemanticPlan,
+        step: usize,
+        locals: &[Option<Tensor>],
+        ports: &[Option<Tensor>],
+        store: &mut GradStore,
+        seed: &Tensor,
+    ) -> Result<Self> {
+        let op = &plan.steps()[step];
+        let tracked = |id: ValueId| plan.values()[id.0 as usize].tracked;
+        let weight = |id| tracked(id) && plan.named_view(id);
+        if !op.operands.iter().copied().any(weight) {
+            return Ok(self);
+        }
+        let operand = |operand| -> Result<Tensor> {
+            if let Some(entry) = plan.backward_entry(Use {
+                step: step as u32,
+                operand,
+            }) {
+                ports[entry as usize - plan.forward_entries().len()]
+                    .clone()
+                    .context("missing backward port")
+            } else {
+                local(locals, op.operands[operand]).cloned()
+            }
+        };
+        let mut replay = match self {
+            Self::Replay(replay) => replay,
+            // Both operands of a tracked binary are already available as
+            // leaves when it connects an activation to a named weight.
+            Self::Recorded(_)
+                if matches!(
+                    op.class,
+                    OpClass::MatMul { .. } | OpClass::Add | OpClass::Mul | OpClass::WeightedSum { .. }
+                ) && op.operands.iter().copied().all(tracked) =>
+            {
+                Replay::Binary([operand(0)?, operand(1)?])
+            }
+            _ => return Ok(self),
+        };
+        // Differentiate only the activation ports now. The second replay
+        // needs their values, but must not accumulate into those leaves again.
+        for (x, &id) in replay.inputs().iter_mut().zip(&op.operands) {
+            if weight(id) {
+                *x = x.detach();
+            }
+        }
+        if replay.inputs().iter().any(Tensor::requires_grad) {
+            replay.accumulate(&op.class, seed, store).await?;
+        }
+        for (i, (x, &id)) in replay.inputs().iter_mut().zip(&op.operands).enumerate() {
+            if weight(id) {
+                *x = operand(i)?;
+            } else if x.requires_grad() {
+                *x = x.detach();
+            }
+        }
+        Ok(Self::Weights(replay, seed.clone()))
+    }
+}
+
+impl Replay {
+    async fn accumulate(&self, class: &OpClass, seed: &Tensor, store: &mut GradStore) -> Result<()> {
+        let result = crate::recording::in_mode(true, self.apply(class)).await?;
+        store.accumulate(&result, Some(seed)).await
+    }
+
+    fn inputs(&mut self) -> &mut [Tensor] {
+        match self {
+            Self::Binary(inputs) => inputs,
+            Self::Local(inputs, _) => inputs,
+        }
+    }
+
+    async fn apply(&self, class: &OpClass) -> Result<Tensor> {
+        match self {
+            Self::Binary([lhs, rhs]) => evaluate(class, lhs, rhs).await,
+            Self::Local(inputs, op) => op.apply(inputs).await,
+        }
+    }
 }
 
 impl Tape {
     pub(super) fn new(plan: &SemanticPlan) -> Rc<RefCell<Self>> {
         Rc::new(RefCell::new(Self {
             locals: vec![None; plan.values().len()].into(),
-            producers: vec![None; plan.steps().len()].into(),
+            producers: (0..plan.steps().len()).map(|_| None).collect(),
             ports: vec![None; plan.backward_entries().len()].into(),
         }))
     }
@@ -130,7 +242,7 @@ impl Seat {
         self.finish(step, result, None)
     }
 
-    fn finish(&self, step: u32, result: Tensor, replay: Option<Tensor>) -> Result<Tensor> {
+    fn finish(&self, step: u32, result: Tensor, replay: Option<Replay>) -> Result<Tensor> {
         let id = ValueId(self.plan.inputs() as u32 + step);
         let planned = &self.plan.values()[id.0 as usize];
         let expected = self
@@ -151,7 +263,7 @@ impl Seat {
         if planned.tracked {
             let cut = self.cut(id, &result)?;
             self.tape.borrow_mut().producers[step as usize] = Some(match replay {
-                Some(other) => Producer::Replay(other),
+                Some(replay) => Producer::Replay(replay),
                 None => Producer::Recorded(result),
             });
             return Ok(cut);
@@ -175,67 +287,87 @@ impl Seat {
         .context("a local use needs its weight")
     }
 
+    // The plan lists the borrowed ports in operand order. A missing port is
+    // a shard only if its use is explicitly a gather in this row.
+    fn gathers(&self, step: u32) -> impl Iterator<Item = (u32, Use, ValueId)> + Clone {
+        let entries = self.plan.forward_entries();
+        let first = self.plan.forward_entry(step).map_or(entries.len(), |i| i as usize);
+        entries[first..]
+            .iter()
+            .enumerate()
+            .map_while(move |(i, entry)| match entry {
+                ExchangeEntry::Gather { used, shard } if used.step == step => Some(((first + i) as u32, *used, *shard)),
+                _ => None,
+            })
+    }
+
     pub(super) async fn borrow_weight(&self, step: u32, inputs: [Option<&Tensor>; 2]) -> Result<Tensor> {
-        let entry = self
-            .plan
-            .forward_entry(step)
-            .context("missing local operand or gather")?;
-        let ExchangeEntry::Gather { used, shard } = self.plan.entries()[entry as usize] else {
-            unreachable!()
-        };
+        let gathers = self.gathers(step);
+        let (_, used, shard) = gathers.clone().next().context("missing local operand or gather")?;
         let other = 1 - used.operand;
         let other = self.operand(step, other, inputs[other].context("missing activation")?)?;
         let part = local(&self.tape.borrow().locals, shard)?.clone();
-        let weight = self.gather(entry, used, shard, &part).await?;
-        let result = crate::recording::in_mode(false, self.apply(used, &weight, &other)).await?;
-        self.finish(step, result, Some(other))
-    }
-
-    fn apply<'a>(
-        &'a self,
-        used: Use,
-        weight: &'a Tensor,
-        other: &'a Tensor,
-    ) -> impl Future<Output = Result<Tensor>> + 'a {
-        let (lhs, rhs) = if used.operand == 0 {
-            (weight, other)
+        let operands = if used.operand == 0 {
+            [part, other]
         } else {
-            (other, weight)
+            [other, part]
         };
-        evaluate(&self.plan.steps()[used.step as usize].class, lhs, rhs)
+        self.checkpoint(step, Replay::Binary(operands), gathers).await
     }
 
-    // Both exchanges are unconditional, even if this replica has no seed.
-    // Only the VJP needs a history, and it dies before the next step runs.
-    async fn replay(
+    pub(super) async fn local<'a, Op: LocalOperation>(
         &self,
-        entry: u32,
-        locals: &[Option<Tensor>],
-        other: &Tensor,
-        seed: Option<&Tensor>,
-        store: &mut GradStore,
-    ) -> Result<()> {
-        let ExchangeEntry::Gather { used, shard } = self.plan.entries()[entry as usize] else {
-            unreachable!()
-        };
-        let part = local(locals, shard)?;
-        let send = entry + 1;
-        let from = self.plan.contribution(send).context("a weight has a gradient")?;
-        let weight = self.gather(entry, used, shard, part).await?;
-        let term = if let Some(seed) = seed {
-            let weight = leaf(&weight, &from)?;
-            let producer = crate::recording::in_mode(true, self.apply(used, &weight, other)).await?;
-            store.accumulate(&producer, Some(seed)).await?;
-            store.finish_leaf(&weight)?
+        step: u32,
+        op: Op,
+        units: Box<[PieceSet]>,
+        inputs: impl Iterator<Item = Option<&'a Tensor>>,
+    ) -> Result<Tensor> {
+        let gathers = self.gathers(step);
+        let mut borrowed = gathers.clone();
+        let tensors = inputs
+            .enumerate()
+            .map(|(i, input)| {
+                if let Some(tensor) = input {
+                    return self.operand(step, i, tensor);
+                }
+                let (_, _, shard) = borrowed
+                    .next()
+                    .filter(|(_, used, _)| used.operand == i)
+                    .context("missing local operand or gather")?;
+                local(&self.tape.borrow().locals, shard).cloned()
+            })
+            .collect::<Result<Box<[_]>>>()?;
+        let tracked = self.plan.values()[self.plan.inputs() + step as usize].tracked;
+        if tracked && (Op::CHECKPOINT || gathers.clone().next().is_some()) {
+            self.checkpoint(step, Replay::Local(tensors, Box::new((op, units))), gathers)
+                .await
         } else {
-            None
-        };
-        drop(weight);
-        let reduced = self.scatter(send, &from, term).await?;
-        store.accumulate(part, reduced.as_ref()).await
+            self.compute(step, async {
+                crate::cast::wide_bf16_cotangent(op.forward(&tensors, &units).await?)
+            })
+            .await
+        }
     }
 
-    // A recorded use (ZeRO-2) and a replayed one (ZeRO-3) owe the same
+    async fn checkpoint(
+        &self,
+        step: u32,
+        mut replay: Replay,
+        gathers: impl Iterator<Item = (u32, Use, ValueId)> + Clone,
+    ) -> Result<Tensor> {
+        for (entry, used, shard) in gathers.clone() {
+            let input = &mut replay.inputs()[used.operand];
+            *input = self.gather(entry, used, shard, input).await?;
+        }
+        let class = &self.plan.steps()[step as usize].class;
+        let result = crate::recording::in_mode(false, replay.apply(class)).await?;
+        for (_, used, shard) in gathers {
+            replay.inputs()[used.operand] = local(&self.tape.borrow().locals, shard)?.clone();
+        }
+        self.finish(step, result.detach(), Some(replay))
+    }
+
+    // A resident weight (ZeRO-2) and a borrowed one (ZeRO-3) owe the same
     // per-use exchange, even when their output received no seed.
     async fn scatter(&self, entry: u32, from: &ValueLabel, term: Option<Tensor>) -> Result<Option<Tensor>> {
         let ExchangeEntry::Backward { value, transition, .. } = &self.plan.entries()[entry as usize] else {
@@ -358,25 +490,55 @@ impl<I: RegionInputs, const O: usize> Run<I, O> {
         let underway = Underway::new(self.seat.exchange.clone());
         #[cfg(feature = "fastrace")]
         let (pass, coord) = (self.seat.pass, self.seat.coord);
-        let returned = self.send_back(cotangents, consume);
+        let returned = async { self.backward_state(cotangents).await?.walk(Walk::All, consume).await };
         #[cfg(feature = "fastrace")]
         let returned = super::tracing::pass("mesh.backward", pass, coord, returned);
         underway.end(returned.await)
     }
 
-    async fn send_back(
-        self,
-        cotangents: [Option<Tensor>; O],
-        mut consume: impl AsyncFnMut(usize, Tensor) -> Result<()>,
-    ) -> Result<()> {
+    /// Split a single stage's backward pass at its upstream activation. Input 0 is
+    /// the only unnamed input that may be tracked. No other rank may participate in
+    /// the row. Return its cotangent before computing the named gradients of
+    /// checkpointed operations and matrix products. Non-replayable local rules
+    /// remain indivisible. With no tracked activation, defer the whole backward.
+    ///
+    /// Keep the weights unchanged until [`WeightGradients::finish`] completes.
+    pub async fn backward_input(self, cotangents: [Option<Tensor>; O]) -> Result<(Option<Tensor>, WeightGradients)> {
+        let guard = Underway::new(self.seat.exchange.clone());
+        let plan = self.plan();
+        let stage = MeshAxis::Stage;
+        anyhow::ensure!(
+            plan.mesh().extent(MeshAxis::Slice) == 1
+                && plan.mesh().extent(MeshAxis::Replica) == 1
+                && plan
+                    .values()
+                    .iter()
+                    .all(|v| v.label.layout.pinned(stage) == Some(self.coord().index(stage)))
+                && plan.inputs() > 0
+                && plan.binding(0).is_none()
+                && (1..plan.inputs()).all(|i| plan.binding(i).is_some() || !plan.values()[i].tracked)
+                && (0..plan.inputs()).all(|i| plan.update_shard(i).is_none()),
+            "split backward requires a local stage with a single activation input and whole updates"
+        );
+        let split = plan.values()[0].tracked;
+        let mut state = self.backward_state(cotangents).await?;
+        let mut input = None;
+        if split {
+            state
+                .walk(Walk::Input, async |_, gradient| {
+                    input = Some(gradient);
+                    Ok(())
+                })
+                .await?;
+        }
+        Ok((input, WeightGradients { guard, state, split }))
+    }
+
+    async fn backward_state(self, cotangents: [Option<Tensor>; O]) -> Result<Backward> {
         drop(self.outputs);
         let seat = &self.seat;
         let plan = &seat.plan;
-        let Tape {
-            mut locals,
-            mut producers,
-            mut ports,
-        } = core::mem::take(&mut *seat.tape.borrow_mut());
+        let tape = core::mem::take(&mut *seat.tape.borrow_mut());
         let own = |label: &ValueLabel| {
             label
                 .local_dims(seat.coord)
@@ -413,14 +575,69 @@ impl<I: RegionInputs, const O: usize> Run<I, O> {
         for (output, cotangent) in cotangents.into_iter().enumerate() {
             if let Some(cotangent) = cotangent {
                 store
-                    .accumulate(local(&locals, plan.outputs()[output])?, Some(&cotangent))
+                    .accumulate(local(&tape.locals, plan.outputs()[output])?, Some(&cotangent))
                     .await?;
             }
         }
 
+        Ok(Backward {
+            sent_back: vec![None; plan.backward_entries().len()].into(),
+            seat: self.seat,
+            tape,
+            store,
+        })
+    }
+}
+
+/// The remaining work of [`Run::backward_input`]. Owns saved activations and seeds;
+/// dropping it unfinished cancels the pass, including between the two walks.
+#[must_use]
+pub struct WeightGradients {
+    guard: Underway,
+    state: Backward,
+    split: bool,
+}
+
+impl WeightGradients {
+    /// Emit the named input gradients with the same contract as [`Run::backward_with`].
+    pub async fn finish(mut self, consume: impl AsyncFnMut(usize, Tensor) -> Result<()>) -> Result<()> {
+        let walk = if self.split { Walk::Weights } else { Walk::All };
+        self.guard.end(self.state.walk(walk, consume).await)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Walk {
+    All,
+    Input,
+    Weights,
+}
+
+struct Backward {
+    seat: Seat,
+    tape: Tape,
+    store: GradStore,
+    // First hop: terms from forward transitions. Later hops: the preceding sum.
+    sent_back: Box<[Option<Tensor>]>,
+}
+
+impl Backward {
+    async fn walk(&mut self, walk: Walk, mut consume: impl AsyncFnMut(usize, Tensor) -> Result<()>) -> Result<()> {
+        let seat = &self.seat;
+        let plan = &seat.plan;
+        let Tape {
+            locals,
+            producers,
+            ports,
+        } = &mut self.tape;
+        let store = &mut self.store;
+        let sent_back = &mut self.sent_back;
+        let own = |label: &ValueLabel| {
+            label
+                .local_dims(seat.coord)
+                .map(|dims| (dims, label.format.value_dtype()))
+        };
         let forward = plan.forward_entries().len();
-        // First hop: terms from forward transitions. Later hops: the preceding sum.
-        let mut sent_back: Box<[Option<Tensor>]> = vec![None; plan.backward_entries().len()].into();
         // The autograd leaves of replicated weights are whole. Their completed
         // shards cannot be accumulated into those leaves (different shapes).
         let mut reduced = std::collections::BTreeMap::new();
@@ -429,6 +646,21 @@ impl<I: RegionInputs, const O: usize> Run<I, O> {
         let mut next = async || -> Result<Option<(usize, Tensor)>> {
             for id in order.by_ref() {
                 let value = id.0 as usize;
+                // A split row has no per-use gathers or sharded updates. Keep the
+                // weight placement chains (and their ports) intact for the second walk.
+                if walk != Walk::All && plan.named_view(id) != (walk == Walk::Weights) {
+                    while matches!(plan.backward_entries().get(next_port), Some(ExchangeEntry::Backward { value, .. }) if *value == id)
+                    {
+                        next_port += 1;
+                    }
+                    if walk == Walk::Weights
+                        && let Some(step) = value.checked_sub(plan.inputs())
+                        && let Some(Producer::Weights(replay, seed)) = producers[step].take()
+                    {
+                        replay.accumulate(&plan.steps()[step].class, &seed, store).await?;
+                    }
+                    continue;
+                }
                 let declared = seat.tracked(id)?;
 
                 // Entries are grouped in the same order as the walk.
@@ -473,26 +705,26 @@ impl<I: RegionInputs, const O: usize> Run<I, O> {
                     if next.is_some() {
                         sent_back[port + 1] = total;
                     } else if let Some(total) = total {
-                        store.accumulate(local(&locals, id)?, Some(&total)).await?;
+                        store.accumulate(local(locals, id)?, Some(&total)).await?;
                     }
                 }
 
-                let entry = (forward + next_port) as u32;
-                let scatter = match plan.backward_entries().get(next_port) {
-                    Some(ExchangeEntry::Gather { used, .. }) if plan.inputs() + used.step as usize == value => {
-                        next_port += 2; // replay: gather and reduce-scatter, also on nonparticipants
-                        None
-                    }
-                    Some(ExchangeEntry::Backward { value: input, uses, .. })
-                        if plan.inputs() + uses[0].step as usize == value
-                            && plan.reduction_shard(input.0 as usize).is_some() =>
-                    {
-                        let port = next_port;
-                        next_port += 1;
-                        Some((*input, port))
-                    }
-                    _ => None,
-                };
+                // Consume a step's per-use entries even on nonparticipants.
+                // Each borrowed port has a matching scatter after the gathers.
+                let entries = plan.backward_entries();
+                let first = next_port;
+                while matches!(entries.get(next_port), Some(ExchangeEntry::Gather { used, .. })
+                    if plan.inputs() + used.step as usize == value)
+                {
+                    next_port += 1;
+                }
+                let scatter = next_port;
+                next_port += scatter - first;
+                while matches!(entries.get(next_port), Some(ExchangeEntry::Backward { value: input, uses, .. })
+                    if plan.inputs() + uses[0].step as usize == value && plan.reduction_shard(input.0 as usize).is_some())
+                {
+                    next_port += 1;
+                }
                 let Some(result) = locals[value].take() else { continue };
                 let cotangent = store.finish_leaf(&result)?;
                 let Some(step) = value.checked_sub(plan.inputs()) else {
@@ -509,34 +741,64 @@ impl<I: RegionInputs, const O: usize> Run<I, O> {
                     };
                     return Ok(Some((value, gradient)));
                 };
-                let producer = producers[step].take();
-                if let Some(Producer::Replay(other)) = producer {
-                    seat.replay(entry, &locals, &other, cotangent.as_ref(), &mut store)
-                        .await?;
-                    continue;
-                }
                 let planned = &plan.steps()[step];
                 let OpClass::Transition(transition) = &planned.class else {
-                    let Some(Producer::Recorded(result)) = producer else {
-                        anyhow::bail!("missing local producer")
-                    };
-                    if let Some(cotangent) = cotangent {
-                        store.accumulate(&result, Some(&cotangent)).await?;
+                    let seed = cotangent.as_ref();
+                    let mut producer = producers[step].take().context("missing local producer")?;
+                    if walk == Walk::Input
+                        && let Some(seed) = seed
+                    {
+                        producer = producer.split(plan, step, locals, ports, store, seed).await?;
                     }
-                    if let Some((input, port)) = scatter {
+                    match producer {
+                        Producer::Weights(..) => {
+                            producers[step] = Some(producer);
+                            continue;
+                        }
+                        Producer::Recorded(result) => {
+                            if seed.is_some() {
+                                store.accumulate(&result, seed).await?;
+                            }
+                        }
+                        Producer::Replay(mut replay) => {
+                            // Even a seat without a seed must supply its shards.
+                            for (i, port) in (first..scatter).enumerate() {
+                                let ExchangeEntry::Gather { used, shard } = entries[port] else {
+                                    unreachable!()
+                                };
+                                let input = &mut replay.inputs()[used.operand];
+                                let weight = seat.gather((forward + port) as u32, used, shard, input).await?;
+                                *input = leaf(&weight, &seat.tracked(shard)?)?;
+                                ports[scatter + i] = Some(input.clone());
+                            }
+                            if let Some(seed) = seed {
+                                replay.accumulate(&planned.class, seed, store).await?;
+                            }
+                        }
+                    }
+                    for port in scatter..next_port {
+                        let entry = (forward + port) as u32;
+                        let ExchangeEntry::Backward { value: input, .. } = entries[port] else {
+                            unreachable!()
+                        };
                         let port = ports[port].take().context("missing weight port")?;
                         let term = store.finish_leaf(&port)?;
+                        drop(port);
                         let from = plan.contribution(entry).context("missing weight gradient")?;
                         if let Some(part) = seat.scatter(entry, &from, term).await? {
-                            let sum = transit::add(reduced.remove(&input), part).await?;
-                            reduced.insert(input, sum);
+                            if plan.reduction_shard(input.0 as usize).is_some() {
+                                let sum = transit::add(reduced.remove(&input), part).await?;
+                                reduced.insert(input, sum);
+                            } else {
+                                store.accumulate(local(locals, input)?, Some(&part)).await?;
+                            }
                         }
                     }
                     continue;
                 };
                 let Some(cotangent) = cotangent else { continue };
                 let source = planned.operands[0];
-                let source_local = || local(&locals, source);
+                let source_local = || local(locals, source);
                 let axis = transition.axis();
                 let index = seat.coord.index(axis);
                 match transition {

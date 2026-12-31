@@ -78,6 +78,8 @@ use crate::{
 
 const REPLICA: MeshAxis = MeshAxis::Replica;
 
+pub(super) mod pipeline;
+
 /// How many bytes the loss of a step takes at most in what a process says of its window: the
 /// longest an `f64` and a `u64` are written.
 const LOSS_SAID: usize = 56;
@@ -205,7 +207,7 @@ impl<T> Seat<T> {
 /// What a window came to.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settled {
-    /// The window's number, which is the pass its run was followed under.
+    /// The window's number, shared by all runs in the window as their pass.
     pub window: u64,
     pub verdict: Decision,
     /// Where the run stands after the window.
@@ -382,11 +384,10 @@ enum Source<T> {
 
 /// The step driver of one process of a mesh program.
 ///
-/// Each [step](Self::step) is one window: the samples the replicas take from the cursor, one
-/// run of the program's row at every coordinate, and one update that every process applies or
-/// none does. The driver weighs the seeds by the number of samples the window takes, so the
-/// update is that of the mean loss over the replicas the window has terms of, and the same
-/// whether a mesh runs in one process or as a job of gangs.
+/// Each [step](Self::step) is one window. The replicas take samples from the cursor and
+/// every process applies the update or none does. One run per coordinate or one pipeline
+/// schedule covers those samples. The loss seeds are weighted by the window's sample count,
+/// so the update is that of the mean loss over the participating replicas.
 ///
 /// The run stands at a [`Position`]: the version, which counts the windows that were applied,
 /// and the cursor, which counts the samples the decided windows passed. A window that a
@@ -483,11 +484,10 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// A driver for the coordinates this process runs in `world`, one seat for each, that
     /// starts at `from`.
     ///
-    /// `samples` is the label of the row's input of samples, which are counted along its
-    /// tensor axis `axis`. A replica takes as many samples in a window as it holds of that
-    /// value, so the label the row was derived from is also what cuts the data. A mesh of one
-    /// replica takes the whole axis. Only the replica axis may split the samples: slices
-    /// and stages of a replica work on the same range.
+    /// `samples` describes the whole window: the row's input of samples or, for a pipeline,
+    /// [`super::PipelinePlan::samples`], not a microbatch. A replica takes as many samples as
+    /// it holds along tensor axis `axis`. Only the replica axis may split the samples:
+    /// slices and stages of a replica work on the same range.
     ///
     /// Every optimizer has taken as many steps as `from` has versions. What is wrong with the
     /// seats, the samples or the start is [refused](gang::Refusal): another attempt would be
@@ -1101,16 +1101,16 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
 
     /// Run one window, and say what it came to.
     ///
-    /// Pass the agreed `plan` that `each` follows. Before calling `each`, the driver
+    /// Pass the agreed `plan` that `each` follows, or [`super::PipelinePlan::plan`] for a
+    /// pipeline stage's local weight bindings. Before calling `each`, the driver
     /// checks that the sealed gangs still hold every named input range, even when
     /// the run keeps no lineage. Losing the only owner ends this attempt.
     ///
     /// The process that opens the windows opens the next one, and every other process waits
     /// for it. `each` is then called once for every coordinate this process runs, all of them
     /// together: it follows the row under [`At::pass`] on the samples of [`At::samples`], says
-    /// the [loss](At::loss), and hands its run and its seeds to [`At::backward`]. The window
-    /// is then closed with what the process found, and when every process of the World holds
-    /// its results it is committed, and every seat takes its step.
+    /// the [loss](At::loss), and hands its run and its seeds to [`At::backward`], or runs
+    /// its stage with [`super::PipelinePlan`]. On commit every seat takes its step.
     ///
     /// Nothing is returned, and `each` is not called, once the run has reached the version or
     /// the cursor of `until`, whichever comes first, or once the process that opens the
@@ -1446,7 +1446,7 @@ async fn run<T: OptimizerElement + Serialize + DeserializeOwned>(
         let (coord, kept) = (at.seat.coord, at.kept.into_inner());
         let Some(step) = at.step.into_inner() else {
             return Err(refused(format!(
-                "{coord} sent nothing back in window {pass}: every coordinate hands its run to `At::backward`"
+                "{coord} sent nothing back in window {pass}: call At::backward or PipelinePlan::run once"
             )));
         };
         if let Some(name) = at.seat.optimizer.missing(&step) {
@@ -1571,7 +1571,8 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
         kept.loss = Some((sum, self.samples.end - self.samples.start));
     }
 
-    /// Prepared gradient payload by location after [`Self::backward`], zero before it.
+    /// Prepared gradient payload by location after [`Self::backward`] or
+    /// [`super::PipelinePlan::run`], zero before it.
     pub fn gradient_bytes(&self) -> GradientBytes {
         self.step
             .borrow()
@@ -1602,21 +1603,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
         seeds: [Option<Tensor>; O],
         mut gpu_gradient_budget: u64,
     ) -> Result<()> {
-        let (coord, pass) = (self.seat.coord, self.pass);
-        if run.coord() != coord || run.pass() != pass {
-            return Err(refused(format!("the run is not for {coord} in window {pass}")));
-        }
-        if !core::ptr::eq(run.plan(), self.plan) && run.plan() != self.plan {
-            return Err(refused(format!(
-                "the run at {coord} follows another plan in window {pass}"
-            )));
-        }
-        let again = core::mem::replace(&mut self.kept.borrow_mut().returned, true);
-        if again {
-            return Err(refused(format!(
-                "{coord} sends a second run back in window {pass}, and a window carries one"
-            )));
-        }
+        self.begin_backward(run.coord(), run.pass(), run.plan())?;
         let mut sent = [const { None }; O];
         if let Some(weight) = self.weight {
             for (sent, seed) in sent.iter_mut().zip(&seeds) {
@@ -1625,8 +1612,49 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
                 }
             }
         }
+        let updates = self.updates(&run)?;
+        let optimizer = &self.seat.optimizer;
+        let mut step = optimizer.prepare_step(self.controls)?;
+        let mut veto = false;
+        run.backward_with(sent, async |input, cotangent| {
+            let Some(name) = updates[input] else { return Ok(()) };
+            veto |= self
+                .seat
+                .stage_gradient(&mut step, input, name, &cotangent, &mut gpu_gradient_budget)
+                .await?;
+            Ok(())
+        })
+        .await?;
+        self.finish_backward(step, veto);
+        Ok(())
+    }
+
+    fn begin_backward(&self, seat: MeshCoord, window: u64, plan: &SemanticPlan) -> Result<()> {
+        let (coord, pass) = (self.seat.coord, self.pass);
+        if seat != coord || window != pass {
+            return Err(refused(format!("the run is not for {coord} in window {pass}")));
+        }
+        if !core::ptr::eq(plan, self.plan) && plan != self.plan {
+            return Err(refused(format!(
+                "the run at {coord} follows another plan in window {pass}"
+            )));
+        }
+        let again = core::mem::replace(&mut self.kept.borrow_mut().returned, true);
+        if again {
+            return Err(refused(format!("{coord} submitted gradients twice in window {pass}")));
+        }
+        Ok(())
+    }
+
+    fn finish_backward(&self, step: PreparedStep<T>, veto: bool) {
+        *self.step.borrow_mut() = Some(step);
+        self.kept.borrow_mut().veto |= veto;
+    }
+
+    fn updates<I: RegionInputs, const O: usize>(&self, run: &Run<I, O>) -> Result<Box<[Option<&str>]>> {
+        let coord = self.coord();
         let selected = self.seat.optimizer.parameters();
-        let mut updates = vec![None; run.plan().inputs()];
+        let mut updates = vec![None; run.plan().inputs()].into_boxed_slice();
         for (input, update) in updates.iter_mut().enumerate() {
             let Some(binding) = run.plan().binding(input) else {
                 continue;
@@ -1652,7 +1680,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
             refusing(
                 self.seat
                     .optimizer
-                    .check_shard(name, self.plan, coord, input)
+                    .check_shard(name, run.plan(), coord, input)
                     .with_context(|| format!("input {input} at {coord}")),
             )?;
             // An optimizer exclusion skips the update, not the input's autograd history.
@@ -1660,21 +1688,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
                 *update = Some(parameter.name());
             }
         }
-        let optimizer = &self.seat.optimizer;
-        let mut step = optimizer.prepare_step(self.controls)?;
-        let mut veto = false;
-        run.backward_with(sent, async |input, cotangent| {
-            let Some(name) = updates[input] else { return Ok(()) };
-            veto |= self
-                .seat
-                .stage_gradient(&mut step, input, name, &cotangent, &mut gpu_gradient_budget)
-                .await?;
-            Ok(())
-        })
-        .await?;
-        *self.step.borrow_mut() = Some(step);
-        self.kept.borrow_mut().veto |= veto;
-        Ok(())
+        Ok(updates)
     }
 }
 

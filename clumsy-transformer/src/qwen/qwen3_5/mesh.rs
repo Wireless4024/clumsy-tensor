@@ -3,6 +3,8 @@
 //! region before payload I/O. Agree on [`Training::plan`] in the `World`, load
 //! each seat, then use [`Training::samples`] (axis 0) with the NN trainer.
 //! Tokens and unshifted labels are U24 matrices, one sequence per sample.
+//! For multiple stages use [`Pipeline`] instead of `Training`. It agrees
+//! on the rows, splits the window into microbatches and drives backward.
 use super::*;
 use clumsy_nn::{
     FullRank,
@@ -40,8 +42,16 @@ use clumsy_tensor::{
 use std::{
     collections::BTreeMap,
     rc::Rc,
+    sync::Arc,
 };
 mod operations;
+#[cfg(not(target_arch = "wasm32"))]
+mod pipeline;
+#[cfg(not(target_arch = "wasm32"))]
+pub use pipeline::{
+    Pipeline,
+    PipelineCuts,
+};
 #[cfg(test)]
 mod tests;
 use operations::{
@@ -67,10 +77,28 @@ pub struct Slices {
     pub mlp: PieceMap,
 }
 
-/// Weight policy independent of the cut. Selected weights are always dense.
+/// Ownership of selected projection matrices and embedding/head tables.
+/// Cut the hidden width between replicas, independently of both the samples
+/// and the heads, vocabulary or neurons split between slices. Use
+/// `AdamW::for_mesh` with dense moments and no master copy for stages 1 and 2.
+pub enum MatrixPlacement {
+    /// Shard the update and moments; keep complete reduced gradients.
+    Zero1(Arc<PieceMap>),
+    /// Also reduce each gradient contribution directly to its owner.
+    Zero2(Arc<PieceMap>),
+    /// Store only the owned weights. Gather at each use and replay.
+    Zero3(Arc<PieceMap>),
+}
+
+/// Selected weights are always dense.
 #[derive(Default)]
 pub struct Weights {
     pub selection: FullRank,
+    /// Without a replica cut the trainable weights and state live on replica 0.
+    /// An explicit cut needs at least one selected matrix and a nonempty
+    /// piece of the hidden dimension on every replica. Vectors and the
+    /// convolution kernel still use replica 0 for their updates.
+    pub matrices: Option<MatrixPlacement>,
     /// Opt into lossy Q8_0 for frozen row-partitioned block projections.
     /// Requires `ggml` and whole 32-element blocks per row. Tables, column
     /// projections, convolutions, norms and biases stay in source precision.
@@ -100,11 +128,65 @@ pub struct Training {
     program: Program,
 }
 
+async fn inventory(
+    config: Config,
+    source: &SourceArchive<'_>,
+    length: usize,
+    selection: &FullRank,
+) -> Result<(Model, BTreeMap<Rc<str>, Parameter>)> {
+    ensure!(
+        length > 0 && length <= config.decoder.max_position_embeddings && u32::try_from(length).is_ok(),
+        "empty input or context limit exceeded"
+    );
+    ensure!(
+        WeightLayout::from_archive(source)? == WeightLayout::Hf && crate::vision::stored_state(source)?.is_none(),
+        "sliced training requires dense HF weights"
+    );
+    // Construction validates names, shapes, dtypes and ties. Resolving the
+    // declaration does not acquire a single resident weight.
+    let model = Model::declare(
+        config,
+        source.fork(),
+        Device::Cpu,
+        u64::MAX,
+        ARCHITECTURE.capabilities.default_kv_format,
+        false,
+        &ModelLoadOptions {
+            mode: LoadMode::Training,
+            ..Default::default()
+        },
+    )
+    .await?;
+    model.placement.resolve(None)?;
+    model.placement.select_full_rank(selection)?;
+    let inventory = model.placement.mesh_parameters()?;
+    // The fork has its own counters: checking the caller's reader alone
+    // would miss an accidental resident load during declaration.
+    debug_assert_eq!(model.placement.stats()?.source.requested_bytes, 0);
+    Ok((
+        model,
+        inventory.into_vec().into_iter().map(|p| (p.name.clone(), p)).collect(),
+    ))
+}
+
+async fn load(
+    parameters: &[PlacedParameter],
+    coord: MeshCoord,
+    source: &mut SourceArchive<'_>,
+    device: &Device,
+) -> Result<VarStore> {
+    let store = VarStore::for_training()?;
+    for parameter in parameters {
+        parameter.load_dense(coord, &store, source, device).await?;
+    }
+    Ok(store)
+}
+
 impl Training {
     /// `samples` assigns sequences to replicas. `length` includes masked rows.
-    /// Selected weights that fit in one BNB8 block have one update owner at
-    /// the origin, even with dense moments. `cuts` still governs computation.
-    /// For larger sharded weights, BNB8 requires block-aligned storage cuts.
+    /// Outside explicit matrix cuts, weights of at most one BNB8 block have
+    /// one update owner at the origin. Larger ones follow the slice cut on
+    /// replica 0. BNB8 requires block-aligned storage cuts.
     pub async fn declare(
         config: Config,
         source: &SourceArchive<'_>,
@@ -114,45 +196,22 @@ impl Training {
         cuts: &Slices,
         weights: &Weights,
     ) -> Result<Self> {
-        ensure!(mesh.extent(Stage) == 1, "decoder training does not use pipeline stages");
-        ensure!(
-            length > 0 && length <= config.decoder.max_position_embeddings && u32::try_from(length).is_ok(),
-            "empty input or context limit exceeded"
-        );
-        ensure!(
-            WeightLayout::from_archive(source)? == WeightLayout::Hf && crate::vision::stored_state(source)?.is_none(),
-            "sliced training requires dense HF weights"
-        );
+        ensure!(mesh.extent(Stage) == 1, "use a pipeline for multiple stages");
         let prefix = decoder_scope(source)?;
-        // Construction validates names, shapes, dtypes and ties. Resolving the
-        // declaration does not acquire a single resident weight.
-        let model = Model::declare(
-            config,
-            source.fork(),
-            Device::Cpu,
-            u64::MAX,
-            ARCHITECTURE.capabilities.default_kv_format,
-            false,
-            &ModelLoadOptions {
-                mode: LoadMode::Training,
-                ..Default::default()
-            },
-        )
-        .await?;
-        model.placement.resolve(None)?;
-        model.placement.select_full_rank(&weights.selection)?;
-        let inventory = model.placement.mesh_parameters()?;
-        // The fork has its own counters: checking the caller's reader alone
-        // would miss an accidental resident load during declaration.
-        debug_assert_eq!(model.placement.stats()?.source.requested_bytes, 0);
+        let (model, inventory) = inventory(config, source, length, &weights.selection).await?;
+        ensure!(
+            weights.matrices.is_none() || inventory.values().any(|p| p.policy.enabled && p.dims.len() == 2),
+            "a replica cut needs a selected matrix"
+        );
         let c = model.config();
         let origin = MeshLayout::at(mesh, MeshCoord::ORIGIN)?;
         let mut bind = Bind {
-            inventory: inventory.into_vec().into_iter().map(|p| (p.name.clone(), p)).collect(),
+            inventory,
             origin: origin.clone(),
+            matrices: weights.matrices.as_ref(),
             placed: Vec::new(),
         };
-        let program = Program::bind(&mut bind, prefix, c, cuts)?;
+        let program = Program::bind(&mut bind, prefix, c, cuts, 0..c.decoder.num_hidden_layers)?;
         ensure!(
             bind.inventory.is_empty(),
             "unbound decoder parameters: {:?}",
@@ -160,10 +219,12 @@ impl Training {
         );
         let mut parameters = bind.placed.into_boxed_slice();
         if weights.q8_frozen_rows {
+            let embedding = program.embedding.as_ref().unwrap().weights[0];
+            let head = program.readout.as_ref().unwrap().head;
             for (i, parameter) in parameters.iter_mut().enumerate() {
                 let p = parameter.parameter();
-                if i != program.embedding.weights[0]
-                    && i != program.head
+                if i != embedding
+                    && i != head
                     && !p.policy.enabled
                     && p.dims.len() == 2
                     && matches!(
@@ -209,11 +270,7 @@ impl Training {
 
     /// Read just the storage ranges owned by `coord` from the declared archive.
     pub async fn load(&self, coord: MeshCoord, source: &mut SourceArchive<'_>, device: &Device) -> Result<VarStore> {
-        let store = VarStore::for_training()?;
-        for parameter in &self.parameters {
-            parameter.load_dense(coord, &store, source, device).await?;
-        }
-        Ok(store)
+        load(&self.parameters, coord, source, device).await
     }
 
     /// Region for [`clumsy_tensor::mesh::follow`]. Bind tokens and labels at
@@ -226,13 +283,14 @@ impl Training {
     }
 }
 
-struct Bind {
+struct Bind<'a> {
+    matrices: Option<&'a MatrixPlacement>,
     inventory: BTreeMap<Rc<str>, Parameter>,
     origin: MeshLayout,
     placed: Vec<PlacedParameter>,
 }
 
-impl Bind {
+impl Bind<'_> {
     fn parameter(&mut self, name: &str, shard: Option<Spread>) -> Result<usize> {
         let p = self
             .inventory
@@ -243,7 +301,35 @@ impl Bind {
             .clone()
             .across(Slice, shard.clone().unwrap_or(Spread::Replica))?
             .across(Replica, Spread::Replica)?;
-        let (storage, gradient) = if p.policy.enabled {
+        let (storage, gradient) = if !p.policy.enabled {
+            // Frozen copies read the source independently.
+            (compute.clone(), GradientPlacement::Frozen)
+        } else if let Some(placement) = self.matrices.filter(|_| p.dims.len() == 2) {
+            let Some(Spread::Shard { tensor_axis, .. }) = shard else {
+                anyhow::bail!("{name} has no matrix slice axis");
+            };
+            // The hidden dimension is the input of gate/up/QKV and the
+            // output of down/O. The other dimension already belongs to TP.
+            let update = |pieces: &Arc<PieceMap>| {
+                compute.clone().across(
+                    Replica,
+                    Spread::Shard {
+                        tensor_axis: 1 - tensor_axis,
+                        pieces: pieces.clone(),
+                    },
+                )
+            };
+            match placement {
+                MatrixPlacement::Zero1(cut) => {
+                    (compute.clone(), GradientPlacement::Replicated { update: update(cut)? })
+                }
+                MatrixPlacement::Zero2(cut) => (compute.clone(), GradientPlacement::Sharded { update: update(cut)? }),
+                MatrixPlacement::Zero3(cut) => {
+                    let shard = update(cut)?;
+                    (shard.clone(), GradientPlacement::Via(shard))
+                }
+            }
+        } else {
             // A single global block has no legal cut between updaters. The
             // mesh distributes the weight and returns the complete gradient.
             let owner = match shard {
@@ -253,9 +339,6 @@ impl Bind {
                 _ => self.origin.clone(),
             };
             (owner.clone(), GradientPlacement::Via(owner))
-        } else {
-            // Frozen replicas read the source independently.
-            (compute.clone(), GradientPlacement::Frozen)
         };
         let index = self.placed.len();
         self.placed.push(p.place(storage, gradient, compute)?);
@@ -298,8 +381,12 @@ impl<K: Kernel> Bound<K> {
 }
 
 struct Program {
-    embedding: Bound<Lookup>,
+    embedding: Option<Bound<Lookup>>,
     layers: Box<[LayerPorts]>,
+    readout: Option<Readout>,
+}
+
+struct Readout {
     norm: Bound<Normalize>,
     head: usize,
 }
@@ -313,19 +400,39 @@ enum MixerPorts {
 }
 
 impl Program {
-    fn bind(bind: &mut Bind, prefix: &str, c: &Config, cuts: &Slices) -> Result<Self> {
-        let embedding = bind.op(
-            &format!("{prefix}.embed_tokens"),
-            Lookup(c.embedding.clone()),
-            Some(&cuts.vocabulary),
-        )?;
-        let head = if c.decoder.tie_word_embeddings {
-            embedding.weights[0]
+    fn bind(
+        bind: &mut Bind<'_>,
+        prefix: &str,
+        c: &Config,
+        cuts: &Slices,
+        range: std::ops::Range<usize>,
+    ) -> Result<Self> {
+        let first = range.start == 0;
+        let last = range.end == c.decoder.num_hidden_layers;
+        let embedding = first
+            .then(|| {
+                bind.op(
+                    &format!("{prefix}.embed_tokens"),
+                    Lookup(c.embedding.clone()),
+                    Some(&cuts.vocabulary),
+                )
+            })
+            .transpose()?;
+        let head = if !last {
+            None
+        } else if c.decoder.tie_word_embeddings {
+            Some(
+                embedding
+                    .as_ref()
+                    .context("a tied embedding and head must share a partition")?
+                    .weights[0],
+            )
         } else {
-            bind.parameter("lm_head.weight", Some(axis(0, 1).shard(&cuts.vocabulary)?))?
+            Some(bind.parameter("lm_head.weight", Some(axis(0, 1).shard(&cuts.vocabulary)?))?)
         };
         let mut layers = Vec::new();
-        for (index, kind) in c.decoder.layer_types.iter().enumerate() {
+        for index in range {
+            let kind = &c.decoder.layer_types[index];
             let scope = format!("{prefix}.layers.{index}");
             let mixer = if *kind == LayerKind::FullAttention {
                 let a = &c.attention;
@@ -352,12 +459,17 @@ impl Program {
                 mlp: bind.op(&format!("{scope}.mlp"), c.mlp.clone(), Some(&cuts.mlp))?,
             });
         }
-        let norm = bind.op(&format!("{prefix}.norm"), Normalize(c.norm), None)?;
+        let readout = match head {
+            Some(head) => Some(Readout {
+                head,
+                norm: bind.op(&format!("{prefix}.norm"), Normalize(c.norm), None)?,
+            }),
+            None => None,
+        };
         Ok(Self {
             embedding,
             layers: layers.into(),
-            norm,
-            head,
+            readout,
         })
     }
 
@@ -371,34 +483,51 @@ impl Program {
             let [tokens, labels, weights @ ..] = inputs else {
                 anyhow::bail!("missing tokens and labels")
             };
-            let hidden = self.embedding.apply(tokens, weights).await?;
-            let hidden = layer_stack(hidden, 0..self.layers.len(), async |index, hidden| {
-                let (output, ()) = self.layers[index]
-                    .block(
-                        &hidden,
-                        &mut (),
-                        async |norm, x| norm.apply(x, weights).await,
-                        async |mixer, x, _| {
-                            let mixed = match mixer {
-                                MixerPorts::Delta(op) => op.apply(&x, weights).await?,
-                                MixerPorts::Attention(op) => op.apply(&x, weights).await?,
-                                MixerPorts::Biased(op, bias) => {
-                                    op.apply(&x, weights).await?.add(&weights[*bias]).await?
-                                }
-                            };
-                            Ok((mixed, ()))
-                        },
-                        async |mlp, x, _| mlp.apply(&x, weights).await,
-                        MeshValue::add,
-                    )
-                    .await?;
-                Ok(output)
-            })
-            .await?;
-            let hidden = self.norm.apply(&hidden, weights).await?;
-            let logits = hidden.linear(&weights[self.head]).await?.all_gather(Slice).await?;
-            let loss = local(&Op(Loss), &[&logits, labels]).await?;
+            let hidden = self.hidden(tokens, weights).await?;
+            let (logits, loss) = self.readout.as_ref().unwrap().apply(hidden, labels, weights).await?;
             Ok([logits.into(), loss.into()])
         })
+    }
+
+    async fn hidden(&self, input: &MeshValue, weights: &[MeshValue]) -> Result<MeshValue> {
+        let hidden = match &self.embedding {
+            Some(table) => table.apply(input, weights).await?,
+            None => input.clone(),
+        };
+        layer_stack(hidden, 0..self.layers.len(), async |index, hidden| {
+            let (output, ()) = self.layers[index]
+                .block(
+                    &hidden,
+                    &mut (),
+                    async |norm, x| norm.apply(x, weights).await,
+                    async |mixer, x, _| {
+                        let mixed = match mixer {
+                            MixerPorts::Delta(op) => op.apply(&x, weights).await?,
+                            MixerPorts::Attention(op) => op.apply(&x, weights).await?,
+                            MixerPorts::Biased(op, bias) => op.apply(&x, weights).await?.add(&weights[*bias]).await?,
+                        };
+                        Ok((mixed, ()))
+                    },
+                    async |mlp, x, _| mlp.apply(&x, weights).await,
+                    MeshValue::add,
+                )
+                .await?;
+            Ok(output)
+        })
+        .await
+    }
+}
+
+impl Readout {
+    async fn apply(
+        &self,
+        hidden: MeshValue,
+        labels: &MeshValue,
+        weights: &[MeshValue],
+    ) -> Result<(MeshValue, MeshValue)> {
+        let hidden = self.norm.apply(&hidden, weights).await?;
+        let logits = hidden.linear(&weights[self.head]).await?.all_gather(Slice).await?;
+        let loss = local(&Op(Loss), &[&logits, labels]).await?;
+        Ok((logits, loss))
     }
 }

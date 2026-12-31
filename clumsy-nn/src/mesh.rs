@@ -37,6 +37,14 @@ mod tracing;
 mod train;
 
 #[cfg(not(target_arch = "wasm32"))]
+pub use train::pipeline::{
+    PipelineEvent,
+    PipelineOp,
+    PipelinePlan,
+    PipelineSchedule,
+};
+
+#[cfg(not(target_arch = "wasm32"))]
 /// A program error that another attempt would meet again. A launcher must not restart
 /// a gang for a configuration or binding mistake.
 fn refused(reason: String) -> Error {

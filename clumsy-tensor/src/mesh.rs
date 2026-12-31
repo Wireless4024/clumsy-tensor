@@ -72,6 +72,7 @@ pub use handoff::{
     Exchange,
     Landing,
     LocalExchange,
+    Underway,
 };
 pub use identity::{
     MeshAxis,
@@ -137,7 +138,10 @@ pub use scope::{
     dry_run,
     follow,
 };
-pub use tape::Run;
+pub use tape::{
+    Run,
+    WeightGradients,
+};
 pub use value::{
     MeshMax,
     MeshMean,

@@ -187,6 +187,11 @@ terms, the dry run checks that Tensor addition supports the output dtype.
 Layout checks cannot prove independence. Compare the output and each gradient
 with one owner, as in the [CPU fixture](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/tests/mesh_local.rs).
 
+Set `LocalOperation::CHECKPOINT` to keep the input ports and recompute the
+operation for its derivative instead of retaining its interior tensors.
+Borrowing a ZeRO-3 weight always uses replay. Keep the local math repeatable:
+the mesh handles the gathers and reductions outside `forward`.
+
 ## Going backward
 
 For a [named weight](../training/optimizers.md#values-held-in-parts),
@@ -205,9 +210,11 @@ of steps is the same.
 On the way back, the ordinary adjoints combine the contributions of the
 uses, assemble the specified gradient view and return only the stored
 ranges. A broadcast does not sum copies of an already complete gradient.
-For [ZeRO-3](#replicas-in-gangs), the last gather is deferred until each
-use. Backward replays that use and reduces its contribution directly to
-the holders, rather than accumulating a whole gradient for tied weights.
+Sharding along a replica axis of length one leaves the local weight intact.
+For [ZeRO-3](#replicas-in-gangs) across multiple replicas, the last gather
+is deferred until each use. Backward replays that use and reduces its
+contribution directly to the holders, rather than accumulating a whole
+gradient for tied weights.
 
 `Declared::tracked` says which inputs get a cotangent, and the dry run derives
 the rest under the recording mode around it: a row derived under `no_grad`
@@ -229,11 +236,12 @@ the forward value.
 The exchanges a backward pass needs are entries of the row, beside the forward
 ones. A replica that the slices read together with their shards is owed a
 share of its cotangent by each of them, and the block's one backward exchange
-carries those shares. Except for per-use gathers, uses in the same layout share a single
-local sum. When it must cross several axes, the row carries that sum through
-each intermediate layout in slice, stage, replica order, skipping unchanged
-axes. Only the last result is added to the value's cotangent. A coordinate
-with nothing to send sends zeros, because silence would leave its peers waiting.
+carries those shares. Except for ZeRO-2 and ZeRO-3 per-use reduce-scatters,
+uses in the same layout share a single local sum. The row carries that sum
+through the intermediate layouts in slice, stage, replica order, skipping
+unchanged axes. Only the last result is added to the value's cotangent.
+A coordinate with nothing to send sends zeros, because silence would leave
+its peers waiting.
 
 The agreed row counts uses reachable from the outputs. After the last use
 of a value it combines its contributions and releases the local tape for
@@ -243,6 +251,14 @@ over the next local derivative. `Run::backward` collects all input gradients;
 async callback once, including zeros. One callback can overlap the walk to
 the next input. Do not update a weight there: backward may still need it,
 and [the window can still be vetoed](../training/mesh-training.md#what-the-driver-settles).
+
+For a [pipeline partition](../training/mesh-training.md#qwen35-text-on-stages)
+pinned to one rank, `Run::backward_input` can instead return input 0's
+cotangent before `WeightGradients::finish` delivers the named gradients.
+This takes whole weights, one replica and one slice. No other unnamed input
+may be tracked. A split checkpoint can replay twice, with different ports
+tracked. Finish before changing weights; dropping unfinished work cancels
+the pass.
 
 `SemanticPlan::cotangent` describes the ranges each coordinate gets back:
 storage ranges (the full replica for ZeRO-1), except for ZeRO-2, which
@@ -273,7 +289,9 @@ when the devices compute alike.
 With every gang present, a named input sharded across replicas can instead
 use an all-gather. For [ZeRO-3](../training/mesh-training.md#shard-weights-across-replicas),
 the row lists `ExchangeEntry::Gather` at the consuming operand, first for
-forward and again before its local backward computation. ZeRO-2 keeps
+forward and again before its local backward computation. For a `local` step
+with several such ports it gathers them in operand order, runs the local
+derivative once and returns each contribution. ZeRO-2 keeps
 the weights resident and omits both gathers. In both cases each use sends
 a reduce-scatter straight to the gradient owners, which add only the terms
 for their pieces in gang order. Even a replica with no seed participates.
@@ -446,11 +464,13 @@ value would find there, however the value is cut.
   weighs their samples. The rotating reduction has run on the CPU. See
   [replicas on other devices](../training/mesh-training.md#replicas-on-other-devices)
   for the scope of the CUDA and HIP measurements.
-- **A gang carries one run at a time.** A `LocalExchange` keeps several
-  passes in flight apart by their keys. Between two members of a gang one
-  transfer moves each way at a time, so a second run in flight can ask for
-  the first one's payload, and the attempt ends naming both keys. Runs that
-  follow one another are fine.
+- **A gang carries one ordered pass at a time.** A `LocalExchange` keeps
+  several passes in flight apart by their keys. Between two members of a gang
+  one transfer moves each way at a time. Independent runs can ask for each
+  other's payloads and end the attempt naming both keys. The
+  [pipeline schedule](../training/mesh-training.md#qwen35-text-on-stages)
+  orders all the microbatch transfers within one pass; its local rows have
+  no exchanges with other ranks.
 - **A split sum is added in another order.** Two owners agree with one owner
   within rounding, not bit for bit. The forward pass of a World of one,
   `MeshShape::ONE`, is the plain arithmetic bit for bit.

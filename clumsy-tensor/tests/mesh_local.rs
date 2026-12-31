@@ -11,6 +11,8 @@ use clumsy_compute::ops::{
 use clumsy_tensor::mesh::{
     Cause,
     Declared,
+    GradientPlacement,
+    InputBinding,
     LocalDeclaration,
     LocalExchange,
     LocalOperation,
@@ -286,6 +288,49 @@ async fn same_forward_and_all_four_cotangents_on_whole_and_split_units() -> Resu
             assert_eq!(exchange.pending(), 0);
         }
     }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn an_unseeded_replica_still_supplies_a_local_weight_and_receives_its_gradient() -> Result<()> {
+    let mesh = MeshShape::new(2, 1, 1)?;
+    let mut row = inputs(mesh)?;
+    let packed = &mut row[1];
+    let compute = packed.label.layout.clone();
+    packed.label.layout = compute.clone().across(
+        Replica,
+        Spread::Shard {
+            tensor_axis: 0,
+            pieces: PieceMap::from_shares(9, &[1, 1])?.into(),
+        },
+    )?;
+    packed.binding = Some(InputBinding {
+        name: "packed".into(),
+        compute,
+        gradient: GradientPlacement::Via(packed.label.layout.clone()),
+    });
+    let region = async |ports| model(&Mixer::<1, true>(Mode::Keep), ports).await;
+    let plan = Rc::new(dry_run(mesh, row, region).await?);
+    let exchange = Rc::new(LocalExchange::new());
+    let check = async |coord: MeshCoord| {
+        let mut parts = [const { None }; 4];
+        for (i, part) in parts.iter_mut().enumerate() {
+            *part = held(&ramp(SHAPES[i]), &plan.values()[i].label, coord).await?;
+        }
+        let run = follow(&plan, coord, 0, &Device::Cpu, exchange.clone(), parts, region).await?;
+        // Only sample zero, on replica 1. Its x + offset is [2, 3, 4]. Each
+        // head uses a pair and a singleton in separate packed sections.
+        let seed = (coord.index(Replica) == 1)
+            .then(|| Tensor::from_slice(&[1f64; 3], &[1, 3]))
+            .transpose()?;
+        let [_, gradient, _, _] = run.backward([seed]).await?;
+        let expected = Tensor::from_slice(&[2f64, 2., 3., 3., 4., 4., 2., 3., 4.], &[9])?;
+        let part = held(&expected, &plan.values()[1].label, coord).await?.unwrap();
+        assert_eq!(gradient.unwrap().as_slice::<f64>()?, part.as_slice::<f64>()?);
+        Ok::<_, Error>(())
+    };
+    try_join_all(mesh.coords().map(check)).await?;
+    assert_eq!(exchange.pending(), 0);
     Ok(())
 }
 

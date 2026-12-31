@@ -98,9 +98,10 @@ impl Seating {
 /// sender whose receiver waits under another key, another pass for one, is told both keys
 /// before a byte moves, and the attempt ends for both.
 ///
-/// A gang carries one run at a time. A route moves one transfer each way, so two runs in
-/// flight between the same members can ask for each other's payloads, which ends the attempt.
-/// Runs that follow one another are kept apart by their keys.
+/// A gang carries one ordered pass at a time. A route moves one transfer each way, so
+/// both members must agree on the order in each direction. Distinct keys detect a mismatch;
+/// they do not let independent runs overtake one another. A pipeline can keep several local
+/// runs in flight because its schedule orders all transfers between stages.
 pub struct GangExchange {
     attempt: Rc<Attempt>,
     pub(super) seating: Seating,
