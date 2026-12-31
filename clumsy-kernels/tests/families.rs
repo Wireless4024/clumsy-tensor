@@ -28,6 +28,8 @@ mod elementwise;
 mod extra_backward;
 #[path = "families/extremes.rs"]
 mod extremes;
+#[path = "families/gemm.rs"]
+mod gemm;
 #[path = "families/index_backward.rs"]
 mod index_backward;
 #[path = "families/indexing.rs"]
@@ -228,6 +230,7 @@ fn run(mut runner: Runner) -> Result<()> {
     extremes::index_reductions(&mut runner)?;
     sort::run(&mut runner)?;
     codec::run(&mut runner)?;
+    gemm::run(&mut runner)?;
     extremes::run(&mut runner)?;
     indexing::run(&mut runner)?;
     index_backward::run(&mut runner)?;

@@ -219,7 +219,11 @@ pub(super) const LOCAL: usize = if BF16Step::K == 1 {
 const LANES: u32 = 2 * LOCAL as u32;
 #[inline(always)]
 pub(super) fn local(i: usize) -> usize {
-    if LOCAL == 2 { i / 2 % 2 } else { i % LOCAL }
+    match LOCAL {
+        1 => 0,
+        2 => i / 2 % 2,
+        rows => i % rows,
+    }
 }
 
 #[derive(Clone, Copy)]

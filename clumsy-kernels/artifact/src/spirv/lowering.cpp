@@ -1040,23 +1040,21 @@ struct Accesses : PassInfoMixin<Accesses> {
     SmallVector<Instruction *, 16> Work;
     for (Instruction &I : instructions(F))
       if (isa<LoadInst, StoreInst, AtomicRMWInst, AtomicCmpXchgInst>(I) ||
-          atomicForm(I, "") || calls(I, "__clumsy_spv_bf16_tile") || calls(I, "__clumsy_spv_bf16_step"))
+          atomicForm(I, "") || calls(I, "__clumsy_spv_bf16_step"))
         Work.push_back(&I);
     bool Changed = false;
     for (unsigned Next = 0; Next < Work.size(); ++Next) {
       Instruction *I = Work[Next];
-      bool Step = calls(*I, "__clumsy_spv_bf16_step");
-      if (Step || calls(*I, "__clumsy_spv_bf16_tile")) {
+      if (calls(*I, "__clumsy_spv_bf16_step")) {
         auto *Call = cast<CallInst>(I);
         if (!has(Native, NativeSubgroup))
           fail(*I, "BF16 matrices require the native subgroup profile");
-        if (!Call->getType()->isVoidTy() || Call->arg_size() != (Step ? 3 : 4) ||
-            (!Step && !Call->getArgOperand(3)->getType()->isIntegerTy(32)))
+        if (!Call->getType()->isVoidTy() || Call->arg_size() != 3)
           fail(*I, "invalid BF16 matrix arguments");
         IRBuilder<InstSimplifyFolder> B(F.getContext(), InstSimplifyFolder(DL));
         B.SetInsertPoint(I);
         // Matrix strides and indices count pointee words, not BF16 elements.
-        SmallVector<Value *, 7> Args;
+        SmallVector<Value *, 6> Args;
         auto Shared = [&](unsigned Index, unsigned Width) {
           auto A = workgroupAddress(Call->getArgOperand(Index), B, DL, *I, true);
           if (!A) fail(*I, "BF16 matrix access requires a workgroup array");
@@ -1065,23 +1063,13 @@ struct Accesses : PassInfoMixin<Accesses> {
           Args.push_back(A->Storage);
           Args.push_back(B.CreateLShr(A->Bytes, B.getInt32(2)));
         };
-        for (unsigned Index : {0u, 1u}) {
-          if (Step) {
-            Shared(Index, 16 * 16 * 2);
-            continue;
-          }
-          auto A = address(Call->getArgOperand(Index), B, DL, *I, true);
-          if (!A || A->Resource->getArgOperand(0)->getType() != bufferType(F.getContext(), false))
-            fail(*I, "BF16 matrix load requires a read-only storage binding");
-          Args.push_back(A->Resource->getArgOperand(0));
-          Args.push_back(storageWord(B, A->Resource->getArgOperand(1), A->Bytes));
-        }
+        Shared(0, 16 * 16 * 2);
+        Shared(1, 16 * 16 * 2);
         Shared(2, 16 * 16 * 4);
-        if (!Step) Args.push_back(Call->getArgOperand(3));
-        SmallVector<Type *, 7> Types;
+        SmallVector<Type *, 6> Types;
         for (Value *Arg : Args) Types.push_back(Arg->getType());
         B.CreateCall(F.getParent()->getOrInsertFunction(
-            Step ? "__clumsy_spv_bf16_step_words" : "__clumsy_spv_bf16_tile_words",
+            "__clumsy_spv_bf16_step_words",
             FunctionType::get(B.getVoidTy(), Types, false)), Args);
         Call->eraseFromParent();
         Changed = true;

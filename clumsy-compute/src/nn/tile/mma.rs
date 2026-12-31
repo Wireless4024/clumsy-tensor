@@ -529,9 +529,9 @@ unsafe impl super::Tile for Mma<BF16> {
         let b = b.offset_elements(b_origin);
         // KHR owns the lane layout. Exchange the accumulator through workgroup
         // memory so the epilogue still gets a known, complete fragment.
+        const { assert!(A_PITCH == 16 && B_PITCH == 16) };
+        crate::shared_memory!(tile: [f32; 256]);
         unsafe {
-            const { assert!(A_PITCH == 16 && B_PITCH == 16) };
-            crate::shared_memory!(tile: [f32; 256]);
             for (i, value) in acc.iter().enumerate() {
                 tile.set(item as usize * 4 + i, *value);
             }

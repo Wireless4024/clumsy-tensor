@@ -339,6 +339,7 @@ impl<'a> ModuleRuntime<'a> {
         })
     }
     // Only an out-of-memory result rejects a workspace-dependent candidate.
+    #[cfg(feature = "ggml")]
     pub(crate) fn scratch(&self, bytes: usize) -> Result<Option<Scratch>> {
         let result = match &self.backend {
             #[cfg(feature = "cuda")]
@@ -364,12 +365,14 @@ impl<'a> ModuleRuntime<'a> {
     }
 }
 
+#[cfg(feature = "ggml")]
 pub(crate) enum Scratch {
     #[cfg(feature = "cuda")]
     Cuda(crate::cuda::CudaSlice<u8>),
     #[cfg(feature = "hip")]
     Hip(crate::hip::HipSlice<u8>),
 }
+#[cfg(feature = "ggml")]
 impl Scratch {
     pub(crate) fn pointer(&self, runtime: &ModuleRuntime<'_>) -> Result<(u64, clumsy_gpu_driver::UseGuard<'_>)> {
         match (self, &runtime.backend) {

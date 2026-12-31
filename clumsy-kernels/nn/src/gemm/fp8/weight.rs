@@ -41,6 +41,10 @@ use clumsy_compute::{
 
 #[derive(Clone, Copy, PartialEq)]
 #[repr(u32)]
+#[cfg_attr(
+    not(clumsy_host),
+    expect(dead_code, reason = "only the host constructs FP8 storage tags")
+)]
 enum Storage {
     E4M3FN,
     E5M2,
@@ -50,6 +54,10 @@ enum Storage {
 
 #[derive(Clone, Copy, PartialEq)]
 #[repr(u32)]
+#[cfg_attr(
+    not(clumsy_host),
+    expect(dead_code, reason = "only the host constructs FP8 precision tags")
+)]
 enum Precision {
     F32,
     F16,

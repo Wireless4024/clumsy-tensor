@@ -24,15 +24,6 @@ pub(crate) fn subgroups() -> (u32, u32) {
 }
 
 /// # Safety
-/// All subgroup invocations supply identical arguments. Read two 16-byte
-/// aligned 16×K BF16 storage regions (positive K divisible by 16) and write
-/// one disjoint 16×16 F32 workgroup tile. Synchronize before reading it.
-#[inline(always)]
-pub(crate) unsafe fn bf16_tile(lhs: *const crate::BF16, rhs: *const crate::BF16, dst: *mut f32, k: u32) {
-    unsafe { __clumsy_spv_bf16_tile(lhs.cast(), rhs.cast(), dst, k) }
-}
-
-/// # Safety
 /// One whole subgroup accumulates into `dst` with uniform arguments. All
 /// three matrices are disjoint 16-byte aligned row-major 16×16 workgroup
 /// regions. Synchronize the workgroup before and after the step.
@@ -55,7 +46,6 @@ unsafe extern "C" {
     fn __clumsy_spv_subgroup_lane() -> u32;
     fn __clumsy_spv_subgroup_id() -> u32;
     fn __clumsy_spv_num_subgroups() -> u32;
-    fn __clumsy_spv_bf16_tile(lhs: *const u16, rhs: *const u16, dst: *mut f32, k: u32);
     fn __clumsy_spv_bf16_step(lhs: *const u16, rhs: *const u16, dst: *mut f32);
     fn __clumsy_spv_subgroup_shuffle(value: u32, source: u32) -> u32;
     fn __clumsy_spv_subgroup_ballot(predicate: u32, word: u32) -> u32;

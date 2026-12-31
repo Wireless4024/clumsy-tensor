@@ -1,7 +1,8 @@
 //! Transposed B puts both inputs in K order. One wave can load a complete
 //! matrix step straight into registers without staging or a group barrier.
+#[cfg(clumsy_host)]
+use super::super as gemm;
 use super::super::{
-    self as gemm,
     Fragment,
     MemoryValue,
 };

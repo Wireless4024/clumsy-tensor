@@ -1,7 +1,13 @@
 //! Raw and scaled pairs of FP8 operands, or dense activations with FP8 weights.
+#[cfg(any(
+    clumsy_host,
+    clumsy_gfx12_wave32_wmma,
+    clumsy_cuda_cap = "mma_m16n8k32_fp8_f32",
+    clumsy_cuda_cap = "mma_m16n8k32_fp8_f16"
+))]
+use super::LARGE;
 use super::{
     GemmArgs,
-    LARGE,
     LaunchShared,
     Memory,
     Panels,

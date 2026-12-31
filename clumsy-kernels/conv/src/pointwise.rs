@@ -86,7 +86,7 @@ impl<T, A: Conv1dArgsView<T>> Conv2dArgsView<T> for Lifted1d<'_, A> {
 enum Implementation {
     Scalar,
     Rows,
-    Matrix { positions: u64 },
+    Matrix,
 }
 
 #[inline(always)]
@@ -114,7 +114,7 @@ fn implementation<T: ConvValue>(args: &impl Conv2dArgsView<T>) -> Implementation
         && positions >= 16
         && args.output_channels().checked_mul(positions) == Some(args.len())
     {
-        return Implementation::Matrix { positions };
+        return Implementation::Matrix;
     }
     // Small physical channel steps keep each subgroup's source transactions compact.
     // Wider NCHW rows already coalesce across outputs in the scalar schedule.
@@ -133,8 +133,9 @@ pub(crate) fn plan<T: ConvValue>(
     match implementation(args) {
         Implementation::Scalar => clumsy_compute::launch::LaunchPlan::elementwise(args.len(), context),
         Implementation::Rows => clumsy_compute::row::plan(args.len(), context),
-        Implementation::Matrix { positions } => {
-            let jobs = projection::tiles(args.output_channels(), positions);
+        Implementation::Matrix => {
+            let [h, w] = args.output_size();
+            let jobs = projection::tiles(args.output_channels(), h * w);
             let groups = projection::THREADS as u32 / context.gpu.lanes()?.get();
             clumsy_compute::launch::LaunchPlan::subgroups(jobs, groups, jobs, 0, context)
         }
@@ -153,7 +154,7 @@ pub(crate) unsafe fn dispatch<T: ConvValue<Accumulator: clumsy_compute::subgroup
     };
     match implementation(args) {
         Implementation::Scalar => false,
-        Implementation::Matrix { .. } => {
+        Implementation::Matrix => {
             // A host built for a different numerical policy may request a
             // direct grid. Only run the collective with its exact geometry.
             #[cfg(any(clumsy_cuda, clumsy_hip))]
