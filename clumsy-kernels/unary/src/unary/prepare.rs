@@ -32,7 +32,7 @@ impl Prepared {
     pub fn metadata(&self) -> &[u8] {
         self.metadata.metadata()
     }
-    pub fn bind<T, P>(&self, input: *const T, output: *mut T, parameter: P) -> UnaryArgs<T, P> {
+    pub fn bind<T, P, U>(&self, input: *const T, output: *mut U, parameter: P) -> UnaryArgs<T, P, U> {
         let args = UnaryArgs::new(input, output, self.output.numel(), parameter);
         match &self.metadata {
             PreparedAxes::Flat => args,
@@ -43,8 +43,12 @@ impl Prepared {
     /// Layout proof using aligned numerical addresses. The descriptors do not
     /// access storage; actual addresses are resolved at kernel selection/launch.
     pub fn work<T: MemoryValue>(&self) -> Result<MapWork, LaunchError> {
+        self.work_for::<T, T>()
+    }
+    /// Use the actual output element width, including real-valued magnitudes.
+    pub fn work_for<T: MemoryValue, U: MemoryValue>(&self) -> Result<MapWork, LaunchError> {
         let len = self.output.numel();
-        let output = RawTensor::from_raw_parts_mut(core::ptr::null_mut::<T>(), Contiguous::new(len));
+        let output = RawTensor::from_raw_parts_mut(core::ptr::null_mut::<U>(), Contiguous::new(len));
         match &self.metadata {
             PreparedAxes::Flat => {
                 RawTensor::from_raw_parts(core::ptr::null::<T>(), Contiguous::new(len)).map_work(&output)

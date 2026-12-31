@@ -15,6 +15,11 @@ is a dependency. Binary signatures are ordered. `clumsy_add_bf16_f32_bf16`
 uses the ordinary `kernel-add` / `dtype-bf16` selectors and scalar layout roles;
 it does not export a reversed pair or a 128-bit packet recipe.
 
+For [complex arithmetic](../../docs/src/features/clumsy-kernels.md#native-complex-kernels),
+both orders of a mixed pair use the complex dtype selector. The
+[export table](src/exports.rs) uses scalar traversal for complex arithmetic
+and for `Equal` and `NotEqual`, which write U8 masks. There is no complex ordering.
+
 With no device selectors, a direct build exports the non-decimal family.
 `kernel-*` and `dtype-*` features narrow that export set; `all-kernels` and
 `all-dtypes` override those filters for ordinary dtypes. Decimal kernels are

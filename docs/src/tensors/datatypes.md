@@ -11,6 +11,7 @@ every kernel supports it.
 | Fixed-width big integers | `UBigInteger { limbs }` / `BigInteger { limbs }`, least-significant-first U32 limbs |
 | Fixed-capacity decimals | `BigDecimal { limbs }`; DECIMAL128 and DECIMAL512 include coefficient limbs and an I32 decimal scale |
 | Ordinary floating point | F32 and F64 |
+| [Complex numbers](#complex-numbers) | C64 and C128, each storing a real component followed by an imaginary component |
 | Float expansions | `FloatExpansion32 { limbs }` / `FloatExpansion64 { limbs }`: one real value stored as that many F32 or F64 components |
 | Narrow floating point | F16, BF16, F8E4M3FN, F8E5M2 |
 | Scale representation | F8E8M0FNU, with explicit scale/bit operations |
@@ -28,6 +29,46 @@ For example, `DType::BigDecimal { limbs: NonZeroU32::new(3).unwrap() }` is
 `DType::DECIMAL128` after importing `core::num::NonZeroU32`. Valid wire metadata
 still stores a numeric count such as `"limbs": 3`. Scalar type parameters such
 as `BigDecimal<3>` remain compile-time `usize` counts.
+
+## Complex numbers
+
+`Complex<f32>` is one C64 element (8 bytes), and `Complex<f64>` is one C128
+element (16 bytes). The alignment is that of one component. Use an ordinary
+`Tensor`; a two-element axis on its own is never a dtype.
+
+```rust
+use clumsy_tensor::{Complex, Device, Result, Tensor};
+
+#[clumsy_tensor::main]
+async fn main() -> Result<()> {
+    let device = Device::from_env()?;
+    let z = Tensor::from_slice_on(&[Complex::new(3f32, 4.)], &[1], &device).await?;
+    let pairs = z.view_as_real()?;
+    assert_eq!(pairs.shape(), [1, 2]);
+    assert!(pairs.view_as_complex()?.shares_storage(&z));
+
+    let product = z.mul(&z.conj().await?).await?;
+    let power = z.abs_squared().await?;
+    let host = product.to_device(&Device::Cpu).await?;
+    assert_eq!(host.as_slice::<Complex<f32>>()?, [Complex::new(25., 0.)]);
+    assert_eq!(power.to_device(&Device::Cpu).await?.as_slice::<f32>()?, [25.]);
+    Ok(())
+}
+```
+
+`real()` and `imag()` share storage and preserve the complex shape.
+`view_as_real()` exposes both components on a new final axis. The reverse
+`view_as_complex()` requires a final axis of two adjacent F32 or F64 values,
+an even starting offset and even strides for the other axes that advance
+through storage. These views reject tracked inputs and forward capture.
+
+The example runs on CPU by default. For CUDA or HIP, enable the backend and
+load matching [unary and binary images](../features/clumsy-kernels.md#native-complex-kernels).
+To scale a complex tensor, use a real tensor of matching component precision.
+`abs()` returns a real magnitude; `abs_squared()` computes `re² + im²` directly.
+See [spectral power](spectral.md) for why the rounding difference matters
+and [quantum dynamics](../getting-started/scientific-examples.md#gravity-and-a-two-state-quantum-system)
+for a runnable example.
 
 ## BigInteger and UBigInteger
 

@@ -165,10 +165,11 @@ impl<T: TensorElement, Op: UnaryOp<T> + 'static> Unary<T> for Op {
         .into())
     }
 }
-impl<T, Op> Unary<T> for Op
+impl<T, U, Op> Unary<T> for Op
 where
     T: TensorElement,
-    Op: UnaryOp<T, Output = T> + unary::UnaryKernel<T> + 'static,
+    U: TensorElement,
+    Op: UnaryOp<T, Output = U> + unary::UnaryKernel<T, U> + 'static,
 {
     fn execute(
         &self,
@@ -180,11 +181,11 @@ where
         let device = &input.device;
         let stream = device.stream();
         let len = prepared.output_layout().numel();
-        let mut output = crate::pool::allocate(len * size_of::<T>(), crate::DeviceRef::Hip(device))?;
+        let mut output = crate::pool::allocate(len * size_of::<U>(), crate::DeviceRef::Hip(device))?;
         if len == 0 {
             return Ok(output);
         }
-        let work = prepared.work::<T>()?;
+        let work = prepared.work_for::<T, U>()?;
         let metadata = if prepared.metadata().is_empty() {
             None
         } else {
@@ -205,7 +206,7 @@ where
             let args = prepared
                 .bind(
                     (source as *const T).wrapping_add(offset),
-                    destination as *mut T,
+                    destination as *mut U,
                     self.parameter(),
                 )
                 .with_metadata(axes as *const u8);

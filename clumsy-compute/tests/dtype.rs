@@ -1,6 +1,7 @@
 use clumsy_compute::BigDecimal;
 use clumsy_compute::{
     BigInteger,
+    Complex,
     DType,
     FloatExpansion,
     FloatExpansion32,
@@ -29,6 +30,12 @@ fn native_scalars_have_one_shared_identity_and_exact_storage_width() {
     check::<i64>(DType::I64, 8);
     check::<f32>(DType::F32, 4);
     check::<f64>(DType::F64, 8);
+    check::<Complex<f32>>(DType::C64, 8);
+    check::<Complex<f64>>(DType::C128, 16);
+    assert_eq!(align_of::<Complex<f32>>(), align_of::<f32>());
+    assert_eq!(align_of::<Complex<f64>>(), align_of::<f64>());
+    assert_eq!(clumsy_compute::memory::alignment::<Complex<f64>>(), align_of::<f64>());
+    assert_eq!(clumsy_compute::memory::alignment::<[f64; 2]>(), 16);
 }
 
 #[test]
@@ -51,7 +58,7 @@ fn dtype_representatives_are_unique_and_const_usable() {
         }
         sizes
     };
-    assert_eq!(DType::COUNT, 22);
+    assert_eq!(DType::COUNT, 24);
     for (i, dtype) in DType::ALL.into_iter().enumerate() {
         assert_eq!(TABLE[i], dtype.size_in_bytes());
         assert!(

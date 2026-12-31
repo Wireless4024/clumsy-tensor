@@ -46,7 +46,9 @@ impl Literal {
     pub fn validate(self) -> Result<(), LiteralError> {
         if matches!(
             self.dtype,
-            DType::FloatExpansion32 { .. }
+            DType::C64
+                | DType::C128
+                | DType::FloatExpansion32 { .. }
                 | DType::FloatExpansion64 { .. }
                 | DType::BigInteger { .. }
                 | DType::UBigInteger { .. }

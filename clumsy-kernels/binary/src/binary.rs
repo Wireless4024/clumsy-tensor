@@ -163,6 +163,7 @@ pub fn plan_packet128<T: MemoryValue, U: MemoryValue, R: MemoryValue, P: BinaryO
 /// | BF16 + F32 -> BF16 | Widen the left value to F32, add the unchanged right value, then round once to BF16. |
 /// | F16/BF16 Div | Decode both inputs to F32, apply the configured Full/Approx division leaf, then narrow the result. |
 /// | F32/F64 Div | Apply the configured same-width division leaf; F64 Approx uses Full. Integer rounding configuration has no effect on these floats. |
+/// | C64/C128 arithmetic | Compute's `Complex` operators own overflow recovery and division precision. A matching real operand in either position preserves the complex result type. |
 /// | Floating Maximum/Minimum | Return a stored NaN operand before arithmetic; narrow non-NaNs compare in exact F32 and convert the selected result back. |
 /// | Integer Maximum/Minimum | Compare and select in the input integer type. |
 /// | Comparisons -> U8 | The input type's PartialEq/PartialOrd result becomes 0 or 1. |

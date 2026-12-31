@@ -417,7 +417,11 @@ macro_rules! copy_types {
 fn component_copy(dtype: DType) -> bool {
     matches!(
         dtype,
-        DType::FloatExpansion32 { .. } | DType::FloatExpansion64 { .. } | DType::BigDecimal { .. }
+        DType::C64
+            | DType::C128
+            | DType::FloatExpansion32 { .. }
+            | DType::FloatExpansion64 { .. }
+            | DType::BigDecimal { .. }
     )
 }
 

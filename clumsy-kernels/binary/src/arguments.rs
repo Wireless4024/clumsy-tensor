@@ -176,7 +176,7 @@ pub trait BinaryKernel<T: Copy, R: Copy = T>: BinaryOp<T, R> + Copy + sealed::Ex
 
 /// Number of process-local BinaryKernel signature slots, including host-only
 /// decimal signatures when enabled. Device export filters do not remove slots.
-pub const BINARY_TUNING_SLOTS: usize = 83 + if cfg!(feature = "bigdecimal") { 24 } else { 0 };
+pub const BINARY_TUNING_SLOTS: usize = 111 + if cfg!(feature = "bigdecimal") { 24 } else { 0 };
 
 impl<T, U, P> BinaryArgs<T, U, P> {
     /// Inline CPU/custom-operation path; retains the normal SIMD adapter.

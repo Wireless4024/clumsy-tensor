@@ -85,7 +85,9 @@ IO requires alignment. A byte offset or cast does not restore alignment or
 authorize access. `cast<U>` changes interpretation and element-offset units,
 without converting values. Loads return values, not references into storage.
 `MemoryValue` is an unsafe transport contract, not every `Copy` type.
-Complete 16-byte transfers require 16-byte alignment for aligned IO.
+For aligned IO, check [`memory::alignment::<V>()`](../../../clumsy-compute/src/memory.rs)
+for the transfer type. A 16-byte packet requires 16-byte alignment, but a
+`Complex<f64>` scalar needs only component alignment.
 
 For shared CPU/CUDA/HIP bodies use the [cooperative scratch declarations](../../../docs/src/kernels/memory.md#cooperative-scratch-storage).
 Use one backing handle when phases deliberately reinterpret or reuse the same

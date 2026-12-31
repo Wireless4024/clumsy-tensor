@@ -15,6 +15,7 @@ use crate::{
 use core::num::NonZeroU32;
 mod big_decimal;
 mod big_integer;
+mod complex;
 mod decimal_text;
 mod float_expansion;
 pub use big_decimal::{
@@ -35,6 +36,7 @@ pub use big_integer::{
     BigInteger,
     UBigInteger,
 };
+pub use complex::Complex;
 pub use decimal_text::ParseDecimalError;
 pub use float_expansion::{
     ExpansionBase,
@@ -77,7 +79,7 @@ mod sealed {
 ///     match dtype {
 ///         DType::U8 | DType::I8 | DType::U16 | DType::I16 | DType::U24 |
 ///         DType::U32 | DType::I32 | DType::U64 | DType::I64 |
-///         DType::F32 | DType::F64 | DType::F16 | DType::BF16 |
+///         DType::F32 | DType::F64 | DType::C64 | DType::C128 | DType::F16 | DType::BF16 |
 ///         DType::F8E4M3FN | DType::F8E5M2 | DType::F8E8M0FNU |
 ///         DType::F4E2M1FN | DType::FloatExpansion32 { .. } | DType::FloatExpansion64 { .. } |
 ///         DType::BigInteger { .. } | DType::UBigInteger { .. } | DType::BigDecimal { .. } => (),
@@ -99,6 +101,10 @@ pub enum DType {
     I64,
     F32,
     F64,
+    /// One complex scalar, stored as real then imaginary F32.
+    C64,
+    /// One complex scalar, stored as real then imaginary F64.
+    C128,
     F16,
     BF16,
     #[cfg_attr(feature = "serde", clumsy_dtype(rename = "f8_e4m3fn"))]
@@ -213,7 +219,7 @@ macro_rules! native_scalars {
                 match self.dtype {
                     $(DType::$variant => Ok(visitor.visit(<$ty as LiteralValue>::from_literal_bits(self.bits))),)+
                     DType::FloatExpansion32 { .. } | DType::FloatExpansion64 { .. } | DType::BigInteger { .. } | DType::UBigInteger { .. } |
-                    DType::BigDecimal { .. } => Err(LiteralError::DType),
+                    DType::BigDecimal { .. } | DType::C64 | DType::C128 => Err(LiteralError::DType),
                 }
             }
         }
@@ -256,6 +262,8 @@ impl DType {
         Self::I64,
         Self::F32,
         Self::F64,
+        Self::C64,
+        Self::C128,
         Self::F16,
         Self::BF16,
         Self::F8E4M3FN,
@@ -279,7 +287,8 @@ impl DType {
             Self::U16 | Self::I16 | Self::F16 | Self::BF16 => 16,
             Self::U24 => 24,
             Self::U32 | Self::I32 | Self::F32 => 32,
-            Self::U64 | Self::I64 | Self::F64 => 64,
+            Self::U64 | Self::I64 | Self::F64 | Self::C64 => 64,
+            Self::C128 => 128,
             Self::FloatExpansion32 { limbs } => 32 * limbs.get() as u64,
             Self::FloatExpansion64 { limbs } => 64 * limbs.get() as u64,
             Self::BigInteger { limbs } | Self::UBigInteger { limbs } => 32 * limbs.get() as u64,

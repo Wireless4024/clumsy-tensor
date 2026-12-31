@@ -319,7 +319,12 @@ const ATOMIC_CAPABILITIES: MemoryCapabilities = MemoryCapabilities::ATOMIC_32;
 /// Copy. Zero-sized transfers are rejected at IO. This does NOT require every bit pattern to be valid:
 /// callers of unsafe loads must supply valid encodings (including FP4 padding).
 /// No references or arbitrary Copy structs are admitted implicitly.
-pub unsafe trait MemoryValue: Copy + 'static {}
+pub unsafe trait MemoryValue: Copy + 'static {
+    /// Require packet alignment for a 16-byte value, even for arrays. Composite
+    /// scalars exposed at component alignment can opt out, allowing the backend
+    /// to split the transfer without promising more than Rust's alignment.
+    const ALIGN_AS_PACKET: bool = true;
+}
 macro_rules! values { ($($ty:ty),+ $(,)?) => { $(unsafe impl MemoryValue for $ty {})+ }; }
 values!(
     u8,
@@ -475,9 +480,9 @@ fn unsupported_atomic<V>() -> V {
     panic!("atomic IO is unsupported by this memory backend")
 }
 
-/// Explicit transfer alignment. A 16-byte transfer requires 16 even for arrays.
+/// Required address alignment for an aligned transfer of `V`.
 pub const fn alignment<V: MemoryValue>() -> usize {
-    if size_of::<V>() == 16 && align_of::<V>() < 16 {
+    if V::ALIGN_AS_PACKET && size_of::<V>() == 16 && align_of::<V>() < 16 {
         16
     } else {
         align_of::<V>()

@@ -88,7 +88,7 @@ use crate::{
     },
 };
 use core::mem::MaybeUninit;
-// Memory's 16-byte transfers require 16-byte alignment even for scalar structs.
+// Memory can require 16-byte alignment even for naturally narrower scalar structs.
 // A larger natural alignment is retained by this wrapper.
 #[repr(C, align(16))]
 struct LocalValue<T>(T);
@@ -181,6 +181,11 @@ mod sqrt;
 pub use sqrt::Sqrt;
 mod rsqrt;
 pub use rsqrt::Rsqrt;
+mod complex;
+pub use complex::{
+    AbsSquared,
+    Conj,
+};
 mod unary;
 pub use unary::{
     Abs,

@@ -1,9 +1,10 @@
 # Real Fourier transforms and audio framing
 
 `clumsy_tensor::spectral` implements bounded F32 real FFT and short-time Fourier
-transform operations on CPU, CUDA, HIP and Vulkan SPIR-V. Complex values are
-interleaved real/imaginary pairs in a final size-two F32 axis; this does not add a
-complex dtype. `clumsy_nn::spectral` re-exports the same API.
+transform operations on CPU, CUDA, HIP and Vulkan SPIR-V. The result stores
+`[real, imaginary]` pairs on a final F32 axis. `spectrum.view_as_complex()?`
+exposes the same bins as [C64 elements](datatypes.md#complex-numbers) without
+copying. `clumsy_nn::spectral` re-exports the same API.
 
 ```rust,ignore
 use clumsy_tensor::spectral::{RfftPlan, StftConfig, PadMode, hann_window, power};
@@ -49,8 +50,10 @@ and a fixed 16 KiB per workgroup. The last padded coordinate visited by
 the shader must fit in U32, even when the signal is a broadcast view.
 DC and even-length Nyquist imaginary outputs are zero.
 
-`magnitude` uses the selected F32 hypot leaf. `power` performs that rounded
-magnitude then square, matching the intended complex-absolute power contract.
+`magnitude` uses the selected F32 hypot leaf. `power` squares that rounded
+magnitude. On CPU this matches `bins.abs().await?.sqr().await?` on the C64
+view, not necessarily `bins.abs_squared().await?`. For `1 − i`, the latter
+gives exactly two, but squaring the rounded F32 square root of two does not.
 On Vulkan these two operations need shader Float64 and its float controls;
 RFFT and STFT themselves do not.
 The Whisper frontend exposes those two boundaries separately. F32 `log10`

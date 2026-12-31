@@ -1899,7 +1899,7 @@ fn grouped_sigmoid_preserves_rolled_packet_lanes_and_guards() {
             for i in 0..span {
                 input[4 + i] = (((i * 29 % 129) as f32) * 0.125 - 8.0).to_bits();
             }
-            let mut packet = UnaryArgs::new(at::<f32>(16), at_mut(48), len, Sigmoid::new(SigmoidVariant::Native));
+            let mut packet = UnaryArgs::<f32, _>::new(at(16), at_mut(48), len, Sigmoid::new(SigmoidVariant::Native));
             if inline {
                 packet = packet.with_inline(Axes::<4>::inline(&[3, 12], [&[16, 1]], Dividers::Count));
             }

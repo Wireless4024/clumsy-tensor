@@ -147,6 +147,9 @@ one CPU fallback, for a dynamic-provider device such as WGPU, is off until you
   between local pointers and unresolved helper calls remain outside the
   [shader storage and arithmetic profile](docs/src/features/clumsy-kernels.md#shader-storage).
 - **A compiler or fusion layer.** Operations run as written.
+- **Complex matrix products and autodiff.** [C64 and C128](docs/src/features/clumsy-tensor.md#element-types)
+  support zero-copy component views, elementwise arithmetic and sums on CPU,
+  CUDA and HIP. They have no matrix products, gradients or optimizer support.
 - **`vmap` over an arbitrary closure.** [`vmap`](docs/src/development/vmap.md)
   lifts a batch axis through an explicit callback and the supported
   operations. Nested `vmap` and an inner `vmap(grad(...))` for per-example

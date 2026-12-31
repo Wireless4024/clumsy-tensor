@@ -137,12 +137,13 @@ round trip back to the same WebGPU device. Readback for comparison is explicit.
 
 Two sets matter. A type is **storable** when it implements `Scalar` and
 `MemoryValue`: a tensor of it can be allocated on any device, viewed and moved.
-A type is **computable** when it is one of the 18 registered runtime scalars.
-Unary and binary dispatch match those 18 and nothing else.
+Unary and binary dispatch recognize 20 registered runtime scalars. Each
+operation still needs an implementation for the requested types and backend.
 
 | Element type | Registered | Store, view, move | Copy | Fill | Compute on CPU | Compute on CUDA and HIP | Compute on WGPU |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | F32 | Yes | Yes | Yes | Yes | Every operation | The widest set | The widest shader set |
+| [C64, C128](../tensors/datatypes.md#complex-numbers) | Yes | Yes | Yes | No | [Complex scalar operations](clumsy-compute.md) and `sum` | Arithmetic, `neg`, `conj`, `abs`, `abs_squared`, equality and `sum` | No complex shaders |
 | F64 | Yes | Yes | Yes | Yes | Every operation | As F32, without `log1p` and `log10` | Unary operations without `log1p` and `log10`, arithmetic, comparisons, `max`, `min`, `where` values, `Fma`, casts, [indexing and cross-entropy](#sorting-indexing-and-loss), [reductions and normalization](#reductions-and-normalization), [convolution, pooling, columns and resize](#convolution-family), [random fills and dropout](#random-numbers). An entry that computes in F64 needs a device that grants 64-bit floats |
 | BF16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic, comparisons, and `Add` with an F32 operand | 30 unary operations, arithmetic, comparisons, `max`, `min`, `Add` with an F32 operand, casts, `where` values, sorting, indexing, `argmin`, `argmax`, matmul, [softmax and normalization](#reductions-and-normalization), [convolution, pooling, columns and resize](#convolution-family), [random fills and dropout](#random-numbers), and as a decode target |
 | F16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations with F32 gradients; forward arithmetic and comparisons | 30 unary operations, arithmetic, comparisons, `max`, `min`, casts, `where` values, sorting, indexing, [convolution, pooling, columns and resize](#convolution-family), [dropout](#random-numbers) and [matmul with F32 accumulation](#matmul-routes) |
@@ -164,9 +165,17 @@ short ones. The integer unary subset is `abs`, `ceil`, `cube`, `floor`,
 `identity`, `neg`, `relu`, `round`, `sign` and `sqr`, with `affine` for U8,
 U16, U32 and I64.
 
-The Copy and Fill columns are for CPU, CUDA and HIP. On WGPU both take every
-dense scalar of 8, 16, 24, 32 or 64 bits, including both words of a 64-bit
-fill value. A nonempty `FloatExpansion` or decimal tensor is not copied there.
+The Copy and Fill columns are for CPU, CUDA and HIP. On WGPU both take
+primitive dense scalars of 8, 16, 24, 32 or 64 bits, including both words of
+a 64-bit fill value. A nonempty complex, `FloatExpansion` or decimal tensor
+is not copied there.
+
+For complex values use `Tensor::from_slice_on` or a checked pair view, not a
+scalar `Literal` or `full`. Both precisions support dense and strided inputs
+on CPU, CUDA and HIP. `abs` and `abs_squared` return F32 for C64 and F64 for
+C128. See [native kernel selection](clumsy-kernels.md#native-complex-kernels)
+for the required images. There is no complex matrix product, gradient or
+optimizer support.
 
 Decimal tensors can be allocated on a GPU and moved to and from it. They
 cannot be computed there: no device image holds a decimal entry. The Tensor
@@ -197,11 +206,11 @@ hold: its column says what runs on the device, not what the last resort adds.
 
 | Operation | CPU | CUDA and HIP | WGPU |
 | --- | --- | --- | --- |
-| Unary | Any compute unary operation on a registered type | F32: 36 operations. F64: those without `log1p` and `log10`. F16 and BF16: 30, without `sin`, `cos`, `log1p`, `log10` and the two derivative helpers. F8E4M3FN and F8E5M2: `sqr`, `cube`, `powf`, `powi`. Integers: the subset above | As CUDA and HIP. An entry that computes in F64, including F16 `affine`, needs a device that grants 64-bit floats |
-| `Add`, `Sub`, `Mul`, `Div` | Same-type pairs of any registered type | F16, BF16, F32, F64 | F16, BF16, F32, F64 |
-| `Max`, `Min`, the six comparisons | The same | F16, BF16, F32, F64, U8, U16, U32, I64 | F16, BF16, F32, F64, U8, U16, U32, I64 |
-| `BitAnd`, `BitOr` | The same | U8 | U8 |
-| Mixed operands | BF16 with F32 | `Add` of BF16 and F32, giving BF16 | `Add` of BF16 and F32, giving BF16 |
+| Unary | Any compute unary operation on a registered type | F32: 36 operations. F64: those without `log1p` and `log10`. F16 and BF16: 30, without `sin`, `cos`, `log1p`, `log10` and the two derivative helpers. F8E4M3FN and F8E5M2: `sqr`, `cube`, `powf`, `powi`. Integers: the subset above. C64 and C128: `neg`, `conj`, `abs`, `abs_squared` | As CUDA and HIP except for complex types. An entry that computes in F64, including F16 `affine`, needs a device that grants 64-bit floats |
+| `Add`, `Sub`, `Mul`, `Div` | Same-type pairs with arithmetic, including C64 and C128 | F16, BF16, F32, F64, C64, C128 | F16, BF16, F32, F64 |
+| `Max`, `Min`, the six comparisons | Same-type pairs implementing the operation. For C64 and C128 only `eq` and `ne` | F16, BF16, F32, F64, U8, U16, U32, I64. For C64 and C128 only `eq` and `ne` | F16, BF16, F32, F64, U8, U16, U32, I64 |
+| `BitAnd`, `BitOr` | Same-type integer pairs | U8 | U8 |
+| Mixed operands | `Add` of BF16 and F32, giving BF16. `Add`, `Sub`, `Mul`, `Div` of C64 with F32 or C128 with F64 in either order, giving the complex type | Same as CPU | `Add` of BF16 and F32, giving BF16 |
 | `where_cond` | Masks U8, U16, U32, I64. Values F32, F64, DECIMAL128, DECIMAL512, F16, BF16, U8, U16, U32, I64 | The same without the decimals | The same without the decimals |
 | `Fma` | F32, F64, F8E4M3FN, F8E5M2 | F32, F64 | F32, F64, F8E4M3FN, F8E5M2 |
 | `clamp` with tensor bounds | BF16, F16, F32, F64 | The same | The same |
@@ -218,6 +227,7 @@ Target-shape reductions, sums of squares, weighted sums, `extreme_index`,
 | Operation | Element types on CPU, CUDA and HIP | WGPU |
 | --- | --- | --- |
 | `sum`, `mean`, `sum_to_shape`, `mean_to_shape` | F32, F64. DECIMAL128 and DECIMAL512 on CPU | F32 and F64 full and axis reductions, including backward and reduction of broadcast gradients. F64 requires Float64 and the record's float controls |
+| Complex `sum`, `sum_to_shape` | C64 and C128 reduce a view of both real components, preserving the complex dtype without a separate complex kernel | Untested |
 | `sum_squares_f64` | Scalar F64 from a supported cast to F64, square and full sum. CUDA/HIP fuse contiguous, nonempty, untracked F32/BF16 inputs outside capture; other cases use the composition | Cast, square and full sum, including first-order gradients for F32 and BF16 inputs |
 | `sum_squares_to_shape` | Those of `sqr` followed by `sum_to_shape`, in the input's type | F32 and F64, including backward |
 | `weighted_sum_to_shape`, `weighted_mean_to_shape` | Those of `mul`, `sum_to_shape` and `div`. The weights have the input's shape | As the composition |
@@ -310,7 +320,7 @@ transforms it can serve. The tables below are those decisions.
 | Narrow | F16, BF16, F8E4M3FN, F8E5M2 | F32 | First order. On CUDA and HIP raw FP8 unary support is limited to `sqr`, `cube`, `powf` and `powi` |
 
 Graph, JVP and Taylor exist only for R and D with a cotangent of the value's
-own type. Every narrow, mixed or encoded path is first order. The functional
+own type. Differentiable narrow, mixed or encoded paths are first order. The functional
 transforms (`grad`, `vjp`, `hvp`, `jvp`, `taylor`, `jet`, the Jacobians) take
 dense R and D inputs only, so a BF16 or narrow leaf supports only detached
 backward and accumulation.
@@ -374,12 +384,13 @@ a gradient.
 | `detach`, `no_grad` | Constant by design | | | `detach` | |
 | `creation::ones_like`, `creation::full_like` | Constant by design | | | `ones_like` | Rejects |
 | `view`, `reinterpret`, `with_dequant_dtype`, `set_rows` | No. A tracked input is refused | | | | |
+| `view_as_complex`, `view_as_real`, `real`, `imag` | No. A tracked input is refused | No | No | No | Rejects |
 
 ### Reductions, normalization and loss
 
 | Operation | First order | Graph and JVP | Taylor | vmap | Capture |
 | --- | --- | --- | --- | --- | --- |
-| `sum` and `mean`, every form | Yes | Yes | Yes | `BatchedTensor` full and target-shape forms | Records |
+| `sum` and `mean`, every form | R, D | R, D | R, D | `BatchedTensor` full and target-shape forms | Records except for complex `sum` |
 | `sum_squares_f64` | As `to_dtype(F64).sqr().sum(.., false)` | As the composition | As the composition | As the composition | Records cast, square and sum |
 | `sum_squares_to_shape` | R, one rule that keeps the input and no squared copy | R | No | No | Records square and sum, which replay with their own rules |
 | `weighted_sum_to_shape`, `weighted_mean_to_shape` | As `mul`, `sum_to_shape` and `div`, for the input and the weights | As the composition | As the composition | No | As the composition |
@@ -708,8 +719,8 @@ derivative. Parameter gradients require retained rows and differentiable operati
 
 CPU, CUDA, HIP and Vulkan SPIR-V. On Vulkan, [RFFT and STFT](../tensors/spectral.md)
 need 128 invocations and 16 KiB per workgroup. Magnitude and power need shader
-Float64 with its float controls. Forward only: there is no gradient, inverse
-transform or complex element type.
+Float64 with its float controls. Forward only: there is no gradient or inverse
+transform. `view_as_complex()` exposes the F32 output pairs as C64 bins.
 
 ### Random numbers
 

@@ -21,8 +21,8 @@ pub(crate) fn alignment(dtype: DType) -> Option<usize> {
         DType::U16 | DType::I16 | DType::F16 | DType::BF16 => Some(align_of::<u16>()),
         DType::U32 | DType::I32 | DType::F32 => Some(align_of::<u32>()),
         DType::U64 | DType::I64 | DType::F64 => Some(align_of::<u64>()),
-        DType::FloatExpansion32 { .. } => Some(align_of::<f32>()),
-        DType::FloatExpansion64 { .. } => Some(align_of::<f64>()),
+        DType::C64 | DType::FloatExpansion32 { .. } => Some(align_of::<f32>()),
+        DType::C128 | DType::FloatExpansion64 { .. } => Some(align_of::<f64>()),
         _ => None,
     }
 }
@@ -73,7 +73,7 @@ impl Tensor {
     ///
     /// The byte offset must be representable in destination elements and the
     /// address aligned for that dtype. Integer/floating primitives except padded
-    /// FP4, and nonzero FloatExpansion32/64 limb counts, are admitted targets.
+    /// FP4, complex pairs and nonzero FloatExpansion32/64 limb counts are admitted targets.
     /// Encoded quantized storage is not a dense bitcast source. Bitcasts use
     /// native byte order; [`crate::bytes::to_le_bytes`] is a separate byte encoding.
     ///
@@ -161,10 +161,77 @@ impl Tensor {
         self.reinterpret_view(dtype, layout, source_width, target_width)
     }
 
+    /// Group an explicit final `[real, imaginary]` axis of F32/F64 pairs
+    /// into C64/C128 scalars without copying. Components must be adjacent;
+    /// the origin and every used outer stride must be whole pairs. Like
+    /// [`Self::reinterpret`], this rejects tracked inputs and forward capture.
+    pub fn view_as_complex(&self) -> Result<Self> {
+        let dtype = match self.dtype() {
+            DType::F32 => DType::C64,
+            DType::F64 => DType::C128,
+            dtype => {
+                return Err(TensorError::UnsupportedOperation {
+                    operation: "view_as_complex",
+                    dtype,
+                }
+                .into());
+            }
+        };
+        let (source, target) = self.reinterpret_widths(dtype)?;
+        let mut dims = self.layout().dims().collect::<crate::ShapeVec>();
+        // Empty contiguous layouts have zero strides and no pairs to split.
+        let empty = self.is_empty();
+        if dims.pop() != Some(2) || (!empty && self.layout().stride(dims.len()) != 1) {
+            return Err(self.reinterpret_error(dtype, "complex values need a final axis of two adjacent components"));
+        }
+        let mut strides = crate::ShapeVec::new();
+        for (&dim, stride) in dims.iter().zip(self.layout().strides()) {
+            if !empty && dim > 1 && !stride.is_multiple_of(2) {
+                return Err(self.reinterpret_error(dtype, "complex outer strides must span whole pairs"));
+            }
+            strides.push(stride / 2);
+        }
+        self.reinterpret_view(dtype, DynLayout::strided(&dims, &strides)?, source, target)
+    }
+
+    /// Expose the real and imaginary components as a final size-two axis.
+    /// This is a strided alias, not a conversion that drops the imaginary part.
+    pub fn view_as_real(&self) -> Result<Self> {
+        self.complex_components(None)
+    }
+
+    /// Real component of a complex tensor, sharing its storage.
+    pub fn real(&self) -> Result<Self> {
+        self.complex_components(Some(0))
+    }
+
+    /// Imaginary component of a complex tensor, sharing its storage.
+    pub fn imag(&self) -> Result<Self> {
+        self.complex_components(Some(1))
+    }
+
+    fn complex_components(&self, component: Option<usize>) -> Result<Self> {
+        let dtype = match self.dtype() {
+            DType::C64 => DType::F32,
+            DType::C128 => DType::F64,
+            dtype => {
+                return Err(TensorError::UnsupportedOperation {
+                    operation: "view_as_real",
+                    dtype,
+                }
+                .into());
+            }
+        };
+        self.reinterpret_widths(dtype)?;
+        self.component_view(dtype, 2, component)
+    }
+
     // Private copy adapter: expose every raw limb, including for strided views.
     // The caller owns graph/capture policy; this view is never published as an op.
     pub(crate) fn composite_components(&self) -> Result<(Self, usize)> {
         let (dtype, limbs) = match self.dtype() {
+            DType::C64 => (DType::U32, 2),
+            DType::C128 => (DType::U64, 2),
             DType::FloatExpansion32 { limbs } => (DType::U32, limbs.get() as usize),
             DType::FloatExpansion64 { limbs } => (DType::U64, limbs.get() as usize),
             DType::BigDecimal { limbs } => (
@@ -182,8 +249,13 @@ impl Tensor {
             }
         };
         self.storage().require_dense("composite components")?;
+        Ok((self.component_view(dtype, limbs, None)?, limbs))
+    }
+
+    // A single component keeps the original rank and needs no intermediate
+    // pair layout. An empty view keeps its valid origin even for the imaginary part.
+    fn component_view(&self, dtype: DType, limbs: usize, component: Option<usize>) -> Result<Self> {
         let mut dims = self.layout().dims().collect::<crate::ShapeVec>();
-        dims.push(limbs);
         let empty = self.layout().is_empty();
         // Unused strides cannot affect an address and need not be representable
         // after scaling (singleton/empty layouts may legitimately use usize::MAX).
@@ -201,15 +273,20 @@ impl Tensor {
                 }
             })
             .collect::<core::result::Result<crate::ShapeVec, _>>()?;
-        strides.push(1);
+        if component.is_none() {
+            dims.push(limbs);
+            strides.push(1);
+        }
         let layout = DynLayout::strided(&dims, &strides)?;
+        let shift = if empty { 0 } else { component.unwrap_or(0) };
         let offset = self
             .start_offset()
             .checked_mul(limbs)
+            .and_then(|offset| offset.checked_add(shift))
             .ok_or(TensorError::StorageBounds)?;
         Self::validate(self.storage(), &layout, offset, dtype)?;
         validate_alignment(self.storage(), dtype, offset, layout.is_empty())?;
-        Ok((Self::new(self.0.storage.clone(), layout, offset, Some(dtype)), limbs))
+        Ok(Self::new(self.0.storage.clone(), layout, offset, Some(dtype)))
     }
 
     fn reinterpret_error(&self, dtype: DType, reason: &'static str) -> crate::Error {
