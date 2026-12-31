@@ -4,6 +4,7 @@
 // assign the wrong layers on smaller checkpoints and on tied heads.
 const Placement = () => {
   const layer = (g) => g.id.match(/(?:^|\.)layers\.(\d+)$/);
+  const ordered = (groups) => groups.filter(layer).sort((a, b) => +layer(a)[1] - +layer(b)[1]);
   const bands = (layers) => {
     const ranges = [];
     layers.forEach(({ compute }, to) => {
@@ -31,15 +32,20 @@ const Placement = () => {
     });
   return {
     placementEnabled: false,
+    plPlan: null,
+    plSource: '',
+    plMode: 'inherit',
+    plRaw: '',
     plRanges: [],
     plGroups: {},
     advPlaceMode: 'inherit',
     advJson: '',
     get activeGroups() {
-      return this.server.configuration?.effective?.placement?.groups || [];
+      const active = this.server.configuration?.effective?.placement;
+      return (active?.groups || []).map((g) => ({ ...g, compute: active.owner_devices[g.compute] }));
     },
     get layers() {
-      return this.activeGroups.filter(layer).sort((a, b) => +layer(a)[1] - +layer(b)[1]);
+      return ordered(this.activeGroups);
     },
     layerCount(m) {
       return this.isActive(m) ? this.layers.length : 0;
@@ -54,39 +60,91 @@ const Placement = () => {
       return this.server.device || '—';
     },
     get plCount() {
-      return this.reviewingActive ? this.layers.length : 0;
+      if (!this.plPlan?.visual || (!this.placementEnabled && (this.plMode !== this.advPlaceMode ||
+        (this.advRaw && this.advJson !== this.plRaw)))) return 0;
+      return this.plPlan.layer_count;
+    },
+    get plOptions() {
+      const owners = Object.entries(this.plPlan?.placement?.owner_devices || {});
+      return this.plDeviceOptions.filter((d) => this.plPlan?.eligible_devices.includes(d.id)).flatMap((d) => {
+        const matches = owners.filter(([, device]) => device === d.id);
+        return matches.length ? matches.map(([id]) => ({ ...d, id, title: id === d.id ? d.title : `${d.title} · ${id}` })) : [d];
+      });
+    },
+    get plAccelerators() {
+      // Separate execution owners on one card are not a two-GPU split.
+      return this.plOptions.filter((d, i, all) => d.selector !== 'cpu' && all.findIndex((o) => o.selector === d.selector) === i);
+    },
+    get plInfo() {
+      const plan = this.plPlan;
+      if (!plan || (!this.plCount && plan.visual)) return this.tr('Check settings with local files to see device choices.');
+      const tied = plan.tied_embeddings ? ' · ' + this.tr('Tied to embedding') : '';
+      const summary = `${this.tr('Layers')} 0–${plan.layer_count - 1}${tied} · ${plan.eligible_devices.join(', ')}`;
+      return plan.visual ? summary : summary + ' · ' + this.tr('No visual split for this model or residency policy.');
+    },
+    get fixedRoutes() {
+      if (!this.plPlan || this.plPlan.visual) return [];
+      return (this.plPlan.placement?.groups || []).map((g) => ({
+        id: g.id, device: this.plPlan.placement.owner_devices[g.compute],
+      }));
+    },
+    get plMemory() {
+      const report = this.plPlan?.memory_admission;
+      if (!report) return '';
+      return this.tr(report.verified_fit ? 'Declared memory fits now.' : 'No known shortfall. Some capacity is unverified.');
     },
     get plTied() {
-      return this.activeGroups.some((g) => g.kind === 'tied_embedding');
+      return this.plPlan?.tied_embeddings;
     },
     get plGroupsList() {
-      return this.activeGroups
+      return (this.plPlan?.placement?.groups || [])
         .filter((g) => !layer(g))
         .map((g) => ({ ...g, title: g.kind, path: g.id, owner: this.plGroups[g.id] }));
     },
     get plSummary() {
-      return this.placementEnabled ? this.plOwners.join(' + ') : this.tr('Default device');
+      if (this.placementEnabled) return this.plOwners.join(' + ');
+      return this.tr(this.advRaw ? 'Custom JSON' : this.advPlaceMode === 'inherit' ? 'Inherit saved placement' : 'Default device');
     },
     get plOwners() {
       return [...new Set([...this.plRanges.map((r) => r.owner), ...Object.values(this.plGroups)])];
     },
     get plCanHost() {
-      return this.plCount > 0 && this.plDeviceOptions.some((d) => d.id === 'cpu') && this.plDeviceOptions.length > 1;
+      return this.plCount > 0 && this.plOptions.some((d) => d.id === 'cpu') && this.plOptions.length > 1;
     },
     get plCanPair() {
-      return this.plCount > 1 && this.plDeviceOptions.filter((d) => d.id !== 'cpu').length > 1;
+      return this.plCount > 1 && this.plAccelerators.length > 1;
     },
     resetPlacement() {
       this.advPlaceMode = 'inherit';
       this.placementEnabled = false;
       this.advJson = '';
-      this.plRanges = bands(this.layers);
-      this.plGroups = Object.fromEntries(this.activeGroups.filter((g) => !layer(g)).map((g) => [g.id, g.compute]));
+      this.clearPlan();
+    },
+    clearPlan() {
+      if (this.placementEnabled) this.advUseVisual();
+      this.plPlan = null;
+      this.plRanges = [];
+      this.plGroups = {};
+    },
+    setPlan(plan) {
+      const groups = plan.placement?.groups || [];
+      const layers = ordered(groups);
+      if (plan.visual && (layers.length !== plan.layer_count || layers.some((g, i) => Number(layer(g)[1]) !== i)))
+        throw new Error(this.tr('Assign every layer to a device.'));
+      if (this.placementEnabled) {
+        if (!plan.visual) throw new Error(this.tr('No visual split for this model or residency policy.'));
+      } else {
+        this.plMode = this.advPlaceMode;
+        this.plRaw = this.advJson;
+        this.plRanges = bands(layers);
+        this.plGroups = Object.fromEntries(groups.filter((g) => !layer(g)).map((g) => [g.id, g.compute]));
+      }
+      this.plPlan = plan;
     },
     plQuick(mode) {
       this.placementEnabled = true;
       this.advPlaceMode = 'visual';
-      const [a, b] = this.plDeviceOptions.filter((d) => d.id !== 'cpu');
+      const [a, b] = this.plAccelerators;
       const last = mode === 'host' ? a : b;
       this.plRanges = mode === 'host' ? [] : [{ to: Math.floor(this.plCount / 2) - 1, owner: a.id }];
       this.plRanges.push({ to: this.plCount - 1, owner: last.id });
@@ -112,7 +170,7 @@ const Placement = () => {
     plSplit(i) {
       if (!this.plCanSplit(i)) return;
       const r = this.plRanges[i],
-        owner = this.plDeviceOptions.find((d) => d.id !== r.owner)?.id || r.owner;
+        owner = this.plOptions.find((d) => d.id !== r.owner)?.id || r.owner;
       this.plRanges.splice(i, 1, { to: Math.floor((this.plFrom(i) + r.to) / 2), owner: r.owner }, { to: r.to, owner });
     },
     plMerge(i) {
@@ -127,7 +185,7 @@ const Placement = () => {
       this.plGroups[id] = e.target.value;
     },
     get plSegments() {
-      return segments(this.plRanges, this.plCount, this.plDeviceOptions);
+      return segments(this.plRanges, this.plCount, this.plOptions);
     },
     get rtSegments() {
       return segments(bands(this.layers), this.layers.length, this.plDeviceOptions);
@@ -140,14 +198,14 @@ const Placement = () => {
     get plAssignments() {
       return [
         ...this.plGroupsList,
-        ...this.layers.map((g, i) => ({ ...g, owner: this.plRanges.find((r) => r.to >= i)?.owner })),
+        ...ordered(this.plPlan?.placement?.groups || []).map((g, i) => ({ ...g, owner: this.plRanges.find((r) => r.to >= i)?.owner })),
       ];
     },
     get plDevices() {
       return this.plOwners.map((id) => ({
         id,
         label: id,
-        css: color(id, this.plDeviceOptions),
+        css: color(id, this.plOptions),
         amount: this.libBytes(this.plAssignments.filter((g) => g.owner === id).reduce((n, g) => n + g.weight_bytes, 0)),
       }));
     },
@@ -161,15 +219,22 @@ const Placement = () => {
       }
       if (
         this.placementEnabled &&
-        (!this.plCount || this.plRanges.at(-1)?.to !== this.plCount - 1 || this.plAssignments.some((g) => !g.owner))
+        (!this.plCount || this.plRanges.at(-1)?.to !== this.plCount - 1 ||
+          this.plAssignments.some((g) => !this.plOptions.some((d) => d.id === g.owner)))
       )
         return this.tr('Assign every layer to a device.');
       return '';
     },
     placementValue() {
+      const profile = this.plPlan.profile;
+      // Exact group rules take precedence. Keep kind/prefix policy and every
+      // non-routing field, including block layouts that have no MiB equivalent.
       return {
-        format: 'clumsy.placement.v1',
-        rules: this.plAssignments.map((g) => ({ select: { group: g.id }, compute: g.owner, residency: 'resident' })),
+        ...profile,
+        rules: [
+          ...profile.rules.filter((r) => !r.select.group),
+          ...this.plAssignments.map((g) => ({ select: { group: g.id }, compute: g.owner, residency: 'resident' })),
+        ],
       };
     },
     get plJSON() {
@@ -195,13 +260,15 @@ const Placement = () => {
       return this.advRaw || (this.advPlaceMode === 'inherit' && !!this.advSavedProfile);
     },
     advChoosePlacement(mode) {
-      if (mode === 'raw' && !this.advJson)
-        this.advJson = jsonText(this.advSavedProfile || { format: 'clumsy.placement.v1', rules: [] });
+      if (mode === 'raw' && this.placementEnabled) this.advJson = this.plJSON;
+      else if (mode === 'raw' && !this.advJson)
+        this.advJson = jsonText(this.preview?.requested.placement || { format: 'clumsy.placement.v1', rules: [] });
+      if (mode === 'visual' && !this.plCount) return;
       this.advPlaceMode = mode;
-      this.placementEnabled = mode === 'visual' && !!this.plCount;
+      this.placementEnabled = mode === 'visual';
     },
     placementMode(event) {
-      this.advPlaceMode = event.target.checked ? 'visual' : 'inherit';
+      this.advChoosePlacement(event.target.checked ? 'visual' : this.plMode);
     },
     advUseVisual() {
       if (!this.plCount) return;
@@ -209,7 +276,7 @@ const Placement = () => {
       this.advChoosePlacement('raw');
     },
     rtConfigure() {
-      this.review(this.loaded);
+      this.review(this.loaded, '', true);
       this.$nextTick(() => {
         this.$refs.placementDetails.open = true;
         this.$refs.placementDetails.querySelector('summary').focus();

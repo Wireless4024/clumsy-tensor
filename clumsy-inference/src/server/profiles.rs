@@ -286,6 +286,7 @@ impl Profile {
         revision: Option<String>,
         placement: ResolvedPlacement,
         adapter: Option<&clumsy_transformer::AdapterSource>,
+        draft: clumsy_transformer::DraftHeadInfo,
     ) -> Value {
         let mut settings = self.settings.clone();
         settings.max_seq_len = Some(context as u32);
@@ -297,11 +298,16 @@ impl Profile {
             "placement": placement,
             "generation": {"temperature": generation.temperature(), "top_p": generation.top_p()},
             "resolved_revision": revision,
-            "adapter": adapter.map(|adapter| json!({
-                "source": self.selection.adapter_id(), "resolved_revision": adapter.resolved_revision(),
-                "rank": adapter.file().rank(), "alpha": adapter.file().alpha(), "modules": adapter.file().modules().len()
-            }))
+            "draft": draft,
+            "adapter": self.adapter_info(adapter)
         })
+    }
+
+    pub(super) fn adapter_info(&self, adapter: Option<&clumsy_transformer::AdapterSource>) -> Option<Value> {
+        adapter.map(|adapter| json!({
+            "source": self.selection.adapter_id(), "resolved_revision": adapter.resolved_revision(),
+            "rank": adapter.file().rank(), "alpha": adapter.file().alpha(), "modules": adapter.file().modules().len()
+        }))
     }
 
     pub(super) fn requested_generation(&self, defaults: Sampling) -> Result<Sampling> {

@@ -557,8 +557,9 @@ struct CacheStatus {
 }
 impl CacheStatus {
     fn wire(&self) -> Value {
-        let cache = self.usage;
+        let cache = &self.usage;
         json!({"allocated_bytes":cache.allocated_bytes,"host_bytes":cache.host_bytes,
+            "kv_bytes_by_device":cache.kv_bytes_by_device,
             "host_reserved_bytes":cache.host_reserved_bytes,"transfer_bytes":cache.transfer_bytes,
             "staging_bytes":cache.staging_bytes,"host_store":self.host_store,"disk_store":self.disk_store,
             "capacity_blocks":cache.capacity_blocks,"live_blocks":cache.live_blocks,"cached_blocks":cache.cached_blocks,
@@ -810,16 +811,19 @@ impl Service {
             ModelState::Error | ModelState::Released => self.clear_worker(),
             // Retirement closes admission first. Only the owner may drop the
             // device after cancelling the worker and draining transfers.
-            ModelState::Retired => {
+            ModelState::Retired | ModelState::Cancelling | ModelState::Cancelled => {
                 self.ready.borrow_mut().take();
             }
             ModelState::Reloading => self.progress.stage(LoadStage::Pending),
             ModelState::Loading | ModelState::Ready | ModelState::Releasing => {}
         }
         self.phase.set(phase);
+        if matches!(phase, ModelState::Error | ModelState::Cancelling) {
+            self.revoke_pending();
+        }
         self.changed.notify_waiters();
     }
-    fn fail(&self, error: impl Into<String>) {
+    fn revoke_pending(&self) {
         self.compaction.borrow_mut().take();
         for permit in self
             .pending_admissions
@@ -829,11 +833,18 @@ impl Service {
         {
             permit.release();
         }
+    }
+    fn fail(&self, error: impl Into<String>) {
         self.progress.failed(error.into());
         self.set_phase(ModelState::Error);
     }
     fn ready(&self) -> std::result::Result<Ready, ApiError> {
         self.ready.borrow().clone().ok_or_else(ApiError::unavailable)
+    }
+    // The instance number is process-local. A browser may outlive a restart.
+    fn load_cancel_id(&self) -> Option<String> {
+        (self.phase.get() == ModelState::Loading)
+            .then(|| format!("load_{:x}_{}", self.shared.instance, self.instance_id))
     }
     fn status(&self) -> Value {
         let load = self.progress.snapshot();
@@ -850,6 +861,7 @@ impl Service {
         let runtime = self.status.borrow().wire(loading);
         let mut progress = json!(load);
         progress["stage"] = phase.wire_stage(load.stage);
+        progress["cancel_id"] = json!(self.load_cancel_id());
         let memory = self
             .device
             .borrow()
@@ -1031,6 +1043,54 @@ async fn shutdown_signal() -> std::io::Result<()> {
     }
 }
 
+/// Keep preview and actual loading on the same model policy. Only a live
+/// instance attaches its tuning profile and allocates lanes.
+fn text_policy(
+    profile: &profiles::Profile,
+    config: &clumsy_transformer::TransformerConfig,
+    adapter: Option<clumsy_transformer::AdapterSource>,
+) -> Result<ModelLoadOptions> {
+    let options = &profile.options;
+    let kv_format = config.capabilities().resolve_kv_format(
+        options.kv_format.or(options.images.then_some(KvFormat::Bf16)),
+        clumsy_nn::LoadMode::Inference,
+    )?;
+    ensure!(
+        config.capabilities().generation,
+        "serving is not supported for {}",
+        config.architecture()
+    );
+    let context = options
+        .max_seq_len
+        .map(|context| context as usize)
+        .unwrap_or_else(|| configuration::LoadOptions::automatic_context_capacity(config.max_seq_len()));
+    ensure!(
+        context > 1 && context <= config.max_seq_len(),
+        "context capacity must be at least two and fit the model position range"
+    );
+    let lanes = DecoderConfig {
+        lane_count: options.lanes,
+        max_seq_len: context as u32,
+        max_cache_bytes: options.max_cache_bytes.unwrap_or(u64::MAX),
+        max_host_bytes: options.host_cache_budget(),
+        cache_mode: options.cache_mode,
+        host_backup_policy: options.host_backup_policy,
+        ..Default::default()
+    };
+    Ok(ModelLoadOptions {
+        images: options.images.then(Default::default),
+        lanes: Some(lanes),
+        placement_profile: Some(profile.placement.clone()),
+        kv_format: Some(kv_format),
+        weight_streaming: options.weight_streaming()?,
+        phase_memory: options.phase_memory,
+        adapter,
+        drafting: options.drafting(),
+        draft_model: options.spec_draft_model.clone(),
+        ..Default::default()
+    })
+}
+
 async fn load_text_model(
     profile: &profiles::Profile,
     prepared_source: Option<Box<PretrainedSource>>,
@@ -1051,24 +1111,12 @@ async fn load_text_model(
             };
             let config = source.config();
             service.configuration.borrow_mut()["capabilities"] = configuration::capabilities(config);
-            let kv_format = config.capabilities().resolve_kv_format(
-                options.kv_format.or(options.images.then_some(KvFormat::Bf16)),
-                clumsy_nn::LoadMode::Inference,
-            )?;
+            let mut policy = text_policy(profile, config, adapter.clone())?;
+            policy.tuning_profile = service.tuning.profile();
+            let kv_format = policy.kv_format.expect("resolved KV format");
+            let lanes = policy.lanes.expect("serving lanes");
+            let context = lanes.max_seq_len as usize;
             let resolved_revision = source.resolved_revision().map(str::to_owned);
-            ensure!(
-                config.capabilities().generation,
-                "serving is not supported for {}",
-                config.architecture()
-            );
-            let context = options
-                .max_seq_len
-                .map(|context| context as usize)
-                .unwrap_or_else(|| configuration::LoadOptions::automatic_context_capacity(config.max_seq_len()));
-            ensure!(
-                context > 1 && context <= config.max_seq_len(),
-                "context capacity must be at least two and fit the model position range"
-            );
             service.max_seq_len.set(context);
             let vocab_size = config.vocab_size();
             let model_max_seq_len = config.max_seq_len();
@@ -1079,34 +1127,9 @@ async fn load_text_model(
                     "load model chat assets; use --chat-assets DIR for a separate tokenizer/template directory",
                 )?,
             });
-            let lanes = DecoderConfig {
-                lane_count: options.lanes,
-                max_seq_len: context as u32,
-                max_cache_bytes: options.max_cache_bytes.unwrap_or(u64::MAX),
-                max_host_bytes: options.host_cache_budget(),
-                cache_mode: options.cache_mode,
-                host_backup_policy: options.host_backup_policy,
-                ..Default::default()
-            };
             let generation_defaults = profile.generation(&source).await?;
             let sampling = profile.requested_generation(generation_defaults)?;
-            let plan = source
-                .model_load_plan(
-                    ModelLoadOptions {
-                        images: options.images.then(Default::default),
-                        lanes: Some(lanes),
-                        placement_profile: Some(profile.placement.clone()),
-                        kv_format: Some(kv_format),
-                        weight_streaming: options.weight_streaming()?,
-                        phase_memory: options.phase_memory,
-                        tuning_profile: service.tuning.profile(),
-                        adapter: adapter.clone(),
-                        drafting: options.drafting(),
-                        draft_model: options.spec_draft_model.clone(),
-                        ..Default::default()
-                    },
-                )
-                .await?;
+            let plan = source.model_load_plan(policy).await?;
             if service.tuning.active() {
                 let identity = selection.request()?;
                 // Preserve the workload key, including the slot default when streaming is off.
@@ -1192,6 +1215,7 @@ async fn load_text_model(
                 resolved_revision.clone(),
                 generator.placement().report()?,
                 adapter.as_ref(),
+                generator.draft_head(),
             );
             let adapter_commit = adapter
                 .as_ref()

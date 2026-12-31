@@ -3,8 +3,9 @@
 const Diagnostics = () => ({
   groupSearch: '',
   groupPage: 0,
-  rtPaused: false,
   rtSnapshot: null,
+  sampling: null,
+  hardware: {},
   history: {},
   get na() {
     return this.tr('Unavailable');
@@ -21,54 +22,103 @@ const Diagnostics = () => ({
       : this.serverLabel;
   },
   get rtModel() {
-    return this.server.model || this.tr('No model loaded');
+    return this.server.state === 'cancelled' ? this.tr('No model loaded') : this.server.model || this.tr('No model loaded');
   },
   get rtAdapter() {
-    return this.server.configuration?.requested?.adapter;
+    const adapter = this.server.ready && this.server.configuration?.effective?.adapter;
+    return adapter ? this.adapterLabel(adapter) : null;
   },
   get rtDrafter() {
-    const o = this.server.configuration?.effective?.settings;
-    return o?.spec_draft_model || o?.spec_type;
+    const c = this.server.ready && this.server.configuration?.effective;
+    return c?.draft?.capacity ? [this.draftLabel(c.draft), c.settings.spec_draft_model].filter(Boolean).join(' · ') : null;
+  },
+  get rtPaused() {
+    return this.rtSnapshot !== null;
   },
   get rtRate() {
     return this.tr(this.rtPaused ? 'Resume' : 'Pause');
   },
   rtToggle() {
-    this.rtPaused = !this.rtPaused;
-    this.rtSnapshot = this.rtPaused ? this.server : null;
+    this.rtSnapshot = this.rtPaused ? null : this.rtStatus;
+    if (!this.rtPaused) return this.sampleDevice();
   },
-  sampleDevice(s) {
-    if (this.rtPaused || !s.device_memory?.total_bytes) return;
-    this.history[s.device] = [
-      ...(this.history[s.device] || []).slice(-29),
-      s.device_memory.used_bytes / s.device_memory.total_bytes,
-    ];
+  async sampleDevice() {
+    if (this.connected && this.rtPaused) return;
+    if (!this.connected || this.page !== 'Runtime') {
+      // The next server can reuse a selector for a different physical card.
+      if (this.rtPaused) this.rtSnapshot = {};
+      if (Object.keys(this.history).length) {
+        this.hardware = {};
+        this.history = {};
+      }
+      return;
+    }
+    // Sensor I/O must never hold up lifecycle polling or mark a healthy
+    // inference connection as lost.
+    const inventory = this.discovery;
+    if (this.sampling === inventory) return;
+    this.sampling = inventory;
+    const sample = await api('/api/hardware').catch(() => null);
+    if (this.discovery !== inventory) return;
+    this.sampling = null;
+    if (this.rtPaused || this.page !== 'Runtime' || !this.connected) return;
+    this.hardware = sample?.devices || {};
+    for (const { value } of inventory.devices) {
+      const n = this.hardware[value]?.utilization_percent;
+      this.history[value] = n == null ? [] : [...(this.history[value] || []).slice(-29), n];
+    }
+  },
+  get rtStatus() {
+    return this.rtSnapshot || (this.connected ? this.server : {});
+  },
+  get rtWeights() {
+    const s = this.rtStatus;
+    // The load report survives worker release. Only use its allocation
+    // counters while the current attempt is actually materializing weights.
+    const allocating = ['loading_weights', 'reading_adapter', 'allocating_cache'].includes(s.load?.stage);
+    return s.runtime?.weight_memory?.resident_weight_bytes ?? (allocating ? s.load.allocated_weight_bytes : null);
+  },
+  get rtTotals() {
+    const sum = (values) => {
+      const bytes = Object.values(values || {});
+      return bytes.length ? this.libBytes(bytes.reduce((a, b) => a + b)) : '—';
+    };
+    const cache = this.rtStatus.runtime?.cache;
+    return [this.tr('All devices'), this.tr('Model weights') + ': ' + sum(this.rtWeights),
+      this.tr('KV cache') + ': ' + sum(cache?.kv_bytes_by_device),
+      this.tr('Decoder state') + ': ' + this.libBytes(cache?.allocated_bytes)].join(' · ');
   },
   get rtDevices() {
-    const s = this.rtSnapshot || this.server,
+    const s = this.rtStatus,
+      owners = s.configuration?.effective?.placement?.owner_devices,
       b = (n) => this.libBytes(n);
+    const weights = {};
+    for (const [owner, bytes] of Object.entries(this.rtWeights || {})) {
+      const id = owners?.[owner] ?? owner;
+      weights[id] = (weights[id] ?? 0) + bytes;
+    }
     return this.plDeviceOptions.map((d, i) => {
       const active = d.id === s.device,
-        mem = active && s.device_memory,
+        reading = this.hardware[d.id],
+        busy = reading?.utilization_percent,
+        mem = reading?.used_bytes == null && active && s.device_memory ? s.device_memory : reading,
         total = mem?.total_bytes ?? d.total_memory_bytes;
       const used = mem?.used_bytes,
         history = this.history[d.id] || [],
-        ratio = percentOf(used, total);
+        ratio = percentOf(used, mem?.total_bytes);
       return {
         ...d,
         active,
         color: d.id === 'cpu' ? 'pl-cpu' : i % 2 ? 'pl-gpu2' : 'pl-gpu',
-        missing: ratio == null,
-        trace: history.map((n, j) => `${j ? 'L' : 'M'}${j * 8} ${44 - 40 * n}`).join(' '),
-        utilization: ratio == null ? '—' : ratio + '%',
-        memoryTitle: this.tr('Memory'),
+        trace: history.map((n, j) => `${j ? 'L' : 'M'}${j * 8} ${44 - 0.4 * n}`).join(' '),
+        utilization: busy == null ? '—' : Number(busy.toFixed(1)) + '%',
+        memoryTitle: this.tr(d.id === 'cpu' ? 'System RAM' : 'GPU memory'),
         memory: b(used) + ' / ' + b(total),
-        memoryBar: `width:${ratio || 0}%`,
-        free: used == null ? '—' : b(total - used) + ' ' + this.tr('Free'),
+        memoryBar: ratio == null ? null : `width:${ratio}%`,
+        free: ratio == null ? '—' : b(total - used) + ' ' + this.tr(d.id === 'cpu' ? 'Available' : 'Free'),
         layerText: s.state,
-        weight: b((s.runtime?.weight_memory?.resident_weight_bytes || s.load?.allocated_weight_bytes)?.[d.id]),
-        kv: active ? b(s.runtime.cache?.allocated_bytes) : '—',
-        other: '—',
+        weight: b(weights[d.id]),
+        kv: b(s.runtime?.cache?.kv_bytes_by_device?.[d.id]),
       };
     });
   },
@@ -108,7 +158,7 @@ const Diagnostics = () => ({
     const c = this.server.runtime?.cache || {};
     return this.stats({
       Mode: c.mode,
-      'KV cache': this.libBytes(c.allocated_bytes),
+      'Decoder state': this.libBytes(c.allocated_bytes),
       'Live blocks': c.live_blocks,
       'Cached blocks': c.cached_blocks,
       Capacity: c.capacity_blocks,

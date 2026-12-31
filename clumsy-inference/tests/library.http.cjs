@@ -230,6 +230,39 @@ async function browserAcceptance(base, adapterPath) {
     await chat();
     assert.equal(posts.find(p => p.path === '/api/models/load').body.model, '@gui-chat');
     checks.push('Hub file review, cancel and retry, pinned acquisition, automatic load, streamed reply');
+    // Stop a replacement *after* acceptance, while its owner awaits metadata.
+    // No /api/downloads job owns this request. Completed acquisition must survive.
+    const replacing = repository('cancel-load', checkpoint());
+    const config = replacing.versions.get(commit).get('config.json');
+    const reading = Promise.withResolvers();
+    config.started = reading.resolve;
+    config.delay = 30000;
+    const load = async model => {
+      const response = await page.request.post(base + '/api/models/load', { data: { model } });
+      assert.equal(response.status(), 202, await response.text());
+      return response.json();
+    };
+    const first = await load(replacing.id);
+    const limit = setTimeout(() => reading.reject(new Error('Loader did not request metadata')), 15000);
+    try { await reading.promise; } finally { clearTimeout(limit); }
+    await page.locator('button.activity').filter({hasText:'Loading model'}).click();
+    const cancelPath = `/api/models/load/${first.load.cancel_id}/cancel`;
+    const stopping = page.waitForResponse(r => r.url() === base + cancelPath);
+    await button('Cancel load', dialog).click();
+    const cancelling = await (await stopping).json();
+    assert.equal(cancelling.state, 'cancelling');
+    assert.equal(cancelling.load.cancel_id, null);
+    await dialog.getByText('Load cancelled', {exact:true}).waitFor();
+    await wait(() => !Alpine.$data(document.body).loaded);
+    await button('Dismiss',dialog).click();
+    const before = requests.length;
+    const retry = await load('@gui-chat');
+    assert.notEqual(retry.instance_id, first.instance_id);
+    const late = await page.request.post(base + cancelPath, {data:{}});
+    assert.equal(late.status(), 409);
+    await wait(() => Alpine.$data(document.body).server.ready);
+    assert.deepEqual(payloads(chatRepo.id, before), []);
+    checks.push('cancel accepted replacement in Studio, observe cleanup, reject late cancel and reuse downloaded alias');
     await nav('Runtime'); await button('Unload model').click();
     await wait(() => !Alpine.$data(document.body).loaded);
     // A cached alias can have its own local profile, unlike the reviewed Hub source.

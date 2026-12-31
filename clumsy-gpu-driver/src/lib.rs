@@ -4,6 +4,7 @@
 #![cfg_attr(any(feature = "cuda", feature = "hip", test), feature(local_waker))]
 
 extern crate alloc;
+mod activity;
 mod backend;
 mod discovery;
 #[cfg(any(feature = "cuda", feature = "hip"))]
@@ -14,6 +15,10 @@ pub mod profiling;
 pub mod sys;
 #[cfg(all(feature = "vendor-library", any(feature = "cuda", feature = "hip")))]
 mod vendor;
+pub use activity::{
+    GpuActivity,
+    GpuSensor,
+};
 pub use discovery::{
     DeviceInfo,
     DeviceListing,

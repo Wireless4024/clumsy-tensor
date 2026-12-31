@@ -20,6 +20,8 @@ pub struct DeviceInfo<S> {
     /// Device memory capacity reported without creating a context.
     /// This is total capacity, not a live free-memory or model-fit estimate.
     pub total_memory_bytes: Option<u64>,
+    /// Optional management sensor for this physical device, not an execution handle.
+    pub sensor: Option<crate::GpuSensor>,
     /// Whether the driver reports the device as integrated with the host
     /// processor. Only HIP reports it; every other row says `false`.
     pub integrated: bool,
@@ -31,6 +33,7 @@ impl<S> DeviceInfo<S> {
             name: self.name,
             target: self.target,
             total_memory_bytes: self.total_memory_bytes,
+            sensor: self.sensor,
             integrated: self.integrated,
         }
     }

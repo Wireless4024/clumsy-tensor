@@ -1264,6 +1264,16 @@ async fn two_tools_share_one_admission_identity_budget_and_transaction() -> Resu
                 if thinking { 9 } else { 6 }
             );
             assert_eq!(session["tool_history"], true);
+            assert_eq!(session["regeneration"]["supported"], false);
+            let replay = Turn {
+                regenerate_revision: Some(1),
+                ..Default::default()
+            };
+            let error = service
+                .start_session(&id, replay, false, service.admit()?)
+                .err()
+                .unwrap();
+            assert_eq!(error.code, "regeneration_unavailable");
             assert_eq!(service.accepted.get(), 0);
             assert!(output.next().await.is_none());
             assert!(receiver.try_recv().is_err());

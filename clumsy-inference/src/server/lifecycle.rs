@@ -17,6 +17,8 @@ impl Drop for Preparing<'_> {
 #[serde(rename_all = "snake_case")]
 pub(super) enum ModelState {
     Loading,
+    Cancelling,
+    Cancelled,
     Ready,
     Releasing,
     Released,
@@ -36,7 +38,7 @@ impl ModelState {
             Self::Loading if stage == LoadStage::Pending => json!("starting"),
             Self::Reloading if stage == LoadStage::Pending => json!("reloading_model"),
             Self::Releasing => json!("unloading_model"),
-            Self::Released => json!(self),
+            Self::Released | Self::Cancelling | Self::Cancelled => json!(self),
             Self::Ready => json!(LoadStage::Ready),
             Self::Error => json!(LoadStage::Failed),
             _ => json!(stage),
@@ -222,11 +224,14 @@ impl Controller {
             ControllerState::Model(ModelState::Loading) => {
                 ("model_loading", "the selected model is loading; inspect /api/status")
             }
+            ControllerState::Model(ModelState::Cancelled) => {
+                ("load_cancelled", "model load cancelled; submit a new load request")
+            }
             ControllerState::Model(ModelState::Released) => (
                 "model_released",
                 "the worker is suspended; the next text request restores it on demand",
             ),
-            ControllerState::Model(ModelState::Releasing | ModelState::Reloading) => (
+            ControllerState::Model(ModelState::Releasing | ModelState::Reloading | ModelState::Cancelling) => (
                 "model_transition",
                 "the selected worker is changing residency; inspect /api/status",
             ),
@@ -289,7 +294,7 @@ impl Controller {
     }
     pub fn cache_in_use(&self, id: &str, cache: &std::path::Path) -> Result<bool> {
         if let Some(service) = self.default.borrow().as_ref()
-            && service.phase.get() != ModelState::Retired
+            && !matches!(service.phase.get(), ModelState::Retired | ModelState::Cancelled)
             && service.model == id
         {
             return Ok(true);
@@ -299,7 +304,7 @@ impl Controller {
     }
     pub fn storage_in_use(&self, storage: &Path) -> Result<bool> {
         if let Some(service) = self.default.borrow().as_ref()
-            && service.phase.get() != ModelState::Retired
+            && !matches!(service.phase.get(), ModelState::Retired | ModelState::Cancelled)
             && profiles::models::paths_reference_storage(storage, service.source_paths.iter().map(PathBuf::as_path))?
         {
             return Ok(true);
@@ -318,11 +323,10 @@ impl Controller {
             || self.unloading.get()
             || !self.fifo.is_idle()
             || self.lanes().iter().any(|(_, lane)| lane.busy())
-            || self
-                .default
-                .borrow()
-                .as_ref()
-                .is_some_and(|service| service.phase.get() == ModelState::Loading || service.accepted.get() != 0)
+            || self.default.borrow().as_ref().is_some_and(|service| {
+                matches!(service.phase.get(), ModelState::Loading | ModelState::Cancelling)
+                    || service.accepted.get() != 0
+            })
         {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
@@ -443,6 +447,20 @@ impl Controller {
             eprintln!("Error loading model: {}", error.message);
         }
     }
+    pub fn cancel_load(&self, id: &str) -> Result<(), ApiError> {
+        // Close admission in the same turn as the identity check. The driver
+        // might still be retiring the previous worker, before this one starts.
+        let selected = self.default.borrow();
+        let Some(service) = selected.as_ref().filter(|s| s.load_cancel_id().as_deref() == Some(id)) else {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "load_not_active",
+                "this model load is no longer active",
+            ));
+        };
+        service.set_phase(ModelState::Cancelling);
+        Ok(())
+    }
     pub fn unload(&self) -> Result<oneshot::Receiver<Value>, ApiError> {
         self.can_change()?;
         let (done, result) = oneshot::channel();
@@ -536,7 +554,16 @@ impl Controller {
                             let owner = service.clone();
                             let models = self.models.clone();
                             let worker = clumsy_runtime::spawn(async move {
-                                let loaded = load_text_model(&profile, source, save, &owner, models).await;
+                                // Watch the accepted attempt itself, not the management connection.
+                                // Check cancellation before every poll, including the first.
+                                let loaded = futures_util::select_biased! {
+                                    _ = async {
+                                        while owner.phase.get() == ModelState::Loading {
+                                            owner.changed.notified().await;
+                                        }
+                                    }.fuse() => return Ok(()),
+                                    result = load_text_model(&profile, source, save, &owner, models).fuse() => result,
+                                };
                                 let result = owner.serve(loaded, None).await;
                                 if let Err(error) = &result {
                                     log::error!("model_failed instance_id={} error={error:#}", owner.instance_id);
@@ -586,6 +613,10 @@ impl Controller {
                 }.fuse() => {
                     let instance = active.as_mut().unwrap();
                     instance.worker.take(); // Never poll an already-completed handle again.
+                    if instance.service.phase.get() == ModelState::Cancelling && result.is_ok() {
+                        active.take().unwrap().retire().await;
+                        continue;
+                    }
                     match result {
                         Ok(Err(_)) => {}, // The worker already published its error.
                         Ok(Ok(())) => instance.service.fail("generation owner stopped"),
@@ -730,13 +761,11 @@ impl OwnedInstance {
         Ok(())
     }
     async fn retire(mut self) {
-        self.service.set_phase(ModelState::Retired);
-        if let Err(error) = self.stop_worker().await {
-            log::error!(
-                "model_retirement_cleanup_failed instance_id={} error={error:#}",
-                self.service.instance_id
-            );
+        let cancelling = self.service.phase.get() == ModelState::Cancelling;
+        if !cancelling {
+            self.service.set_phase(ModelState::Retired);
         }
+        let cleanup = self.stop_worker().await;
         self.service.clear_worker();
         self.service.reload.borrow_mut().take();
         self.service.suspended.borrow_mut().take();
@@ -749,6 +778,17 @@ impl OwnedInstance {
             .borrow_mut()
             .retire_instance(self.service.instance_id);
         self.service.tuning.save().await;
+        if cancelling {
+            match cleanup {
+                Ok(()) => self.service.set_phase(ModelState::Cancelled),
+                Err(error) => self.service.fail(format!("model load cleanup failed: {error:#}")),
+            }
+        } else if let Err(error) = cleanup {
+            log::error!(
+                "model_retirement_cleanup_failed instance_id={} error={error:#}",
+                self.service.instance_id
+            );
+        }
     }
 }
 impl Drop for OwnedInstance {

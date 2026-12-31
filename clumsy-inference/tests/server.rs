@@ -592,6 +592,11 @@ fn lifecycle_load_retry_and_replacement_preserve_text_and_reset_model_state() {
     let request = server.load_request("first", 32);
     let mut denied_request = request.clone();
     denied_request["overrides"]["phase_memory"] = json!({"host_bytes":0});
+    let (code, preview) = server.request("POST", "/api/models/preview", &denied_request.to_string());
+    assert_eq!(code, 200, "{preview}");
+    assert_eq!(preview["memory_admission"]["accepted"], false);
+    assert!(preview["memory_error"].as_str().unwrap().contains("shortfall"));
+    assert!(!preview["placement"]["groups"].as_array().unwrap().is_empty());
     assert_eq!(
         server
             .request("POST", "/api/models/load", &denied_request.to_string())

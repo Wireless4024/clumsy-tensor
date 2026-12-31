@@ -215,16 +215,16 @@
             <div class="progress-card panel" x-show="job" x-ref="taskCard">
               <div class="task">
                 <div class="task-icon" :class="jobClass">
-                  <span class="spinner" x-show="working || isDownload"></span><span x-show="failed"><svg class="icon" aria-hidden="true"><use href="#i-CircleAlert"></use></svg></span><span x-show="onDisk"><svg class="icon" aria-hidden="true"><use href="#i-CircleCheck"></use></svg></span>
+                  <span class="spinner" x-show="working || isDownload"></span><span x-show="interrupted"><svg class="icon" aria-hidden="true"><use href="#i-CircleAlert"></use></svg></span><span x-show="onDisk"><svg class="icon" aria-hidden="true"><use href="#i-CircleCheck"></use></svg></span>
                 </div>
                 <h3 x-text="tr(jobTitle)" tabindex="-1"></h3><p class="wrap" x-text="jobName"></p>
                 <progress x-show="isDownload || working" :value="progress" max="100" :aria-label="tr(jobTitle)"></progress>
                 <p class="hint" x-text="jobDetail"></p>
                 <p class="hint" x-show="imageBusy" x-text="tr('Wait for the image to finish, or cancel it in Images.')"></p>
                 <div class="actions centered">
-                  <button class="btn" x-show="working || isDownload" @click="cancelJob" :disabled="!connected || working || pending" x-text="tr('Cancel')"></button>
-                  <button class="btn" x-show="failed || onDisk" @click="dismissJob" x-text="tr(dismissLabel)"></button>
-                  <button class="btn primary" x-show="failed || onDisk" @click="recover" :disabled="busy" x-text="tr(recoveryLabel)"></button>
+                  <button class="btn" x-show="working || isDownload" @click="cancelJob" :disabled="!canCancelJob" x-text="tr(isDownload ? 'Cancel' : 'Cancel load')"></button>
+                  <button class="btn" x-show="interrupted || onDisk" @click="dismissJob" x-text="tr(dismissLabel)"></button>
+                  <button class="btn primary" x-show="interrupted || onDisk" @click="recover" :disabled="busy" x-text="tr(recoveryLabel)"></button>
                   <button class="btn primary" x-show="(working || isDownload) && modal === 'progress'" @click="close" x-text="tr('Run in background')"></button>
                 </div>
               </div>
@@ -267,8 +267,8 @@
 
                 <div class="tools" x-show="item.role === 'assistant' && !item.typing">
                   <button class="icon-btn" @click="copy(item)" :aria-label="tr('Copy answer')" :title="tr('Copy answer')"><svg class="icon" aria-hidden="true"><use href="#i-Copy"></use></svg></button>
-                  <button class="icon-btn" x-show="lastAnswer(idx)" disabled :aria-label="tr('Regenerate reply')" :title="tr('Regeneration is unavailable. Send a new message instead.')"><svg class="icon" aria-hidden="true"><use href="#i-RotateCcw"></use></svg></button>
-                  <small x-show="lastAnswer(idx)" x-text="tr('Regeneration is unavailable. Send a new message instead.')"></small>
+                  <button class="icon-btn" x-show="lastAnswer(idx)" @click="regenerate" :disabled="!!regenerateReason" :aria-label="tr('Regenerate reply')" :title="tr(regenerateReason || 'Regenerate reply')"><svg class="icon" aria-hidden="true"><use href="#i-RotateCcw"></use></svg></button>
+                  <small x-show="lastAnswer(idx) && regenerateReason" x-text="tr(regenerateReason)"></small>
                   <small x-show="metrics && item.metrics" x-text="item.metrics"></small>
                 </div>
               </article>
@@ -507,18 +507,7 @@
       <strong x-text="tr('Add a drafter')"></strong>
       <button type="button" class="text-btn"  @click="draftExample" x-text="tr('Use example')"></button>
     </div>
-    <p class="hint" x-text="tr('Architecture and target choices stay on this page until reload. The loader checks compatibility.')"></p>
-    <div class="draft-grid">
-      <label class="field"><span x-text="tr('Architecture')"></span>
-        <select x-model="draftType"><option value="draft-dspark">DSpark</option><option value="draft-mtp" x-text="tr('MTP donor')"></option></select>
-      </label>
-      <label class="field"><span x-text="tr('Target model')"></span>
-        <select x-show="modal !== 'review'" :value="draftTarget" @change="draftTarget = $event.target.value">
-          <template x-for="family in draftTargets" :key="family"><option :value="family" :selected="family === draftTarget" x-text="family"></option></template>
-        </select>
-        <span x-show="modal === 'review'" class="frozen-target wrap" x-text="candidate.family"></span>
-      </label>
-    </div>
+    <p class="hint" x-text="tr('Studio reads the head type and proposal limit from local files. Attach it to check a target.')"></p>
     <label class="field"><span x-text="tr('Hugging Face repository, URL or local path')"></span>
       <input type="text" spellcheck="false" x-model="draftSource" @input="draftIssue = ''" @keydown.enter.prevent="getDrafter" placeholder="org/repo">
     </label>
@@ -700,7 +689,7 @@
       <span x-show="!rtPaused"><svg class="icon" aria-hidden="true"><use href="#i-Pause"></use></svg></span><span x-show="rtPaused"><svg class="icon" aria-hidden="true"><use href="#i-Play"></use></svg></span><span x-text="rtRate"></span>
     </button>
   </div>
-  <p class="hint" x-text="tr('Memory history · up to 30 samples. A dash means unavailable, not zero.')"></p>
+  <p class="hint" x-text="tr('Utilization history · up to 30 samples. A dash means unavailable, not zero.')"></p>
   <div class="rt-devices">
     <template x-for="d in rtDevices" :key="d.id">
       <article class="rt-device panel" :class="d.color">
@@ -710,8 +699,8 @@
         </div>
         <span class="rt-hardware" x-text="d.name"></span>
         <div class="rt-usage">
-          <div><small x-text="tr('Memory')"></small><strong x-text="d.utilization"></strong></div>
-          <svg class="rt-chart" x-show="!d.missing" viewBox="0 0 232 48" preserveAspectRatio="none" aria-hidden="true">
+          <div><small x-text="tr('Utilization')"></small><strong x-text="d.utilization"></strong></div>
+          <svg class="rt-chart" x-show="d.trace" viewBox="0 0 232 48" preserveAspectRatio="none" aria-hidden="true">
             <path d="M0 4H232 M0 24H232 M0 44H232" fill="none" stroke="currentColor" opacity=".18" vector-effect="non-scaling-stroke"/>
             <path :d="d.trace" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
           </svg>
@@ -719,23 +708,22 @@
         <div class="rt-readout">
           <span x-text="d.memoryTitle"></span><b x-text="d.memory"></b>
         </div>
-        <div class="rt-bar" x-show="!d.missing"><i :style="styleMap(d.memoryBar)"></i></div>
+        <div class="rt-bar" x-show="d.memoryBar"><i :style="styleMap(d.memoryBar)"></i></div>
         <div class="rt-readout rt-foot"><small x-text="d.free"></small><small x-show="d.active" x-text="d.layerText"></small></div>
-        <p class="hint caution" x-show="d.shortage" x-text="d.shortage"></p>
         <details>
-          <summary x-text="tr('Memory breakdown')"></summary>
+          <summary x-text="tr('Model memory')"></summary>
           <div class="rt-readout"><span x-text="tr('Model weights')"></span><span x-text="d.weight"></span></div>
           <div class="rt-readout"><span x-text="tr('KV cache')"></span><span x-text="d.kv"></span></div>
-          <div class="rt-readout"><span x-text="tr('Other usage')"></span><span x-text="d.other"></span></div>
         </details>
       </article>
     </template>
   </div>
-  <p class="hint" x-text="tr('Memory totals include system services, drivers and other processes.')"></p>
+  <p class="hint" x-text="rtTotals"></p>
+  <p class="hint" x-text="tr('Utilization and system or GPU memory include other processes. Model counters are separate.')"></p>
   <div class="panel rt-running">
     <div class="line">
       <h3><svg class="icon" aria-hidden="true"><use href="#i-Server"></use></svg><span x-text="tr('Local server')"></span></h3>
-      <span class="status"><i :class="connected && !failed && !runtimeLocked?'led':'led amber'"></i><span x-text="rtLabel" ></span></span>
+      <span class="status"><i :class="connected && !interrupted && !runtimeLocked?'led':'led amber'"></i><span x-text="rtLabel" ></span></span>
     </div>
     <dl>
       <dt x-text="tr('Address')"></dt><dd x-text="endpoint"></dd>
@@ -818,7 +806,7 @@
         </div></template>
       </div>
       <p class="hint caution" x-show="lastLoad.error" x-text="lastLoad.error"></p>
-      <button x-show="failed" class="text-btn" @click="open('progress')" x-text="tr('Resolve')"></button>
+      <button x-show="interrupted" class="text-btn" @click="open('progress')" x-text="tr('Resolve')"></button>
     </div></template>
   </details>
   <details class="panel">
@@ -1589,14 +1577,14 @@
       </label>
       <p class="hint" x-show="advPlaceMode === 'visual'" x-text="tr('Use the visual editor below or copy its rules into JSON.')"></p>
       <button type="button" class="text-btn" @click="advUseVisual" x-show="advPlaceMode !== 'raw'" :disabled="!plCount" x-text="tr('Copy visual rules to JSON')"></button>
-      <p class="hint" x-show="!plCount && !advRaw" x-text="tr('Load this model to discover layer groups. You can also edit placement JSON.')"></p>
+      <p class="hint" x-text="plInfo"></p>
       <p class="hint" x-show="advPlaceMode === 'inherit' && !advSavedProfile" x-text="tr('No saved profile. The loader will use its default device.')"></p>
       <pre class="eng-json" x-show="advPlaceMode === 'inherit' && advSavedProfile" x-text="advSavedJSON"></pre>
       <label class="field" x-show="advPlaceMode === 'raw'">
         <span>clumsy.placement.v1</span>
         <textarea rows="10" class="eng-code" x-model="advJson" spellcheck="false"></textarea>
       </label>
-      <p class="hint" x-show="advHasProfile" x-text="tr('The profile takes priority over visual rules. Only the loader can resolve every group and memory policy.')"></p>
+      <p class="hint" x-show="advHasProfile" x-text="tr('Check settings before switching to visual placement. Visual edits replace exact routes, not budgets or other rules.')"></p>
     </details>
   </div>
   <div class="eng-actions">
@@ -1621,17 +1609,19 @@
   <p class="hint caution" x-show="!connected" x-text="tr('Reconnect to continue. Your draft is here.')"></p>
   <div class="eng-actions">
     <button type="button" class="btn compact" @click="advSave" :disabled="!advCanSave"><svg class="icon" aria-hidden="true"><use href="#i-Save"></use></svg><span x-text="tr('Save defaults')"></span></button>
-    <button type="button" class="btn compact" @click="advApply" x-show="candidate.saved" :disabled="busy || !connected || !!advError() || draftBlocked"><svg class="icon" aria-hidden="true"><use href="#i-RotateCw"></use></svg><span x-text="reviewingActive ? tr('Reload with settings') : tr('Apply temporarily')"></span></button>
+    <button type="button" class="btn compact" @click="advApply" x-show="candidate.saved" :disabled="reviewBlocked || draftBlocked"><svg class="icon" aria-hidden="true"><use href="#i-RotateCw"></use></svg><span x-text="reviewingActive ? tr('Reload with settings') : tr('Apply temporarily')"></span></button>
   </div>
   <p class="hint eng-good" role="status" x-show="advMessage" x-text="tr(advMessage)"></p>
 </details>
 
 <div class="review-grid review-extras">
 <details class="extras"  x-ref="adapterPanel">
-  <summary><span x-text="tr('LoRA adapter')"></span><small x-text="chosenAdapter ? tr('Attached') : tr('Off')"></small></summary>
+  <summary><span x-text="tr('LoRA adapter')"></span><small x-text="chosenAdapter ? tr('Selected') : tr('Off')"></small></summary>
+  <p class="hint" x-text="tr('LoRA needs resident base weights. Check the selected projections and shapes before loading.')"></p>
   <label class="field"><span x-text="tr('Adapter for this model')"></span>
     <select :value="adapterId" @change="pickAdapter($event.target.value)">
       <option value="" :selected="!adapterId" x-text="tr('Off')"></option>
+      <option x-show="customAdapter" :selected="customAdapter" :value="adapterId" x-text="chosenAdapter" disabled></option>
       <template x-for="item in matchingAdapters" :key="item.id"><option :value="item.id" :selected="item.id === adapterId" x-text="item.name || tr('Assistant')"></option></template>
     </select>
   </label>
@@ -1643,7 +1633,8 @@
       <option value="inherit" x-text="tr('Inherit')"></option><option value="draft-mtp" x-text="tr('Built-in MTP')"></option>
       <option :selected="draftId === 'auto'" value="auto" x-text="tr('Auto · built-in head if available')"></option>
       <option :selected="draftId === 'none'" value="none" x-text="tr('Off')"></option>
-      <template x-for="item in matchingDrafters" :key="item.id"><option :selected="draftId === '@' + item.id" :value="'@' + item.id" x-text="'@' + item.id"></option></template>
+      <option x-show="customDraft" :selected="customDraft" :value="draftId" x-text="draftId" disabled></option>
+      <template x-for="item in matchingDrafters" :key="item.id"><option :selected="draftId === '@' + item.id" :disabled="!matchesFamily(item)" :value="'@' + item.id" x-text="'@' + item.id + ' · ' + item.drafter.kind + ' → ' + item.drafter.targets.join(', ')"></option></template>
     </select>
   </label>
   <p class="hint" x-show="!matchingDrafters.length" x-text="tr('No separate drafter for this model yet.')"></p>
@@ -1651,8 +1642,9 @@
     <label class="field"><span x-text="tr('Proposals per step') + ' · 1–' + draftLimit"></span>
       <input type="number" min="1" :max="draftLimit" :disabled="!chosenDraft" x-model.number="draftTokens" @change="setDraftTokens($event.target.value)">
     </label>
-    <p class="hint" x-text="tr('Compatibility is checked by the loader. Use a resident KV cache.')"></p>
+    <p class="hint" x-show="donorLimit" x-text="tr('Drafter limit') + ': ' + donorLimit"></p>
   </div>
+  <p class="hint" x-text="tr('Use resident weights and non-FP8 KV without host or disk backing. Only a single greedy text stream drafts. MTP defaults to 2 (SmolLM3: 1); DSpark to 4, capped by its block.')"></p>
   <button type="button" class="text-btn draft-toggle" @click="toggleDraftChooser" :disabled="draftBlocked" :aria-expanded="draftChooser"><svg class="icon" aria-hidden="true"><use href="#i-Plus"></use></svg><span x-text="draftChooser ? tr('Hide sources') : tr('Get a drafter')"></span></button>
   <div class="inset" x-show="draftChooser"><div class="draft-add">
   <div x-show="!draftTransfer">
@@ -1660,18 +1652,7 @@
       <strong x-text="tr('Add a drafter')"></strong>
       <button type="button" class="text-btn"  @click="draftExample" x-text="tr('Use example')"></button>
     </div>
-    <p class="hint" x-text="tr('Architecture and target choices stay on this page until reload. The loader checks compatibility.')"></p>
-    <div class="draft-grid">
-      <label class="field"><span x-text="tr('Architecture')"></span>
-        <select x-model="draftType"><option value="draft-dspark">DSpark</option><option value="draft-mtp" x-text="tr('MTP donor')"></option></select>
-      </label>
-      <label class="field"><span x-text="tr('Target model')"></span>
-        <select x-show="modal !== 'review'" :value="draftTarget" @change="draftTarget = $event.target.value">
-          <template x-for="family in draftTargets" :key="family"><option :value="family" :selected="family === draftTarget" x-text="family"></option></template>
-        </select>
-        <span x-show="modal === 'review'" class="frozen-target wrap" x-text="candidate.family"></span>
-      </label>
-    </div>
+    <p class="hint" x-text="tr('Studio reads the head type and proposal limit from local files. Attach it to check a target.')"></p>
     <label class="field"><span x-text="tr('Hugging Face repository, URL or local path')"></span>
       <input type="text" spellcheck="false" x-model="draftSource" @input="draftIssue = ''" @keydown.enter.prevent="getDrafter" placeholder="org/repo">
     </label>
@@ -1687,11 +1668,18 @@
 </div>
 </div>
 </details>
-<details class="pl-editor" x-show="!advRaw" x-ref="placementDetails">
+<div class="inset">
+  <button type="button" class="btn compact" :disabled="!connected || pending || resolving" @click="advValidate" x-text="tr('Check compatibility')"></button>
+  <p class="hint wrap" x-show="advChecked" x-text="componentSummary"></p>
+</div>
+<details class="pl-editor" x-ref="placementDetails">
   <summary><span x-text="tr('Device placement')"></span><span class="pl-summary" x-text="plSummary"></span></summary>
   <label class="check"><input type="checkbox" x-model="placementEnabled" @change="placementMode($event)" :disabled="!plCount && !placementEnabled"><span x-text="tr('Assign layers and groups to devices')"></span></label>
-  <p class="hint" x-show="!plCount" x-text="tr('Load this model to discover layer groups. You can also edit placement JSON.')"></p>
-  <p class="hint" x-show="!placementEnabled" x-text="tr('By default, all groups run on the selected device.')"></p>
+  <template x-for="g in fixedRoutes" :key="g.id"><div class="rt-route"><span x-text="g.id"></span><strong x-text="g.device"></strong></div></template>
+  <p class="hint" x-text="plInfo"></p>
+  <button type="button" class="btn compact" :disabled="resolving || pending" @click="advValidate" x-text="tr('Check placement')"></button>
+  <p class="hint caution" role="alert" x-show="checkFailure" x-text="checkFailure"></p>
+  <p class="hint" x-show="advChecked && plPlan" x-text="plMemory"></p>
   <div class="pl-quick">
       <button type="button" class="btn compact" @click="plQuick('host')" :disabled="!plCanHost"><svg class="icon" aria-hidden="true"><use href="#i-Cpu"></use></svg><span x-text="tr('Embedding on CPU')"></span></button>
       <button type="button" class="btn compact" @click="plQuick('split')" :disabled="!plCanPair"><svg class="icon" aria-hidden="true"><use href="#i-Columns2"></use></svg><span x-text="tr('Split across GPUs')"></span></button>
@@ -1700,7 +1688,6 @@
   <p class="hint" x-show="!plCanPair || !plCanHost" x-text="tr('Mixed placement needs a host, two accelerators and at least two layers.')"></p>
   <div x-show="placementEnabled && plCount">
     <p class="hint" x-text="tr('CPU placement runs the group on the host. Disk and host caching are separate settings.')"></p>
-    <p class="hint" x-show="plOwners.length > 1" x-text="tr('The loader checks whether this model supports multiple devices.')"></p>
     <div class="pl-heading"><b x-text="tr('Decoder layers')"></b><small x-text="plCount"></small></div>
     <div class="pl-strip" aria-hidden="true">
       <template x-for="segment in plSegments" :key="segment.id">
@@ -1714,7 +1701,7 @@
         <span aria-hidden="true">–</span>
         <input type="number" step="1" :min="plFrom(i)" :max="plMax(i)" :value="r.to" :disabled="i === plRanges.length - 1" @change="plEnd(i,$event)" @keydown.enter.prevent="plEnd(i,$event)" :aria-label="tr('Last layer in range') + ' ' + (i+1)">
         <select :aria-label="tr('Device for layer range') + ' ' + (i+1)" :value="r.owner" @change="plRoute(i,$event)">
-          <template x-for="deviceOption in plDeviceOptions" :key="deviceOption.id"><option :selected="deviceOption.id===r.owner" :value="deviceOption.id" x-text="plCaption(deviceOption)"></option></template>
+          <template x-for="deviceOption in plOptions" :key="deviceOption.id"><option :selected="deviceOption.id===r.owner" :value="deviceOption.id" x-text="plCaption(deviceOption)"></option></template>
         </select>
         <button type="button" class="icon-btn" :disabled="!plCanSplit(i)" @click="plSplit(i)" :title="tr('Split range')" :aria-label="tr('Split range') + ' ' + (i+1)"><svg class="icon" aria-hidden="true"><use href="#i-Plus"></use></svg></button>
         <button type="button" class="icon-btn" :disabled="plRanges.length === 1" @click="plMerge(i)" :title="tr('Merge range')" :aria-label="tr('Merge range') + ' ' + (i+1)"><svg class="icon" aria-hidden="true"><use href="#i-Minus"></use></svg></button>
@@ -1725,7 +1712,7 @@
       <label class="pl-group">
         <span><span x-text="tr(g.title)"></span><small x-text="g.path"></small></span>
         <select :value="g.owner" :disabled="g.linked === true" @change="plGroup(g.id,$event)" :aria-label="tr(g.title)">
-          <template x-for="deviceOption in plDeviceOptions" :key="deviceOption.id"><option :selected="deviceOption.id===g.owner" :value="deviceOption.id" x-text="plCaption(deviceOption)"></option></template>
+          <template x-for="deviceOption in plOptions" :key="deviceOption.id"><option :selected="deviceOption.id===g.owner" :value="deviceOption.id" x-text="plCaption(deviceOption)"></option></template>
         </select>
       </label>
     </template>
@@ -1740,7 +1727,6 @@
     <p class="hint caution" role="alert" x-show="placementError()" x-text="placementError()"></p>
     <details class="pl-profile">
       <summary x-text="tr('Placement profile preview')"></summary>
-      <p class="hint" x-text="tr('Group paths come from the loaded model.')"></p>
       <pre x-text="plJSON"></pre>
       <button type="button" class="text-btn" @click="plExport"><svg class="icon" aria-hidden="true"><use href="#i-Download"></use></svg><span x-text="tr('Download JSON draft')"></span></button>
     </details>
@@ -1760,16 +1746,16 @@
 
       <section x-show="modal === 'progress'"><div class="task">
                 <div class="task-icon" :class="jobClass">
-                  <span class="spinner" x-show="working || isDownload"></span><span x-show="failed"><svg class="icon" aria-hidden="true"><use href="#i-CircleAlert"></use></svg></span><span x-show="onDisk"><svg class="icon" aria-hidden="true"><use href="#i-CircleCheck"></use></svg></span>
+                  <span class="spinner" x-show="working || isDownload"></span><span x-show="interrupted"><svg class="icon" aria-hidden="true"><use href="#i-CircleAlert"></use></svg></span><span x-show="onDisk"><svg class="icon" aria-hidden="true"><use href="#i-CircleCheck"></use></svg></span>
                 </div>
                 <h3 x-text="tr(jobTitle)" tabindex="-1"></h3><p class="wrap" x-text="jobName"></p>
                 <progress x-show="isDownload || working" :value="progress" max="100" :aria-label="tr(jobTitle)"></progress>
                 <p class="hint" x-text="jobDetail"></p>
                 <p class="hint" x-show="imageBusy" x-text="tr('Wait for the image to finish, or cancel it in Images.')"></p>
                 <div class="actions centered">
-                  <button class="btn" x-show="working || isDownload" @click="cancelJob" :disabled="!connected || working || pending" x-text="tr('Cancel')"></button>
-                  <button class="btn" x-show="failed || onDisk" @click="dismissJob" x-text="tr(dismissLabel)"></button>
-                  <button class="btn primary" x-show="failed || onDisk" @click="recover" :disabled="busy" x-text="tr(recoveryLabel)"></button>
+                  <button class="btn" x-show="working || isDownload" @click="cancelJob" :disabled="!canCancelJob" x-text="tr(isDownload ? 'Cancel' : 'Cancel load')"></button>
+                  <button class="btn" x-show="interrupted || onDisk" @click="dismissJob" x-text="tr(dismissLabel)"></button>
+                  <button class="btn primary" x-show="interrupted || onDisk" @click="recover" :disabled="busy" x-text="tr(recoveryLabel)"></button>
                   <button class="btn primary" x-show="(working || isDownload) && modal === 'progress'" @click="close" x-text="tr('Run in background')"></button>
                 </div>
               </div></section>
@@ -1902,7 +1888,7 @@
       <button class="list-item" @click="useMediaAsset(candidate,'image')"><svg class="icon" aria-hidden="true"><use href="#i-Image"></use></svg><span x-text="tr('Use for images')"></span></button>
       <button class="list-item" @click="useMediaAsset(candidate,'speech')"><svg class="icon" aria-hidden="true"><use href="#i-AudioLines"></use></svg><span x-text="tr('Use for speech')"></span></button>
       <button class="list-item" @click="attachLibrary(candidate,'adapter')"><svg class="icon" aria-hidden="true"><use href="#i-Cable"></use></svg><span x-text="tr('Attach as adapter')"></span></button>
-      <button class="list-item" @click="attachLibrary(candidate,'drafter')"><svg class="icon" aria-hidden="true"><use href="#i-Zap"></use></svg><span x-text="tr('Attach as drafter')"></span></button>
+      <button class="list-item" x-show="candidate.drafter" @click="attachLibrary(candidate,'drafter')"><svg class="icon" aria-hidden="true"><use href="#i-Zap"></use></svg><span x-text="tr('Attach as drafter')"></span></button>
     </div>
   </details>
   <div class="list tight">
@@ -1913,14 +1899,14 @@
 
 <section x-show="modal === 'bindAsset'">
   <div class="inset"><strong class="wrap" x-text="candidate.name"></strong><small x-text="libBindType === 'adapter' ? tr('Attach as adapter') : tr('Attach as drafter')"></small></div>
-  <p class="hint" x-text="tr('Use the existing alias for this load. Only the loader can verify compatibility.')"></p>
+  <p class="hint" x-text="tr('Select a target and check compatibility before loading.')"></p>
   <label class="field"><span x-text="tr('Target model')"></span>
     <select :value="libBindParent" @change="libBindParent = $event.target.value">
       <option disabled value="" x-show="!!libBindError" :selected="!!libBindError" x-text="tr('Choose a model')"></option>
       <template x-for="m in libBindTargets" :key="m.id"><option :selected="libBindParent === m.id" :value="m.id" x-text="m.name + ' · @' + m.alias"></option></template>
     </select>
   </label>
-  <label class="field" x-show="libBindType === 'drafter'"><span x-text="tr('Architecture')"></span><select x-model="libBindSpec"><option value="draft-dspark">DSpark</option><option value="draft-mtp" x-text="tr('MTP donor')"></option></select></label>
+  <p class="hint wrap" x-show="libBindType === 'drafter'" x-text="libDetails(candidate)"></p>
   <label class="field"><span x-text="tr('Library name')"></span><input x-model="libBindName" disabled spellcheck="false" maxlength="80"></label>
   <p class="hint caution" x-show="libBindError" x-text="libBindError"></p>
   <div class="actions">

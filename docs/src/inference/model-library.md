@@ -190,6 +190,13 @@ filesystem failure interrupts cleanup, the alias remains marked incomplete and
 the same removal action retries the remaining work. It cannot be rebound or
 silently downloaded again while removal is pending.
 
+Use **Drafters** to add a local head or download one using the same library
+aliases. `GET /api/library` adds `drafter` to recognized local candidates:
+`kind` (`draft-mtp` or `draft-dspark`), target model types in `targets`,
+proposal `ceiling`, and `donor_only`. A Qwen checkpoint with an MTP head
+can serve both roles. These header hints are not a compatibility guarantee:
+select **Attach** and [check the exact load](serving.md#inspect-model-configuration).
+
 Review a chat model and open **LoRA adapter** to attach an adapter for this load.
 Use it for the supported Linear LoRA/rsLoRA adapter contract; an arbitrary PEFT
 method is not automatically supported. Clumsy full-rank exports are complete

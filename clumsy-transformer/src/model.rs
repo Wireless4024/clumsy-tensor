@@ -76,7 +76,7 @@ pub(crate) mod gguf;
 mod loading;
 mod registry;
 mod runtime;
-type ModelFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = Result<T>> + 'a>>;
+pub(crate) type ModelFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = Result<T>> + 'a>>;
 
 pub use loading::ResidentOptions;
 pub(crate) use loading::{
@@ -319,6 +319,101 @@ pub enum Drafter {
     /// The load fails without one.
     Dspark,
 }
+/// Proposal capacity of the declared head, after applying checkpoint limits.
+/// A generation step can use fewer proposals, or none, depending on the request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", content = "capacity", rename_all = "snake_case")]
+pub enum DraftHeadInfo {
+    None,
+    Mtp(usize),
+    Dspark(usize),
+}
+impl DraftHeadInfo {
+    pub fn capacity(self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Mtp(n) | Self::Dspark(n) => n,
+        }
+    }
+}
+
+/// Candidate from local headers only. A matching family still needs the
+/// target's declaration to check geometry, layouts and attached weights.
+#[derive(Debug, serde::Serialize)]
+pub struct DraftCandidate {
+    pub kind: &'static str,
+    pub targets: &'static [&'static str],
+    pub ceiling: usize,
+    pub donor_only: bool,
+}
+
+fn draft_config(path: &std::path::Path) -> Result<Option<(Vec<u8>, serde_json::Value)>> {
+    let config = if path.is_dir() {
+        path.join("config.json")
+    } else {
+        path.with_file_name("config.json")
+    };
+    let config = if let Some(bytes) = clumsy_nn::Sidecar::Config.optional_bytes(&config)? {
+        let value = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .with_context(|| format!("parse {}", config.display()))?;
+        Some((bytes, value))
+    } else {
+        None
+    };
+    Ok(config)
+}
+
+impl DraftCandidate {
+    pub async fn inspect(path: &std::path::Path) -> Result<Option<Self>> {
+        use crate::{
+            gemma::gemma4,
+            qwen::qwen3_5,
+            smollm::smollm3,
+        };
+        let archive = SourceArchive::open(path).await?;
+        let names = archive.tensors();
+        let limit = DraftOptions::MAX_TOKENS;
+        if let Some((bytes, config)) = draft_config(path)? {
+            if crate::dspark::Config::describes(&config) {
+                let config = serde_json::from_slice::<crate::dspark::Config>(&bytes)?;
+                config.validate()?;
+                return Ok(Some(Self {
+                    kind: "draft-dspark",
+                    targets: &[smollm3::MODEL_TYPE, qwen3_5::MODEL_TYPE],
+                    ceiling: limit.min(config.block_size),
+                    donor_only: true,
+                }));
+            }
+            if config["model_type"] == "gemma4_assistant" {
+                return Ok(Some(Self {
+                    kind: "draft-mtp",
+                    targets: &[gemma4::MODEL_TYPE],
+                    ceiling: limit,
+                    donor_only: true,
+                }));
+            }
+        }
+        if smollm3::one_step_donor(&archive) {
+            return Ok(Some(Self {
+                kind: "draft-mtp",
+                targets: &[smollm3::MODEL_TYPE],
+                ceiling: 1,
+                donor_only: true,
+            }));
+        }
+        Ok(
+            (names.contains_key("mtp.fc.weight") && names.keys().any(|key| key.starts_with("mtp.layers."))).then(
+                || Self {
+                    kind: "draft-mtp",
+                    targets: &[qwen3_5::MODEL_TYPE],
+                    ceiling: limit,
+                    donor_only: names.keys().all(|name| name.starts_with("mtp.")),
+                },
+            ),
+        )
+    }
+}
+
 /// Drafting policy of an inference load.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DraftOptions {
@@ -447,18 +542,7 @@ impl ModelLoadOptions {
         let Some(path) = self.draft_model.take() else {
             return Ok(());
         };
-        let config = if path.is_dir() {
-            path.join("config.json")
-        } else {
-            path.with_file_name("config.json")
-        };
-        let config = if let Some(bytes) = clumsy_nn::Sidecar::Config.optional_bytes(&config)? {
-            let value = serde_json::from_slice::<serde_json::Value>(&bytes)
-                .with_context(|| format!("parse {}", config.display()))?;
-            Some((bytes, value))
-        } else {
-            None
-        };
+        let config = draft_config(&path)?;
         let drafter = SourceArchive::open(&path)
             .await
             .with_context(|| format!("open draft model {}", path.display()))?;
@@ -657,6 +741,39 @@ impl ModelLoadOptions {
     }
 }
 
+impl TransformerConfig {
+    /// Declaration and execution must agree on adapter mapping, attached heads
+    /// and the physical scopes of the base archive.
+    pub(crate) async fn prepare<'a>(
+        &self,
+        source: SourceArchive<'a>,
+        options: &mut ModelLoadOptions,
+    ) -> Result<(SourceArchive<'a>, KvFormat)> {
+        let kv_format = options.validate(self)?;
+        if let Some(adapter) = options.adapter.take() {
+            if let Some(progress) = &options.progress {
+                progress.stage(crate::progress::LoadStage::ReadingAdapter);
+            }
+            let (lora, factors) = self.read_adapter(&source, &adapter).await?;
+            options.lora = Some(lora);
+            options.lora_factors = Some(factors);
+            options.validate(self)?;
+        }
+        let source = options.attach_weight_sources(source, self).await?;
+        if let Some(images) = &mut options.images {
+            if let Some(assets) = ImageAssets::from_archive(&source)? {
+                images.assets = Some(assets);
+            }
+            images
+                .assets
+                .as_ref()
+                .context("image loading requires processor assets")?
+                .validate()?;
+        }
+        Ok((self.adapt_source(source)?, kv_format))
+    }
+}
+
 /// A concrete architecture selected by configuration, not another execution engine.
 /// Tokenizers and chat templates are loaded separately. Training retains the same
 /// canonical parameter handles used by forward and existing owner-local optimizers.
@@ -747,28 +864,7 @@ impl AutoTransformerModel {
         if let Some(progress) = &options.progress {
             progress.clear_memory();
         }
-        let kv_format = options.validate(&config)?;
-        if let Some(adapter) = options.adapter.take() {
-            if let Some(progress) = &options.progress {
-                progress.stage(crate::progress::LoadStage::ReadingAdapter);
-            }
-            let (lora, factors) = config.read_adapter(&source, &adapter).await?;
-            options.lora = Some(lora);
-            options.lora_factors = Some(factors);
-            options.validate(&config)?;
-        }
-        let source = options.attach_weight_sources(source, &config).await?;
-        if let Some(images) = &mut options.images {
-            if let Some(assets) = ImageAssets::from_archive(&source)? {
-                images.assets = Some(assets);
-            }
-            images
-                .assets
-                .as_ref()
-                .context("image loading requires processor assets")?
-                .validate()?;
-        }
-        let source = config.adapt_source(source)?;
+        let (source, kv_format) = config.prepare(source, &mut options).await?;
         let model_type = config.model_type();
         let architecture = config.architecture();
         let started = std::time::Instant::now();
@@ -1065,6 +1161,10 @@ pub struct AutoGenerator {
     tuning: Option<ProfileContext>,
 }
 impl AutoGenerator {
+    /// The loaded head, not the requested selection (which may be automatic).
+    pub fn draft_head(&self) -> DraftHeadInfo {
+        self.inner.draft_head()
+    }
     pub fn set_backing_store(&mut self, store: crate::decoder::BackingStore) -> Result<()> {
         self.inner.set_backing_store(store)
     }

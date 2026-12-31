@@ -174,7 +174,7 @@ impl<C: Configuration> Manager<C> {
         }
         if matches!(
             controller.state(),
-            ControllerState::Stopping | ControllerState::Unloading
+            ControllerState::Stopping | ControllerState::Unloading | ControllerState::Model(ModelState::Cancelling)
         ) {
             return Err(transition());
         }

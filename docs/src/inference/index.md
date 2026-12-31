@@ -55,6 +55,8 @@ Check the source and library name. For example, `my-chat` can be used as
    individual files, cancellation and retry. If the downloaded alias has different
    defaults, Studio shows its settings for review before loading. If you unchecked
    **Load for chat after download**, select the model in **Model library** to load it later.
+   **Cancel load** stops an accepted load without deleting the files. Wait for
+   cleanup before trying again. A retired model is not restored.
 3. Once the model is ready, send a short message. The answer appears as it is
    generated. You can switch workspaces without losing the draft.
 

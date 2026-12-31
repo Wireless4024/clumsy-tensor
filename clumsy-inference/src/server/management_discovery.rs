@@ -1,4 +1,4 @@
-//! Startup-owned hardware facts and model-owner discovery metadata.
+//! Startup discovery metadata and live samples tied to that same device listing.
 use super::*;
 use clumsy_tensor::{
     DType,
@@ -8,8 +8,13 @@ use clumsy_tensor::{
     QuantizedFormat,
     QuantizedType,
 };
+use std::sync::{
+    Arc,
+    Mutex,
+};
 
 pub(super) struct Snapshot {
+    hardware: Arc<Hardware>,
     default_device: DeviceSelector,
     value: Value,
 }
@@ -31,7 +36,7 @@ impl Snapshot {
             .devices
             .first()
             .map_or(DeviceSelector::Cpu, |device| device.selector);
-        let devices: Vec<_> = listing.devices.into_iter().map(device_value).collect();
+        let devices: Vec<_> = listing.devices.iter().map(device_value).collect();
         let errors: Vec<_> = listing
             .unavailable
             .into_iter()
@@ -73,12 +78,26 @@ impl Snapshot {
                 })
                 .collect();
         Self {
+            hardware: Arc::new(Hardware {
+                devices: listing.devices.into(),
+                previous: Mutex::new(None),
+            }),
             default_device,
             value: json!({"default_device":default_device.to_string(),"devices":devices,
                 "device_errors":errors,"families":families,"quantization_formats":quantization_values()}),
         }
     }
 
+    pub(super) fn selectors(&self) -> impl Iterator<Item = DeviceSelector> + '_ {
+        self.hardware.devices.iter().map(|d| d.selector)
+    }
+    pub(super) async fn activity(&self) -> Result<Response<ResponseBody>, ApiError> {
+        let hardware = self.hardware.clone();
+        let devices = clumsy_runtime::run_blocking(move || hardware.sample())
+            .await
+            .map_err(|error| ApiError::internal(format!("sample hardware: {error}")))?;
+        Ok(json_response(StatusCode::OK, json!({"devices":devices})))
+    }
     pub(super) fn default_device(&self) -> DeviceSelector {
         self.default_device
     }
@@ -121,7 +140,7 @@ fn quantization_values() -> Vec<Value> {
         .collect()
 }
 
-fn device_value(device: DeviceInfo) -> Value {
+fn device_value(device: &DeviceInfo) -> Value {
     let backend = match device.selector {
         DeviceSelector::Cpu => "cpu",
         DeviceSelector::Cuda(_) => "cuda",
@@ -145,6 +164,85 @@ fn device_value(device: DeviceInfo) -> Value {
         "total_memory_bytes":device.total_memory_bytes,"description":details.join(" · ")})
 }
 
+struct Hardware {
+    devices: Box<[DeviceInfo]>,
+    previous: Mutex<Option<CpuTicks>>,
+}
+
+impl Hardware {
+    fn sample(&self) -> Value {
+        self.devices.iter().map(|device| {
+            let reading = if device.selector == DeviceSelector::Cpu {
+                let busy = self.cpu_busy();
+                let memory = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+                let (used, total) = ram(&memory);
+                json!({"utilization_percent":busy,"used_bytes":used,"total_bytes":total})
+            } else {
+                let gpu = device.sensor.as_ref().map(|s| s.sample()).unwrap_or_default();
+                json!({"utilization_percent":gpu.utilization_percent,"used_bytes":gpu.used_bytes,"total_bytes":gpu.total_bytes})
+            };
+            (device.selector.to_string(), reading)
+        }).collect()
+    }
+
+    fn cpu_busy(&self) -> Option<f64> {
+        // Serialize only the counter read and baseline update across clients.
+        let mut previous = self.previous.lock().ok()?;
+        let current = std::fs::read_to_string("/proc/stat")
+            .ok()
+            .and_then(|stat| CpuTicks::parse(&stat));
+        let before = std::mem::replace(&mut *previous, current);
+        current?.busy_since(before?)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CpuTicks([u64; 8]);
+impl CpuTicks {
+    fn parse(stat: &str) -> Option<Self> {
+        let mut fields = stat.lines().next()?.split_ascii_whitespace();
+        if fields.next()? != "cpu" {
+            return None;
+        }
+        // Ignore guest and guest_nice: already included in user and nice.
+        let mut ticks = [0; 8];
+        for tick in &mut ticks {
+            *tick = fields.next()?.parse().ok()?;
+        }
+        Some(Self(ticks))
+    }
+    fn busy_since(self, previous: Self) -> Option<f64> {
+        let mut total = 0u64;
+        let mut busy = 0u64;
+        for (i, (new, old)) in self.0.into_iter().zip(previous.0).enumerate() {
+            let delta = new.checked_sub(old)?;
+            total = total.checked_add(delta)?;
+            // Exclude idle and iowait from busy time.
+            if !matches!(i, 3 | 4) {
+                busy += delta;
+            }
+        }
+        if total == 0 {
+            return None;
+        }
+        Some(100.0 * busy as f64 / total as f64)
+    }
+}
+
+fn ram(meminfo: &str) -> (Option<u64>, Option<u64>) {
+    let read = |key: &str| {
+        let mut fields = meminfo
+            .lines()
+            .find_map(|line| line.strip_prefix(key))?
+            .split_ascii_whitespace();
+        let kib = fields.next()?.parse::<u64>().ok()?;
+        (fields.next()? == "kB").then_some(kib)?.checked_mul(1024)
+    };
+    let total = read("MemTotal:");
+    let used = total.and_then(|bytes| bytes.checked_sub(read("MemAvailable:")?));
+    (used, total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,7 +254,34 @@ mod tests {
             target: None,
             integrated: false,
             total_memory_bytes: memory,
+            sensor: None,
         }
+    }
+
+    #[test]
+    fn host_activity_needs_a_valid_interval_and_available_memory() {
+        let baseline = CpuTicks::parse("cpu 10 1 2 30 5 0 0 1 2 1").unwrap();
+        let next = CpuTicks::parse("cpu 11 1 3 35 6 0 0 1 3 1\ncpu0 5 0 0 0 0 0 0 0").unwrap();
+        assert_eq!(next.busy_since(baseline), Some(25.0));
+        assert_eq!(next.busy_since(next), None);
+        assert_eq!(baseline.busy_since(next), None);
+        assert!(CpuTicks::parse("cpu 1 2 3").is_none());
+        assert_eq!(ram("MemTotal: 8 kB\nMemFree: 1 kB"), (None, Some(8192)));
+        assert_eq!(ram("MemTotal: 8 kB\nMemAvailable: 5 kB"), (Some(3072), Some(8192)));
+    }
+
+    #[test]
+    fn missing_gpu_sensor_preserves_device_without_making_up_activity() {
+        let snapshot = Snapshot::from_listing(DeviceListing {
+            devices: vec![device(DeviceSelector::Hip(2), Some(16 << 30))],
+            unavailable: vec![],
+        });
+        assert_eq!(
+            snapshot.hardware.sample(),
+            json!({"hip(2)":{
+                "utilization_percent":null,"used_bytes":null,"total_bytes":null
+            }})
+        );
     }
 
     #[test]

@@ -1365,7 +1365,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
     /// cache that decodes text greedily and is not held to single steps. Other
     /// lanes advance in a batch, which already shares each forward.
     fn drafted_lane(&self) -> Result<Option<(usize, usize)>> {
-        let capacity = self.decoder.model().draft_capacity();
+        let capacity = self.decoder.model().draft_head().capacity();
         if capacity == 0
             || !self.decoder.config.cache_mode.allows_drafting(
                 self.decoder.host.budget(),
@@ -3753,8 +3753,8 @@ mod tests {
             self.steps.set(self.steps.get() + 1);
             self.logits(step.lanes.iter().map(|lane| *lane.tokens.last().unwrap()))
         }
-        fn draft_capacity(&self) -> usize {
-            self.capacity
+        fn draft_head(&self) -> crate::DraftHeadInfo {
+            crate::DraftHeadInfo::Mtp(self.capacity)
         }
         async fn draft(
             &self,

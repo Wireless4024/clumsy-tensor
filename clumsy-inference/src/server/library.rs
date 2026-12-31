@@ -294,6 +294,21 @@ pub(super) async fn entries(controller: &Controller) -> Result<Vec<Value>, ApiEr
 }
 
 pub(super) async fn list(controller: &Controller) -> Result<Response<ResponseBody>, ApiError> {
+    // Only a Library view asks for donor hints. Don't open checkpoint headers
+    // on path completion, download progress or individual alias lookup.
+    let mut items = entries(controller).await?;
+    for item in &mut items {
+        if item["kind"] != "adapter"
+            && let Some(path) = item["local_path"].as_str().map(Path::new)
+            && (path.is_dir()
+                || path
+                    .extension()
+                    .is_some_and(|ext| ext == "safetensors" || ext == "json"))
+            && let Ok(Some(candidate)) = clumsy_transformer::DraftCandidate::inspect(path).await
+        {
+            item["drafter"] = json!(candidate);
+        }
+    }
     let retained = controller
         .models
         .borrow()
@@ -307,7 +322,7 @@ pub(super) async fn list(controller: &Controller) -> Result<Response<ResponseBod
         .collect::<Vec<_>>();
     Ok(json_response(
         StatusCode::OK,
-        json!({"items":entries(controller).await?,"retained":retained}),
+        json!({"items":items,"retained":retained}),
     ))
 }
 

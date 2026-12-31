@@ -17,6 +17,46 @@ pub(super) async fn resolve_model(
     Ok(json_response(StatusCode::OK, profile.snapshot()))
 }
 
+/// Inspect local/cache-resident components, never download or retire a model.
+pub(super) async fn preview_model(
+    request: Request<Incoming>,
+    controller: &Controller,
+) -> Result<Response<ResponseBody>, ApiError> {
+    let _permit = controller.admit_transport()?;
+    let mut request: configuration::LoadRequest =
+        serde_json::from_slice(&body(request).await?).map_err(|error| ApiError::invalid("body", error.to_string()))?;
+    library::resolve_load_request(controller, &mut request).await?;
+    let mut profile = controller.resolve(&request)?;
+    profile.selection.offline = true;
+    let result = async {
+        let progress = LoadProgress::default();
+        let adapter = profile.selection.acquire_adapter(progress.clone()).await?;
+        let adapter_info = profile.adapter_info(adapter.as_ref());
+        let source = PretrainedSource::from_source(profile.selection.checkpoint(progress)).await?;
+        let policy = text_policy(&profile, source.config(), adapter)?;
+        let visual = source.config().capabilities().resident_placement
+            && policy.weight_streaming.is_none()
+            && profile.placement.fully_resident();
+        let plan = source.model_load_plan(policy).await?;
+        let result = plan.preview(profile.options.device.open()?).await?;
+        let denial = result.memory_admission.as_ref().and_then(|r| r.require().err());
+        let mut preview = json!(result);
+        preview["memory_error"] = json!(denial.map(|error| error.to_string()));
+        preview["profile"] = json!(profile.placement);
+        preview["visual"] = json!(visual);
+        preview["eligible_devices"] = if visual {
+            controller.discovery.selectors().map(|d| json!(d.to_string())).collect()
+        } else {
+            json!([profile.options.device.to_string()])
+        };
+        preview["adapter"] = json!(adapter_info);
+        Ok::<_, anyhow::Error>(preview)
+    }
+    .await
+    .map_err(|error| ApiError::invalid("preview", format!("{error:#}")))?;
+    Ok(json_response(StatusCode::OK, result))
+}
+
 pub(super) async fn load_model(
     request: Request<Incoming>,
     controller: &Controller,
@@ -54,17 +94,32 @@ pub(super) async fn save_defaults(
     Ok(json_response(StatusCode::OK, snapshot))
 }
 
+async fn empty_body(request: Request<Incoming>) -> Result<(), ApiError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Empty {}
+    let _: Empty =
+        serde_json::from_slice(&body(request).await?).map_err(|error| ApiError::invalid("body", error.to_string()))?;
+    Ok(())
+}
+
+pub(super) async fn cancel_load(
+    request: Request<Incoming>,
+    controller: &Controller,
+    id: &str,
+) -> Result<Response<ResponseBody>, ApiError> {
+    empty_body(request).await?;
+    controller.cancel_load(id)?;
+    Ok(json_response(StatusCode::ACCEPTED, controller.status()))
+}
+
 pub(super) async fn unload_model(
     request: Request<Incoming>,
     controller: &Controller,
 ) -> Result<Response<ResponseBody>, ApiError> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Empty {}
     controller.can_change()?;
     let _permit = controller.admit_transport()?;
-    let bytes = body(request).await?;
-    let _: Empty = serde_json::from_slice(&bytes).map_err(|error| ApiError::invalid("body", error.to_string()))?;
+    empty_body(request).await?;
     let status = controller
         .unload()?
         .await

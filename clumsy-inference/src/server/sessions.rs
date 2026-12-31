@@ -38,12 +38,13 @@ impl Default for SessionSettings {
 enum SessionPrompt {
     Compact,
     Tools(Box<tools::Prepared>),
-    Plain(Option<String>),
+    Plain { rendered: Option<String>, regenerate: bool },
 }
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Turn {
+    pub regenerate_revision: Option<u64>,
     pub reasoning: Option<reasoning::Request>,
     pub reasoning_effort: Option<reasoning::Effort>,
     pub thinking_budget: Option<u32>,
@@ -86,9 +87,36 @@ pub(super) struct Session {
 }
 impl Session {
     pub fn value(&self) -> Value {
+        let replay = self.replay_input();
         json!({"id":self.id,"settings":self.settings,"date":self.date,"messages":self.messages,
+        "regeneration":{"supported":replay.is_ok(),"reason":replay.err()},
         "summary":self.summary,"summary_truncated":self.summary_truncated,"revision":self.revision,"compactions":self.compactions,
         "busy":self.busy.as_ref().map(|busy|&busy.id),"image_input":self.media.is_some(),"tool_history":self.has_tools()})
+    }
+    // Re-render the original user input, not a client copy. A reply can include
+    // a separate reasoning item; both belong to the turn being replaced.
+    fn replay_input(&self) -> Result<(usize, &media::Content), &'static str> {
+        if self.media.is_some() {
+            return Err("Regeneration cannot replay an image conversation.");
+        }
+        if self.has_tools() {
+            return Err("Regeneration cannot replay tool calls or their results.");
+        }
+        let missing = "There is no saved answer to regenerate.";
+        if self
+            .messages
+            .last()
+            .and_then(tools::HistoryItem::message)
+            .is_none_or(|m| m.role != Role::Assistant)
+        {
+            return Err(missing);
+        }
+        let index = self
+            .messages
+            .iter()
+            .rposition(tools::HistoryItem::is_user)
+            .ok_or(missing)?;
+        Ok((index, &self.messages[index].message().unwrap().content))
     }
     fn messages(&self, input: impl Into<media::Content>) -> Vec<tools::HistoryItem> {
         let mut messages = Vec::new();
@@ -459,7 +487,7 @@ impl Service {
     pub fn start_session(
         self: &Rc<Self>,
         id: &str,
-        turn: Turn,
+        mut turn: Turn,
         compact: bool,
         permit: Rc<Admission>,
     ) -> std::result::Result<Output, ApiError> {
@@ -479,6 +507,29 @@ impl Service {
             }
             session.clone()
         };
+        if let Some(revision) = turn.regenerate_revision {
+            if compact
+                || !matches!(&turn.input, media::Content::Text(text) if text.is_empty())
+                || !turn.tools.is_empty()
+            {
+                return Err(ApiError::invalid(
+                    "regenerate_revision",
+                    "regeneration takes no new input, tools or compaction",
+                ));
+            }
+            if snapshot.revision != revision {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "session_changed",
+                    "The saved conversation changed. Check the latest reply.",
+                ));
+            }
+            let (index, input) = snapshot
+                .replay_input()
+                .map_err(|reason| ApiError::new(StatusCode::CONFLICT, "regeneration_unavailable", reason))?;
+            turn.input = input.clone();
+            snapshot.messages.truncate(index);
+        }
         turn.input.validate()?;
         let controls = controls::Controls {
             max_output_tokens: turn.max_output_tokens,
@@ -582,7 +633,10 @@ impl Service {
                     )
                 })
                 .transpose()?;
-            SessionPrompt::Plain(rendered)
+            SessionPrompt::Plain {
+                rendered,
+                regenerate: turn.regenerate_revision.is_some(),
+            }
         };
         self.claim_residency(policy.residency, &permit)?;
         let (operation, output, done) = self.operation_with_options(
@@ -847,7 +901,7 @@ impl Service {
         prompt: SessionPrompt,
     ) -> std::result::Result<Completed, ApiError> {
         let context = self.max_seq_len.get();
-        let rendered = match prompt {
+        let (rendered, regenerate) = match prompt {
             SessionPrompt::Tools(prepared) => {
                 let run = self.tool_loop(operation, *prepared).await?;
                 session.messages.push(
@@ -895,7 +949,7 @@ impl Service {
                     retention: operation.retention.clone(),
                 });
             }
-            SessionPrompt::Plain(rendered) => rendered,
+            SessionPrompt::Plain { rendered, regenerate } => (rendered, regenerate),
         };
         if session.media.is_some() {
             return self
@@ -923,7 +977,9 @@ impl Service {
         let mut report = None;
         let mut obsolete = Vec::new();
         let mut skipped_handover = None;
-        if self.auto_compact(&session)
+        // A replacement may change the answer, never summarize away earlier turns.
+        if !regenerate
+            && self.auto_compact(&session)
             && !session.messages.is_empty()
             && (prompt.tokens.len() + requested as usize + prompt.context_reserve > context
                 || session.turns() >= MAX_TURNS)
@@ -980,6 +1036,20 @@ impl Service {
         let input_tokens = input.prompt.len();
         self.request_phase(operation, RequestPhase::Generating)?;
         let result = self.generate_input(operation, input, false).await?;
+        if regenerate {
+            if result.text.answer().is_none_or(|text| text.trim().is_empty()) {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "empty_reply",
+                    "No new answer was generated. The saved reply is unchanged.",
+                ));
+            }
+            // Keep one cached path per turn, even after repeated regeneration.
+            // A replacement model has no paths from the previous instance.
+            if let Some(previous) = session.kv_histories.get_mut(&self.instance_id).and_then(Vec::pop) {
+                obsolete.push(previous);
+            }
+        }
         session.messages.push(
             Message {
                 role: Role::User,

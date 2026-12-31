@@ -635,7 +635,9 @@ impl Service {
         };
         self.ready.borrow_mut().take();
         self.drain_transfers().await;
-        if let Err(error) = &result {
+        if let Err(error) = &result
+            && self.phase.get() != ModelState::Cancelling
+        {
             self.fail(format!("{error:#}"));
         }
         result

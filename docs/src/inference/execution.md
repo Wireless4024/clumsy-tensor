@@ -133,9 +133,11 @@ nested session performs a synchronous safety drain.
 Awaiting worker cancellation is a task-future destruction boundary, not a
 universal file-I/O completion barrier. A failed parallel load may leave an
 abandoned source read retaining bounded staging or native context owners until
-that read completes. This does not preserve a serving generator or justify
-cancel-and-replace during loading. Native GPU synchronization also does not
-replace file-I/O retirement.
+that read completes. Native GPU synchronization does not replace file-I/O
+retirement. [Cancel load](serving.md) closes admission for that instance and
+wakes queued requests. The driver drops the pending load and drains transfers
+and device work before reporting `cancelled`. A replacement cannot start during
+this cleanup.
 
 Inference selects `HubRuntime::CurrentTokio`: Hub client construction, repository
 operations and download futures run directly on the owner thread. Each source

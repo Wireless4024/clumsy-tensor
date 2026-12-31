@@ -467,7 +467,30 @@ pub struct RetainedPeer {
     pub policy: clumsy_nn::resource::MemoryPolicy,
 }
 
+/// Information from the model's declaration. No decoder or resident weights are retained.
+#[derive(Debug, serde::Serialize)]
+pub struct ModelPreview {
+    pub draft: crate::DraftHeadInfo,
+    pub layer_count: usize,
+    pub tied_embeddings: bool,
+    /// Streaming clusters are scheduled during loading and have no resident preview.
+    pub placement: Option<clumsy_nn::ResolvedPlacement>,
+    /// A denied snapshot still includes routes so callers can redistribute weights.
+    pub memory_admission: Option<clumsy_nn::resource::Report>,
+}
+
 impl ModelLoadPlan {
+    /// Check inference components through the model's real declaration, without
+    /// materializing base weights or allocating lanes. Reads selected LoRA factors.
+    pub async fn preview(mut self, device: Device) -> Result<ModelPreview> {
+        ensure!(
+            self.options.mode == clumsy_nn::LoadMode::Inference,
+            "preview requires inference mode"
+        );
+        let (source, format) = self.config.prepare(self.archive, &mut self.options).await?;
+        self.config.preview(source, device, self.options, format).await
+    }
+
     /// Resolved configuration and weight headers for application compatibility
     /// checks. Includes physical layouts and declared encoding metadata, never
     /// tensor payloads. Local files still obey the immutable-source contract;

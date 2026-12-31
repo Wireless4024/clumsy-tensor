@@ -311,13 +311,28 @@ fn adapters_that_cannot_be_applied_in_full_fail_the_load_by_name() {
         (&variant, "use_dora"),
         (&absent, "model.layers.7.self_attn.o_proj"),
         (&mismatched, "model.layers.1.self_attn.o_proj"),
-        (&owner.root.join("missing"), "missing"),
     ] {
         let mut named = request(&model);
         named["adapter"] = directory.to_str().unwrap().into();
+        let (code, preview) = server.request("POST", "/api/models/preview", &named.to_string());
+        assert_eq!(code, 400, "{preview}");
+        assert!(
+            preview["error"]["message"].as_str().unwrap().contains(reason),
+            "{preview}"
+        );
         let error = refused(&server, &named);
         assert!(error.contains(reason), "{reason}: {error}");
     }
+    // Missing local paths are refused during selection, before a load is accepted.
+    let missing = json!({"model":model, "adapter":owner.root.join("missing")});
+    let (code, rejected) = server.request("POST", "/api/models/load", &missing.to_string());
+    assert_eq!(code, 400, "{rejected}");
+    assert!(
+        rejected["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("local adapter path does not exist")
+    );
     let (code, rejected) = server.request(
         "POST",
         "/api/models/load",

@@ -1,10 +1,10 @@
 # Dashboard, sessions and stdin control
 
 The dashboard is embedded in the binary; it needs no frontend build, external
-assets or CDN. It shows asset/download state, individual weight groups, actual
-device free/total memory where supported, weight backing, KV reservation/live
-blocks, queue/lane occupancy and request timings. Device memory includes other
-processes and driver allocations. CPU reports device memory as unavailable.
+assets or CDN. It shows asset/download state, individual weight groups,
+[hardware activity](serving.md#hardware-activity), weight backing, KV reservation/live
+blocks, queue/lane occupancy and request timings. System RAM and GPU memory
+include other processes and driver allocations.
 Weights and KV counters are separate accounting views, not a breakdown that is
 guaranteed to sum to the device's used-memory value.
 
@@ -25,15 +25,19 @@ survive a reload.
   executable can use. **Downloads** shows attempts and file progress. Retry
   creates a new attempt with the original options. The catalog does not scan
   the entire Hub cache.
-  In **Drafters**, Studio remembers the architecture and target for each alias
-  until you reload the page. The library stores the alias, not that pairing.
-  Loading checks compatibility.
+  **Drafters** identifies candidates from downloaded or local weights. Choose
+  **Attach**, select a target and use **Check compatibility** before loading.
 - **Images** and **Speech** each have a **Configure** panel above their workspace.
   [Image recipes and local components](image-generation.md) and [speech profiles
   and voices](audio-speech.md) have separate active configurations.
 - **Runtime** shows the active configuration, queue, timing and cache counters,
-  device observations, loading and memory admission. A dash is not zero. Use
-  **Unload model** to release the chat model without deleting conversations.
+  loading and memory admission. Under **Device activity**, compare system CPU
+  and GPU utilization with RAM and VRAM in use. Expand **Model memory** to
+  see resident weights and allocated KV separately. Those are not device totals.
+  A dash means unavailable, not zero. **Pause** freezes the device cards.
+  Disconnecting clears readings, even when paused, because the server may
+  discover different devices on reconnect. Use **Unload model** to release
+  the chat model without deleting conversations.
 - **Fine-tune** is disabled because the inference server cannot run training jobs.
   You can still load existing fine-tuned checkpoints from **Models** and attach
   registered LoRA adapters from **Model library → Fine-tuned**.
@@ -51,9 +55,21 @@ sliders, both here and in **Reply settings**. Use the number boxes for exact
 values, including temperatures above 2 or top p below 0.001.
 
 Use the drafter controls for built-in MTP or a separate draft checkpoint, and
-**LoRA adapter** for an acquired adapter. The loader checks compatibility.
-**Edit placement** in Runtime uses the loaded model's actual groups. You can also
-supply a placement profile as JSON before loading.
+**LoRA adapter** for an acquired adapter. For drafting select **Resident** KV
+or Host with a zero host budget, non-FP8 KV and resident weights. **Check
+compatibility** shows the selected head's proposal capacity and adapter details
+for available files. **Runtime** reports what actually loaded; a loaded head
+does not mean every request drafts. See [drafted rounds](../models/decoding.md#drafted-rounds).
+
+Open **Device placement** and choose **Check placement** with the checkpoint
+available locally. For resident SmolLM3, enable **Assign layers and groups to
+devices**. Split the numbered ranges and move the embedding and output head
+together. Check again to see routing or budget errors before loading. Single-owner
+models use the selected device; streamed weights have no visual split. You can
+check a custom JSON profile first and switch to visual placement without losing
+its budgets, block layout or kind/prefix rules. **Runtime** shows the admitted
+groups after loading. **Edit placement** starts from the running model's
+request, including temporary settings that differ from the saved defaults.
 
 - **Use inherited value** omits a field. Uncheck it to override a value. Available
   resets follow the [configuration schema](serving.md#start-idle-and-manage-models).
@@ -63,8 +79,10 @@ supply a placement profile as JSON before loading.
   [resource preflight](../models/resource-preflight.md).
 - **Save defaults** [persists preferences](serving.md#save-defaults-without-reloading)
   without replacing the running model. Supply both temperature and top p to set
-  sampling defaults. Load or reload to apply changes. Model loads cannot be
-  cancelled; you can leave the dialog while the server works.
+  sampling defaults. Load or reload to apply changes.
+- Choose **Cancel load** on the progress card to stop an accepted load. Wait for
+  cleanup before loading again. Downloaded files remain on disk. Cancelling a
+  replacement does not restore the previous model.
 
 In Chat, use **Reply settings** for next-turn sampling, seed, output limits and
 artifact tools. A blank sampling value inherits the model default. Choose **New
@@ -72,8 +90,13 @@ chat** for instructions and automatic compaction; **Conversation settings** show
 the handover and **Compact now** when supported. **Chat history** selects and
 deletes sessions, including ones created through stdin. Stop requests cannot undo
 a committed turn. After an interrupted stream, Studio checks the saved revision
-before restoring an uncommitted message. Regeneration is unavailable; send a new
-message instead of replacing the saved reply.
+before restoring an uncommitted message.
+
+**Regenerate reply** uses the last saved user message and current reply settings.
+Your draft stays in the composer. The original answer remains visible until a
+replacement is saved. Stopping or failing before that point keeps the original.
+Regeneration requires a saved answer in a text conversation without images or
+tool calls. Turn off artifact tools first. The same settings can give the same answer.
 
 Press `?` for shortcuts and licenses, `/` to focus the composer and `Esc` to
 close a dialog or stop a reply. **Settings** switches between English and Thai;
@@ -141,10 +164,10 @@ Stdin remains readable while an answer streams. Lines are limited to
 1 MiB; at most 16 stdin operations wait behind the active one, also bounded
 by the shared admission capacity. A turn accepted during preload binds to that
 attempt, and pending turns count as model activity before generation starts.
-Unload/replacement rejects while this work remains. Idle or failed models reject
-new turns; failed loads discard their queued turns instead of replaying them
-against a retry. With HTTP enabled, the reader remains available after a load
-failure, so a model loaded later through the API serves stdin turns again. Status, session
+Unload/replacement rejects while this work remains. A failed or cancelled load
+discards queued turns instead of replaying them against a retry. Idle, failed
+or cancelled models reject new turns. With HTTP enabled, the reader remains
+available for a model loaded later through the API. Status, session
 creation/selection and cancellation remain usable without a loaded model.
 
 EOF drains already queued stdin work
@@ -207,19 +230,30 @@ remain on stderr. This is a local control protocol, not an HTTP proxy.
 | Method and path | Request / result |
 |---|---|
 | `GET /api/status` | Lifecycle state, instance identity, loading, configuration, memory, lane/queue and recent request snapshots |
+| `GET /api/hardware` | [Live system and device readings](serving.md#hardware-activity), including when no model is loaded |
 | `POST /api/models/resolve` | Read-only [configuration preview](serving.md#inspect-model-configuration) using the CLI's profile merge |
+| `POST /api/models/preview` | Offline [model declaration](serving.md#inspect-model-configuration) with the selected drafter and adapter |
 | `POST /api/models/load` | Load/replace/retry with the same typed request; `202` identifies the attempt |
+| `POST /api/models/load/{id}/cancel` | `{}` with `load.cancel_id` in the path; `202` during cleanup, `409` for a stale attempt |
 | `POST /api/models/unload` | `{}`; `200` after retirement, or `409 model_busy` while work remains |
 | `GET /api/sessions` | Session IDs, titles, revisions and busy state |
 | `POST /api/sessions` | Optional `instructions`, `max_output_tokens`, `auto_compact`; returns the session |
 | `GET /api/sessions/{id}` | Committed messages, settings, handover summary, tool-history flag and independently published artifact metadata |
-| `POST /api/sessions/{id}/responses` | Text or ordered image/text `input`, optional `max_output_tokens`, `stream`, `reasoning`/`reasoning_effort`, `thinking_budget`, `answer_reserve_tokens`, and text-only `tools`/`max_tool_calls` |
+| `POST /api/sessions/{id}/responses` | Text or ordered image/text `input` **or** `regenerate_revision`, optional `max_output_tokens`, `stream`, `reasoning`/`reasoning_effort`, `thinking_budget`, `answer_reserve_tokens`, and text-only `tools`/`max_tool_calls` for new turns |
 | `POST /api/sessions/{id}/compact` | Empty body or `{}`; returns a validated handover and token/cache counts |
 | `POST /api/sessions/{id}/cancel` | Cancel the active operation, if any |
 | `DELETE /api/sessions/{id}` | Delete an idle session; release source media, retained image contexts and unused cached prefixes |
 | `GET /api/artifacts` | Metadata for the bounded process artifact store |
 | `GET /api/artifacts/{id}` | Published artifact descriptor and exact text, including after model unload |
 | `DELETE /api/artifacts/{id}` | Remove that process-store entry; existing transcript copies remain |
+
+To replace the last answer, read `regeneration.supported` and `regeneration.reason`
+from `GET /api/sessions/{id}`. Send `{"regenerate_revision":3}` to the session's
+`responses` route, substituting its current `revision`. Omit input and tools.
+The server reuses the preceding conversation without a new handover. It replaces
+the answer and its reasoning together, advancing the revision once. A stale revision
+returns `409 session_changed`, an unsafe replay `409 regeneration_unavailable`,
+and a result without answer text `422 empty_reply` (or a stream error).
 
 Session streaming uses Responses SSE plus local `clumsy.phase` and
 `clumsy.metrics` events. Non-streaming local responses include a `clumsy` metrics

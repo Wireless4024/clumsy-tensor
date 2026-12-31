@@ -242,6 +242,19 @@ and is not persisted. Read
 [local checkpoints](../../../docs/src/inference/serving.md#local-checkpoints-and-options)
 for source precedence; do not substitute plain weight files or synthesize a template.
 
+In Studio, **Drafters** lists donors identified from acquired weights. Choose
+**Attach** and **Check compatibility** with a target. `POST /api/models/preview`
+takes a load request and checks local/cached components without replacing the
+active model. Use resident weights, non-FP8 KV and no host/disk KV backing to
+draft. Check `configuration.effective.draft` and `.adapter` in `/api/status`, not
+the requested settings, to see the loaded head, proposal cap and LoRA details.
+
+Use **Check placement** on a local model before editing routes. Resident
+SmolLM3 accepts layer ranges and indivisible groups on discovered devices;
+Qwen3.5 and Gemma 4 keep one owner. Inspect `memory_error` in the preview,
+then compare `configuration.effective.placement` after load. The preview
+does not free the running model or reserve memory for the next one.
+
 A saved PEFT LoRA adapter is a per-load option: `serve MODEL --adapter SOURCE`, or
 `adapter` in a management load. It is applied unmerged, registers as
 `<model>+<adapter>` unless named, and is refused by name when it cannot be applied
@@ -364,11 +377,21 @@ Open `http://127.0.0.1:8000/` for the dashboard. In another terminal:
 ```sh
 curl -i http://127.0.0.1:8000/health
 curl http://127.0.0.1:8000/api/status
+curl http://127.0.0.1:8000/api/hardware
 ```
+
+Sample `/api/hardware` again after a second for CPU utilization. Studio's
+**Runtime → Device activity** uses system-wide measurements, not allocation
+percentages. Compare them with `runtime.weight_memory` and
+`runtime.cache.kv_bytes_by_device` in `/api/status`. A missing measurement is
+unknown, not zero. Total decoder allocation also includes recurrent state.
 
 The listener starts before loading. `/health` reports 503 while loading and
 200 when ready; a completed download or `/models` response is not readiness.
 Inspect startup progress and the `server_ready` log event.
+To stop an accepted load, choose **Cancel load** in Studio or post `{}` to
+`/api/models/load/{id}/cancel` with that attempt's `load.cancel_id`. Wait for
+cleanup before retrying. Downloaded files remain, but a retired model is not restored.
 
 After readiness, use the configured model identifier. This request assumes the
 Qwen CPU recipe above:
@@ -401,6 +424,9 @@ or `--stdin-json --no-http`. Records use stdout; diagnostics use
 stderr. Unavailable stdin must not prevent HTTP startup. Compaction is
 capability/context-dependent, accepts plain text histories without tool call or
 result items, and commits only a useful successful handover.
+For **Regenerate reply**, check `regeneration` on the saved session. Post its
+`revision` as `regenerate_revision` instead of `input` to the session's `responses`
+route. A stale revision requires reviewing the current reply, not blindly retrying.
 Shared-prefix page references remain valid; releasing a session does not promise
 a smaller fixed KV allocation.
 

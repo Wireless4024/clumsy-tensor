@@ -6,7 +6,11 @@ use clumsy_nn::{
     TransferLimits,
     TransferQueue,
 };
-use std::cell::OnceCell;
+use std::{
+    cell::OnceCell,
+    collections::BTreeMap,
+    rc::Rc,
+};
 mod transfer;
 use anyhow::{
     Context,
@@ -400,6 +404,7 @@ pub struct LaneStorage {
     recurrent: Box<[Recurrent]>,
     lanes: usize,
     bytes: u64,
+    pub(super) kv_bytes_by_device: Rc<BTreeMap<Box<str>, u64>>,
     block_count: u32,
     versioned_pages: bool,
     revisions: Box<[u64]>,
@@ -412,6 +417,7 @@ pub struct StatePlan {
     block_count: u32,
     spec: StateSpec,
     requirements: clumsy_nn::memory::MemoryRequirements,
+    kv_bytes_by_device: BTreeMap<Box<str>, u64>,
     versioned_pages: bool,
 }
 impl StateSpec {
@@ -444,8 +450,9 @@ impl StateSpec {
             page_bytes_total = page_bytes_total
                 .checked_add(page_bytes)
                 .context("cache page extent overflow")?;
-            page_costs.push((&pool.device, page_bytes));
-            requirements.add(&pool.device, encoded.parameter_bytes()?)?;
+            let parameters = encoded.parameter_bytes()?;
+            requirements.add(&pool.device, parameters)?;
+            page_costs.push((&pool.device, page_bytes, parameters));
         }
         for group in &spec.recurrent {
             ensure!(!group.is_empty(), "recurrent state needs at least one component");
@@ -490,15 +497,18 @@ impl StateSpec {
         block_count
             .checked_mul(layout.block_size)
             .context("KV slot capacity overflow")?;
-        for (device, page_bytes) in page_costs {
-            requirements.add(
-                device,
-                page_bytes
-                    .checked_mul(u64::from(block_count))
-                    .context("cache byte extent overflow")?,
-            )?;
+        let mut kv_bytes_by_device = BTreeMap::new();
+        for (device, page_bytes, parameters) in page_costs {
+            let pages = page_bytes
+                .checked_mul(u64::from(block_count))
+                .context("cache byte extent overflow")?;
+            requirements.add(device, pages)?;
+            // A subset of the checked total. Combine execution owners on the
+            // same device, including codec tables but not recurrent slabs.
+            *kv_bytes_by_device.entry(device.to_string().into()).or_default() += pages + parameters;
         }
         Ok(StatePlan {
+            kv_bytes_by_device,
             layout,
             block_count,
             spec,
@@ -543,6 +553,7 @@ impl StatePlan {
     pub async fn allocate(self) -> Result<LaneStorage> {
         self.requirements.preflight()?;
         let Self {
+            kv_bytes_by_device,
             layout,
             block_count,
             spec,
@@ -635,6 +646,7 @@ impl StatePlan {
             });
         }
         Ok(LaneStorage {
+            kv_bytes_by_device: Rc::new(kv_bytes_by_device),
             epoch: 0,
             identity: std::rc::Rc::new(()),
             transfers: std::rc::Rc::new(OnceCell::new()),
@@ -1478,6 +1490,7 @@ mod tests {
             .sum::<u64>();
         assert_eq!(history_bytes, 1344);
         assert_eq!(recurrent_bytes, 128);
+        assert_eq!(storage.kv_bytes_by_device["cpu"], history_bytes);
         assert_eq!(storage.allocated_bytes(), history_bytes + recurrent_bytes);
         assert_eq!(storage.block_count(), 6);
         Ok(())

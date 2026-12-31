@@ -210,7 +210,7 @@ async fn verified_prefix_continues_across_a_shared_sliding_window() -> Result<()
     use clumsy_transformer::gemma::gemma4::Cache;
 
     let model = Model::load(fixture(), Device::from_env()?).await?;
-    assert_eq!(model.draft_capacity(), 0);
+    assert_eq!(model.draft_head(), clumsy_transformer::DraftHeadInfo::None);
     assert_eq!(model.config().attention.sliding_window, 4);
     assert_eq!(model.config().attention.num_kv_shared_layers, 2);
     let layout = DecoderConfig {

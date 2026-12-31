@@ -124,7 +124,7 @@ curl --fail http://127.0.0.1:8000/api/models/unload \
 
 `POST /api/models/load` accepts the [configuration-preview request](#inspect-model-configuration)
 and returns `202` with a fresh `instance_id` and a loading status. Poll status
-until `state` becomes `ready` or `error`; acceptance does not promise that source,
+until `state` becomes `ready`, `error` or `cancelled`; acceptance does not promise that source,
 device or model admission will succeed. The same route performs first load,
 replacement and retry. Even the same path, alias or shared profile creates a
 new instance. `POST /api/models/unload` returns `200` after retirement finishes;
@@ -141,8 +141,16 @@ One model may be loaded at a time. Changes return `409 model_busy` while a model
 is loading or has admitted work: partial request bodies, preprocessing, terminal
 pending turns, queued/running generation, publication or cancellation/eviction
 cleanup. Cancel an operation through its existing transport or session endpoint,
-then wait for cleanup before retrying the change. There is no force-unload or
-cancel-loading operation.
+then wait for cleanup before retrying the change. There is no force-unload.
+
+To stop an accepted load, send `{}` to `POST /api/models/load/{id}/cancel`
+using the `load.cancel_id` from the load response or `/api/status`. This opaque
+ID is available only during that initial load, not for a suspended worker's
+automatic restoration. A stale ID returns `409 load_not_active`, even when
+the same model is loading again. `202` reports `cancelling`; wait for
+`cancelled` (or `error` if cleanup fails) before starting another load.
+Cancellation does not remove downloaded files or bring back a retired model.
+Download and generation cancellation are separate operations.
 
 Split GGUF loads check the complete source before returning `202`. During this
 check the current model can still serve inference, while other model changes
@@ -161,6 +169,8 @@ recovery path.
 | --- | --- |
 | `idle` | No selected model, device or effective configuration |
 | `loading` | One identified attempt is retiring its predecessor or loading |
+| `cancelling` | The attempt no longer accepts work; wait for retirement and cleanup |
+| `cancelled` | Cleanup finished without a loaded model; another load can start |
 | `ready` | The selected instance accepts inference |
 | `error` | The attempted instance failed; `load.error` carries the diagnostic |
 | `unloading` | Retirement is in progress; further changes are rejected |
@@ -168,8 +178,8 @@ recovery path.
 | `released` | Text numerical resources are absent; the next text request restores the captured model on demand |
 | `reloading` | The FIFO head or an internal tool response is restoring the captured model variant |
 
-Status `model` names the selected attempt in loading/error states as well as
-ready state. OpenAI `/v1/models` includes registered text IDs and the selected
+Status `model` names the attempted model even after cancellation or failure.
+Check `ready` before using it. OpenAI `/v1/models` includes registered text IDs and the selected
 alias while loading or suspended, plus configured media aliases marked
 with `capabilities.chat: false`. Listing an ID does not load it: ordinary Responses
 requests must still name the exact selected text ID. Every explicit load has fresh
@@ -315,9 +325,33 @@ requests, runnable/parked/restoring counts, reserved service blocks, pressure
 waits, retained evictions, backup/restore/park operations, promotions and reused
 backups. Host-store metrics distinguish unique retained bytes, pending backing,
 job payload and staging; these are not interchangeable measures of allocation.
-`runtime.cache.allocated_bytes` and `runtime.cache.capacity_blocks` report the actual allocation;
-requested settings remain in the configuration snapshot. See the
+`runtime.cache.allocated_bytes` is the total decoder state, including recurrent
+slabs. `kv_bytes_by_device` in the same object counts physical KV pages and
+codec tables by device, not occupied tokens. `capacity_blocks` is the actual
+page capacity; requested settings remain in the configuration snapshot. See the
 [decoder contract](../models/decoding.md#continuous-generation-and-service-sessions).
+
+### Hardware activity
+
+Call `GET /api/hardware` for current readings, with or without a loaded model.
+`devices` is keyed by the same selectors as `/api/discovery` (for example,
+`cpu` and `cuda(0)`). Each entry has `utilization_percent`, `used_bytes` and
+`total_bytes`. Missing measurements are `null`, independently. Studio can
+also show the primary GPU's driver memory reading from `/api/status` and
+the static capacity from discovery. Memory use never stands in for activity.
+
+On Linux, CPU utilization is the percentage of non-idle, non-I/O-wait ticks
+between server samples of `/proc/stat`. The first sample or an invalid
+interval has no percentage. RAM in use is `MemTotal` minus `MemAvailable`.
+GPU readings use NVML for CUDA and AMDGPU sysfs for HIP, matched by PCI
+address. These system-wide numbers include other processes and can differ
+from what a compute driver makes available to an allocator.
+
+For the model itself, `runtime.weight_memory.resident_weight_bytes` in
+`/api/status` is keyed by placement owner; use
+`configuration.effective.placement.owner_devices` to group owners by device.
+`load.allocated_weight_bytes` reports progress during loading. An aggregate
+without a device mapping is not a measurement on the primary device.
 
 ### Disk KV cache
 
@@ -1307,6 +1341,31 @@ rollback remain part of the serving contract.
 It reads the selected server's profile root and supported environment overrides,
 then applies the supplied request overrides. It does not download assets, open
 a model device, save preferences or change the running model.
+
+`POST /api/models/preview` accepts the same body but opens the selected device
+and uses only local or cached files. It declares the target and attached heads,
+reads selected LoRA factors and checks their projection names and shapes. It
+does not materialize base weights, allocate decoder lanes or replace the active
+model. A mismatch returns a configuration error. `draft.kind` is `none`, `mtp`
+or `dspark`; a head also reports `capacity` after applying the target and block
+limits. `adapter` is null or gives the source, resolved revision, rank, alpha
+and module count. On successful load, compare `configuration.requested` with
+`configuration.effective.draft` and `.adapter` in `/api/status`. The settings
+in the profile retain selection policy, including `auto` and unset limits.
+
+The declaration also returns `layer_count`, `tied_embeddings`, the resolved
+policy `profile`, and `placement` with the actual group IDs, owners and weight
+bytes. `placement.owner_devices` maps each owner ID to its device name; retain
+the ID in rules and budgets even when its spelling differs from the device.
+`visual` allows independent resident group assignment on the listed
+`eligible_devices`. Otherwise the selector names the primary device; `model`
+is a single-owner alias. Routing and weight-budget errors return 400. For
+resident loads `memory_admission` checks declared weights, staging and lane
+state. A phase shortfall returns the plan with `accepted: false` and a
+`memory_error` so the user can redistribute work. The snapshot does not reserve
+memory, predict the effect of unloading, or include undeclared workspace.
+Streaming does not preview a resident placement or admission. Compare the
+actual `configuration.effective.placement` in `/api/status` after loading.
 
 ```sh
 curl --fail http://127.0.0.1:8000/api/models/resolve \

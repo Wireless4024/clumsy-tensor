@@ -631,9 +631,10 @@ worker ready. Logical admission remains held through cleanup in all cases.
 
 Malformed/unsupported input returns `400`; a ready server rejects an unknown
 model name with `404`. Unavailable inference returns `503`: `model_not_loaded`
-while idle, `model_loading` during a load, or `model_failed` after a failed attempt.
-An internal release/reload reports `model_transition`; a released worker reports
-`model_released` and needs another load before inference.
+while idle, `model_loading` during a load, `load_cancelled` after cancellation,
+or `model_failed` after a failed attempt. Load cleanup and internal release/reload
+report `model_transition`. A suspended worker can report `model_released`;
+the next ordinary text request restores it on demand.
 Retirement can report `model_unavailable`,
 and a full admission limit returns `429`. Body limits depend on the endpoint and
 loaded image capability; see [request bounds](images.md#request-bounds). This

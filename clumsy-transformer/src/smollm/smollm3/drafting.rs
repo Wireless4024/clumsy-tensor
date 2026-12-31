@@ -173,7 +173,7 @@ impl<M: Module> Model<M> {
         if count == 0 {
             return Ok(Some(Proposals::Host(Vec::new())));
         }
-        ensure!(count <= self.draft_capacity(), "too many SmolLM3 proposals");
+        ensure!(count <= self.draft_head().capacity(), "too many SmolLM3 proposals");
         let choices = match (&self.head, cache.draft) {
             (Head::Mtp(head, _), HeadState::Mtp(id)) => {
                 let Some(rows) = cache.state.recurrent(id, lane.lane as usize)? else {

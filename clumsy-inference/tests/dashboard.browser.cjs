@@ -17,6 +17,22 @@ fs.mkdirSync(model, { recursive: true });
 for (const [file, bytes] of Object.entries(require('./studio.cjs').checkpoint()))
   fs.writeFileSync(path.join(model, file), bytes);
 
+// Minimal dense declarations; a real loader must still accept their shapes.
+function weights(shapes, dtype) {
+  let bytes = 0;
+  const tensors = {};
+  for (const [key, shape] of Object.entries(shapes)) {
+    const start = bytes;
+    bytes += shape.reduce((a, b) => a * b, dtype === 'BF16' ? 2 : 4);
+    tensors[key] = { dtype, shape, data_offsets: [start, bytes] };
+  }
+  const json = JSON.stringify(tensors);
+  const header = Buffer.from(json.padEnd(Math.ceil(json.length / 8) * 8));
+  const length = Buffer.alloc(8);
+  length.writeBigUInt64LE(BigInt(header.length));
+  return Buffer.concat([length, header, Buffer.alloc(bytes)]);
+}
+
 async function setField(page, id, value) {
   const field = page.locator('#' + id);
   await field.evaluate((el) => {
@@ -218,6 +234,7 @@ async function main() {
     assert.equal(await topP.inputValue(), '0.875');
     await button('Save defaults', dialog).click();
     await dialog.getByText('Defaults saved', { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => Alpine.$data(document.body).advChecked), false);
     assert.equal((await status()).ready, false);
     // The inherited values belong to the parent profile, not the child alias.
     await page.locator('#text-generation-inherit').check();
@@ -262,6 +279,37 @@ async function main() {
     assert.equal(await dialog.locator('.schema-section:visible').count(), 1);
     await page.locator('#text-overrides-max_host_bytes-inherit').check();
     await search.fill('');
+    // A real, as-yet-unloaded checkpoint supplies the routes, including its
+    // indivisible embedding/head. A JSON policy can be edited without losing caps.
+    const jsonPanel = dialog.getByText('Placement profile · JSON', { exact: true });
+    const copyRules = button('Copy visual rules to JSON', dialog);
+    await jsonPanel.click();
+    const source = dialog.getByRole('combobox', { name: 'Placement source' });
+    await source.selectOption('raw');
+    const profile = { format: 'clumsy.placement.v1', host_cache_bytes: 32768, staging_bytes: 1048576,
+      weight_blocks: { fixed: 32768 }, default_compute: 'cpu', weight_budgets: { cpu: 65536 },
+      rules: [{ select: { kind: 'tied_embedding' }, compute: 'cpu', residency: 'resident' }] };
+    const checkProfile = async (value) => {
+      await dialog.locator('[x-model=advJson]').fill(JSON.stringify(value));
+      await button('Check settings', dialog).click();
+      await wait(() => !Alpine.$data(document.body).resolving);
+    };
+    await checkProfile({ ...profile, rules: [{ select: { group: 'lm_head.weight' }, compute: 'cpu' }] });
+    assert.match(await page.evaluate(() => Alpine.$data(document.body).checkFailure), /unmatched placement selector/);
+    assert(await button('Load for chat', dialog).isDisabled());
+    await checkProfile({ ...profile, weight_budgets: { cpu: 1 } });
+    assert.match(await page.evaluate(() => Alpine.$data(document.body).checkFailure), /budget/i);
+    await checkProfile(profile);
+    const plan = await page.evaluate(() => Alpine.$data(document.body).checkedModel);
+    assert(plan.visual && plan.tied_embeddings && plan.memory_admission.accepted);
+    assert(plan.eligible_devices.includes('cpu'));
+    assert.equal((await status()).ready, false);
+    await source.selectOption('visual');
+    await dialog.locator('[x-ref=placementDetails] > summary').click();
+    await button('Check placement', dialog).click();
+    await wait(() => Alpine.$data(document.body).advChecked);
+    assert.equal(await button('Split across GPUs', dialog).isDisabled(), plan.eligible_devices.length < 3 || plan.layer_count < 2);
+    await jsonPanel.click();
     await button('Load for chat', dialog).click();
     await wait(() => Alpine.$data(document.body).server.ready);
     assert.equal(posts.find((p) => p.path === '/api/library').body.subfolder, 'small');
@@ -270,6 +318,10 @@ async function main() {
     assert.equal(load.generation, undefined);
     assert.equal(load.overrides.max_seq_len, undefined);
     const loaded = await status();
+    assert.deepEqual(loaded.configuration.effective.placement.groups, plan.placement.groups);
+    assert.deepEqual(load.overrides.placement.rules[0], profile.rules[0]);
+    for (const key of ['weight_blocks', 'weight_budgets', 'host_cache_bytes', 'default_compute', 'staging_bytes'])
+      assert.deepEqual(load.overrides.placement[key], profile[key]);
     assert.equal(loaded.model, '@models');
     assert.equal(loaded.configuration.requested.offline, true);
     assert.equal(loaded.configuration.requested.settings.source.subfolder, 'small');
@@ -347,7 +399,9 @@ async function main() {
     await page.route(`${base}/api/status`, lose);
     await wait(() => !Alpine.$data(document.body).connected);
     assert.equal(await composer.inputValue(), 't5');
+    const refreshed = Promise.all(['discovery', 'library'].map((path) => page.waitForResponse(`${base}/api/${path}`)));
     await page.unroute(`${base}/api/status`, lose);
+    for (const response of await refreshed) assert(response.ok());
     await ready();
     await page.keyboard.press('Control+Shift+o');
     await input('newInstructions').fill('t7');
@@ -389,36 +443,84 @@ async function main() {
     await dialog.locator('.thread-item').filter({ hasText: first }).locator('.list-item').click();
     await wait(() => Alpine.$data(document.body).active.revision === 2);
     assert.equal(await composer.inputValue(), 't5');
+    // Regeneration uses the saved user message, not the unsent draft.
+    const beforeReplay = await snapshot();
+    assert.equal(beforeReplay.regeneration.supported, true);
+    await button('Reply settings').click();
+    await input('options.tokens').fill('16');
+    await button('Apply', dialog).click();
+    const replay = page.waitForResponse(r => r.url() === target);
+    await button('Regenerate reply').click();
+    const result = await replay;
+    assert.equal(result.status(), 200, await result.text());
+    const submitted = result.request().postDataJSON();
+    assert.equal(submitted.regenerate_revision, 2);
+    assert(!('input' in submitted));
+    await wait(() => Alpine.$data(document.body).active.revision === 3 && !Alpine.$data(document.body).historyBusy);
+    const afterReplay = await snapshot();
+    assert.deepEqual(afterReplay.messages.slice(0, -1), beforeReplay.messages.slice(0, -1));
+    assert.equal(afterReplay.messages.at(-1).content, await page.locator('.thread .assistant .bubble').last().innerText());
+    assert.equal(await composer.inputValue(), 't5');
+    const stale = await page.request.post(target, { data: submitted });
+    assert.equal(stale.status(), 409);
+    assert.equal((await stale.json()).error.code, 'session_changed');
+    assert.deepEqual((await snapshot()).messages, afterReplay.messages);
     // The saved root and its loaded subfolder are distinct direct selections.
     await page.locator('.model-button').click();
     await button('Use a local model Open a model file or folder.', dialog).click();
     await button(parent + ' · main', dialog).click();
     await wait(() => !Alpine.$data(document.body).resolving);
     await dialog.getByText('Advanced configuration', { exact: true }).click();
-    const jsonPanel = dialog.getByText('Placement profile · JSON', { exact: true });
-    const copyRules = button('Copy visual rules to JSON', dialog);
     await jsonPanel.click();
+    assert(await copyRules.isDisabled());
+    await setField(page, 'text-overrides-subfolder', 'small');
+    await button('Check settings', dialog).click();
+    await wait(() => Alpine.$data(document.body).plCount > 0 && !Alpine.$data(document.body).resolving);
+    await source.selectOption('raw');
+    await dialog.locator('[x-model=advJson]').fill(JSON.stringify(profile));
+    await button('Save defaults', dialog).click();
+    await dialog.getByText('Defaults saved', { exact: true }).waitFor();
+    await source.selectOption('inherit');
     assert(await copyRules.isDisabled());
     await jsonPanel.click();
     await close();
     await nav('Runtime');
+    const cpuCard = page.locator('.rt-device.pl-cpu');
+    await cpuCard.getByText('System RAM', { exact: true }).waitFor();
+    if (process.platform === 'linux') {
+      await wait(() => document.querySelector('.rt-device.pl-cpu .rt-usage strong').textContent.endsWith('%'));
+      assert(await cpuCard.locator('.rt-bar').isVisible());
+    }
+    await cpuCard.getByText('Model memory', { exact: true }).click();
+    assert.doesNotMatch(await cpuCard.locator('details').innerText(), /—/);
+    await button('Pause', page.locator('.rt-heading')).click();
+    const noSensors = route => route.fulfill({ json: { devices: { cpu: { utilization_percent: null, used_bytes: null, total_bytes: null } } } });
+    await page.route(`${base}/api/hardware`, noSensors);
+    const unavailableSample = page.waitForResponse(`${base}/api/hardware`);
+    await button('Resume', page.locator('.rt-heading')).click();
+    await unavailableSample;
+    await cpuCard.locator('.rt-bar').waitFor({ state: 'hidden' });
+    assert.equal(await cpuCard.locator('.rt-usage strong').innerText(), '—');
+    assert(await cpuCard.locator('.rt-chart').isHidden());
+    await page.unroute(`${base}/api/hardware`, noSensors);
     await button('Edit placement').click();
-    await input('placementEnabled').check();
+    await wait(() => Alpine.$data(document.body).placementEnabled);
     await dialog.getByText('Advanced configuration', { exact: true }).click();
     await button('Check settings', dialog).click();
     await wait(() => Alpine.$data(document.body).advChecked);
     const placement = posts.findLast((p) => p.path === '/api/models/resolve').body.overrides.placement;
-    assert.equal(placement.rules.length, (await status()).configuration.effective.placement.groups.length);
-    await input('placementEnabled').uncheck();
-    assert.equal(await page.evaluate(() => Alpine.$data(document.body).advChecked), false);
+    assert.deepEqual(placement.rules, load.overrides.placement.rules);
     await jsonPanel.click();
     assert(await copyRules.isEnabled());
+    await input('placementEnabled').uncheck();
+    assert.equal(await page.evaluate(() => Alpine.$data(document.body).advChecked), false);
+    await source.selectOption('visual');
     await setField(page, 'text-overrides-revision', 'other');
-    assert(await copyRules.isDisabled());
+    assert.equal(await page.evaluate(() => Alpine.$data(document.body).plCount), 0);
     await setField(page, 'text-overrides-revision', 'main');
-    assert(await copyRules.isEnabled());
+    assert.equal(await page.evaluate(() => Alpine.$data(document.body).plCount), 0);
     await setField(page, 'text-overrides-subfolder', 'sibling');
-    assert(await copyRules.isDisabled());
+    assert.equal(await page.evaluate(() => Alpine.$data(document.body).plCount), 0);
     await jsonPanel.click();
     await close();
     const sidebar = page.locator('nav');
@@ -437,41 +539,98 @@ async function main() {
     await screenshot('fine-tuned');
     await button('Drafters').click();
     const drafterForm = page.locator('.draft-entry');
-    for (const [name, target, type] of [['draft-mtp', 'target-b', 'draft-mtp'], ['donor-b', 'models', 'draft-dspark']]) {
-      const dir = path.join(root, name);
-      fs.cpSync(model, dir, { recursive: true });
-      await drafterForm.getByLabel('Architecture').selectOption(type);
-      await drafterForm.getByLabel('Target model').selectOption(target);
+    const width = JSON.parse(fs.readFileSync(path.join(model, 'config.json'))).hidden_size;
+    const mtp = path.join(root, 'draft-mtp');
+    fs.mkdirSync(mtp);
+    fs.writeFileSync(path.join(mtp, 'model.safetensors'), weights({ 'fc.weight': [width, width * 2], 'norm.weight': [width] }, 'BF16'));
+    const adapter = path.join(root, 'test-adapter');
+    fs.mkdirSync(adapter);
+    fs.writeFileSync(path.join(adapter, 'adapter_config.json'), JSON.stringify({ peft_type: 'LORA', task_type: 'CAUSAL_LM', r: 2, lora_alpha: 4, bias: 'none', target_modules: ['o_proj'] }));
+    const module = 'base_model.model.model.layers.0.self_attn.o_proj';
+    fs.writeFileSync(path.join(adapter, 'adapter_model.safetensors'), weights({ [`${module}.lora_A.weight`]: [2, width], [`${module}.lora_B.weight`]: [width, 2] }, 'F32'));
+    const added = await page.request.post(base + '/api/library', { data: { alias: 'test-adapter', source: adapter, kind: 'adapter', download: false } });
+    assert(added.ok(), await added.text());
+    // Edit placement must keep temporary choices even on a fresh page
+    // without a browser draft and with different saved defaults.
+    const defaults = await page.request.post(base + '/api/models/defaults', {
+      data: { model: '@target-b', generation: { temperature: 0, top_p: 1 }, overrides: { cache_mode: 'host', spec_type: 'none' } },
+    });
+    assert(defaults.ok(), await defaults.text());
+    for (const dir of [mtp, path.join(workspace, 'clumsy-transformer/tests/fixtures/generated/qwen3_5_dspark')]) {
       await drafterForm.locator('[x-model="draftSource"]').fill(dir);
       await button('Add', drafterForm).click();
-      await page.locator('.library-row').getByText(name, { exact: true }).waitFor();
+      await page.locator('.library-row').getByText(path.basename(dir), { exact: true }).waitFor();
     }
+    await page.reload();
+    await ready();
+    await nav('Model library');
+    await button('Drafters').click();
     const donor = page.locator('.library-row').filter({ hasText: 'draft-mtp' });
     assert(await button('Fine-tune', donor).isDisabled());
     await button('Attach', donor).click();
-    assert.equal(await dialog.getByRole('combobox', { name: 'Target model', exact: true }).inputValue(), 'target-b');
-    assert.equal(await input('libBindSpec').inputValue(), 'draft-mtp');
+    await dialog.getByRole('combobox', { name: 'Target model', exact: true }).selectOption('target-b');
     await button('Register and review', dialog).click();
     await wait(() => Alpine.$data(document.body).draftId === '@draft-mtp');
     const drafter = dialog.getByRole('combobox', { name: 'Drafter', exact: true });
     assert.equal(await drafter.inputValue(), '@draft-mtp');
+    const proposals = dialog.locator('[x-model\\.number="draftTokens"]');
+    assert.equal(await proposals.getAttribute('max'), '16');
+    await dialog.getByText('Drafter limit: 1').waitFor();
     await dialog.getByText('Advanced configuration', { exact: true }).click();
     await jsonPanel.click();
     assert(await copyRules.isDisabled());
     await setField(page, 'text-overrides-cache_mode', 'resident');
+    await drafter.selectOption('@qwen3_5_dspark');
+    await button('Check compatibility', dialog).click();
+    await wait(() => Alpine.$data(document.body).checkFailure.includes('does not fit the target'));
+    assert(await button('Load for chat', dialog).isDisabled());
+    assert.equal((await status()).model, '@models');
+    await drafter.selectOption('@draft-mtp');
+    await dialog.locator('[x-ref=adapterPanel] > summary').click();
+    await dialog.getByRole('combobox', { name: 'Adapter for this model' }).selectOption('test-adapter');
     await button('Check settings', dialog).click();
     await wait(() => Alpine.$data(document.body).advChecked);
+    const preview = await page.evaluate(() => Alpine.$data(document.body).checkedModel);
+    assert.deepEqual(preview.draft, { kind: 'mtp', capacity: 1 });
+    assert.equal(preview.adapter.rank, 2);
     const paired = posts.findLast((p) => p.path === '/api/models/resolve').body;
     assert.equal(paired.model, '@target-b');
     assert.equal(paired.overrides.spec_type, 'draft-mtp');
     assert.equal(paired.overrides.spec_draft_model, '@draft-mtp');
     await drafter.selectOption({ label: 'Built-in MTP' });
     await button('Check settings', dialog).click();
-    await wait(() => Alpine.$data(document.body).advChecked);
+    await wait(() => !!Alpine.$data(document.body).checkFailure);
     const builtIn = posts.findLast((p) => p.path === '/api/models/resolve').body.overrides;
     assert.equal(builtIn.spec_type, 'draft-mtp');
     assert.equal(builtIn.spec_draft_model, null);
-    await close();
+    await drafter.selectOption('@draft-mtp');
+    await proposals.fill('4');
+    await proposals.blur();
+    await button('Load for chat', dialog).click();
+    await wait(() => Alpine.$data(document.body).server.ready && Alpine.$data(document.body).draftAttached);
+    const applied = (await status()).configuration;
+    assert.deepEqual(applied.effective.draft, preview.draft);
+    assert.deepEqual(applied.effective.adapter, preview.adapter);
+    assert.equal(applied.requested.settings.spec_draft_n_max, 4);
+    await page.reload();
+    await ready();
+    await nav('Runtime');
+    await button('Edit placement').click();
+    await wait(() => !Alpine.$data(document.body).resolving);
+    await dialog.locator('[x-ref=specPanel] > summary').click();
+    assert.equal(await proposals.inputValue(), '4');
+    await proposals.fill('5');
+    await proposals.blur();
+    await dialog.getByText('Advanced configuration', { exact: true }).click();
+    await button('Reload with settings', dialog).click();
+    await wait(() => Alpine.$data(document.body).server.ready && Alpine.$data(document.body).server.configuration.requested.settings.spec_draft_n_max === 5);
+    const reapplied = (await status()).configuration;
+    assert.deepEqual(reapplied.requested.settings, { ...applied.requested.settings, spec_draft_n_max: 5 });
+    assert.deepEqual(reapplied.effective.draft, preview.draft);
+    assert.deepEqual(reapplied.effective.adapter, preview.adapter);
+    await nav('Runtime');
+    await page.getByText(/MTP · Proposals per step: 1/).filter({ visible: true }).first().waitFor();
+    await page.getByText(/Rank 2 · α 4/).filter({ visible: true }).first().waitFor();
     await nav('Images');
     await page.locator('[x-ref=imageSetup] > summary').click();
     await wait(() => !Alpine.$data(document.body).mediaLoading.image);
@@ -613,7 +772,11 @@ async function main() {
     assert(await unavailable.isVisible(), 'tapping the disabled workspace must not close the drawer');
     await screenshot('thai-sidebar');
     await page.keyboard.press('Escape');
-    await page.getByText('ยังสร้างคำตอบใหม่แทนคำตอบเดิมไม่ได้ โปรดส่งข้อความใหม่', { exact: true }).filter({visible:true}).waitFor();
+    await button('สร้างคำตอบใหม่').waitFor();
+    if (process.env.CLUMSY_IMAGE_MODEL) {
+      assert(await button('สร้างคำตอบใหม่').isDisabled());
+      await page.getByText('สร้างคำตอบใหม่ไม่ได้ในบทสนทนาที่มีรูปภาพ', { exact: true }).filter({visible:true}).waitFor();
+    }
     await screenshot('thai-mobile');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     await page.reload();

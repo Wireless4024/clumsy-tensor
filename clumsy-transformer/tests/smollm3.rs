@@ -312,6 +312,10 @@ async fn encoded_cache_selection_budget_and_reset() -> Result<()> {
             _ => 0,
         };
         assert_eq!(decoder.usage().allocated_bytes as usize, payload + parameters);
+        assert_eq!(
+            decoder.usage().kv_bytes_by_device.values().sum::<u64>() as usize,
+            payload + parameters
+        );
         let too_small = DecoderConfig {
             max_cache_bytes: parameters as u64,
             ..config

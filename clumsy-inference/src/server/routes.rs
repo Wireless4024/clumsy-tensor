@@ -6,6 +6,7 @@ enum Endpoint {
     Asset(&'static str, &'static [u8]),
     Schemas,
     Discovery,
+    Hardware,
     Library,
     AddLibrarySource,
     InspectLibrarySource,
@@ -21,8 +22,10 @@ enum Endpoint {
     SourceCompletion,
     Status,
     ResolveModel,
+    PreviewModel,
     SaveDefaults,
     LoadModel,
+    CancelLoad,
     UnloadModel,
     ConfigureImages,
     ResolveImages,
@@ -169,6 +172,7 @@ impl Routes {
             ),
             ("/api/configuration/schema", vec![(Method::GET, Schemas)]),
             ("/api/discovery", vec![(Method::GET, Discovery)]),
+            ("/api/hardware", vec![(Method::GET, Hardware)]),
             (
                 "/api/library",
                 vec![(Method::GET, Library), (Method::POST, AddLibrarySource)],
@@ -206,8 +210,10 @@ impl Routes {
             ),
             ("/api/artifacts/{id}/content", vec![(Method::GET, GetArtifactContent)]),
             ("/api/models/resolve", vec![(Method::POST, ResolveModel)]),
+            ("/api/models/preview", vec![(Method::POST, PreviewModel)]),
             ("/api/models/defaults", vec![(Method::POST, SaveDefaults)]),
             ("/api/models/load", vec![(Method::POST, LoadModel)]),
+            ("/api/models/load/{id}/cancel", vec![(Method::POST, CancelLoad)]),
             ("/api/models/unload", vec![(Method::POST, UnloadModel)]),
             (
                 "/api/images/configuration",
@@ -383,6 +389,10 @@ pub(super) async fn handle(
         }
         Schemas => Ok(schema::response()),
         Discovery => Ok(service.discovery.response()),
+        Hardware => {
+            let _permit = service.admit_transport()?;
+            service.discovery.activity().await
+        }
         Library => {
             let _permit = service.admit_transport()?;
             library::list(&service).await
@@ -406,8 +416,10 @@ pub(super) async fn handle(
             source_completion::handle(request.uri().query(), &service, peer).await
         }
         ResolveModel => local_api::resolve_model(request, &service).await,
+        PreviewModel => local_api::preview_model(request, &service).await,
         SaveDefaults => local_api::save_defaults(request, &service).await,
         LoadModel => local_api::load_model(request, &service).await,
+        CancelLoad => local_api::cancel_load(request, &service, id.as_deref().unwrap()).await,
         UnloadModel => local_api::unload_model(request, &service).await,
         ConfigureImages => handler!(images, image_generation::configure(request, &service).await),
         ResolveImages => image_profiles::handle(request, &service, profiles::store::Action::Resolve).await,

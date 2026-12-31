@@ -248,6 +248,8 @@ pub struct ResolvedBlock {
 pub struct ResolvedPlacement {
     pub format: &'static str,
     pub groups: Box<[ResolvedGroup]>,
+    /// Profile owner IDs (also used for budgets) to actual device names.
+    pub owner_devices: BTreeMap<Arc<str>, Box<str>>,
     pub weight_bytes: BTreeMap<Arc<str>, u64>,
     pub weight_budgets: BTreeMap<Arc<str>, u64>,
     pub blocks: Box<[ResolvedBlock]>,

@@ -16,7 +16,7 @@ const resource = (entry) => ({
   origin: entry.scope === 'local' ? 'local' : 'hub',
   revision: entry.requested_revision,
   resolvedRevision: entry.revision,
-  kind: { directory: 'collection', file: 'asset' }[entry.kind] || entry.kind,
+  kind: entry.drafter?.donor_only ? 'drafter' : { directory: 'collection', file: 'asset' }[entry.kind] || entry.kind,
   saved: ['local', 'downloaded'].includes(entry.availability),
   incomplete: entry.availability === 'incomplete',
 });
@@ -65,7 +65,6 @@ const LibraryUI = () => {
     libCleanup: false,
     libRestore: '',
     libBindType: 'adapter',
-    libBindSpec: 'draft-dspark',
     libBindParent: '',
     libBindName: '',
     libFileFilter: '',
@@ -113,7 +112,8 @@ const LibraryUI = () => {
       );
     },
     libDetails(m) {
-      return [this.libKind(m), m.specType, m.target, m.source, m.storage].filter(Boolean).join(' · ');
+      const d = m.drafter;
+      return [this.libKind(m), d && `${d.kind} → ${d.targets.join(', ')} · 1–${d.ceiling}`, m.source, m.storage].filter(Boolean).join(' · ');
     },
     libState(m) {
       return this.tr(

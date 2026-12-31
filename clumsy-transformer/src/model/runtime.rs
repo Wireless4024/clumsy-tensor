@@ -136,6 +136,9 @@ pub(super) trait Runtime {
 }
 erased! {
     impl<M: TokenModel> Generator for ContinuousBatcher<'_, M> {
+        fn draft_head(&self) -> crate::DraftHeadInfo {
+            self.decoder().model().draft_head()
+        }
         fn set_backing_store(&mut self, store: crate::decoder::BackingStore) -> Result<()> {
             self.set_backing_store(store)
         }
