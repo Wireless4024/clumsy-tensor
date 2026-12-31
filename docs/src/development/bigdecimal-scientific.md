@@ -629,11 +629,11 @@ owns one complete scalar value per logical work item; a GPU thread can visit
 several work items through its grid-stride loop. Primitive packet specialization
 and its layout/alignment proofs remain available.
 
-The runtime catalogue explicitly registers the two widths. Generic scalar
-support does not dynamically compile every possible limb count. Decimal entries
-are host-only, backed by shared algorithm bodies. The table below describes
-CPU numerical support; generic metadata and transform admission do not imply
-an exported CUDA/HIP decimal kernel.
+Use DECIMAL128 or DECIMAL512 on CPU. Both widths support the same operations
+below. Other limb counts do not acquire Tensor kernels from generic scalar
+support. Moving stored values to a GPU does not enable Decimal arithmetic.
+For comparison with F64, see [operations by backend](../features/clumsy-tensor.md#operations-by-backend)
+and [differentiation and capture](../features/clumsy-tensor.md#differentiation).
 
 | Family | Forward | Derivative surface for registered decimals |
 | --- | --- | --- |
@@ -650,15 +650,19 @@ an exported CUDA/HIP decimal kernel.
 | Sigmoid/SiLU/ELU/GELU/Erf/NormCdf | [Certified activations and statistics](#activations-and-statistics) | Terminal/graph VJP and JVP, retained derivative graphs |
 | Recip/Rsqrt/Log1p/Log2/Log10/Sin/Cos/Sqrt/Cbrt/Log/Exp/Exp2/Expm1/Tanh/TanhSlope | Certified scalar elementary evaluation | Terminal/graph VJP, JVP, automatic Taylor and retained derivative graphs |
 | Gamma/LogGammaCoefficient/Polygamma/ZetaCoefficient | Certified decimal special-function evaluation | Terminal/graph VJP, JVP, automatic Taylor and retained derivative graphs |
-| Full-value bound Add/Sub/Mul/Div | Decimal parameter ABI | Terminal/graph VJP, JVP, Taylor |
+| `add_scalar`, `sub_scalar`, `mul_scalar`, `div_scalar` | Same-width Decimal parameter | Terminal/graph VJP, JVP and Taylor for the input |
 | Comparisons | EQ/NE/LT/LE/GT/GE | Predicate metadata |
 | Abs, binary min/max | Decimal comparison and value selection | VJP, JVP, Taylor under fixed-subgradient conventions |
 | Where | U8/U16/U32/I64 masks | VJP, JVP and coefficientwise Taylor for value branches |
 | Sum/mean | Wider scalar accumulation | VJP, JVP, Taylor |
+| `sum_squares_to_shape` | Same-width squares followed by a widened sum | Terminal/graph VJP and JVP; no automatic Taylor |
+| `weighted_sum_to_shape`, `weighted_mean_to_shape` | Same-width products, widened sums, division for the mean | As the composition for both values and weights |
 | Min/max reductions | Exact selection of a stored value | Terminal/graph VJP and JVP with equal shares on ties |
 | Argmin/argmax | U32 logical position, retaining the selected axis | Untracked |
 | Softmax | Finite row maximum, decimal exponential, widened sum and division | Terminal/graph VJP, JVP, automatic Taylor and retained coefficient histories |
 | Batched/strided GEMM | Wider scalar products and accumulation | Terminal/graph VJP, JVP, Taylor/jet; Hessians and HVPs |
+| Ordinary [Conv1D](../tensors/convolution.md#direct-tangents-and-higher-derivatives) | Matching real input and weights | Terminal/graph VJP and JVP for both, including mixed derivatives; no automatic Taylor |
+| [Caputo L1 and Riemann–Liouville integral](../tensors/caputo.md) | Real or complex histories, real weights in component precision | Terminal/graph VJP and JVP for real samples only; order and spacing are constants |
 | Fill/copy/contiguous and exact constants | Stored-value transport | Applicable copy/shape rules retain history |
 | Reshape/permute/broadcast/narrow/cat | Dense and strided composition | Graph derivatives and Taylor; Jacobian assembly |
 | F32/F64 ↔ either decimal width | Direct checked import / rounded export | VJP, JVP and coefficientwise Taylor |
@@ -669,13 +673,36 @@ an exported CUDA/HIP decimal kernel.
 | Explicit device transfer on CPU/CUDA/HIP | Existing stored-value transport | Terminal/graph VJP, JVP and coefficientwise automatic Taylor |
 | Deterministic same-owner checkpoint | Replay with declared output specifications | Graph VJP, terminal/graph JVP and prepared automatic Taylor for supported interiors |
 
-Checkpoint derivative admission requires matching dense primal/cotangent
-domains. Frozen boundary dependencies remain explicit, and every boundary value
-and output specification shares one exact owner.
+`caputo_from_taylor` consumes existing real Taylor rows. Retain those rows for
+parameter gradients. The quadrature itself has no automatic Taylor rule.
 
-The same-width gradient policy is explicit: decimal leaves keep decimal
-cotangents. An F32 cotangent override rejects. Autograd differentiates the named
-real operation at the stored values, ignoring representation rounding.
+General indexing and scatter, `max_with_index`, layer and RMS normalization,
+and transposed or 2D convolutions have no Decimal kernels.
+Some elementary operations, including `Hypot`, `Atan2`, `Pown` and `Nroot`,
+are absent from **both** F64 and Decimal. See the
+[multi-limb operation table](../features/clumsy-compute.md#multi-limb-types).
+
+### Differentiation and capture
+
+Decimal leaves require same-width cotangents. Autograd differentiates the real
+operation at the stored values, not the rounding map. Each derivative step
+rounds in its working dtype. Integer factors, structural zeros and padding are
+constructed directly, without importing binary floats. A finite primal need
+not have a finite derivative: for example, `sqrt(0)` succeeds but its derivative
+divides by zero. See the [numerical contract](#numerical-contract).
+
+Use `grad_graph`, `vjp_graph` or `jvp_graph` to differentiate the result again.
+Every operation on that path needs the requested rule. Automatic Taylor is a
+separate capability. Checkpoint replay requires matching dense primal/cotangent
+domains, explicit frozen dependencies and one device owner for all boundary
+values and output specifications.
+
+Forward capture is separate from autograd. Run derivative transforms outside
+`with_capture`. Decimal casts and scalar construction are not capturable.
+The trace cannot encode a bound Decimal literal: for arithmetic, pass a
+rank-zero Tensor as an input and use `x.add(&c)` instead of `x.add_scalar(c)`
+and likewise for subtraction, multiplication and division. Integer parameters
+such as the exponent of `powi` do not need a Decimal literal.
 
 Use `operation::invoke(Fma(policy), &[x, w, b]).await?` for tensor operands,
 or `x.affine(w, b).await?` for constants. Both retain the exact product until
@@ -683,12 +710,11 @@ addition so cancellation can expose digits that `x.mul(&w).await?` would lose.
 The final sum rounds half-even at 28 or 144 significant digits. Only the final
 scale must fit; failure follows the ordinary arithmetic panic contract. The
 single rounding applies to the forward value, not to a sequence of derivative
-products and reductions. `Fma` records its policy in capture. Decimal affine
-constants have no literal codec, so `affine` rejects capture.
+products and reductions. `Fma` records its policy in capture; `affine` rejects
+capture for Decimal constants.
 
 Abs and ReLU use derivative zero at the origin. Clamp passes the input seed
-at both endpoints. Neither clamp form supports decimal capture: scalar bounds
-have no literal codec and tensor-bound clamp rejects capture for all types.
+at both endpoints. Neither clamp form supports Decimal capture.
 Binary min/max split ties equally between
 input positions, so repeated inputs accumulate a full derivative. Where keeps
 the mask fixed and differentiates both recorded value ports. Retained masks are

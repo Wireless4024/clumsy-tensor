@@ -169,6 +169,29 @@ macro_rules! width {
             }
 
             #[clumsy_compute_macros::test]
+            async fn capture_needs_a_tensor_for_a_decimal_operand() -> Result<()> {
+                let x = Tensor::from_slice(&[ONE], &[1])?;
+                let offset = point(0, 1);
+                let error = capture::with_capture(async {
+                    capture::input("x", &x)?;
+                    x.add_scalar(offset).await
+                })
+                .await
+                .unwrap_err();
+                assert!(format!("{error:#}").contains("no OperationConfig"), "{error:#}");
+
+                let c = Tensor::from_slice(&[offset], &[])?;
+                let captured = capture::with_capture(async {
+                    capture::input("x", &x)?;
+                    capture::input("c", &c)?;
+                    x.add(&c).await
+                })
+                .await?;
+                assert_eq!(captured.trace.nodes.len(), 1);
+                values(&captured.output, &[point(1, 1)]).await
+            }
+
+            #[clumsy_compute_macros::test]
             async fn fused_cancellation_and_affine() -> Result<()> {
                 // With u = 10^-places, (1+u)(1-u)-1 = -u². Neither rounding
                 // the product nor staging the factors in F64 retains this term.
@@ -320,7 +343,13 @@ macro_rules! width {
                 derivatives(&x, &x.powf(ONE).await?, &seed, &[ONE; 3]).await?;
                 // p is even and representable, but p-1 does not fit the coefficient.
                 let huge = D::from_parts(BigInteger::ONE, -200);
-                derivatives(&x, &x.powf(huge).await?, &seed, &[-huge, ZERO, huge]).await?;
+                // At ±1, p*(p-1) rounds to 10^400 in either width. This term
+                // needs the history of the saved power, not just its value.
+                let curvature = D::from_parts(BigInteger::ONE, -400);
+                for d in derivatives(&x, &x.powf(huge).await?, &seed, &[-huge, ZERO, huge]).await? {
+                    let second = grad(&d.sum(.., false).await?, &[&x]).await?;
+                    values(&second[0], &[curvature, ZERO, curvature]).await?;
+                }
                 Ok(())
             }
 

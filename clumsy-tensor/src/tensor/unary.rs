@@ -17,8 +17,9 @@ macro_rules! plain {
 }
 macro_rules! bound {
     ($($name:ident=>$op:ident:$binary:ident),+) => {$(
-        #[doc=concat!("Apply `",stringify!($op),"` with one captured scalar, not a scalar Tensor allocation.")]
+        #[doc=concat!("Apply `",stringify!($op),"` with one bound scalar, not a scalar Tensor allocation.")]
         /// The scalar must match the input dtype; no implicit dtype conversion.
+        /// Forward capture cannot encode a Decimal scalar. Use a rank-zero Tensor operand instead.
         pub async fn $name<T:TensorElement>(&self,value:T)->Result<Self>
         where clumsy_compute::ops::$binary:clumsy_compute::ops::BinaryOp<T> {
             self.apply(clumsy_compute::ops::$op(value)).await

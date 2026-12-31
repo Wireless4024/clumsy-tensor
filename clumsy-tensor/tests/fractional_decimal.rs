@@ -1,12 +1,16 @@
 use clumsy_compute::{
     BigDecimal,
     BigInteger,
+    DecimalElementary,
 };
 use clumsy_tensor::autograd::{
     ConstantOutputs,
     TaylorRows,
+    direction_coefficients,
     grad,
+    grad_graph,
     jvp,
+    taylor_graph,
 };
 use clumsy_tensor::operation::{
     creation::ScalarValue,
@@ -68,6 +72,49 @@ where
 async fn order_split_and_complex_memory_keep_the_final_digit() -> Result<()> {
     near_integer::<3>().await?;
     near_integer::<15>().await
+}
+
+#[clumsy_tensor::test]
+async fn caputo_keeps_parameter_curvature_through_taylor_rows() -> Result<()> {
+    async fn check<const N: usize>() -> Result<()>
+    where
+        BigDecimal<N>: DecimalElementary + ScalarValue,
+    {
+        let one = BigDecimal::<N>::ONE;
+        let digits = BigDecimal::<N>::max_precision() as i32;
+        let a = one + BigDecimal::from_parts(BigInteger::ONE, digits - 6);
+        let parameter = Tensor::from_slice(&[a], &[])?.with_grad()?;
+        let time = Tensor::from_slice(&[BigDecimal::ZERO, one], &[2])?.with_grad()?;
+        let f = parameter.sqr().await?.mul(&time.cube().await?).await?;
+        let path = direction_coefficients(&Tensor::from_slice(&[one; 2], &[2])?, 2).await?;
+        let rows =
+            TaylorRows::new(taylor_graph(&[&f], &[&time], &[&[&path[0], &path[1]]], ConstantOutputs::Reject).await?)?;
+
+        // D²(a² t³) = 6a² t is linear, so L1 is exact. The half derivative
+        // at t=1 is 12a²/√π. Check both parameter derivatives independently of Gamma.
+        let order = "2.5".parse::<BigDecimal<N>>()?;
+        let loss = caputo_from_taylor(&rows, 0, 0, order, one)
+            .await?
+            .sum(.., false)
+            .await?;
+        let gradient = grad_graph(&loss, &[&parameter]).await?;
+        let unit = Tensor::from_slice(&[one], &[])?;
+        let tangent = jvp(&[&loss, &gradient[0]], &[&parameter], &[&unit], ConstantOutputs::Reject).await?;
+        let pi = BigDecimal::<N>::pi(&BigDecimal::<N>::default_context())?;
+        let curvature = BigDecimal::from(BigInteger::from(24)) / pi.sqrt();
+        let tolerance = BigDecimal::from_parts(BigInteger::ONE, digits - 3);
+        for (value, expected) in [
+            (&gradient[0], curvature * a),
+            (&tangent[0], curvature * a),
+            (&tangent[1], curvature),
+        ] {
+            let actual = value.get::<BigDecimal<N>>(&[])?;
+            assert!((actual - expected).abs() <= tolerance, "{actual} vs {expected}");
+        }
+        Ok(())
+    }
+    check::<3>().await?;
+    check::<15>().await
 }
 
 async fn integral<const N: usize>(imported_tenth: &str) -> Result<()>

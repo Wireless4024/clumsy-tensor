@@ -87,7 +87,7 @@ async fn jet_mode(
         let parameter = if order == 0 {
             None
         } else {
-            Some(crate::data::scalar_like(primals[0], 0.).await?.with_grad()?)
+            Some(crate::data::scalar_like(primals[0], 0u8).await?.with_grad()?)
         };
         let mut paths = Vec::with_capacity(primals.len());
         for (&primal, row) in primals.iter().zip(coefficients) {

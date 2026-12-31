@@ -255,7 +255,14 @@ pub fn ones_like(input: &Tensor) -> impl Future<Output = Result<Tensor>> {
     full_like(input, 1u8)
 }
 
+/// Materialize a missing derivative as a broadcast zero, without a binary float import.
+pub(crate) fn zeros_like(input: &Tensor) -> impl Future<Output = Result<Tensor>> {
+    full_like(input, 0u8)
+}
+
 /// Broadcast [`scalar_like`] to the shape of `input` without copying its value.
 pub async fn full_like(input: &Tensor, value: impl ScalarValue) -> Result<Tensor> {
-    scalar_like(input, value).await?.broadcast_as(&input.shape())
+    scalar_like(input, value)
+        .await?
+        .broadcast_as(&input.layout().dims().collect::<crate::ShapeVec>())
 }

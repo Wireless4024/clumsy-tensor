@@ -47,14 +47,14 @@ Current nonsmooth conventions are:
   the full contribution.
 - Where treats its mask as fixed metadata and differentiates value branches.
 
-Taylor at Abs zero or min/max ties uses that fixed-subgradient convention.
+Taylor at Abs zero or binary min/max ties uses that fixed-subgradient convention.
 It does not claim a unique analytic Taylor expansion at a kink.
 
 ## 2. Establish first-order backward
 
-Unary compute operations implement `UnaryBackward` and export a native backward
-entry through the arity catalogue. A full-value bound parameter must survive
-the backward argument ABI as well as forward.
+Differentiable unary compute operations implement `UnaryBackward`. For a native
+backend, export the backward entry through the arity catalogue. A full-value
+bound parameter must survive the backward argument ABI as well as forward.
 
 Tensor families use their existing rule owner and `GradientSink`:
 
@@ -131,10 +131,10 @@ history. Restore the complete output shape after substituting scalar zeros for
 absent directions.
 
 Use the same primal decisions and tie convention as VJP. Preserve existing
-primitive arithmetic order and NaN/signed-zero behavior. Decimal predicate
-factors select exact ZERO/ONE/TWO constants, avoiding incidental integer-to-decimal
-casts. Decimal min/max select the winning direction directly; a blend against an
-unselected large direction can erase its significant digits. Mask non-tie lanes
+primitive arithmetic order and NaN/signed-zero behavior. Construct predicate
+factors, padding and structural zeros from integers or same-width constants,
+not F64 literals. Decimal min/max select the winning direction directly;
+blending with a large losing direction can erase digits. Mask non-tie lanes
 before averaging tied directions with rounded sum then division by two, so
 unused arithmetic cannot overflow.
 
@@ -151,7 +151,7 @@ output as degree zero and propagate positive degrees with typed constants:
 - Division solves each quotient coefficient using earlier ones.
 - Fixed-mask Where selects equal-degree branch coefficients.
 - Abs multiplies coefficients by the fixed primal sign.
-- Min/max use fixed winner/tie factors.
+- Binary min/max use fixed winner/tie factors. Min/max reductions have no Taylor rule.
 - Numerical casts convert each actual coefficient to the destination dtype.
 
 Use `coefficient(k)` for finite-support inputs; it supplies shaped structural
@@ -256,28 +256,18 @@ broadcasts, and seeds retaining their histories.
 
 ## Current registered-decimal surface
 
-This table describes implemented transformation rules. Backend evidence is
-separate in [BigDecimal scientific execution](bigdecimal-scientific.md).
+Compare the R and D entries in [Tensor differentiation](../features/clumsy-tensor.md#differentiation)
+for the supported transforms and forward capture rules. See the
+[CPU Decimal operation table](bigdecimal-scientific.md#execution-and-operation-surface)
+for domains, rounding and the exceptions for real and complex values.
 
-| Family | Terminal VJP | Graph VJP/JVP | Automatic Taylor |
-| --- | --- | --- | --- |
-| Add/Sub/Mul/Div | Yes | Yes | Yes |
-| Identity/Neg/Sqr/Cube and bound arithmetic | Yes | Yes | Yes |
-| Sum/mean, reshape, permute, broadcast, copy | Yes | Yes | Yes |
-| F32/F64 and decimal softmax | Same-width Tensor recipe | Yes | Ordinary-coefficient softmax recurrence |
-| BF16 softmax | BF16 or F32 cotangent | No | No |
-| Where | Yes | Yes | Yes |
-| Abs and binary min/max | Yes | Yes | Fixed-subgradient convention |
-| Narrow/cat | Yes | Yes | Yes |
-| F32/F64 ↔ each decimal width | Yes | Yes | Coefficientwise real-cast convention |
-| Device transfer on CPU/CUDA/HIP | Yes | Yes | Coefficientwise logical transfer |
-| Deterministic checkpoint replay | Declared cotangent contract | Matching dense primal/cotangent domains | Prepared whole-series replay |
-| General indexing/scatter | No decimal registration | No | No |
-| Decimal GEMM | Same-width matrix adjoints | Yes, with broadcast reductions | Matrix Cauchy convolution |
-| Exp, Exp2, Expm1, Tanh, TanhSlope, Sin, Cos, Sqrt, Cbrt, Log, Recip, Rsqrt, Log1p, Log2, Log10 | Stable same-width rules | Yes, including returned derivative graphs | Exact decimal degree scaling |
-| [Sigmoid, SiLU, ELU, GELU, Erf, NormCdf](bigdecimal-scientific.md#activations-and-statistics) | Same-width rules | Yes, including returned derivative graphs | No |
-| Gamma, LogGammaCoefficient, Polygamma, ZetaCoefficient | Same-width rules | Yes, including returned derivative graphs | Normalized-coefficient composition |
-| Remaining elementary functions | Not registered | Not registered | Not registered |
+Retaining a VJP or JVP can support later derivatives even when automatic
+Taylor is unavailable. For example, the gradient of a fixed power depends on
+the base. If the exponent is too large to represent its predecessor exactly,
+the derivative also needs the history of the saved power. A detached copy can
+pass a first-order check and lose curvature. For min/max reductions, hold the
+winning positions fixed but keep the derivative of the incoming seed, including
+at a tie. Test the result with both a JVP of the gradient and a Hessian-vector product.
 
 Checkpoint graph VJP, terminal/graph JVP and automatic Taylor replay admit
 matching dense F32, F64, DECIMAL128 and DECIMAL512 domains. Decimal numerical
@@ -297,10 +287,6 @@ a Hessian-vector product and an SGD update. Its independent MPFR reference
 checks the finite Taylor map and derivatives with a declared application
 error bound; it does not certify continuous ODE discretization error.
 
-The registered decimal surface now includes sine/cosine, logarithm, square
-root, reciprocal, reciprocal square root, Log1p, Log2/Log10 and context-aware
-constants. Further elementary coverage and general indexing/scatter remain
-where required by applications.
 The shared scientific constructors, uniform/explicit/normalized grids and both
 ODE coefficient engines have a focused DECIMAL512 consumer on CPU.
 It checks a three-step P3 map, nonzero mesh and mixed third derivatives, and
@@ -343,7 +329,7 @@ now shares the neural rollout and early admission owners. Its exact Tensor
 weight, raw hidden bias and raw intervals retain live square producers.
 For L=D+rho^2*R, selected second/third derivatives through raw bias or mesh s
 verify L_rho_s=2*rho*R_s and L_rho_rho_s=2*R_s, with nonzero results under
-both coefficient engines and all three backends. At zero, a direct live weight
+both coefficient engines on CPU. At zero, a direct live weight
 retains derivative R and a squared raw weight retains curvature2R. The oracle
 uses independent direct neural derivatives and dual/nilpotent algebras.
 This focused witness covers parameter/mesh/weight history, not new

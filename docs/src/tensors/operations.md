@@ -36,6 +36,10 @@ tensor so the arithmetic order is preserved. Scalar left operands exist for
 admits, and must match the tensor dtype. A `Pending` is itself an operand, so
 `2.0f32 * &x - 1.0f32` awaits the product and then subtracts.
 
+For Decimal arithmetic inside forward capture, supply a rank-zero Tensor as an
+input (`x.add(&c)`), not a bound Decimal literal (`x.add_scalar(c)`). See the
+[capture limits](../development/bigdecimal-scientific.md#differentiation-and-capture).
+
 ```rust
 use clumsy_tensor::{Result, Tensor};
 
@@ -86,8 +90,9 @@ async fn run() -> Result<()> {
 ```
 
 CUDA/HIP exports cover F16, BF16, F32, F64, U8, U16, U32 and I64 values.
-BF16, F32 and F64 extrema and selected values support first-order gradients (see
-[backward coverage](backward-coverage.md)). For ordered operands, extrema route
+BF16, F32, F64 and both CPU Decimal widths support first-order gradients for
+extrema and selection. F32, F64 and CPU Decimal also support retained gradients
+and JVPs (see [backward coverage](backward-coverage.md)). For ordered operands, extrema route
 the cotangent to the winner and split it equally on a tie. If either operand is
 NaN, each tracked operand receives the full cotangent. Comparisons produce
 untracked integer masks, including when their operands are tracked. Conditional
@@ -240,12 +245,18 @@ division preserves NaNs, and an error for finite-only decimals.
 Three more reductions in the same module return what a later combination needs.
 `sum_squares_to_shape(&x, &[3])` is the sum of the squared input, with one
 derivative rule of its own in place of a square followed by a sum.
+Use this form to keep Decimal precision. `sum_squares_f64` explicitly converts
+to F64 **before** squaring.
 `weighted_sum_to_shape(&x, &w, &[3])` returns the pair `(Σ w·x, Σ w)` for weights
 of the input's shape, and `weighted_mean_to_shape` divides it. Pairs taken over
 separate parts add up before the division, which gives the mean over all of
-them. `max_with_index(&x, axis)` returns the maximum and its U32 index and keeps
+them.
+
+`max_with_index(&x, axis)` returns the maximum and its U32 index and keeps
 the axis with extent one. It selects the lowest index on a tie whatever the
-strict-math setting, and its gradient goes to that element alone.
+strict-math setting, and its gradient goes to that element alone. It needs
+`gather`, so it does not support Decimal. Use `max` for the value or `argmax`
+for the index.
 
 For F32/F64, empty minima and maxima give positive and negative infinity
 respectively. A NaN makes its output bucket NaN. On CPU, DECIMAL128 and
@@ -305,8 +316,10 @@ Import `clumsy_tensor::operation::spatial` for convolution, pooling, resizing
 and [patch extraction and folding](image-columns.md).
 For grouped/dilated `spatial::conv1d`, `spatial::conv2d` and their transposed forms, including asymmetric
 padding/cropping, see [convolution](convolution.md). These read strided input/weights directly
-through the CPU/CUDA/HIP reference family. F32/F64 first-order input/weight
-gradients are available, and BF16 with BF16 or F32 cotangents.
+through the CPU/CUDA/HIP reference family. F32/F64 support input and weight
+gradients, including [higher derivatives](convolution.md#direct-tangents-and-higher-derivatives).
+Ordinary CPU `conv1d` supports the same rules for both Decimal widths.
+BF16 supports first-order gradients with BF16 or F32 cotangents.
 
 ## Pooling
 
@@ -328,6 +341,11 @@ floating inputs, return gradients in the input's declared cotangent dtype, not
 necessarily its forward storage dtype. [Tracked F32 to BF16](precision-contracts.md)
 also supports first-order gradients. Other conversions to a different integer
 or narrow dtype reject tracked inputs.
+
+On CPU, casts between F32/F64 and either Decimal width, and between the two
+Decimal widths, support VJP, JVP and coefficientwise Taylor. They reject
+forward capture. Decimal imports of nonfinite floats and inexact integer
+exports return an [indexed conversion error](../development/bigdecimal-scientific.md#conversion-contract).
 
 ## Configured arithmetic
 

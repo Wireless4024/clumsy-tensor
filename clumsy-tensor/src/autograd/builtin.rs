@@ -410,7 +410,7 @@ impl SingleRule<2> for Arithmetic {
             if left.is_none() && right.is_none() {
                 return Ok(None);
             }
-            let zero = scalar_like(output, 0.).await?;
+            let zero = scalar_like(output, 0).await?;
             let selected = if self.0 == Binary::Maximum {
                 lhs.gt(rhs).await?
             } else {
@@ -427,12 +427,12 @@ impl SingleRule<2> for Arithmetic {
                 let average = tie_left
                     .add(&tie_right)
                     .await?
-                    .div_custom(&scalar_like(output, 2.).await?, Policy::Full)
+                    .div_custom(&scalar_like(output, 2).await?, Policy::Full)
                     .await?;
                 tied.where_cond(&average, &selected.where_cond(left, right).await?)
                     .await?
             } else {
-                let winner = selected.where_cond(&scalar_like(output, 1.).await?, &zero).await?;
+                let winner = selected.where_cond(&scalar_like(output, 1).await?, &zero).await?;
                 let factor = lhs
                     .eq(rhs)
                     .await?
@@ -516,7 +516,7 @@ impl SingleRule<2> for Arithmetic {
         if matches!(self.0, Binary::Maximum | Binary::Minimum) {
             let (left, right, count) = extreme_parts(self.0, lhs, rhs).await?;
             let share = grad.div_custom(&count, Policy::Full).await?;
-            let zero = scalar_like(grad, 0.).await?;
+            let zero = scalar_like(grad, 0).await?;
             let direct = destination::admitted(grad, &[lhs, rhs]);
             for (i, (input, mask)) in [(lhs, left), (rhs, right)].into_iter().enumerate() {
                 if needed[i]
@@ -602,7 +602,7 @@ async fn extreme_parts(kind: Binary, lhs: &Tensor, rhs: &Tensor) -> Result<(Tens
     let count = lhs
         .eq(rhs)
         .await?
-        .where_cond(&scalar_like(lhs, 2.).await?, &scalar_like(lhs, 1.).await?)
+        .where_cond(&scalar_like(lhs, 2).await?, &scalar_like(lhs, 1).await?)
         .await?;
     Ok((left, right, count))
 }
@@ -661,7 +661,7 @@ impl SingleRule<2> for NarrowArithmetic {
                 .await?
                 .div_custom(&count, Policy::Full)
                 .await?;
-            let zero = scalar_like(&share, 0.).await?;
+            let zero = scalar_like(&share, 0).await?;
             Some(([left, right], share, zero))
         } else {
             None
@@ -730,7 +730,7 @@ impl SingleRule<2> for NarrowArithmetic {
         Ok(())
     }
 }
-async fn scalar_like(tensor: &Tensor, value: f64) -> Result<Tensor> {
+async fn scalar_like(tensor: &Tensor, value: impl crate::operation::creation::ScalarValue) -> Result<Tensor> {
     crate::execution::family::check_same_dtype(tensor, "binary backward scalar")?;
     crate::data::scalar_like(tensor, value).await
 }
@@ -744,5 +744,5 @@ async fn divisor_partial(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
         .await
 }
 async fn negate(tensor: &Tensor) -> Result<Tensor> {
-    tensor.mul(&scalar_like(tensor, -1.).await?).await
+    tensor.mul(&scalar_like(tensor, -1).await?).await
 }

@@ -352,7 +352,8 @@ backward and accumulation.
 | `add`, `sub`, `mul`, `div` and their `_same_shape` forms, `maximum`, `minimum` | R, D, BF16. BF16 `add` with an F32 operand | R, D | R, D | Yes. The `_same_shape` forms through `map_binary` | Records |
 | `map_binary` | As the operation it carries, if that is one of the six above | The same | The same | Yes | Records |
 | Comparisons | Constant: the U8 result is never recorded | | | Yes | Records |
-| `identity`, `neg`, `abs`, `sqr`, `cube`, `exp`, `log`, the four `_scalar` forms | R, D, Narrow, BF16 | R, D | R, D | Yes. The `_scalar` forms through `apply` | Records |
+| `identity`, `neg`, `abs`, `sqr`, `cube`, `exp`, `log` | R, D, Narrow, BF16 | R, D | R, D | Yes | Records |
+| `add_scalar`, `sub_scalar`, `mul_scalar`, `div_scalar` | R, D, Narrow, BF16 | R, D | R, D | Through `apply` | Requires `LiteralValue`; rejects D |
 | `sqrt`, `rsqrt`, `recip` | R, D, Narrow, BF16 | R, D | D. R with the full-accuracy policy | Yes | Records |
 | `tanh` | R, D, Narrow, BF16 | R, D | D. R with the accurate variant | Yes | Records |
 | `apply(TanhSlope)` | D | D | D | `tanh_slope` | Records |
@@ -404,8 +405,8 @@ a gradient.
 | Operation | First order | Graph and JVP | Taylor | vmap | Capture |
 | --- | --- | --- | --- | --- | --- |
 | `sum` and `mean`, every form | R, D | R, D | R, D | `BatchedTensor` full and target-shape forms | Records except for complex `sum` |
-| `sum_squares_f64` | As `to_dtype(F64).sqr().sum(.., false)` | As the composition | As the composition | As the composition | Records cast, square and sum |
-| `sum_squares_to_shape` | R, one rule that keeps the input and no squared copy | R | No | No | Records square and sum, which replay with their own rules |
+| `sum_squares_f64` | As `to_dtype(F64).sqr().sum(.., false)` | As the composition | As the composition | As the composition | Records the composition unless the cast rejects capture |
+| `sum_squares_to_shape` | R, D. One rule keeps the input and no squared copy | R, D | No | No | Records square and sum, which replay with their own rules |
 | `weighted_sum_to_shape`, `weighted_mean_to_shape` | As `mul`, `sum_to_shape` and `div`, for the input and the weights | As the composition | As the composition | No | As the composition |
 | `max_with_index` | As `gather` at the selected index. The index is constant | As `gather` | No | No | Rejects, as `gather` does |
 | `min` and `max`, every form | R, D | R, D | No | No | Records |
