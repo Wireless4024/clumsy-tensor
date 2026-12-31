@@ -471,6 +471,15 @@ async function main() {
     await dialog.getByText('Advanced configuration', { exact: true }).click();
     await jsonPanel.click();
     assert(await copyRules.isDisabled());
+    await setField(page, 'text-overrides-subfolder', 'small');
+    await button('Check settings', dialog).click();
+    await wait(() => Alpine.$data(document.body).plCount > 0 && !Alpine.$data(document.body).resolving);
+    await source.selectOption('raw');
+    await dialog.locator('[x-model=advJson]').fill(JSON.stringify(profile));
+    await button('Save defaults', dialog).click();
+    await dialog.getByText('Defaults saved', { exact: true }).waitFor();
+    await source.selectOption('inherit');
+    assert(await copyRules.isDisabled());
     await jsonPanel.click();
     await close();
     await nav('Runtime');

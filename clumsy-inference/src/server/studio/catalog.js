@@ -494,6 +494,9 @@ const Catalog = () => {
           const base = await api('/api/models/resolve', post({ model: body.model }));
           if (ticket !== revision || draft !== this.overrides) return;
           form.setResolved(base.form_values);
+          // A plan checked against the previous inherited profile is no longer
+          // an editing base, even if the form later switches back to inherit.
+          if (!this.placementEnabled) this.clearPlan();
           this.advMessage = 'Defaults saved';
           await this.refreshCatalog();
         }

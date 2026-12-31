@@ -1331,7 +1331,9 @@ in the profile retain selection policy, including `auto` and unset limits.
 
 The declaration also returns `layer_count`, `tied_embeddings`, the resolved
 policy `profile`, and `placement` with the actual group IDs, owners and weight
-bytes. `visual` allows independent resident group assignment on the listed
+bytes. `placement.owner_devices` maps each owner ID to its device name; retain
+the ID in rules and budgets even when its spelling differs from the device.
+`visual` allows independent resident group assignment on the listed
 `eligible_devices`. Otherwise the selector names the primary device; `model`
 is a single-owner alias. Routing and weight-budget errors return 400. For
 resident loads `memory_admission` checks declared weights, staging and lane

@@ -41,8 +41,8 @@ const Placement = () => {
     advPlaceMode: 'inherit',
     advJson: '',
     get activeGroups() {
-      const groups = this.server.configuration?.effective?.placement?.groups || [];
-      return groups.map((g) => g.compute === 'model' ? { ...g, compute: this.deviceName } : g);
+      const active = this.server.configuration?.effective?.placement;
+      return (active?.groups || []).map((g) => ({ ...g, compute: active.owner_devices[g.compute] }));
     },
     get layers() {
       return ordered(this.activeGroups);
@@ -65,7 +65,15 @@ const Placement = () => {
       return this.plPlan.layer_count;
     },
     get plOptions() {
-      return this.plDeviceOptions.filter((d) => this.plPlan?.eligible_devices.includes(d.id));
+      const owners = Object.entries(this.plPlan?.placement?.owner_devices || {});
+      return this.plDeviceOptions.filter((d) => this.plPlan?.eligible_devices.includes(d.id)).flatMap((d) => {
+        const matches = owners.filter(([, device]) => device === d.id);
+        return matches.length ? matches.map(([id]) => ({ ...d, id, title: id === d.id ? d.title : `${d.title} · ${id}` })) : [d];
+      });
+    },
+    get plAccelerators() {
+      // Separate execution owners on one card are not a two-GPU split.
+      return this.plOptions.filter((d, i, all) => d.selector !== 'cpu' && all.findIndex((o) => o.selector === d.selector) === i);
     },
     get plInfo() {
       const plan = this.plPlan;
@@ -77,7 +85,7 @@ const Placement = () => {
     get fixedRoutes() {
       if (!this.plPlan || this.plPlan.visual) return [];
       return (this.plPlan.placement?.groups || []).map((g) => ({
-        id: g.id, device: g.compute === 'model' ? this.plPlan.eligible_devices[0] : g.compute,
+        id: g.id, device: this.plPlan.placement.owner_devices[g.compute],
       }));
     },
     get plMemory() {
@@ -104,7 +112,7 @@ const Placement = () => {
       return this.plCount > 0 && this.plOptions.some((d) => d.id === 'cpu') && this.plOptions.length > 1;
     },
     get plCanPair() {
-      return this.plCount > 1 && this.plOptions.filter((d) => d.id !== 'cpu').length > 1;
+      return this.plCount > 1 && this.plAccelerators.length > 1;
     },
     resetPlacement() {
       this.advPlaceMode = 'inherit';
@@ -136,7 +144,7 @@ const Placement = () => {
     plQuick(mode) {
       this.placementEnabled = true;
       this.advPlaceMode = 'visual';
-      const [a, b] = this.plOptions.filter((d) => d.id !== 'cpu');
+      const [a, b] = this.plAccelerators;
       const last = mode === 'host' ? a : b;
       this.plRanges = mode === 'host' ? [] : [{ to: Math.floor(this.plCount / 2) - 1, owner: a.id }];
       this.plRanges.push({ to: this.plCount - 1, owner: last.id });
@@ -177,7 +185,7 @@ const Placement = () => {
       this.plGroups[id] = e.target.value;
     },
     get plSegments() {
-      return segments(this.plRanges, this.plCount, this.plDeviceOptions);
+      return segments(this.plRanges, this.plCount, this.plOptions);
     },
     get rtSegments() {
       return segments(bands(this.layers), this.layers.length, this.plDeviceOptions);
@@ -197,7 +205,7 @@ const Placement = () => {
       return this.plOwners.map((id) => ({
         id,
         label: id,
-        css: color(id, this.plDeviceOptions),
+        css: color(id, this.plOptions),
         amount: this.libBytes(this.plAssignments.filter((g) => g.owner === id).reduce((n, g) => n + g.weight_bytes, 0)),
       }));
     },

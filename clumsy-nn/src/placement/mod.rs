@@ -575,6 +575,12 @@ impl Placement {
         let report = ResolvedPlacement {
             format: "clumsy.resolved-placement.v1",
             groups: resolved.into(),
+            owner_devices: self
+                .inner
+                .owners
+                .iter()
+                .map(|o| (o.id.clone(), o.device.to_string().into()))
+                .collect(),
             weight_bytes,
             weight_budgets,
             blocks,

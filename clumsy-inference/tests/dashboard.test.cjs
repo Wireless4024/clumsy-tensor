@@ -50,6 +50,24 @@ function studio(fetch) {
   });
 }
 
+test('visual routes keep the resolved owner ID and its budget across selector spellings', () => {
+  const app = studio();
+  const eligible_devices = ['cpu', 'cuda(0)'];
+  app.discovery = { devices: eligible_devices.map(value => ({ value })) };
+  const groups = [{ id: 'model.layers.0', compute: 'cuda:0' }, { id: 'model.layers.1', compute: 'cuda(0)' }];
+  const placement = { groups, owner_devices: { cpu: 'cpu', 'cuda:0': 'cuda(0)', 'cuda(0)': 'cuda(0)' } };
+  app.setPlan({ visual: true, layer_count: 2, eligible_devices, placement,
+    profile: { rules: [], weight_budgets: { 'cuda:0': 4096 } } });
+  app.advChoosePlacement('visual');
+  assert.equal(app.placementError(), '');
+  assert.equal(app.plCanPair, false);
+  const edited = app.placementValue();
+  assert.equal(edited.rules[0].compute, 'cuda:0');
+  assert.equal(edited.weight_budgets[edited.rules[0].compute], 4096);
+  app.server = { configuration: { effective: { placement } } };
+  assert.equal(app.rtSegments[0].device, 'cuda(0)');
+});
+
 test('device support is checked for both GPU ordinal spellings', () => {
   const capabilities = { build: { cuda: true, hip: false } };
   for (const device of ['hip', 'hip(2)', ' hip:2 ']) {
