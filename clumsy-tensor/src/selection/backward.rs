@@ -63,7 +63,7 @@ impl SingleRule<2> for Where {
         if on_true.is_none() && on_false.is_none() {
             return Ok(None);
         }
-        let zero = crate::data::scalar_like(output, 0.).await?;
+        let zero = crate::data::scalar_like(output, 0u8).await?;
         let value = self
             .mask
             .where_cond(on_true.unwrap_or(&zero), on_false.unwrap_or(&zero))
@@ -85,7 +85,7 @@ impl SingleRule<2> for Where {
         } else {
             grad.clone()
         };
-        let zero = crate::data::scalar_like(&grad, 0.).await?;
+        let zero = crate::data::scalar_like(&grad, 0u8).await?;
         let direct =
             destination::admitted(&grad, &[on_true, on_false]) && self.mask.device().same_device(&grad.device());
         for (i, input) in [on_true, on_false].into_iter().enumerate() {

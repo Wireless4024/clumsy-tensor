@@ -206,7 +206,7 @@ async fn evaluate(outputs: &[&Tensor], inputs: &[&Tensor], directions: &[&Tensor
             let value = if let Some(value) = value {
                 value
             } else {
-                crate::data::scalar_like(output, 0.)
+                crate::data::scalar_like(output, 0u8)
                     .await?
                     .broadcast_as(&output.layout().dims().collect::<crate::ShapeVec>())?
             };
