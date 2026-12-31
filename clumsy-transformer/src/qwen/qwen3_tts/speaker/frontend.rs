@@ -104,21 +104,10 @@ impl Frontend {
         observe("frontend.window", &self.core.window);
         observe("frontend.mel_filters", &self.core.mel_filters);
         let stft = self.core.stft(&audio, HOP_LENGTH, false).await?;
-        let real = stft.narrow(3, 0, 1)?.squeeze(3)?;
-        let imaginary = stft.narrow(3, 1, 1)?.squeeze(3)?;
-        observe("frontend.stft_real", &real);
-        observe("frontend.stft_imag", &imaginary);
-        // The donor squares components before summing and adds epsilon before
-        // sqrt. A hypot/magnitude helper would change that arithmetic boundary.
-        let magnitude = real
-            .sqr()
-            .await?
-            .add(&imaginary.sqr().await?)
-            .await?
-            .add_scalar(1e-9f32)
-            .await?
-            .sqrt()
-            .await?;
+        observe("frontend.stft_real", &stft.real()?);
+        observe("frontend.stft_imag", &stft.imag()?);
+        // Speaker extraction adds epsilon to the component squares before rounding the magnitude.
+        let magnitude = stft.abs_squared().await?.add_scalar(1e-9f32).await?.sqrt().await?;
         observe("frontend.magnitude", &magnitude);
         let mel = self.core.mel_filters.unsqueeze(0)?.matmul(&magnitude, None).await?;
         observe("frontend.mel", &mel);

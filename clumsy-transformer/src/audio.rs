@@ -171,16 +171,20 @@ impl LogMelFrontend {
         Ok(())
     }
 
-    pub(crate) fn stft(&self, audio: &Tensor, hop_length: usize, center: bool) -> impl Future<Output = Result<Tensor>> {
-        self.transform.stft(
-            audio,
-            &self.window,
-            StftConfig {
-                hop_length,
-                center,
-                pad_mode: PadMode::Reflect,
-            },
-        )
+    /// View all interleaved F32 bins as C64, with frames on the last axis.
+    pub(crate) async fn stft(&self, audio: &Tensor, hop_length: usize, center: bool) -> Result<Tensor> {
+        self.transform
+            .stft(
+                audio,
+                &self.window,
+                StftConfig {
+                    hop_length,
+                    center,
+                    pad_mode: PadMode::Reflect,
+                },
+            )
+            .await?
+            .view_as_complex()
     }
 
     // Padded recognition input, or an unpadded spectral fixture (possibly batched).
@@ -188,18 +192,11 @@ impl LogMelFrontend {
         observe("window", &self.window);
         observe("padded_audio", audio);
         let stft = self.stft(audio, HOP_LENGTH, true).await?;
-        let component_axis = stft.rank() - 1;
-        observe(
-            "stft_real",
-            &stft.narrow(component_axis, 0, 1)?.squeeze(component_axis)?,
-        );
-        observe(
-            "stft_imag",
-            &stft.narrow(component_axis, 1, 1)?.squeeze(component_axis)?,
-        );
-        let time_axis = stft.rank() - 2;
-        let retained = stft.narrow(time_axis, 0, stft.layout().dim(time_axis) - 1)?;
-        let magnitude = spectral::magnitude(&retained).await?;
+        observe("stft_real", &stft.real()?);
+        observe("stft_imag", &stft.imag()?);
+        // Recognition drops the last frame and squares the rounded F32 magnitude.
+        let retained = stft.narrow(-1, 0, stft.dim(-1)? - 1)?;
+        let magnitude = retained.abs().await?;
         observe("magnitude", &magnitude);
         let power = magnitude.sqr().await?;
         observe("power", &power);
@@ -314,6 +311,53 @@ impl Slaney {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[clumsy_compute_macros::test]
+    async fn frontends_keep_distinct_magnitude_rounding_and_frame_selection() -> Result<()> {
+        use crate::qwen::qwen3_tts::speaker;
+
+        // Quarter- and half-window Hann weights are 1/2 and 1. These pairs
+        // put 1 - i in bin 1 of recognition frame 1 (start -40) and
+        // x - ix in bin 1 of speaker frame 3 (start 384).
+        let mut samples = [0f32; 1280];
+        samples[60] = 2.0;
+        samples[160] = -1.0;
+        let x = 3.0 / 32.0;
+        samples[640] = 2.0 * x;
+        samples[896] = -x;
+        let audio = Tensor::from_slice(&samples, &[samples.len()])?;
+        let mut trace = std::collections::BTreeMap::new();
+        let mut observe = |name: &str, value: &Tensor| {
+            trace.insert(Box::<str>::from(name), value.clone());
+        };
+        let recognition = LogMelFrontend::new(Tensor::from_vec(mel_filters(80)?, &[80, FFT_BINS])?).await?;
+        let features = recognition.extract(&audio, &mut observe).await?;
+        let speaker = speaker::Frontend::standard(&Device::Cpu).await?;
+        let voice = speaker.extract_observed(&audio, speaker::SAMPLE_RATE, observe).await?;
+
+        let real = &trace["stft_real"];
+        let imag = &trace["stft_imag"];
+        assert!(real.shares_storage(imag));
+        assert_eq!(real.shape(), [FFT_BINS, 9]);
+        assert_eq!((real.get::<f32>(&[1, 1])?, imag.get::<f32>(&[1, 1])?), (1.0, -1.0));
+        assert_eq!(features.shape(), [80, 8]);
+        assert_eq!(trace["magnitude"].get::<f32>(&[1, 1])?, 2f32.sqrt());
+        assert_eq!(trace["power"].get::<f32>(&[1, 1])?, 2f32.sqrt().powi(2));
+
+        let real = &trace["frontend.stft_real"];
+        let imag = &trace["frontend.stft_imag"];
+        assert!(real.shares_storage(imag));
+        assert_eq!(real.shape(), [1, 513, 5]);
+        let bin = &[0, 1, 3];
+        assert_eq!((real.get::<f32>(bin)?, imag.get::<f32>(bin)?), (x, -x));
+        assert_eq!(voice.shape(), [1, 5, 128]);
+        // At x = 3/32, squaring a rounded hypot before adding epsilon costs one ULP.
+        assert_eq!(
+            trace["frontend.magnitude"].get::<f32>(bin)?,
+            (2.0 * x * x + 1e-9).sqrt()
+        );
+        Ok(())
+    }
 
     #[test]
     fn slaney_rounding_matches_each_processor() -> Result<()> {
