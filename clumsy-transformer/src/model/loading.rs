@@ -402,6 +402,25 @@ impl<'a> ResidentLoading<'a> {
     ) -> impl Future<Output = Result<Option<VarStore>>> {
         self.materialize_admitted(placement, profile, state, |_| Ok(()))
     }
+    fn resolve(
+        &self,
+        placement: &Placement,
+        profile: &PlacementProfile,
+    ) -> Result<(clumsy_nn::ResolvedPlacement, Option<clumsy_nn::WeightLoader>)> {
+        let options = &self.options;
+        // Explicit lazy profiles use ordinary group acquisition. Concurrent
+        // streaming instead owns preparation through materialize_streaming/rolling.
+        let loader = if self.asynchronous && profile.fully_resident() {
+            Some(clumsy_nn::WeightLoader::new(placement.clone(), Default::default())?)
+        } else {
+            None
+        };
+        if let Some(factors) = options.lora_factors {
+            placement.set_lora_factors(factors.clone())?;
+        }
+        let report = placement.resolve(Some(profile))?;
+        Ok((report, loader))
+    }
     /// Additional caller-owned backing is admitted after resolution and the
     /// ordinary model check, before either loader reads weight payloads.
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "model.materialize"))]
@@ -422,17 +441,7 @@ impl<'a> ResidentLoading<'a> {
             ..Default::default()
         };
         let profile = profile.unwrap_or(&fallback);
-        // Explicit lazy profiles use ordinary group acquisition. Concurrent
-        // streaming instead owns preparation through materialize_streaming/rolling.
-        let loader = if self.asynchronous && profile.fully_resident() {
-            Some(clumsy_nn::WeightLoader::new(placement.clone(), Default::default())?)
-        } else {
-            None
-        };
-        if let Some(factors) = options.lora_factors {
-            placement.set_lora_factors(factors.clone())?;
-        }
-        let report = placement.resolve(Some(profile))?;
+        let (report, loader) = self.resolve(placement, profile)?;
         let admitted = (options.mode == LoadMode::Inference)
             .then(|| preflight(placement, &self.execution, options, state))
             .transpose()?;

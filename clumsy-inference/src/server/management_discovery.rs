@@ -10,6 +10,7 @@ use clumsy_tensor::{
 };
 
 pub(super) struct Snapshot {
+    selectors: Box<[DeviceSelector]>,
     default_device: DeviceSelector,
     value: Value,
 }
@@ -31,6 +32,7 @@ impl Snapshot {
             .devices
             .first()
             .map_or(DeviceSelector::Cpu, |device| device.selector);
+        let selectors = listing.devices.iter().map(|d| d.selector).collect();
         let devices: Vec<_> = listing.devices.into_iter().map(device_value).collect();
         let errors: Vec<_> = listing
             .unavailable
@@ -73,12 +75,16 @@ impl Snapshot {
                 })
                 .collect();
         Self {
+            selectors,
             default_device,
             value: json!({"default_device":default_device.to_string(),"devices":devices,
                 "device_errors":errors,"families":families,"quantization_formats":quantization_values()}),
         }
     }
 
+    pub(super) fn selectors(&self) -> &[DeviceSelector] {
+        &self.selectors
+    }
     pub(super) fn default_device(&self) -> DeviceSelector {
         self.default_device
     }

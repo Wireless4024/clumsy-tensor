@@ -174,17 +174,34 @@ impl TextLoad<'_> {
         device: Device,
         options: ModelLoadOptions,
         format: KvFormat,
+        layer_count: usize,
+        tied_embeddings: bool,
     ) -> Result<crate::ModelPreview> {
         let request = Self::registered(&options, format)?;
+        let loading = ResidentLoading::new(&source, &device, &options);
         let (declared, _) = M::declare_text(config, source, device, &request).await?;
-        if let Some(factors) = options.lora_factors.as_ref() {
-            declared.placement.set_lora_factors(factors.clone())?;
-        }
-        if options.weight_streaming.is_none() {
-            declared.placement.resolve(request.profile.as_deref())?;
-        }
+        let (placement, memory_admission) = if options.weight_streaming.is_none() {
+            let profile = request.profile.as_deref().expect("registered placement");
+            let (report, _loader) = loading.resolve(&declared.placement, profile)?;
+            let admission = match super::preflight(&declared.placement, &loading.execution, &loading.options, || {
+                declared.model.state()
+            }) {
+                Ok(_) => options
+                    .progress
+                    .as_ref()
+                    .and_then(|progress| progress.snapshot().memory_admission),
+                Err(error) => Some(error.downcast::<clumsy_nn::resource::Denied>()?.report),
+            };
+            (Some(report), admission)
+        } else {
+            (None, None)
+        };
         Ok(crate::ModelPreview {
             draft: declared.model.draft_head(),
+            layer_count,
+            tied_embeddings,
+            placement,
+            memory_admission,
         })
     }
 
@@ -249,7 +266,9 @@ macro_rules! text_config {
             fn supports_image_training(&self) -> bool { self.decoder.image_model.is_some() }
         )?
         fn preview<'a>(&'a self, source: SourceArchive<'a>, device: Device, options: ModelLoadOptions, format: KvFormat) -> $crate::model::ModelFuture<'a, $crate::ModelPreview> {
-            Box::pin($crate::model::text::TextLoad::preview::<$model>(self.clone(), source, device, options, format))
+            Box::pin($crate::model::text::TextLoad::preview::<$model>(
+                self.clone(), source, device, options, format, self.layer_count(), self.decoder.tie_word_embeddings,
+            ))
         }
         fn load<'a>(&'a self, source: SourceArchive<'a>, device: Device, options: ModelLoadOptions, format: KvFormat) -> $crate::model::ModelLoadFuture<'a> {
             $crate::model::text::TextLoad::auto::<$model>(self.clone(), source, device, options, format)

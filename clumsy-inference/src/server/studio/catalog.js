@@ -16,7 +16,10 @@ const Catalog = () => {
     inspection: null,
     preview: null,
     checkedModel: null,
-    checkFailure: '',
+    failedCheck: null,
+    get checkFailure() {
+      return this.failedCheck?.placement === this.placementKey ? this.failedCheck.message : '';
+    },
     overrides: {},
     checkedPlacement: null,
     advQuery: '',
@@ -242,7 +245,7 @@ const Catalog = () => {
     get inspectionNote() {
       return this.inspection?.error || this.inspection?.capabilities?.architecture || '';
     },
-    async review(m, back = '') {
+    async review(m, back = '', editPlacement = false) {
       const ticket = ++revision;
       const key = sourceKey(m);
       this.candidate = { kind: 'model', family: m.name, cached: m.saved, ...m, key };
@@ -263,6 +266,7 @@ const Catalog = () => {
       const model = m.id && !m.saved && m.origin === 'hub' ? 'https://huggingface.co/' + m.source : modelRef(m);
       const draft = drafts.get(key);
       const values = draft?.model === model ? copyJson(draft) : { model, overrides: {} };
+      if (editPlacement) values.overrides.placement = this.server.configuration.requested.placement;
       if (values.overrides.placement !== undefined) {
         const placement = values.overrides.placement;
         delete values.overrides.placement;
@@ -282,6 +286,9 @@ const Catalog = () => {
         this.preview = preview;
         this.mountText(values, preview.form_values);
         await this.inspectText();
+        if (editPlacement && ticket === revision && this.reviewingActive && await this.checkModel(this.loadRequest()) && this.plCount) {
+          this.advChoosePlacement('visual');
+        }
       } catch (error) {
         if (ticket === revision) {
           if (!this.preview) this.mountText(values, {});
@@ -335,9 +342,14 @@ const Catalog = () => {
     textEdited() {
       this.checkedPlacement = null;
       this.checkedModel = null;
-      this.checkFailure = '';
+      this.failedCheck = null;
       this.advMessage = '';
       this.overrides = copyJson(form.draft.values);
+      const o = this.overrides.overrides;
+      const source = JSON.stringify([this.acquisitionFields(), this.overrides.images, o?.device,
+        o?.weight_streaming, o?.spec_type, o?.spec_draft_model, o?.weight_block_mib]);
+      if (this.plSource !== source) this.clearPlan();
+      this.plSource = source;
       drafts.set(this.candidate.key, this.overrides);
       if (inspected !== JSON.stringify(this.acquisitionFields())) {
         this.inspection = null;
@@ -441,13 +453,15 @@ const Catalog = () => {
       try {
         const result = await api('/api/models/preview', post(body));
         if (!current()) return false;
+        this.setPlan(result);
+        if (result.memory_error) throw new Error(result.memory_error + ' ' + this.tr('Current free memory includes no credit for unloading an active model.'));
         this.checkedModel = result;
-        this.checkFailure = '';
+        this.failedCheck = null;
         return true;
       } catch (error) {
         if (!current()) return false;
         this.checkedModel = null;
-        this.checkFailure = error.message;
+        this.failedCheck = { placement, message: error.message };
         throw error;
       }
     },
@@ -471,6 +485,7 @@ const Catalog = () => {
         if (save) {
           body.generation ||= form.draft.resolved.generation;
           if (!body.generation) throw new Error(this.tr('Set temperature and top p before saving defaults.'));
+          if (this.placementEnabled && !(await this.checkModel(body))) return;
         }
         const result = await api('/api/models/' + (save ? 'defaults' : 'resolve'), post(body));
         if (ticket !== revision || draft !== this.overrides) return;
@@ -484,7 +499,7 @@ const Catalog = () => {
         }
         await this.inspectText();
         if (save || ticket !== revision || draft !== this.overrides || placement !== this.placementKey) return;
-        if ((this.inspection?.availability === 'available' || this.needsComponentCheck(body, result.form_values)) && !(await this.checkModel(body))) return;
+        if ((this.inspection?.availability === 'available' || this.needsModelCheck(body, result.form_values)) && !(await this.checkModel(body))) return;
         this.checkedPlacement = placement;
       } catch (error) {
         if (ticket === revision && draft === this.overrides && placement === this.placementKey) this.report(error);
@@ -495,7 +510,8 @@ const Catalog = () => {
     saveOnly() {
       return this.commit(false);
     },
-    needsComponentCheck(body, resolved) {
+    needsModelCheck(body, resolved) {
+      if (this.placementEnabled || (this.advRaw && this.inspection?.availability === 'available')) return true;
       const o = resolved.overrides;
       return this.candidate.saved && (!body.adapter || localSource(body.adapter)) &&
         (body.adapter || o.spec_draft_model || o.spec_type?.startsWith('draft-'));
@@ -516,8 +532,10 @@ const Catalog = () => {
         // and use the library name only for the default public model ID.
         const localFolder = this.needsAlias && m.origin === 'local' && acquisition.subfolder;
         if (body && localFolder) body.served_model_name ??= '@' + alias + (body.adapter ? '+' + body.adapter : '');
+        const ticket = revision, draft = this.overrides, placement = this.placementKey;
         const reviewed = body && (await api('/api/models/resolve', post(body))).form_values;
-        if (body && this.needsComponentCheck(body, reviewed) && !(await this.checkModel(body))) return;
+        if (ticket !== revision || draft !== this.overrides || placement !== this.placementKey) return;
+        if (body && this.needsModelCheck(body, reviewed) && !(await this.checkModel(body))) return;
         if (direct) {
           m = { ...m, direct: true };
           if (!m.saved && m.origin === 'hub' && !request.offline) {

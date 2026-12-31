@@ -34,8 +34,26 @@ pub(super) async fn preview_model(
         let adapter_info = profile.adapter_info(adapter.as_ref());
         let source = PretrainedSource::from_source(profile.selection.checkpoint(progress)).await?;
         let policy = text_policy(&profile, source.config(), adapter)?;
+        let visual = source.config().capabilities().resident_placement
+            && policy.weight_streaming.is_none()
+            && profile.placement.fully_resident();
         let plan = source.model_load_plan(policy).await?;
-        let mut preview = json!(plan.preview(profile.options.device.open()?).await?);
+        let result = plan.preview(profile.options.device.open()?).await?;
+        let denial = result.memory_admission.as_ref().and_then(|r| r.require().err());
+        let mut preview = json!(result);
+        preview["memory_error"] = json!(denial.map(|error| error.to_string()));
+        preview["profile"] = json!(profile.placement);
+        preview["visual"] = json!(visual);
+        preview["eligible_devices"] = if visual {
+            controller
+                .discovery
+                .selectors()
+                .iter()
+                .map(|d| json!(d.to_string()))
+                .collect()
+        } else {
+            json!([profile.options.device.to_string()])
+        };
         preview["adapter"] = json!(adapter_info);
         Ok::<_, anyhow::Error>(preview)
     }

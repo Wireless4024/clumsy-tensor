@@ -471,6 +471,12 @@ pub struct RetainedPeer {
 #[derive(Debug, serde::Serialize)]
 pub struct ModelPreview {
     pub draft: crate::DraftHeadInfo,
+    pub layer_count: usize,
+    pub tied_embeddings: bool,
+    /// Streaming clusters are scheduled during loading and have no resident preview.
+    pub placement: Option<clumsy_nn::ResolvedPlacement>,
+    /// A denied snapshot still includes routes so callers can redistribute weights.
+    pub memory_admission: Option<clumsy_nn::resource::Report>,
 }
 
 impl ModelLoadPlan {

@@ -1578,14 +1578,14 @@
       </label>
       <p class="hint" x-show="advPlaceMode === 'visual'" x-text="tr('Use the visual editor below or copy its rules into JSON.')"></p>
       <button type="button" class="text-btn" @click="advUseVisual" x-show="advPlaceMode !== 'raw'" :disabled="!plCount" x-text="tr('Copy visual rules to JSON')"></button>
-      <p class="hint" x-show="!plCount && !advRaw" x-text="tr('Load this model to discover layer groups. You can also edit placement JSON.')"></p>
+      <p class="hint" x-text="plInfo"></p>
       <p class="hint" x-show="advPlaceMode === 'inherit' && !advSavedProfile" x-text="tr('No saved profile. The loader will use its default device.')"></p>
       <pre class="eng-json" x-show="advPlaceMode === 'inherit' && advSavedProfile" x-text="advSavedJSON"></pre>
       <label class="field" x-show="advPlaceMode === 'raw'">
         <span>clumsy.placement.v1</span>
         <textarea rows="10" class="eng-code" x-model="advJson" spellcheck="false"></textarea>
       </label>
-      <p class="hint" x-show="advHasProfile" x-text="tr('The profile takes priority over visual rules. Only the loader can resolve every group and memory policy.')"></p>
+      <p class="hint" x-show="advHasProfile" x-text="tr('Check settings before switching to visual placement. Visual edits replace exact routes, not budgets or other rules.')"></p>
     </details>
   </div>
   <div class="eng-actions">
@@ -1673,11 +1673,14 @@
   <button type="button" class="btn compact" :disabled="!connected || pending || resolving" @click="advValidate" x-text="tr('Check compatibility')"></button>
   <p class="hint wrap" x-show="advChecked" x-text="componentSummary"></p>
 </div>
-<details class="pl-editor" x-show="!advRaw" x-ref="placementDetails">
+<details class="pl-editor" x-ref="placementDetails">
   <summary><span x-text="tr('Device placement')"></span><span class="pl-summary" x-text="plSummary"></span></summary>
   <label class="check"><input type="checkbox" x-model="placementEnabled" @change="placementMode($event)" :disabled="!plCount && !placementEnabled"><span x-text="tr('Assign layers and groups to devices')"></span></label>
-  <p class="hint" x-show="!plCount" x-text="tr('Load this model to discover layer groups. You can also edit placement JSON.')"></p>
-  <p class="hint" x-show="!placementEnabled" x-text="tr('By default, all groups run on the selected device.')"></p>
+  <template x-for="g in fixedRoutes" :key="g.id"><div class="rt-route"><span x-text="g.id"></span><strong x-text="g.device"></strong></div></template>
+  <p class="hint" x-text="plInfo"></p>
+  <button type="button" class="btn compact" :disabled="resolving || pending" @click="advValidate" x-text="tr('Check placement')"></button>
+  <p class="hint caution" role="alert" x-show="checkFailure" x-text="checkFailure"></p>
+  <p class="hint" x-show="advChecked && plPlan" x-text="plMemory"></p>
   <div class="pl-quick">
       <button type="button" class="btn compact" @click="plQuick('host')" :disabled="!plCanHost"><svg class="icon" aria-hidden="true"><use href="#i-Cpu"></use></svg><span x-text="tr('Embedding on CPU')"></span></button>
       <button type="button" class="btn compact" @click="plQuick('split')" :disabled="!plCanPair"><svg class="icon" aria-hidden="true"><use href="#i-Columns2"></use></svg><span x-text="tr('Split across GPUs')"></span></button>
@@ -1686,7 +1689,6 @@
   <p class="hint" x-show="!plCanPair || !plCanHost" x-text="tr('Mixed placement needs a host, two accelerators and at least two layers.')"></p>
   <div x-show="placementEnabled && plCount">
     <p class="hint" x-text="tr('CPU placement runs the group on the host. Disk and host caching are separate settings.')"></p>
-    <p class="hint" x-show="plOwners.length > 1" x-text="tr('The loader checks whether this model supports multiple devices.')"></p>
     <div class="pl-heading"><b x-text="tr('Decoder layers')"></b><small x-text="plCount"></small></div>
     <div class="pl-strip" aria-hidden="true">
       <template x-for="segment in plSegments" :key="segment.id">
@@ -1700,7 +1702,7 @@
         <span aria-hidden="true">–</span>
         <input type="number" step="1" :min="plFrom(i)" :max="plMax(i)" :value="r.to" :disabled="i === plRanges.length - 1" @change="plEnd(i,$event)" @keydown.enter.prevent="plEnd(i,$event)" :aria-label="tr('Last layer in range') + ' ' + (i+1)">
         <select :aria-label="tr('Device for layer range') + ' ' + (i+1)" :value="r.owner" @change="plRoute(i,$event)">
-          <template x-for="deviceOption in plDeviceOptions" :key="deviceOption.id"><option :selected="deviceOption.id===r.owner" :value="deviceOption.id" x-text="plCaption(deviceOption)"></option></template>
+          <template x-for="deviceOption in plOptions" :key="deviceOption.id"><option :selected="deviceOption.id===r.owner" :value="deviceOption.id" x-text="plCaption(deviceOption)"></option></template>
         </select>
         <button type="button" class="icon-btn" :disabled="!plCanSplit(i)" @click="plSplit(i)" :title="tr('Split range')" :aria-label="tr('Split range') + ' ' + (i+1)"><svg class="icon" aria-hidden="true"><use href="#i-Plus"></use></svg></button>
         <button type="button" class="icon-btn" :disabled="plRanges.length === 1" @click="plMerge(i)" :title="tr('Merge range')" :aria-label="tr('Merge range') + ' ' + (i+1)"><svg class="icon" aria-hidden="true"><use href="#i-Minus"></use></svg></button>
@@ -1711,7 +1713,7 @@
       <label class="pl-group">
         <span><span x-text="tr(g.title)"></span><small x-text="g.path"></small></span>
         <select :value="g.owner" :disabled="g.linked === true" @change="plGroup(g.id,$event)" :aria-label="tr(g.title)">
-          <template x-for="deviceOption in plDeviceOptions" :key="deviceOption.id"><option :selected="deviceOption.id===g.owner" :value="deviceOption.id" x-text="plCaption(deviceOption)"></option></template>
+          <template x-for="deviceOption in plOptions" :key="deviceOption.id"><option :selected="deviceOption.id===g.owner" :value="deviceOption.id" x-text="plCaption(deviceOption)"></option></template>
         </select>
       </label>
     </template>
@@ -1726,7 +1728,6 @@
     <p class="hint caution" role="alert" x-show="placementError()" x-text="placementError()"></p>
     <details class="pl-profile">
       <summary x-text="tr('Placement profile preview')"></summary>
-      <p class="hint" x-text="tr('Group paths come from the loaded model.')"></p>
       <pre x-text="plJSON"></pre>
       <button type="button" class="text-btn" @click="plExport"><svg class="icon" aria-hidden="true"><use href="#i-Download"></use></svg><span x-text="tr('Download JSON draft')"></span></button>
     </details>

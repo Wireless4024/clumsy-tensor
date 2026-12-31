@@ -249,6 +249,12 @@ active model. Use resident weights, non-FP8 KV and no host/disk KV backing to
 draft. Check `configuration.effective.draft` and `.adapter` in `/api/status`, not
 the requested settings, to see the loaded head, proposal cap and LoRA details.
 
+Use **Check placement** on a local model before editing routes. Resident
+SmolLM3 accepts layer ranges and indivisible groups on discovered devices;
+Qwen3.5 and Gemma 4 keep one owner. Inspect `memory_error` in the preview,
+then compare `configuration.effective.placement` after load. The preview
+does not free the running model or reserve memory for the next one.
+
 A saved PEFT LoRA adapter is a per-load option: `serve MODEL --adapter SOURCE`, or
 `adapter` in a management load. It is applied unmerged, registers as
 `<model>+<adapter>` unless named, and is refused by name when it cannot be applied

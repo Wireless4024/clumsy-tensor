@@ -55,8 +55,15 @@ or Host with a zero host budget, non-FP8 KV and resident weights. **Check
 compatibility** shows the selected head's proposal capacity and adapter details
 for available files. **Runtime** reports what actually loaded; a loaded head
 does not mean every request drafts. See [drafted rounds](../models/decoding.md#drafted-rounds).
-**Edit placement** in Runtime uses the loaded model's actual groups. You can also
-supply a placement profile as JSON before loading.
+
+Open **Device placement** and choose **Check placement** with the checkpoint
+available locally. For resident SmolLM3, enable **Assign layers and groups to
+devices**. Split the numbered ranges and move the embedding and output head
+together. Check again to see routing or budget errors before loading. Single-owner
+models use the selected device; streamed weights have no visual split. You can
+check a custom JSON profile first and switch to visual placement without losing
+its budgets, block layout or kind/prefix rules. **Runtime** shows the admitted
+groups after loading. **Edit placement** starts from the active routing policy.
 
 - **Use inherited value** omits a field. Uncheck it to override a value. Available
   resets follow the [configuration schema](serving.md#start-idle-and-manage-models).

@@ -279,6 +279,37 @@ async function main() {
     assert.equal(await dialog.locator('.schema-section:visible').count(), 1);
     await page.locator('#text-overrides-max_host_bytes-inherit').check();
     await search.fill('');
+    // A real, as-yet-unloaded checkpoint supplies the routes, including its
+    // indivisible embedding/head. A JSON policy can be edited without losing caps.
+    const jsonPanel = dialog.getByText('Placement profile · JSON', { exact: true });
+    const copyRules = button('Copy visual rules to JSON', dialog);
+    await jsonPanel.click();
+    const source = dialog.getByRole('combobox', { name: 'Placement source' });
+    await source.selectOption('raw');
+    const profile = { format: 'clumsy.placement.v1', host_cache_bytes: 32768, staging_bytes: 1048576,
+      weight_blocks: { fixed: 32768 }, default_compute: 'cpu', weight_budgets: { cpu: 65536 },
+      rules: [{ select: { kind: 'tied_embedding' }, compute: 'cpu', residency: 'resident' }] };
+    const checkProfile = async (value) => {
+      await dialog.locator('[x-model=advJson]').fill(JSON.stringify(value));
+      await button('Check settings', dialog).click();
+      await wait(() => !Alpine.$data(document.body).resolving);
+    };
+    await checkProfile({ ...profile, rules: [{ select: { group: 'lm_head.weight' }, compute: 'cpu' }] });
+    assert.match(await page.evaluate(() => Alpine.$data(document.body).checkFailure), /unmatched placement selector/);
+    assert(await button('Load for chat', dialog).isDisabled());
+    await checkProfile({ ...profile, weight_budgets: { cpu: 1 } });
+    assert.match(await page.evaluate(() => Alpine.$data(document.body).checkFailure), /budget/i);
+    await checkProfile(profile);
+    const plan = await page.evaluate(() => Alpine.$data(document.body).checkedModel);
+    assert(plan.visual && plan.tied_embeddings && plan.memory_admission.accepted);
+    assert(plan.eligible_devices.includes('cpu'));
+    assert.equal((await status()).ready, false);
+    await source.selectOption('visual');
+    await dialog.locator('[x-ref=placementDetails] > summary').click();
+    await button('Check placement', dialog).click();
+    await wait(() => Alpine.$data(document.body).advChecked);
+    assert.equal(await button('Split across GPUs', dialog).isDisabled(), plan.eligible_devices.length < 3 || plan.layer_count < 2);
+    await jsonPanel.click();
     await button('Load for chat', dialog).click();
     await wait(() => Alpine.$data(document.body).server.ready);
     assert.equal(posts.find((p) => p.path === '/api/library').body.subfolder, 'small');
@@ -287,6 +318,10 @@ async function main() {
     assert.equal(load.generation, undefined);
     assert.equal(load.overrides.max_seq_len, undefined);
     const loaded = await status();
+    assert.deepEqual(loaded.configuration.effective.placement.groups, plan.placement.groups);
+    assert.deepEqual(load.overrides.placement.rules[0], profile.rules[0]);
+    for (const key of ['weight_blocks', 'weight_budgets', 'host_cache_bytes', 'default_compute', 'staging_bytes'])
+      assert.deepEqual(load.overrides.placement[key], profile[key]);
     assert.equal(loaded.model, '@models');
     assert.equal(loaded.configuration.requested.offline, true);
     assert.equal(loaded.configuration.requested.settings.source.subfolder, 'small');
@@ -434,30 +469,29 @@ async function main() {
     await button(parent + ' · main', dialog).click();
     await wait(() => !Alpine.$data(document.body).resolving);
     await dialog.getByText('Advanced configuration', { exact: true }).click();
-    const jsonPanel = dialog.getByText('Placement profile · JSON', { exact: true });
-    const copyRules = button('Copy visual rules to JSON', dialog);
     await jsonPanel.click();
     assert(await copyRules.isDisabled());
     await jsonPanel.click();
     await close();
     await nav('Runtime');
     await button('Edit placement').click();
-    await input('placementEnabled').check();
+    await wait(() => Alpine.$data(document.body).placementEnabled);
     await dialog.getByText('Advanced configuration', { exact: true }).click();
     await button('Check settings', dialog).click();
     await wait(() => Alpine.$data(document.body).advChecked);
     const placement = posts.findLast((p) => p.path === '/api/models/resolve').body.overrides.placement;
-    assert.equal(placement.rules.length, (await status()).configuration.effective.placement.groups.length);
-    await input('placementEnabled').uncheck();
-    assert.equal(await page.evaluate(() => Alpine.$data(document.body).advChecked), false);
+    assert.deepEqual(placement.rules, load.overrides.placement.rules);
     await jsonPanel.click();
     assert(await copyRules.isEnabled());
+    await input('placementEnabled').uncheck();
+    assert.equal(await page.evaluate(() => Alpine.$data(document.body).advChecked), false);
+    await source.selectOption('visual');
     await setField(page, 'text-overrides-revision', 'other');
-    assert(await copyRules.isDisabled());
+    assert.equal(await page.evaluate(() => Alpine.$data(document.body).plCount), 0);
     await setField(page, 'text-overrides-revision', 'main');
-    assert(await copyRules.isEnabled());
+    assert.equal(await page.evaluate(() => Alpine.$data(document.body).plCount), 0);
     await setField(page, 'text-overrides-subfolder', 'sibling');
-    assert(await copyRules.isDisabled());
+    assert.equal(await page.evaluate(() => Alpine.$data(document.body).plCount), 0);
     await jsonPanel.click();
     await close();
     const sidebar = page.locator('nav');
@@ -545,6 +579,7 @@ async function main() {
     assert.equal(applied.requested.settings.spec_draft_n_max, 4);
     await nav('Runtime');
     await button('Edit placement').click();
+    await wait(() => !Alpine.$data(document.body).resolving);
     await dialog.locator('[x-ref=specPanel][open]').waitFor();
     await proposals.fill('5');
     await proposals.blur();

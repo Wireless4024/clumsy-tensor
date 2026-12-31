@@ -1329,6 +1329,18 @@ and module count. On successful load, compare `configuration.requested` with
 `configuration.effective.draft` and `.adapter` in `/api/status`. The settings
 in the profile retain selection policy, including `auto` and unset limits.
 
+The declaration also returns `layer_count`, `tied_embeddings`, the resolved
+policy `profile`, and `placement` with the actual group IDs, owners and weight
+bytes. `visual` allows independent resident group assignment on the listed
+`eligible_devices`. Otherwise the selector names the primary device; `model`
+is a single-owner alias. Routing and weight-budget errors return 400. For
+resident loads `memory_admission` checks declared weights, staging and lane
+state. A phase shortfall returns the plan with `accepted: false` and a
+`memory_error` so the user can redistribute work. The snapshot does not reserve
+memory, predict the effect of unloading, or include undeclared workspace.
+Streaming does not preview a resident placement or admission. Compare the
+actual `configuration.effective.placement` in `/api/status` after loading.
+
 ```sh
 curl --fail http://127.0.0.1:8000/api/models/resolve \
   -H 'Content-Type: application/json' \
