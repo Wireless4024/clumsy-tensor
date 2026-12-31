@@ -958,10 +958,9 @@ Beyond the
 [native build prerequisites](../getting-started/scientific-examples.md#native-build-prerequisites),
 that takes the CUDA toolkit's assembler, device math library and `cublasLt.h`
 for NVIDIA, from CUDA 12.9 or later so that the assembler reads PTX 8.8, or
-ROCm's device bitcode and the hipBLASLt library for AMD. The
-[development containers](../getting-started/devcontainers.md#choose-a-variant-in-the-editor)
-`Dockerfile.nvidia`, `Dockerfile.amdgpu` and `Dockerfile.full` already hold
-them.
+ROCm's device bitcode and the hipBLASLt library for AMD. For these BLAS
+commands, choose [`Dockerfile.full`](../getting-started/devcontainers.md#choose-a-variant-in-the-editor).
+The single-vendor images build Clumsy kernels but omit the vendor BLAS packages.
 
 On NVIDIA, where the environment helper needs the builder once:
 

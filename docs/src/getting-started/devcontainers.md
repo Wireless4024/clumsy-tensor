@@ -28,14 +28,14 @@ are needed. The choices are:
 | Dockerfile | Included tools | GPU `runArgs` |
 | --- | --- | --- |
 | [Dockerfile](https://github.com/Wireless4024/clumsy-tensor/blob/main/.devcontainer/Dockerfile) **(default)** | Ubuntu 24.04, pinned Rust, LLVM 23 SDK and shared host tools | Leave the GPU lines commented for CPU execution and host source analysis |
-| [Dockerfile.nvidia](https://github.com/Wireless4024/clumsy-tensor/blob/main/.devcontainer/Dockerfile.nvidia) | CPU tools, LLVM 23 SDK, CUDA 13.3.1 development SDK | Uncomment `--gpus=all` |
-| [Dockerfile.amdgpu](https://github.com/Wireless4024/clumsy-tensor/blob/main/.devcontainer/Dockerfile.amdgpu) | AMD's ROCm 7.2.4 development image, shared tools, LLVM 23 SDK, hipBLASLt and `rocprofv3` | Uncomment `--device=/dev/kfd` and `--device=/dev/dri` |
-| [Dockerfile.full](https://github.com/Wireless4024/clumsy-tensor/blob/main/.devcontainer/Dockerfile.full) | Both GPU SDKs, including `rocprofv3`, LLVM 23 SDK and shared native tools | Enable only the devices available on your host; leave commented for compiler-only work |
+| [Dockerfile.nvidia](https://github.com/Wireless4024/clumsy-tensor/blob/main/.devcontainer/Dockerfile.nvidia) | CPU tools plus CUDA 13.3.1 base and `cuda-nvcc-13-3` for `ptxas` and libdevice | Uncomment `--gpus=all` |
+| [Dockerfile.amdgpu](https://github.com/Wireless4024/clumsy-tensor/blob/main/.devcontainer/Dockerfile.amdgpu) | CPU tools plus ROCm 7.2.4 HIP runtime, `rocminfo` and device bitcode | Uncomment `--device=/dev/kfd` and `--device=/dev/dri` |
+| [Dockerfile.full](https://github.com/Wireless4024/clumsy-tensor/blob/main/.devcontainer/Dockerfile.full) | CUDA development image plus ROCm development tools, including `hipcc`, cuBLASLt, hipBLASLt and `rocprofv3` | Enable only the devices available on your host; leave commented for compiler-only work |
 
-The native variants need enough Docker-host storage for vendor SDKs, package
-downloads and unpacked image layers. Check available space before choosing one.
-The CPU default keeps those vendor SDKs out of the image while retaining the
-host LLVM tools.
+Choose a single-vendor image to build and run Clumsy's Rust kernels, including
+[vendor math](../backends/vendor-math.md). Choose `full` for both backends or
+for the optional `cublaslt` and `hipblaslt` GEMM paths. Those BLAS libraries
+are separate from the bitcode used by `vendor-math` and take much more space.
 
 For example, NVIDIA development selects:
 
@@ -43,7 +43,7 @@ For example, NVIDIA development selects:
 "build": {
   "dockerfile": "Dockerfile.nvidia",
   "context": "..",
-  "args": { "INSTALL_TEST_REFERENCES": "true" }
+  "args": { "INSTALL_TEST_REFERENCES": "false" }
 },
 "runArgs": [
   "--gpus=all",
@@ -124,22 +124,23 @@ All variants also provide:
 
 - The matching LLVM 23 development set, libclang, Polly and compression libraries.
   `TABLEGEN_230_PREFIX`, `LIBCLANG_PATH` and `LLVM_CONFIG` select this SDK.
-  ROCm variants keep their bundled LLVM separate.
+  The full image keeps ROCm's own LLVM separate.
 - CMake, GDB and the MPFR reference library.
 
-The native variants add their selected GPU SDKs and Rust's `llvm-bitcode-linker`
-component. CUDA variants also install the NVPTX target. AMD builds rebuild
-`core`/`alloc` through the dedicated kernel builder. ROCm variants include
-hipBLASLt for the optional `hipblaslt` GEMM path. The AMD-only image starts from
-[AMD's official development image](https://hub.docker.com/r/rocm/dev-ubuntu-24.04),
-with its `rocm-dev` dependencies already installed. The combined image starts
-from NVIDIA's CUDA image and adds selected ROCm packages through AMD's repository.
+The native variants install Rust's `llvm-bitcode-linker`. CUDA builds use the
+NVPTX target and NVIDIA's assembler. AMD builds rebuild `core` and `alloc` and
+link ROCm device bitcode with LLVM 23. The AMD-only image installs
+`hip-runtime-amd` and `rocm-device-libs` on Ubuntu, not a second C++ toolchain.
 
-`full` means both GPU development stacks. Additional tools inherited from vendor
-bases can differ. Follow the relevant workflow for profilers, Zig, sccache or
-mdBook. The optional Python reference environment is described below. The CPU default supplies host build-script
-generation, including TableGen, and supports the scoped CPU examples. Select a
-native variant when the task needs its CUDA or ROCm compilation tools.
+Rust builds with `hip` use Clumsy's checked-in bindings by default. For HIP C++,
+[HIP profiling](../development/hip-debugging.md) or regenerating the HIP bindings
+with `hip,vendor-header`, select `full` and rebuild. To regenerate the hipBLASLt
+bindings too (`hipblaslt,vendor-header`), install `hipblaslt-dev` in `full`.
+
+For [CUDA profiling](../development/cuda-debugging.md), the `profiling` feature
+needs NVTX headers; NVIDIA's `cuda-nvtx-13-3` package supplies them. Install the
+profiler for your target separately. Selecting a GPU image does not grant
+profiling permissions.
 
 The Docker build installs tools only. Source is mounted by the editor or
 `docker run`; no model downloads, Cargo dependency builds or kernel catalogue
@@ -150,9 +151,9 @@ It excludes local credentials, model data, `target/` and Git history.
 
 ## Optional test-reference environment
 
-All four Dockerfiles default `INSTALL_TEST_REFERENCES` to `false`; the editor
-configuration sets it to `"true"`. Change that build argument to opt out on the
-next rebuild. For a plain Docker build, opt in with:
+Python references are off by default in the editor and all four Dockerfiles.
+For fixture generation or PyTorch comparisons, set `build.args.INSTALL_TEST_REFERENCES`
+to `"true"` in `devcontainer.json` and rebuild, or pass it to Docker:
 
 ```sh
 docker build -f .devcontainer/Dockerfile.nvidia \
@@ -427,16 +428,25 @@ without launching GPU work:
 cargo check --locked -j 2 -p clumsy-gpu-intrinsics
 ```
 
+To test kernel compilation without a GPU, run the command for your image
+(both in `full`). These compile a single `f32` exponential with vendor math,
+including the CUDA assembler or AMD linker step:
+
+```sh
+cargo xtask cuda --family unary --sm 89 --ptx 8.8 --features kernel-exp,dtype-f32,vendor-math
+cargo xtask amdgpu --family unary --gfx gfx1201 --wave 32 --features kernel-exp,dtype-f32 --vendor-math
+```
+
 With a native image, check device visibility with `nvidia-smi` or `rocminfo` in a
 container started with the appropriate `runArgs`. Check that the GPU is idle
 before running the [CUDA](../backends/cuda.md) or [HIP](../backends/hip.md) native
 smoke workloads.
 A driver listing or a successful host compile does not establish kernel execution.
 
-The SDK defaults are the existing Ubuntu 24.04/CUDA 13.3.1/ROCm 7.2.4 combination.
-`BASE_IMAGE` can override the base. `ROCM_VERSION` selects both the official AMD
-image tag and its package repository in AMD-only builds, and the AMD package
-repository in full builds. Keep overrides compatible with
+`ROCM_VERSION` selects AMD's package repository in both AMDGPU and full builds.
+`BASE_IMAGE` can override the base. The NVIDIA-only image expects NVIDIA's
+APT repository and `CUDA_VERSION`; the full image expects the CUDA development
+tools preinstalled. Keep overrides compatible with
 Ubuntu 24.04 and the project's [LLVM 23 requirement](installation.md#llvm-23-build-host).
 APT packages are resolved when building; the Dockerfiles are version selections,
 not immutable package snapshots. Validate an actual image before publishing it.

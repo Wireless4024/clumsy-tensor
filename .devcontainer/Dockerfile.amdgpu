@@ -1,12 +1,11 @@
 # syntax=docker/dockerfile:1
 # Build from the repository root; the source checkout is mounted at runtime.
-ARG ROCM_VERSION=7.2.4
-ARG BASE_IMAGE=rocm/dev-ubuntu-24.04:${ROCM_VERSION}
+ARG BASE_IMAGE=ubuntu:24.04
 FROM ${BASE_IMAGE}
 
 ARG USER_UID=1000
 ARG USER_GID=1000
-ARG ROCM_VERSION
+ARG ROCM_VERSION=7.2.4
 COPY .devcontainer/scripts/ /usr/local/share/clumsy-dev/
 COPY .devcontainer/sshd_config /usr/local/share/clumsy-dev/sshd_config
 RUN bash /usr/local/share/clumsy-dev/install-system.sh amdgpu "$ROCM_VERSION" "$USER_UID" "$USER_GID"

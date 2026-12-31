@@ -20,10 +20,13 @@ fi
 if [[ "$variant" == nvidia || "$variant" == full ]]; then
     rustup target add --toolchain "$toolchain" nvptx64-nvidia-cuda
     ptxas --version
+    test -r /usr/local/cuda/nvvm/libdevice/libdevice.10.bc
 fi
 if [[ "$variant" == amdgpu || "$variant" == full ]]; then
     # AMDGCN builds rebuild core/alloc; there is no prebuilt std target to install.
     rustc "+$toolchain" -vV | rg '^LLVM version: 23\.'
+fi
+if [[ "$variant" == full ]]; then
     /opt/rocm/bin/hipcc --version
 fi
 rustc "+$toolchain" -vV
