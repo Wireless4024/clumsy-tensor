@@ -390,48 +390,56 @@ to 64). Read stdout as JSON lines, with slices in slot order:
 
 ## Qwen3.5 text on stages
 
-To put consecutive decoder layers on different devices, launch **one gang**
-with one process per rank. For `R ≥ 2` ranks use `MeshShape::new(1, R, 1)`:
-one replica and one tensor slice. Keep `Training` for [one stage](#qwen35-text-on-slices).
+Use `Pipeline` to put consecutive ranges of decoder layers on `R ≥ 2`
+stages. Launch **one process per coordinate** of `MeshShape::new(D, R, T)`.
+For example, for two replicas, two stages and two tensor slices, launch two
+gangs of four processes. Gang `d` runs replica `d`; slot `r * T + t` runs
+stage `r`, slice `t`. Keep `Training` for [one stage](#qwen35-text-on-slices).
 Use dense HF text weights and an **untied** head. The embedding belongs
 to partition 0; the final norm, head and loss belong to the last partition.
-Tied weights are refused before loading even if both partitions are local.
+Ties and `q8_frozen_rows` are refused before loading.
 
 Choose `PipelineCuts.schedule` from `clumsy_nn::mesh::PipelineSchedule`.
-With `M = ceil(samples / microbatch)`:
+Give each replica the same number of sequences: `samples` is the global
+window size, divisible by `D`. `microbatch` limits each **local** forward.
+The schedule runs `M = ceil((samples / D) / microbatch)` microbatches.
 
-| Schedule | Layer partitions | Owners in layer order for two ranks | Window |
+| Schedule | Layer partitions | Stages in layer order for `R = 2` | Supported cuts |
 | --- | ---: | --- | --- |
-| `OneFOneB` | `R` | 0 → 1 | Any `M ≥ 1`, including `M < R` |
-| `DualPipeV` | `2R` | 0 → 1 → 1 → 0 | `M ≥ 2R`; for a shorter window explicitly use a 1F1B cut instead |
+| `OneFOneB` | `R` | 0 → 1 | `M ≥ 1`, including `M < R`. Combine stages with replicas, slices or both. |
+| `DualPipeV` | `2R` | 0 → 1 → 1 → 0 | `M ≥ 2R`, `D = T = 1`, no matrix cut. Its split backward needs whole local updates. |
 
 The number of microbatches times the number of legs (one or two) must fit
-in `u32` for the transfer keys.
+in `u32` for the transfer keys. Unsupported cuts fail at declaration; a short
+or multi-axis window needs an explicit 1F1B cut, not a silent fallback.
 
 1. Give [`Pipeline::declare`](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/src/qwen/qwen3_5/mesh/pipeline.rs)
-   the same config, `FullRank` selection and `PipelineCuts` in every process.
+   the same config, `PipelineCuts`, `Slices` and `Weights` in every process.
+   Use the [same four slice maps, selection and matrix ownership options](#qwen35-text-on-slices)
+   as on one stage. Use `PieceMap::whole` for each map when `T = 1`.
    `boundaries` lists the first layer of each partition after partition 0.
    Use strictly increasing indices inside the stack, one fewer than the
    partition count. For six layers, `&[3]` gives each rank three layers in
    1F1B. With DualPipeV, `&[1, 3, 5]` gives `0..1` and `5..6` to rank 0,
    `1..3` and `3..5` to rank 1. No second copy of the decoder is loaded.
-   `samples` counts full sequences in one optimizer window; `microbatch`
-   limits each forward; `length` includes masked tokens. All three are positive.
+   `length` counts tokens per sequence, including masked tokens. All sizes are positive.
 2. Declaration agrees on each partition's row, including a separate row
    for a shorter last microbatch. `load` reads only local weights. Use `plan()`
    for `AdamW::for_mesh` and `Trainer::step`, `samples()` with axis 0 for
    `Trainer::new` or `Trainer::resume`, then start the `World`.
 3. Inside `step`, call `pipeline.run(at, data, gpu_gradient_budget, observe)`.
    `data` is `[tokens, labels]`, each `Some(&tensor)` at its owner and
-   `None` elsewhere. Supply the whole window's `[samples, length]` U24
-   tokens at the embedding and unshifted U24 labels at the loss (both on
-   rank 0 with DualPipeV). The loss seeds each sequence with `1 / samples`
-   **once**, including the short final microbatch. Local gradients
+   `None` elsewhere. Supply **this replica's** `[samples / D, length]` U24
+   tokens at the embedding and unshifted U24 labels at the loss, on every
+   slice (both inputs at rank 0 with DualPipeV). Use `at.samples()` to pick
+   the sequences. The trainer counts one loss per replica and seeds each
+   sequence once with the reciprocal of the participating sample count,
+   including the short final microbatch. Local gradients
    accumulate on the compute device; the [budget](#what-the-driver-settles)
    applies to completed gradients held for the one verdict after drain.
 
 `OneFOneB` fills the pipeline, alternates a forward with the oldest pending
-backward, then drains. With three sequences in batches of two and one:
+backward, then drains. With three sequences per replica in batches of two and one:
 
 | Rank = partition | Operations (zero-based microbatches) | Live forward tapes after each |
 | --- | --- | --- |
@@ -440,6 +448,9 @@ backward, then drains. With three sequences in batches of two and one:
 
 Rank `r` holds at most `min(M, R-r)` tapes for `M` microbatches, even if
 `M < R`. Backward consumes the tape, including its weight-gradient work.
+Each slice sends its complete local activation to the same replica and slice
+on the next stage and receives the corresponding gradient. Splitting more
+of a layer across slices does **not** shrink that boundary tensor.
 
 [DualPipeV](https://github.com/deepseek-ai/DualPipe#dualpipev) sends a wave
 of forwards out and back, then pairs forwards with backwards on opposite
@@ -475,6 +486,51 @@ prefix and two microbatches across three stages with a frozen middle layer.
 The three-rank folded test runs exactly six microbatches and checks a late
 veto from the turn rank after its final `W`. A two-rank request with three
 microbatches is rejected before loading weights.
+
+### Replicas, stages and slices
+
+`pipeline::replicas_stages_and_slices` compares a `2 × 2 × 2` CPU mesh
+with one owner on the same six sequences. Each replica runs three sequences of
+six tokens in microbatches of two and one. Stage 0 holds the embedding and
+layer 0, stage 1 holds layers 1 and 2, the final norm and untied head. Only
+the embedding and layer 1 are frozen. The two slices split the MLP 16+32
+and the vocabulary 12+20, with one key head each. The default placement and
+all three ZeRO stages (hidden width 24+8) each counted **six** samples,
+one AdamW step and one update for each of 19,264 selected elements.
+
+With ZeRO-3 the CPU job checkpoints version 1 at cursor 6. After the next
+backward drains, just `(replica 1, stage 1, slice 1)` reports a nonfinite
+loss. All eight skip: cursor 12, still version 1, with weights, both moments
+and update counts unchanged. A single CPU owner restores the checkpoint
+at cursor 6, checks every named update range and counter exactly, then
+commits version 2 at cursor 12.
+
+The [native test](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/manual-tests/qwen/qwen3_5.md#qwen35-on-three-axes)
+compares one CUDA owner with the first ZeRO-3 window, not recovery. Eight
+processes share **two cards**. In slot order, gang 0 uses CUDA, HIP, HIP,
+CUDA and gang 1 uses HIP, CUDA, CUDA, HIP.
+
+| ZeRO-3 | Loss sum: owner / mesh | Window (ms) | Largest process RSS (KiB) | Largest per-process device peak (bytes) |
+| --- | ---: | ---: | ---: | ---: |
+| CPU | 21.06681037 / 21.06623673 | 189.579 | 126232 | — |
+| CUDA:0 sm89 + HIP:0 gfx1201 | 21.06681037 / 21.06623697 | 880.182 | 809568 | CUDA 135108594, HIP 135122442 |
+
+On both runs the maximum absolute differences were `9.69e-4` for the applied
+mean gradient (first moment with `beta1 = 0`), `2.76e-7` for the second
+moment and `0.002015` or less for updated weights. Tensor slices round BF16
+partial sums before combining them. Replicas and microbatches also change
+the order of F32 accumulation. A small gradient near zero can change the
+direction of AdamW's first step.
+
+Each run retained at most 19,200 bytes of weights including frozen copies,
+17,280 of prepared gradients and 34,560 of dense moments per process. The
+first window sent 438,112 payload bytes: 13,824 between stages (BF16 forward
+and F32 backward on both slices), 110,272 between slices and 314,016 between
+replicas. Count each send once. The CPU launcher records cover **two** such
+windows, including the veto. Time is the slowest member's `Trainer::step`
+through device sync with inputs ready, in the default test profile. RSS
+includes setup; device peaks count live allocations, not whole-card VRAM.
+This checks placement, not eight-card scaling.
 
 ### Two-stage decoder window
 

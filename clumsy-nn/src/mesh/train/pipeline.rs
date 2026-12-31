@@ -1,4 +1,4 @@
-//! One process per rank. Each row stops at its partition boundary: the
+//! One process per coordinate. Each row stops at its partition boundary: the
 //! schedule, not a collective inside `follow`, owns each hand-off.
 use super::*;
 use crate::{
@@ -12,7 +12,10 @@ use clumsy_tensor::{
         Exchange,
         ExchangeKey,
         Landing,
+        MeshLayout,
+        MeshShape,
         MeshValue,
+        PieceMap,
         PlannedValue,
         RegionOutput,
         Underway,
@@ -59,8 +62,12 @@ fn check_row<'a>(
     }
     let input = &row.values()[0];
     let output = row.value(row.outputs()[0]).unwrap();
+    let layout = PipelinePlan::layout(row.mesh(), coord.index(MeshAxis::Stage), size)?;
     for v in row.values()[..ports].iter().chain([output]) {
-        ensure!(v.label.dims.first() == Some(&size), "wrong microbatch size at {coord}");
+        ensure!(
+            v.label.dims.first() == Some(&size) && v.label.layout == layout,
+            "wrong microbatch size or placement at {coord}"
+        );
     }
     if let Some(sent) = previous {
         ensure!(
@@ -89,13 +96,16 @@ pub use order::PipelineOp;
 /// One logical partition per rank, or two distinct ones in opposite directions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipelineSchedule {
+    /// Each stage runs the whole backward in one operation, including any
+    /// exchanges between tensor slices or replicas.
     OneFOneB,
+    /// Split backward on stage-local rows: one replica, one slice, whole updates.
     DualPipeV,
 }
 
 /// Host observations. `wait` is time outside local compute spent on hand-offs,
 /// including copying and draining. `work` can include progress on earlier sends.
-/// Neither is a GPU activity counter. Counts are per rank after this operation.
+/// Neither is a GPU activity counter. Counts are per coordinate after this operation.
 #[derive(Clone, Copy, Debug)]
 pub struct PipelineEvent {
     pub partition: usize,
@@ -153,9 +163,29 @@ struct Pending<'a> {
 }
 
 impl PipelinePlan {
+    /// Layout at a partition boundary, including data, labels and loss. Each
+    /// replica runs the same schedule on its own sequences; each slice sees
+    /// the complete local activation. `samples` counts all replicas together.
+    pub fn layout(mesh: MeshShape, stage: u32, samples: usize) -> Result<MeshLayout> {
+        let replicas = mesh.extent(REPLICA) as usize;
+        ensure!(
+            samples > 0 && samples.is_multiple_of(replicas),
+            "pipeline samples must split evenly between replicas"
+        );
+        let batch = Spread::Shard {
+            tensor_axis: 0,
+            pieces: PieceMap::from_shares(samples, &vec![1; replicas])?.into(),
+        };
+        Ok(MeshLayout::at(mesh, MeshCoord::new(0, stage, 0))?
+            .across(REPLICA, batch)?
+            .across(MeshAxis::Slice, Spread::Replica)?)
+    }
+
     /// Supply one row per logical partition, in decoder order, and its tail
     /// row iff the last microbatch is short. Input 0 is data or activation,
     /// input 1 at the loss is labels. Remaining inputs are named weights.
+    /// Use [`Self::layout`] on all ports except weights, with the global
+    /// microbatch size. `samples` here is the global window size.
     pub async fn agree(
         world: &World,
         device: &Device,
@@ -164,20 +194,21 @@ impl PipelinePlan {
         rows: Vec<(SemanticPlan, Option<SemanticPlan>)>,
     ) -> Result<Self> {
         let [coord] = *world.coords() else {
-            bail!("pipeline needs one process per rank")
+            bail!("pipeline needs one process per coordinate")
         };
         let mesh = world.mesh();
         let ranks = mesh.extent(MeshAxis::Stage) as usize;
         ensure!(
-            mesh.extent(REPLICA) == 1 && mesh.extent(MeshAxis::Slice) == 1 && rows.len() == schedule.partitions(ranks),
-            "wrong partition count or replica/slice cuts in pipeline"
+            rows.len() == schedule.partitions(ranks),
+            "wrong pipeline partition count"
         );
         let mut label = rows[0].0.values().first().context("missing data input")?.label.clone();
         let width = *label.dims.first().context("missing batch dimension")?;
         ensure!(width > 0 && samples >= width, "empty or oversized microbatch");
         let batches = samples.div_ceil(width);
-        schedule.check(ranks, batches)?;
+        schedule.check(mesh, batches)?;
         label.dims[0] = samples;
+        label.layout = Self::layout(mesh, 0, samples)?;
         let mut previous = None;
         let mut short = None;
         let mut names = BTreeSet::new();
@@ -188,8 +219,13 @@ impl PipelinePlan {
             for i in 0..row.inputs() {
                 if let Some(binding) = row.binding(i) {
                     ensure!(
-                        names.insert(&binding.name) && row.update_shard(i).is_none(),
-                        "duplicate or sharded pipeline update for {}",
+                        names.insert(&binding.name),
+                        "duplicate pipeline binding for {}",
+                        binding.name
+                    );
+                    ensure!(
+                        schedule != PipelineSchedule::DualPipeV || row.update_shard(i).is_none(),
+                        "DualPipeV requires whole updates for {}",
                         binding.name
                     );
                 }
@@ -214,20 +250,22 @@ impl PipelinePlan {
         // rows alone do not tell a peer how many transfers to expect.
         let mut inventory = None;
         for rank in 0..ranks {
-            let mut inputs = vec![Declared::new(label.clone(), false)];
+            // Preserve every port in row order. AdamW identifies a ZeRO-1/2
+            // update by its input index, including the label before the weights
+            // at the loss. Only the first port stands in for the whole window.
+            let mut inputs = Vec::new();
             for (row, _) in std::iter::once(&rows[rank])
                 .chain((schedule == PipelineSchedule::DualPipeV).then(|| &rows[rows.len() - 1 - rank]))
             {
                 for (i, value) in row.values()[..row.inputs()].iter().enumerate() {
-                    if let Some(binding) = row.binding(i) {
-                        inputs.push(Declared {
-                            label: value.label.clone(),
-                            tracked: value.tracked,
-                            binding: Some(binding.clone()),
-                        });
-                    }
+                    inputs.push(Declared {
+                        label: value.label.clone(),
+                        tracked: value.tracked,
+                        binding: row.binding(i).cloned(),
+                    });
                 }
             }
+            inputs[0] = Declared::new(label.clone(), false);
             let bindings = dry_run(mesh, inputs.into_boxed_slice(), async |_: Box<[MeshValue]>| Ok([])).await?;
             world.agree(&bindings).await?;
             if rank == coord.index(MeshAxis::Stage) as usize {
@@ -284,7 +322,9 @@ impl PipelinePlan {
         } else {
             here - 1
         };
-        let there = MeshCoord::new(0, self.schedule.rank(peer, self.ranks) as u32, 0);
+        let there = self
+            .coord
+            .with(MeshAxis::Stage, self.schedule.rank(peer, self.ranks) as u32);
         let (from, to) = if send { (self.coord, there) } else { (there, self.coord) };
         // A forward and an opposite leg's backward can have the same
         // endpoints. Encode the leg of the boundary, not just its ranks.
@@ -293,7 +333,7 @@ impl PipelinePlan {
     }
 
     /// Run once inside [`Trainer::step`] instead of [`At::backward`]. Supply
-    /// `[tokens, labels]` only where the corresponding endpoints live. The
+    /// this replica's `[tokens, labels]` on every slice at the respective endpoints. The
     /// forward callback gets the local leg (outward 0, returning 1). As with
     /// `At::backward`, the budget covers completed gradients, not running sums.
     pub async fn run<T: OptimizerElement + Serialize + DeserializeOwned>(
@@ -305,7 +345,8 @@ impl PipelinePlan {
         mut observe: impl FnMut(PipelineEvent),
     ) -> Result<()> {
         let window = Underway::new(self.exchange.clone());
-        let count = self.samples().dims[0];
+        let replicas = self.plan().mesh().extent(REPLICA) as usize;
+        let count = self.samples().dims[0] / replicas;
         let rank = self.coord.index(MeshAxis::Stage) as usize;
         if at.samples.end - at.samples.start != count as u64
             || data[0].is_some() != (rank == 0)
@@ -318,17 +359,14 @@ impl PipelinePlan {
         }
         at.begin_backward(self.coord, at.pass(), self.plan())?;
         let inputs: Box<[Option<Tensor>]> = at.inputs(|_| Ok(None))?;
-        let mut weights = inputs.into_vec().into_iter().skip(1);
+        let mut inputs = inputs.into_vec().into_iter();
         let mut pending: Box<[_]> = self
             .local
             .iter()
             .map(|part| {
                 let len = part.full.inputs();
-                let ports = 1 + usize::from(part.last);
                 Pending {
-                    inputs: std::iter::repeat_n(None, ports)
-                        .chain(weights.by_ref().take(len - ports))
-                        .collect(),
+                    inputs: inputs.by_ref().take(len).collect(),
                     sums: vec![None; len].into(),
                     live: VecDeque::new(),
                     deferred: VecDeque::new(),
@@ -343,8 +381,8 @@ impl PipelinePlan {
             let Action { leg, op, batch } = action;
             let part = &self.local[leg];
             let row = part.row(batch, self);
-            let n = row.values()[0].label.dims[0];
-            let start = batch * part.full.values()[0].label.dims[0];
+            let n = row.values()[0].label.dims[0] / replicas;
+            let start = batch * (part.full.values()[0].label.dims[0] / replicas);
             let before = Instant::now();
             let incoming = links.receive(self, action, at.pass).await?;
             let mut wait = before.elapsed();

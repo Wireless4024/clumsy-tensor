@@ -447,8 +447,8 @@ impl World {
 
     /// Open the next window on the state of version `state`, with a `note` on it whose
     /// meaning is the program's. Only the process that [opens the windows](Self::opens)
-    /// calls this. The window carries one pass: one run per coordinate or, within one gang,
-    /// one agreed pipeline schedule covering all its microbatches.
+    /// calls this. The window carries one pass: one run per coordinate or
+    /// one agreed pipeline schedule covering all its microbatches and gangs.
     ///
     /// In a job the window is sealed with the gangs this process knows to stand and those it
     /// [took back](Self::admit) since the last one. A gang it knows to be lost is left out,
