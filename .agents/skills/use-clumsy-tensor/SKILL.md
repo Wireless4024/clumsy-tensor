@@ -66,6 +66,7 @@ that every operation is nonblocking.
 | Task | API and ownership effect |
 | --- | --- |
 | Copy borrowed CPU values | `Tensor::from_slice`; the Rust element type chooses dtype |
+| Choose a CPU dtype for [numeric strings](../../../docs/src/tensors/datatypes.md#parse-numeric-strings) | `Tensor::parse(values, dtype)` parses directly into a dense vector; use `reshape` for other shapes. Avoid an F64 intermediate for exact Decimal inputs. |
 | Require a specific CPU allocation alignment | `operation::creation::from_slice_aligned` |
 | Adopt CPU values | `Tensor::from_vec`; exact capacity is adopted, spare capacity takes a copy |
 | Construct on an explicit owner | `Tensor::from_slice_on(..., &device).await` |

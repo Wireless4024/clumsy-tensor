@@ -286,6 +286,7 @@ generated [convolution entries](https://github.com/Wireless4024/clumsy-tensor/bl
 
 | Operation | Element types | WGPU |
 | --- | --- | --- |
+| [`Tensor::parse`](../tensors/datatypes.md#parse-numeric-strings) (CPU only) | U8, I8, U16, I16, U32, I32, U64, I64, F32, F64, DECIMAL128, DECIMAL512 | No |
 | Copy | Every storable type except `BigInteger` and `UBigInteger` | Every dense scalar of 8, 16, 24, 32 or 64 bits. [External axes and pointwise packing](../backends/wgpu.md#supported-execution) for wide views |
 | Fill | Registered non-complex types. Decimals on CPU only | Every dense scalar of 8, 16, 24, 32 or 64 bits |
 | `Rng::uniform`, `Rng::normal` | F32, F64, BF16 | [Random numbers](#random-numbers) |
