@@ -36,18 +36,17 @@ use anyhow::Context;
 #[cfg(feature = "cuda")]
 use clumsy_kernels::cuda::UseGuard;
 
-pub(crate) async fn scalar_like(tensor: &Tensor, value: f64) -> Result<Tensor> {
+pub(crate) async fn scalar_like(
+    tensor: &Tensor,
+    value: impl crate::operation::creation::ScalarValue,
+) -> Result<Tensor> {
+    use crate::Cast;
+    let device = &tensor.device().to_owned();
     match tensor.dtype() {
-        DType::F32 => Tensor::from_slice_on(&[value as f32], &[], &tensor.device().to_owned()).await,
-        DType::F64 => Tensor::from_slice_on(&[value], &[], &tensor.device().to_owned()).await,
-        DType::DECIMAL128 => {
-            let value = <f64 as clumsy_compute::TryCastImpl<clumsy_compute::BigDecimal<3>>>::try_cast_into(value)?;
-            Tensor::from_slice_on(&[value], &[], &tensor.device().to_owned()).await
-        }
-        DType::DECIMAL512 => {
-            let value = <f64 as clumsy_compute::TryCastImpl<clumsy_compute::BigDecimal<15>>>::try_cast_into(value)?;
-            Tensor::from_slice_on(&[value], &[], &tensor.device().to_owned()).await
-        }
+        DType::F32 => Tensor::from_slice_on(&[value.conv::<f32>()], &[], device).await,
+        DType::F64 => Tensor::from_slice_on(&[value.conv::<f64>()], &[], device).await,
+        DType::DECIMAL128 => Tensor::from_slice_on(&[value.decimal128()?], &[], device).await,
+        DType::DECIMAL512 => Tensor::from_slice_on(&[value.decimal512()?], &[], device).await,
         _ => Err(TensorError::UnsupportedOperation {
             operation: "scalar_like",
             dtype: tensor.dtype(),

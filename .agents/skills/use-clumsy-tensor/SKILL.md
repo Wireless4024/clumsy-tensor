@@ -65,7 +65,7 @@ that every operation is nonblocking.
 | Require a specific CPU allocation alignment | `operation::creation::from_slice_aligned` |
 | Adopt CPU values | `Tensor::from_vec`; exact capacity is adopted, spare capacity takes a copy |
 | Construct on an explicit owner | `Tensor::from_slice_on(..., &device).await` |
-| Allocate constants, identity or ranges | `operation::creation::{full, eye, arange}`; `full(0f32, &dims, &device)` is dense, `full_like(&x, 0.)` and `ones_like(&x)` broadcast one independent scalar |
+| Allocate constants, identity or ranges | `operation::creation::{full, eye, arange}` allocate dense values. `scalar_like(&x, value)` matches dtype and device; `full_like` and `ones_like` broadcast one independent scalar. Use [parsed decimals](../../../docs/src/tensors/composition.md#constants-and-grids) for exact inputs. |
 | Draw random values | `Rng::new(seed)` or `Rng::thread_default()`, then `uniform` or `normal`; use `into_tensor()` for read-only values |
 | Share a logical view | `clone`, `reshape`, `permute`, `transpose(-2, -1)`, `unsqueeze`/`squeeze`, `flatten(0, -1)`, `broadcast_as`, `narrow` |
 | Use [complex values](../../../docs/src/tensors/datatypes.md#complex-numbers) | Construct `Complex<f32>` or `Complex<f64>` elements. For interleaved pairs, use `view_as_complex()`; `view_as_real()`, `real()` and `imag()` share storage. |

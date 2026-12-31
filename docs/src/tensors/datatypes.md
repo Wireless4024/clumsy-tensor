@@ -146,7 +146,12 @@ Read plain decimal text directly with
 `"0.125".parse::<BigDecimal<3>>()`: like `Display`, this is exact and does not
 use a `MathContext`. Exponents and whitespace are not accepted. To specify
 the stored scale explicitly, construct from [coefficient and scale](custom-operations.md#scientific-workloads-and-decimal-inputs).
-Converting a binary float preserves only the information in that float.
+Converting a binary float preserves only the information in that float; see
+[exact and imported constants](composition.md#constants-and-grids). On CPU,
+`to_dtype` widens DECIMAL128 to DECIMAL512 exactly and rounds the reverse
+conversion half-even. Integer casts in either direction must be exact. See the
+[conversion contract](../development/bigdecimal-scientific.md#conversion-contract)
+for range errors and rounding.
 
 ### Errors and differentiation
 

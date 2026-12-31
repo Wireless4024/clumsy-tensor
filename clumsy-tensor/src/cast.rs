@@ -25,11 +25,11 @@ impl Tensor {
     /// zero-copy bitcast. Dense copy with compute's `Cast` rules: round to nearest
     /// even into narrower floats, saturating FP8 and FP4 encodings, and Rust `as`
     /// semantics between primitives, so float to integer saturates. The same dtype
-    /// returns the existing handle. Supported tracked casts to F32/F64/BF16 return a
+    /// returns the existing handle. Supported tracked casts to F32/F64/BF16 or Decimal return a
     /// first-order contribution in the input's declared cotangent dtype, including
     /// widening narrow floating inputs. Other tracked target dtypes require an
     /// explicit derivative policy; no integer/encoding surrogate is inferred.
-    /// F32/F64 inputs with matching cotangents also support graph VJP and JVP:
+    /// F32/F64 and Decimal inputs with matching cotangents also support graph VJP and JVP:
     /// these differentiate the real cast, with converted actual seeds/directions.
     ///
     /// FE32x2/x4 and FE64x2/x4 convert to F32/F64 by rounding the exact limb sum
@@ -46,6 +46,10 @@ impl Tensor {
     /// round directly to F32/F64 nearest/even, including subnormals, signed
     /// underflow zero and overflow infinity. These casts support graph VJP/JVP
     /// and coefficientwise Taylor under the real-cast derivative convention.
+    /// Decimal128 widens exactly to Decimal512; narrowing rounds half-even to
+    /// 28 significant digits. Integer imports (8–64 bits) are exact. Conversion
+    /// back to an integer requires an integral value in range. Decimal casts are
+    /// CPU-only outside capture; failures return the first logical index.
     pub fn to_dtype(&self, dtype: DType) -> impl Future<Output = Result<Self>> {
         crate::execution::on_owner([self], move |[input]: [Tensor; 1]| cast_on_owner(input, dtype))
     }
@@ -58,8 +62,7 @@ async fn cast_on_owner(input: Tensor, dtype: DType) -> Result<Tensor> {
     let input = &input;
     input.storage().require_dense("to_dtype")?;
     let expansion = expansion_dtype(input.dtype()) || expansion_dtype(dtype);
-    let decimal = matches!(input.dtype(), DType::DECIMAL128 | DType::DECIMAL512)
-        || matches!(dtype, DType::DECIMAL128 | DType::DECIMAL512);
+    let decimal = decimal_dtype(input.dtype()) || decimal_dtype(dtype);
     if decimal {
         crate::capture::reject("decimal numerical conversion inside forward capture")?;
     }
@@ -332,19 +335,23 @@ async fn cast_dynamic<S: TensorElement + CastKernel<D>, D: TensorElement>(
         .ok_or_else(|| anyhow::anyhow!("a cast launch returns its one output"))
 }
 
+fn decimal_dtype(dtype: DType) -> bool {
+    matches!(dtype, DType::DECIMAL128 | DType::DECIMAL512)
+}
 async fn dispatch_decimal(source: &Tensor, target: DType) -> Result<Allocation> {
-    use clumsy_compute::BigDecimal;
-    match (source.dtype(), target) {
-        (DType::F32, DType::DECIMAL128) => checked_typed::<f32, BigDecimal<3>>(source).await,
-        (DType::F64, DType::DECIMAL128) => checked_typed::<f64, BigDecimal<3>>(source).await,
-        (DType::DECIMAL128, DType::F32) => cast_typed::<BigDecimal<3>, f32>(source),
-        (DType::DECIMAL128, DType::F64) => cast_typed::<BigDecimal<3>, f64>(source),
-        (DType::F32, DType::DECIMAL512) => checked_typed::<f32, BigDecimal<15>>(source).await,
-        (DType::F64, DType::DECIMAL512) => checked_typed::<f64, BigDecimal<15>>(source).await,
-        (DType::DECIMAL512, DType::F32) => cast_typed::<BigDecimal<15>, f32>(source),
-        (DType::DECIMAL512, DType::F64) => cast_typed::<BigDecimal<15>, f64>(source),
-        (from, to) => Err(TensorError::UnsupportedCast { from, to }.into()),
+    macro_rules! pairs {
+        (direct { $($s:ident: $S:ty => [$($d:ident: $D:ty),+];)+ }
+         checked { $($cs:ident: $CS:ty => [$($cd:ident: $CD:ty),+];)+ }) => {
+            match (source.dtype(), target) {
+                $($((from, to) if from == <$S as Scalar>::DTYPE && to == <$D as Scalar>::DTYPE =>
+                    cast_typed::<$S, $D>(source),)+)+
+                $($((from, to) if from == <$CS as Scalar>::DTYPE && to == <$CD as Scalar>::DTYPE =>
+                    checked_typed::<$CS, $CD>(source).await,)+)+
+                (from, to) => Err(TensorError::UnsupportedCast { from, to }.into()),
+            }
+        };
     }
+    clumsy_kernels::data::decimal_cast_pairs!(pairs)
 }
 fn expansion_dtype(dtype: DType) -> bool {
     matches!(dtype, DType::FloatExpansion32 { .. } | DType::FloatExpansion64 { .. })
@@ -418,16 +425,15 @@ async fn checked_typed<S: TensorElement + CheckedCastKernel<D>, D: TensorElement
     )?;
     let flags = flags.to_device(&crate::Device::Cpu).await?;
     if let Some((index, &code)) = flags.as_slice::<u8>()?.iter().enumerate().find(|(_, code)| **code != 0) {
-        if matches!(D::DTYPE, DType::DECIMAL128 | DType::DECIMAL512) {
-            anyhow::ensure!(
-                code == 1,
-                "checked decimal conversion returned invalid status {code} at logical element {index}"
-            );
+        if decimal_dtype(S::DTYPE) || decimal_dtype(D::DTYPE) {
+            let reason = clumsy_compute::DecimalCastError::from_code(code).ok_or_else(|| {
+                anyhow::anyhow!("checked decimal conversion returned invalid status {code} at logical element {index}")
+            })?;
             return Err(TensorError::DecimalCast {
                 from: S::DTYPE,
                 to: D::DTYPE,
                 index,
-                reason: clumsy_compute::DecimalCastError::NonFinite,
+                reason,
             }
             .into());
         }

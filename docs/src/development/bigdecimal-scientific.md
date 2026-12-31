@@ -591,6 +591,9 @@ an exported CUDA/HIP decimal kernel.
 | Fill/copy/contiguous and exact constants | Stored-value transport | Applicable copy/shape rules retain history |
 | Reshape/permute/broadcast/narrow/cat | Dense and strided composition | Graph derivatives and Taylor; Jacobian assembly |
 | F32/F64 ↔ either decimal width | Direct checked import / rounded export | VJP, JVP and coefficientwise Taylor |
+| DECIMAL128 ↔ DECIMAL512 | Exact widening / checked half-even narrowing | VJP, JVP and coefficientwise Taylor |
+| 8–64-bit primitive integer ↔ either decimal width | Exact import / checked exact export | No integer derivative |
+| `creation::scalar_like`, `full_like`, `ones_like`, `eye`, `arange` | Typed constants and grids | Independent constants |
 | Explicit device transfer on CPU/CUDA/HIP | Existing stored-value transport | Terminal/graph VJP, JVP and coefficientwise automatic Taylor |
 | Deterministic same-owner checkpoint | Replay with declared output specifications | Graph VJP, terminal/graph JVP and prepared automatic Taylor for supported interiors |
 
@@ -690,7 +693,7 @@ The test `big_decimal_gemm.rs` checks both input adjoints, actual retained seeds
 strided/broadcast inputs, empty axes, Hessians, HVPs, and third-order Taylor/jet
 against independent matrix-polynomial formulas with sub-F64 decimal tails.
 
-## Binary conversion contract
+## Conversion contract
 
 `f32/f64.try_conv::<BigDecimal<3>>()` (or `BigDecimal<15>`) reconstructs the exact finite binary
 significand/exponent, then rounds once to the destination's 28- or 144-digit
@@ -710,11 +713,18 @@ extreme decimal exponents, then uses checked integer scaling. Compile-time
 guards enforce the supported coefficient/scratch bounds. The normalized
 division scratch does not overwrite the original divisor used for rounding.
 
-Tensor `to_dtype` exposes F32/F64 pairs with each decimal width on CPU.
-Import kernels initialize output and status bytes, and
-Tensor reads status before publishing the result. Decimal cast during capture
-remains unsupported. Direct numerical conversion between the two decimal widths
-is not registered.
+`decimal128.conv::<BigDecimal<15>>()` preserves the stored coefficient and scale,
+even for raw values beyond the default arithmetic precision.
+`decimal512.try_conv::<BigDecimal<3>>()` rounds half-even to 28 significant
+digits and reports `DecimalCastError::Overflow` if the result does not fit.
+Signed and unsigned 8-, 16-, 32- and 64-bit integers import exactly with `conv`.
+Export with `try_conv` requires an integral value (`Fractional` otherwise) in
+the destination range (`Overflow` otherwise). Neither path uses binary floats.
+
+CPU Tensor `to_dtype` exposes [these pairs](../features/clumsy-tensor.md#casts)
+outside capture. Checked kernels initialize output and status bytes. Tensor
+reports `TensorError::DecimalCast` at the first failing logical index instead
+of publishing a partial result.
 
 ## Independent references
 

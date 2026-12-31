@@ -288,6 +288,10 @@ generated [convolution entries](https://github.com/Wireless4024/clumsy-tensor/bl
 | `Rng::uniform`, `Rng::normal` | F32, F64, BF16 | [Random numbers](#random-numbers) |
 | Dropout | F32, F64, F16, BF16 | [Forward, replay and first-order gradients](#random-numbers) |
 
+`creation::eye` and `creation::arange` build both Decimal widths on CPU.
+`scalar_like` and `full_like` accept integers, F32, F64 or either Decimal
+width for F32, F64 and Decimal inputs. See [constant construction](../tensors/composition.md#constants-and-grids).
+
 ### Casts
 
 | Pairs | CPU | CUDA and HIP | WGPU |
@@ -296,6 +300,8 @@ generated [convolution entries](https://github.com/Wireless4024/clumsy-tensor/bl
 | F32, F64, F16, BF16 to F8E8M0FNU. F8E8M0FNU to F32, F64 | Yes | Yes | Yes. A pair whose entry computes in F64 needs a device that grants 64-bit floats |
 | `FloatExpansion` to and from F32 and F64, and between expansions | Yes | Yes | No |
 | F32 and F64 to and from DECIMAL128 and DECIMAL512 | Yes | No | No |
+| DECIMAL128 to and from DECIMAL512 | Yes | No | No |
+| U8, I8, U16, I16, U32, I32, U64, I64 to and from DECIMAL128 and DECIMAL512 | Yes | No | No |
 | U24, `BigInteger`, `UBigInteger`, other decimal widths | No | No | No |
 
 ## Differentiation
@@ -382,7 +388,7 @@ a gradient.
 | `narrow`, `shape::cat`, `shape::stack`, `shape::split`, `shape::chunk` | R, D, BF16 | R, D | R, D | `narrow`, `cat` | Rejects |
 | `shape::gather_rows` | R | R | R | No | Rejects |
 | `detach`, `no_grad` | Constant by design | | | `detach` | |
-| `creation::ones_like`, `creation::full_like` | Constant by design | | | `ones_like` | Rejects |
+| `creation::scalar_like`, `creation::ones_like`, `creation::full_like` | Constant by design | | | `ones_like` | Rejects |
 | `view`, `reinterpret`, `with_dequant_dtype`, `set_rows` | No. A tracked input is refused | | | | |
 | `view_as_complex`, `view_as_real`, `real`, `imag` | No. A tracked input is refused | No | No | No | Rejects |
 

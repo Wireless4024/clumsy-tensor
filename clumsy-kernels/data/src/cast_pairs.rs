@@ -1,7 +1,7 @@
-//! Primitive conversion coverage, shared by exports and typed callers.
+//! Conversion coverage, shared by exports and typed callers.
 /// Invoke one consumer with `source_symbol: Type => [destination_symbol: Type, ...];` rows.
 /// The product excludes identity pairs. E8M0 accepts F32/F64/F16/BF16 and converts
-/// only to F32/F64; expansion and checked decimal conversions have separate tables.
+/// only to F32/F64; expansion and decimal conversions have separate tables.
 #[macro_export]
 macro_rules! cast_pairs {
     ($consumer:ident) => {
@@ -39,6 +39,30 @@ macro_rules! cast_pairs {
         $consumer! {
             $($rows)*
             f8e8m0fnu: ::clumsy_compute::F8E8M0FNU => [f32: f32, f64: f64];
+        }
+    };
+}
+
+/// CPU decimal pairs grouped by whether the cast needs a status byte.
+#[cfg(all(feature = "bigdecimal", clumsy_host))]
+#[macro_export]
+macro_rules! decimal_cast_pairs {
+    ($consumer:ident) => {
+        $crate::decimal_cast_pairs! { @rows $consumer; u8, i8, u16, i16, u32, i32, u64, i64 }
+    };
+    (@rows $consumer:ident; $($int:ident),+) => {
+        $consumer! {
+            direct {
+                $($int: $int => [decimal128: ::clumsy_compute::BigDecimal<3>, decimal512: ::clumsy_compute::BigDecimal<15>];)+
+                decimal128: ::clumsy_compute::BigDecimal<3> => [f32: f32, f64: f64, decimal512: ::clumsy_compute::BigDecimal<15>];
+                decimal512: ::clumsy_compute::BigDecimal<15> => [f32: f32, f64: f64];
+            }
+            checked {
+                f32: f32 => [decimal128: ::clumsy_compute::BigDecimal<3>, decimal512: ::clumsy_compute::BigDecimal<15>];
+                f64: f64 => [decimal128: ::clumsy_compute::BigDecimal<3>, decimal512: ::clumsy_compute::BigDecimal<15>];
+                decimal128: ::clumsy_compute::BigDecimal<3> => [$($int: $int),+];
+                decimal512: ::clumsy_compute::BigDecimal<15> => [$($int: $int,)+ decimal128: ::clumsy_compute::BigDecimal<3>];
+            }
         }
     };
 }

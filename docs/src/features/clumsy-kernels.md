@@ -461,6 +461,10 @@ These low-level artifacts do not by themselves enable operations through
 Tensor's WGPU provider or inference. The [provider guide](../backends/wgpu.md)
 describes its separate execution coverage.
 
+Decimal casts are **host entries only**, not shaders. The Data family's
+`bigdecimal` feature supplies the [Decimal cast pairs](clumsy-tensor.md#casts),
+with a status byte per element for float imports, narrowing and integer exports.
+
 ## GGML shader entries
 
 Build `ggml` with `--features ggml`. All thirteen weight formats have F32,

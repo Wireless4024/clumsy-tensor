@@ -38,7 +38,7 @@ pub unsafe fn packet_add(a: *const f32, b: *const f32, out: *mut f32, len: usize
     let start = execution::global_id_x();
     let stride = execution::global_size_x();
     for i in (start..av.len()).step_by(stride) {
-        let values = Simd128::<f32>::from_buffer(Add.vector128(av.load(i), bv.load(i)));
+        let values = Simd128::<f32>::from_buffer(BinaryOp::<f32, f32>::vector128(&Add, av.load(i), bv.load(i)));
         values.store_aligned(&out.offset_elements(i * Simd128::<f32>::VALUES));
     }
     let end = av.len() * Simd128::<f32>::VALUES;

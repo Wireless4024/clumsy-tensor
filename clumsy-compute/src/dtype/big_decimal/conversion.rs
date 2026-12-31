@@ -1,8 +1,9 @@
-//! Exact binary/decimal conversion followed by one rounding to the destination.
+//! Direct decimal conversions. Only the destination determines the rounding.
 //! Integer-only decisions preserve subnormals independently of hardware FTZ.
 use super::{
     BigDecimal,
     BigInteger,
+    DecimalError,
     Magnitude,
     uint,
 };
@@ -12,12 +13,27 @@ use crate::{
     memory::Memory,
 };
 
-/// A finite-only decimal destination cannot represent this binary input.
+/// Failure of a checked cast to or from a registered decimal.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum DecimalCastError {
     #[error("decimal conversion requires a finite input")]
     NonFinite = 1,
+    #[error("decimal conversion exceeds the destination range")]
+    Overflow = 2,
+    #[error("integer conversion requires a decimal with no fractional part")]
+    Fractional = 3,
+}
+impl DecimalCastError {
+    /// Decode a checked-cast status byte. Zero (success) and unknown codes return `None`.
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::NonFinite),
+            2 => Some(Self::Overflow),
+            3 => Some(Self::Fractional),
+            _ => None,
+        }
+    }
 }
 impl From<DecimalCastError> for u8 {
     fn from(error: DecimalCastError) -> Self {
@@ -190,8 +206,46 @@ fn export<const N: usize>(
     }
     sign | (((exponent + bias) as u64) << fraction) | (significand - (1u64 << fraction))
 }
+
+impl CastImpl<Decimal<15>> for Decimal<3> {
+    fn cast_into(self) -> Decimal<15> {
+        Decimal::from_parts(self.widen::<15>().coefficient(), self.scale())
+    }
+}
+impl TryCastImpl<Decimal<3>> for Decimal<15> {
+    type Error = DecimalCastError;
+    fn try_cast_into(self) -> Result<Decimal<3>, Self::Error> {
+        self.widen::<15>()
+            .round_then_narrow()
+            .map_err(|_| DecimalCastError::Overflow)
+    }
+}
+
+macro_rules! integer_conversions {
+    ($limbs:literal; $($int:ty),+) => {$(
+        impl CastImpl<Decimal<$limbs>> for $int {
+            fn cast_into(self) -> Decimal<$limbs> {
+                BigInteger::from(self).into()
+            }
+        }
+        impl TryCastImpl<$int> for Decimal<$limbs> {
+            type Error = DecimalCastError;
+            fn try_cast_into(self) -> Result<$int, Self::Error> {
+                let integer = self.exact_rescale(0).map_err(|error| match error {
+                    DecimalError::Inexact => DecimalCastError::Fractional,
+                    _ => DecimalCastError::Overflow,
+                })?.coefficient();
+                // BigInteger's primitive conversions truncate. Round-trip all limbs
+                // to reject both lost high bits and a changed sign.
+                let value = <$int>::from(integer);
+                (BigInteger::from(value) == integer).then_some(value).ok_or(DecimalCastError::Overflow)
+            }
+        }
+    )+};
+}
 macro_rules! conversions {
     ($limbs:literal, $($_rest:tt)*) => {
+        integer_conversions!($limbs; u8, i8, u16, i16, u32, i32, u64, i64);
         impl TryCastImpl<BigDecimal<$limbs>> for f32 {
             type Error = DecimalCastError;
             fn try_cast_into(self) -> Result<BigDecimal<$limbs>, Self::Error> {

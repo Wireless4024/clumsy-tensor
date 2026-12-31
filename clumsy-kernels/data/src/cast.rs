@@ -113,15 +113,9 @@ crate::cast_pairs!(entries);
 #[cfg(not(clumsy_spirv))]
 crate::expansion_scalar_pairs!(entries);
 
-#[cfg(feature = "bigdecimal")]
-#[cfg(clumsy_host)]
-entry!(decimal512, clumsy_compute::BigDecimal<15>, f32, f32);
-#[cfg(feature = "bigdecimal")]
-#[cfg(clumsy_host)]
-entry!(decimal128, clumsy_compute::BigDecimal<3>, f32, f32);
-#[cfg(feature = "bigdecimal")]
-#[cfg(clumsy_host)]
-entry!(decimal512, clumsy_compute::BigDecimal<15>, f64, f64);
-#[cfg(feature = "bigdecimal")]
-#[cfg(clumsy_host)]
-entry!(decimal128, clumsy_compute::BigDecimal<3>, f64, f64);
+#[cfg(all(feature = "bigdecimal", clumsy_host))]
+macro_rules! decimal_entries {
+    (direct { $($direct:tt)* } checked { $($checked:tt)* }) => { entries! { $($direct)* } };
+}
+#[cfg(all(feature = "bigdecimal", clumsy_host))]
+crate::decimal_cast_pairs!(decimal_entries);

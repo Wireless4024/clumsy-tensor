@@ -314,6 +314,11 @@ saturating F16 or BF16 encode takes the portable codec on every target. The
 saturation rules. Pair conversions of FP8 are native on the same targets as
 the scalar ones, and FP4 pairs on the same targets as scalar FP4.
 
+The registered `BigDecimal<3>` and `BigDecimal<15>` use software conversions
+[directly between widths and to and from F32, F64 and 8–64-bit signed and unsigned integers](../development/bigdecimal-scientific.md#conversion-contract).
+`try_conv` checks float imports, width narrowing and integer exports; the
+other directions use `conv`.
+
 ## Quantization catalog
 
 `clumsy_compute::encoding::QuantizedFormat::ALL` enumerates the registered

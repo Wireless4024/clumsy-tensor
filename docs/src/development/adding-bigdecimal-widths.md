@@ -161,9 +161,15 @@ the backing. Revisit the proof before enlarging it. Keep binary rounding
 decisions in integer arithmetic and preserve the divisor separately from
 division's normalization scratch.
 
-Direct numerical conversion between decimal widths is not registered. If adding
-it, widen coefficient and scale exactly; narrow with one destination-context
-rounding and checked coefficient/scale handling. F64 staging loses decimal data.
+Register width pairs directly in `conversion.rs` and `decimal_cast_pairs!`:
+widen the stored coefficient and scale exactly, and narrow with destination
+half-even rounding and checked coefficient/scale handling. Integer imports
+must fit the coefficient exactly; integer exports check the entire coefficient
+after exact rescaling. Never stage these conversions through F64.
+
+Include the width in `operation::creation` for scalar constants and `eye`.
+For `arange`, check that the guard can hold the raw step coefficient times
+any addressable index. The count depends on exact comparisons with those products.
 
 ## Generic constants and cache capacity
 
