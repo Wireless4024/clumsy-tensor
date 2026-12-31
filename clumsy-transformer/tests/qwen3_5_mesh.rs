@@ -122,6 +122,7 @@ enum Case {
     Dense,
     Uneven,
     AllLayers,
+    SixLayers,
     Zero1,
     Zero2,
     Zero3,
@@ -136,8 +137,11 @@ fn fixture(tied: bool, name: &str, case: Case) -> Result<Fixture> {
     let mut config: serde_json::Value = serde_json::from_str(include_str!("fixtures/qwen3_5/config.json"))?;
     config["attention_bias"] = (!tied).into();
     config["tie_word_embeddings"] = tied.into();
-    config["num_hidden_layers"] = 3.into();
-    config["layer_types"] = serde_json::json!(["linear_attention", "full_attention", "full_attention"]);
+    let layers = if case == Case::SixLayers { 6 } else { 3 };
+    let mut types = vec!["full_attention"; layers];
+    types[0] = "linear_attention";
+    config["num_hidden_layers"] = layers.into();
+    config["layer_types"] = types.into();
     // Match the 9B gate vectors for BNB8. Each slice has 64 Q and K rows
     // (256 convolution taps apiece) and 256 output-projection columns.
     let (keys, heads, width) = if case == Case::Bnb8 { (16, 32, 16) } else { (2, 4, 8) };
@@ -178,7 +182,7 @@ fn fixture(tied: bool, name: &str, case: Case) -> Result<Fixture> {
         weight("lm_head.weight".into(), &[32, 32]);
     }
     weight("model.norm.weight".into(), &[32]);
-    for i in 0..3 {
+    for i in 0..layers {
         let mut add = |name: &str, shape: &[usize]| weight(format!("model.layers.{i}.{name}"), shape);
         add("input_layernorm.weight", &[32]);
         add("post_attention_layernorm.weight", &[32]);
@@ -401,6 +405,7 @@ async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case, saved: 
     let count = match case {
         Case::Dense | Case::Bnb8 | Case::FrozenQ8 => 2,
         Case::Uneven | Case::AllLayers | Case::Zero1 | Case::Zero2 | Case::Zero3 => TOKENS.len(),
+        Case::SixLayers => pipeline::WINDOW.len(),
         Case::Pipeline(_) => unreachable!(),
     };
     let samples = cut(MeshAxis::Replica, count, 1)?;
@@ -418,7 +423,7 @@ async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case, saved: 
                 subtrees: ["model.layers.0.linear_attn".into()].into(),
                 ..Default::default()
             }
-        } else if case == Case::AllLayers {
+        } else if matches!(case, Case::AllLayers | Case::SixLayers) {
             pipeline::all_layers()
         } else {
             selection()
@@ -535,7 +540,12 @@ async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case, saved: 
         let range = at.samples();
         // Repeat the dataset for the veto and continuation windows.
         let start = (range.start % n) as usize;
-        let batch = &TOKENS[start..start + (range.end - range.start) as usize];
+        let rows = if case == Case::SixLayers {
+            &pipeline::WINDOW[..]
+        } else {
+            &TOKENS[..]
+        };
+        let batch = &rows[start..start + (range.end - range.start) as usize];
         let ids = async |rows: Box<[U24]>| Tensor::from_slice_on(&rows, &[batch.len(), LENGTH], &device).await;
         let tokens = ids(batch.as_flattened().iter().copied().map(U24::new).collect()).await?;
         let targets = ids(batch.iter().copied().flat_map(labels).map(U24::new).collect()).await?;

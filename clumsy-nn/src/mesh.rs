@@ -38,8 +38,10 @@ mod train;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use train::pipeline::{
-    OneFOneB,
     PipelineEvent,
+    PipelineOp,
+    PipelinePlan,
+    PipelineSchedule,
 };
 
 #[cfg(not(target_arch = "wasm32"))]

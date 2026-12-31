@@ -29,8 +29,8 @@ impl ExchangeKey {
         self.pass
     }
 
-    /// The plan entry for a transition, or the microbatch index for a 1F1B hand-off.
-    /// In 1F1B the ordered coordinates identify the stage boundary and direction.
+    /// Plan entry for a transition. Pipelines use `microbatch * legs + leg`;
+    /// together with the ordered coordinates this identifies the boundary and direction.
     pub const fn entry(self) -> u32 {
         self.entry
     }

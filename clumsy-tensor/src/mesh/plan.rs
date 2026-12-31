@@ -244,8 +244,6 @@ impl SemanticPlan {
         self.inputs.get(input)?.as_ref()
     }
 
-    // Called by `cohort` only, which `wasm32` leaves out.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn named_view(&self, value: ValueId) -> bool {
         named_view(&self.inputs, &self.steps, value).is_some()
     }

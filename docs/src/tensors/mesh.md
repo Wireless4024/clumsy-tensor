@@ -250,6 +250,14 @@ async callback once, including zeros. One callback can overlap the walk to
 the next input. Do not update a weight there: backward may still need it,
 and [the window can still be vetoed](../training/mesh-training.md#what-the-driver-settles).
 
+For a [pipeline partition](../training/mesh-training.md#qwen35-text-on-stages)
+pinned to one rank, `Run::backward_input` can instead return input 0's
+cotangent before `WeightGradients::finish` delivers the named gradients.
+This takes whole weights, one replica and one slice. No other unnamed input
+may be tracked. A split checkpoint can replay twice, with different ports
+tracked. Finish before changing weights; dropping unfinished work cancels
+the pass.
+
 `SemanticPlan::cotangent` describes the ranges each coordinate gets back:
 storage ranges (the full replica for ZeRO-1), except for ZeRO-2, which
 returns only the update ranges. `SemanticPlan::update_shard` describes the
@@ -458,7 +466,7 @@ value would find there, however the value is cut.
   several passes in flight apart by their keys. Between two members of a gang
   one transfer moves each way at a time. Independent runs can ask for each
   other's payloads and end the attempt naming both keys. The
-  [1F1B schedule](../training/mesh-training.md#qwen35-text-on-stages)
+  [pipeline schedule](../training/mesh-training.md#qwen35-text-on-stages)
   orders all the microbatch transfers within one pass; its local rows have
   no exchanges with other ranks.
 - **A split sum is added in another order.** Two owners agree with one owner

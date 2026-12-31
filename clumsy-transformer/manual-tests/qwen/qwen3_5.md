@@ -43,11 +43,12 @@ CLUMSY_DEVICE_LOCK=wait RUST_TEST_THREADS=1 \
 ## Qwen3.5 on two stages
 
 Use the [same runtime images](#qwen35-on-two-slices) for the
-[1F1B window](../../../docs/src/training/mesh-training.md#qwen35-text-on-stages).
-The fixture compares a CUDA owner with layer 0 on CUDA and layers 1–2 on
-HIP. Three sequences make an uneven 2+1 split. The log includes each rank's
-forward and backward order, live tapes, hand-off time and device allocation
-peak. A rank counts both sends and receives: halve the sum for total payload.
+[pipeline comparison](../../../docs/src/training/mesh-training.md#qwen35-text-on-stages).
+The six-layer fixture trains the same eleven sequences with a CUDA owner,
+then 1F1B and DualPipeV on CUDA and HIP (five pairs and a final singleton).
+The log includes the partition trace, retained tapes, host hand-off time and
+device allocation peaks. Each rank counts both sends and receives: halve
+the sum for total payload.
 
 ```sh
 CLUMSY_DEVICE_LOCK=wait CLUMSY_AUTO_TRANSFER=0 RUST_TEST_THREADS=1 \

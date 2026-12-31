@@ -1,6 +1,8 @@
 use super::*;
 use clumsy_nn::mesh::{
     Log,
+    PipelineOp,
+    PipelineSchedule,
     log_path,
 };
 use clumsy_transformer::qwen::qwen3_5::mesh::{
@@ -10,12 +12,30 @@ use clumsy_transformer::qwen::qwen3_5::mesh::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Mode {
+    Baseline,
+    Folded,
     Window,
     HeadOnly,
     Save,
     Interrupt,
     Recut,
 }
+
+// Six microbatches including a one-sample tail. At three ranks this
+// is exactly the minimum folded window, at two it has a longer steady state.
+pub(super) const WINDOW: [[u32; LENGTH]; 11] = [
+    TOKENS[0],
+    TOKENS[1],
+    TOKENS[2],
+    [1, 3, 8, 20, 7, 5],
+    [8, 17, 11, 15, 2, 9],
+    [3, 3, 5, 15, 14, 2],
+    [2, 8, 22, 4, 8, 31],
+    [0, 11, 7, 2, 6, 12],
+    [9, 5, 5, 12, 22, 5],
+    [4, 11, 6, 1, 19, 27],
+    [30, 27, 14, 31, 18, 5],
+];
 
 pub(super) fn all_layers() -> FullRank {
     FullRank {
@@ -26,6 +46,7 @@ pub(super) fn all_layers() -> FullRank {
 
 fn cuts(boundaries: &[usize], microbatch: usize) -> PipelineCuts<'_> {
     PipelineCuts {
+        schedule: PipelineSchedule::OneFOneB,
         boundaries,
         samples: TOKENS.len(),
         microbatch,
@@ -40,6 +61,15 @@ pub(super) async fn train(path: &Path, stages: u32, device: Device, mode: Mode) 
     let last = rank + 1 == stages;
     let (config, mut file) = clumsy_transformer::open_archive::<Config>(path).await?;
     let cut = match (mode, stages) {
+        (Mode::Baseline, _) => PipelineCuts {
+            samples: WINDOW.len(),
+            ..cuts(&[3], 2)
+        },
+        (Mode::Folded, _) => PipelineCuts {
+            schedule: PipelineSchedule::DualPipeV,
+            samples: WINDOW.len(),
+            ..cuts(if stages == 2 { &[1, 3, 5] } else { &[1, 2, 3, 4, 5] }, 2)
+        },
         (Mode::Recut, _) => cuts(&[2], 1),
         (Mode::HeadOnly, _) => cuts(&[1], TOKENS.len()),
         (_, 3) => cuts(&[1, 2], 2),
@@ -50,9 +80,16 @@ pub(super) async fn train(path: &Path, stages: u32, device: Device, mode: Mode) 
             subtrees: ["lm_head".into()].into(),
             ..Default::default()
         },
-        (_, 3) => selection(),
+        (Mode::Window, 3) => selection(),
         _ => all_layers(),
     };
+    let folded = cut.schedule == PipelineSchedule::DualPipeV;
+    let rows = if cut.samples == WINDOW.len() {
+        &WINDOW[..]
+    } else {
+        &TOKENS[..]
+    };
+    let batches = cut.samples.div_ceil(cut.microbatch);
     let decoder = Pipeline::declare(config, &file, &world, &device, cut, &weights).await?;
     assert_eq!(file.stats().requested_bytes, 0);
     let store = decoder.load(&mut file).await?;
@@ -82,7 +119,7 @@ pub(super) async fn train(path: &Path, stages: u32, device: Device, mode: Mode) 
     } else {
         Trainer::new(&world, vec![seat], decoder.samples(), 0, Position::default())?
     };
-    let n = TOKENS.len() as u64;
+    let n = rows.len() as u64;
     if matches!(mode, Mode::Interrupt | Mode::Recut) {
         assert_eq!(trainer.position(), Position { version: 1, cursor: n });
         let mut saved: Box<[Report]> = serde_json::from_slice(&std::fs::read(path.join("saved"))?)?;
@@ -97,24 +134,45 @@ pub(super) async fn train(path: &Path, stages: u32, device: Device, mode: Mode) 
         assert_eq!(saved.iter().map(|r| r.parameters.len()).sum::<usize>(), updates.len());
         unchanged(&trainer.seats()[0], &saved).await?;
     }
-    // Only the two endpoints read the data, repeating it for subsequent windows.
-    let data = if rank == 0 || last {
-        let rows = if last { TOKENS.map(labels) } else { TOKENS };
-        let ids: Box<[_]> = rows.into_iter().flatten().map(U24::new).collect();
-        Some(Tensor::from_slice_on(&ids, &[TOKENS.len(), LENGTH], &device).await?)
-    } else {
-        None
+    let data = async |here: bool, target: bool| -> Result<Option<Tensor>> {
+        if !here {
+            return Ok(None);
+        }
+        let ids: Box<[_]> = rows
+            .iter()
+            .copied()
+            .flat_map(|x| if target { labels(x) } else { x })
+            .map(U24::new)
+            .collect();
+        Ok(Some(Tensor::from_slice_on(&ids, &[rows.len(), LENGTH], &device).await?))
     };
+    let tokens = data(rank == 0, false).await?;
+    let targets = data(if folded { rank == 0 } else { last }, true).await?;
     let trace = RefCell::new(Vec::new());
+    let veto_after_drain = folded && stages == 3;
     let each = async |at: &At<'_, f32>| {
         decoder
-            .run(at, data.as_ref(), u64::MAX, |event| {
-                if last && mode == Mode::Interrupt && !event.backward && event.microbatch == 1 {
+            .run(at, [tokens.as_ref(), targets.as_ref()], u64::MAX, |event| {
+                if last && mode == Mode::Interrupt && event.op == PipelineOp::Forward && event.microbatch == 1 {
                     // The peer still needs the last activation gradient.
                     std::fs::write(path.join("interrupted"), []).unwrap();
                     std::process::exit(42);
                 }
-                trace.borrow_mut().push(event);
+                if veto_after_drain
+                    && last
+                    && at.samples().start == n
+                    && event.partition == rank as usize
+                    && event.microbatch + 1 == batches
+                    && event.op == PipelineOp::Weights
+                {
+                    // This rank has no loss of its own, but still gets a veto.
+                    at.loss(f64::NAN);
+                }
+                let end = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_micros();
+                trace.borrow_mut().push((end, event));
             })
             .await?;
         let kept = at.gradient_bytes();
@@ -138,11 +196,15 @@ pub(super) async fn train(path: &Path, stages: u32, device: Device, mode: Mode) 
     device.synchronize().await?;
     let ms = start.elapsed().as_secs_f64() * 1000.;
     let peak = device.take_allocation_peak();
+    let rss = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| s.lines().find(|l| l.starts_with("VmHWM:")).map(str::to_owned));
     let payload = world.payload_bytes() - before;
     // One BF16 activation per boundary and an F32 cotangent where tracked.
     let neighbors = u64::from(!last) + u64::from(rank > 0);
     let per_element = if mode == Mode::HeadOnly { 2 } else { 2 + 4 };
-    assert_eq!(payload, neighbors * n * LENGTH as u64 * 32 * per_element);
+    let edges = if folded { 2 * neighbors } else { neighbors };
+    assert_eq!(payload, edges * n * LENGTH as u64 * 32 * per_element);
     assert_eq!(step.verdict, Decision::Commit);
     assert_eq!(step.at, end);
     let (loss, count) = step.loss.unwrap();
@@ -150,32 +212,81 @@ pub(super) async fn train(path: &Path, stages: u32, device: Device, mode: Mode) 
     report.total = loss;
     capture(&trainer.seats()[0], &mut report, updates, version, Case::Pipeline(mode)).await?;
     let events = trace.take();
-    let order: Vec<_> = events.iter().map(|e| (e.microbatch, e.backward, e.live)).collect();
-    let expected: &[_] = match (mode, last) {
-        (Mode::HeadOnly, _) => &[(0, false, 1), (0, true, 0)],
-        (Mode::Recut, false) => &[
-            (0, false, 1),
-            (1, false, 2),
-            (0, true, 1),
-            (2, false, 2),
-            (1, true, 1),
-            (2, true, 0),
-        ],
-        (Mode::Recut, true) => &[
-            (0, false, 1),
-            (0, true, 0),
-            (1, false, 1),
-            (1, true, 0),
-            (2, false, 1),
-            (2, true, 0),
-        ],
-        (_, false) => &[(0, false, 1), (1, false, 2), (0, true, 1), (1, true, 0)],
-        (_, true) => &[(0, false, 1), (0, true, 0), (1, false, 1), (1, true, 0)],
-    };
-    assert_eq!(order, expected);
-    let wait: Duration = events.iter().map(|e| e.wait).sum();
+    if folded || mode == Mode::Baseline {
+        let mut live = BTreeSet::new();
+        let mut deferred = BTreeSet::new();
+        let mut forwards = 0;
+        for (_, e) in &events {
+            let key = (e.partition, e.microbatch);
+            match e.op {
+                PipelineOp::Forward => {
+                    assert!(live.insert(key));
+                    forwards += 1;
+                }
+                PipelineOp::Backward => assert!(live.remove(&key)),
+                PipelineOp::Input => assert!(live.remove(&key) && deferred.insert(key)),
+                PipelineOp::Weights => assert!(deferred.remove(&key)),
+            }
+            assert_eq!((e.live, e.deferred), (live.len(), deferred.len()));
+        }
+        assert_eq!(forwards, batches * if folded { 2 } else { 1 });
+        assert_eq!(events.iter().any(|(_, e)| e.deferred != 0), folded);
+        assert!(live.is_empty() && deferred.is_empty());
+    } else {
+        let order: Vec<_> = events
+            .iter()
+            .map(|(_, e)| (e.microbatch, e.op == PipelineOp::Backward, e.live))
+            .collect();
+        let expected: &[_] = match (mode, last) {
+            (Mode::HeadOnly, _) => &[(0, false, 1), (0, true, 0)],
+            (Mode::Recut, false) => &[
+                (0, false, 1),
+                (1, false, 2),
+                (0, true, 1),
+                (2, false, 2),
+                (1, true, 1),
+                (2, true, 0),
+            ],
+            (Mode::Recut, true) => &[
+                (0, false, 1),
+                (0, true, 0),
+                (1, false, 1),
+                (1, true, 0),
+                (2, false, 1),
+                (2, true, 0),
+            ],
+            (_, false) => &[(0, false, 1), (1, false, 2), (0, true, 1), (1, true, 0)],
+            (_, true) => &[(0, false, 1), (0, true, 0), (1, false, 1), (1, true, 0)],
+        };
+        assert_eq!(order, expected);
+    }
+    let wait: Duration = events.iter().map(|(_, e)| e.wait).sum();
+    let tapes = events.iter().map(|(_, e)| e.live + e.deferred).max().unwrap();
+    assert!(tapes <= (if folded { 2 * stages + 1 } else { stages - rank }) as usize);
+    assert_eq!(events.last().unwrap().1.sending, 0);
+    let mut timeline = String::new();
+    for (end, e) in &events {
+        use std::fmt::Write;
+        let op = match e.op {
+            PipelineOp::Forward => 'F',
+            PipelineOp::Backward => 'B',
+            PipelineOp::Input => 'X',
+            PipelineOp::Weights => 'W',
+        };
+        write!(
+            timeline,
+            " {op}{}:{}@{end}+{}/{}[{},{},{}]",
+            e.partition,
+            e.microbatch,
+            e.work.as_micros(),
+            e.wait.as_micros(),
+            e.live,
+            e.deferred,
+            e.sending
+        )?;
+    }
     eprintln!(
-        "1F1B {coord} {device:?} {mode:?} loss {loss}/{count}, window {ms:.3} ms, handoffs {wait:?}, payload {payload}, stored/gradients/moments {bytes}/{gradients}/{}, device peak {peak:?}: {events:?}",
+        "{coord} {device:?} {mode:?} loss {loss}/{count}, window {ms:.3} ms, handoffs {wait:?}, payload {payload}, stored/gradients/moments {bytes}/{gradients}/{}, tapes {tapes}, device peak {peak:?}, process peak {rss:?}: {timeline}",
         gradients * 2
     );
     if mode == Mode::Save {
@@ -185,6 +296,8 @@ pub(super) async fn train(path: &Path, stages: u32, device: Device, mode: Mode) 
             .unwrap()
             .kept
             .map_err(|e| anyhow::anyhow!("checkpoint: {e}"))?;
+    }
+    if mode == Mode::Save || veto_after_drain {
         let skipped = trainer
             .step(
                 Position {
@@ -268,11 +381,19 @@ fn invalid_cuts_and_ties() -> Result<()> {
     clumsy_runtime::run(async {
         let world = World::enter(MeshShape::new(1, 2, 1)?, &Device::Cpu).await?;
         for (tied, cut, reason) in [
+            (
+                false,
+                PipelineCuts {
+                    schedule: PipelineSchedule::DualPipeV,
+                    ..cuts(&[1, 2, 3], 1)
+                },
+                "two microbatches per rank",
+            ),
             (true, cuts(&[1], 2), "tied"),
-            (false, cuts(&[3], 2), "nonempty"),
+            (false, cuts(&[6], 2), "nonempty"),
             (false, cuts(&[1], 0), "empty"),
         ] {
-            let path = fixture(tied, "invalid-pipeline", Case::Uneven)?;
+            let path = fixture(tied, "invalid-pipeline", Case::SixLayers)?;
             let (config, file) = clumsy_transformer::open_archive::<Config>(&path.0).await?;
             let err = Pipeline::declare(config, &file, &world, &Device::Cpu, cut, &selection())
                 .await
@@ -285,12 +406,33 @@ fn invalid_cuts_and_ties() -> Result<()> {
     })
 }
 
+fn compare_schedules(devices: [&str; 2]) -> Result<()> {
+    let path = fixture(false, "schedules", Case::SixLayers)?;
+    let owner = launch_mesh(&path.0, [[devices[0]]], Case::SixLayers, None)?;
+    for mode in [Mode::Baseline, Mode::Folded] {
+        compare_stages(&owner[0], launch_mesh(&path.0, [devices], Case::Pipeline(mode), None)?)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn same_window() -> Result<()> {
+    compare_schedules(["cpu"; 2])
+}
+
+#[test]
+fn folded_minimum_with_interior_rank() -> Result<()> {
+    let path = fixture(false, "minimum", Case::SixLayers)?;
+    let owner = launch_mesh(&path.0, [["cpu"]], Case::SixLayers, None)?;
+    compare_stages(
+        &owner[0],
+        launch_mesh(&path.0, [["cpu"; 3]], Case::Pipeline(Mode::Folded), None)?,
+    )
+}
+
 #[cfg(all(feature = "cuda", feature = "hip"))]
 #[test]
 #[ignore = "requires CUDA and HIP devices with matching kernel images"]
 fn cuda_and_hip() -> Result<()> {
-    let path = fixture(false, "pipeline-native", Case::AllLayers)?;
-    let owner = launch_mesh(&path.0, [["cuda"]], Case::AllLayers, None)?;
-    let reports = launch_mesh(&path.0, [["cuda", "hip"]], Case::Pipeline(Mode::Window), None)?;
-    compare_stages(&owner[0], reports)
+    compare_schedules(["cuda", "hip"])
 }

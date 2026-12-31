@@ -170,6 +170,50 @@ async fn completed_input_leaves_the_tape_while_the_next_vjp_runs() -> Result<()>
 }
 
 #[clumsy_compute_macros::test]
+async fn a_split_stage_holds_activations_through_the_weight_vjp() -> Result<()> {
+    let mesh = MeshShape::new(1, 2, 1)?;
+    let coord = MeshCoord::new(0, 1, 0);
+    let storage = MeshLayout::at(mesh, coord)?;
+    let compute = storage.clone().across(SLICE, Spread::Replica)?;
+    let x = declared(compute.clone(), &[1, 1], true);
+    let mut w = declared(storage.clone(), &[1, 1], true);
+    w.binding = Some(InputBinding {
+        name: "w".into(),
+        gradient: GradientPlacement::Via(storage),
+        compute,
+    });
+    let region = async |[x, w]: [MeshValue; 2]| {
+        let hidden = x.linear(&w).await?;
+        Ok([RegionOutput::from(hidden.mul(&w).await?)])
+    };
+    let plan = Rc::new(dry_run(mesh, [x, w], region).await?);
+    let activation = ramp(&[1, 1], 2.);
+    let run = follow(
+        &plan,
+        coord,
+        PASS,
+        &Device::Cpu,
+        Rc::new(LocalExchange::new()),
+        [Some(activation.clone()), Some(ramp(&[1, 1], 3.))],
+        region,
+    )
+    .await?;
+    let (dx, weights) = run.backward_input([Some(ramp(&[1, 1], 1.))]).await?;
+    assert_eq!(values(&dx.unwrap()).await?, [9.]);
+    assert!(!activation.is_storage_unique());
+    let mut seen = Vec::new();
+    weights
+        .finish(async |i, dw| {
+            seen.push((i, dw.as_slice::<f64>()?[0]));
+            Ok(())
+        })
+        .await?;
+    assert_eq!(seen, [(1, 12.)]);
+    assert!(activation.is_storage_unique());
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn a_reduction_hands_its_cotangent_to_every_share() -> Result<()> {
     let pieces = Arc::new(PieceMap::new(4, 1, &[2], &[0, 1], 2).unwrap());
     let shard = |tensor_axis| Spread::Shard {

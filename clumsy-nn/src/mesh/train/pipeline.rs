@@ -1,5 +1,5 @@
-//! One partition per process. The row stops at the partition boundary:
-//! the schedule, not a collective inside `follow`, owns each hand-off.
+//! One process per rank. Each row stops at its partition boundary: the
+//! schedule, not a collective inside `follow`, owns each hand-off.
 use super::*;
 use crate::{
     Device,
@@ -8,6 +8,7 @@ use crate::{
 use clumsy_tensor::{
     StorageFormat,
     mesh::{
+        Declared,
         Exchange,
         ExchangeKey,
         Landing,
@@ -15,46 +16,23 @@ use clumsy_tensor::{
         PlannedValue,
         RegionOutput,
         Underway,
+        WeightGradients,
+        dry_run,
         follow,
     },
 };
-use futures_util::future::try_join;
 use std::{
-    collections::VecDeque,
+    collections::{
+        BTreeSet,
+        VecDeque,
+    },
     time::Instant,
 };
 
-/// Host observations for one local operation. `wait` covers the preceding
-/// hand-off, plus the last send on drain. Includes copying, not GPU idle time.
-#[derive(Clone, Copy, Debug)]
-pub struct PipelineEvent {
-    pub microbatch: usize,
-    pub backward: bool,
-    pub wait: Duration,
-    pub work: Duration,
-    /// Forward tapes still awaiting their backward pass after this operation.
-    pub live: usize,
-}
-
-/// Agreed 1F1B schedule for one replica and one slice per stage. Every
-/// process checks every partition but keeps rows for its own rank only.
-pub struct OneFOneB {
-    exchange: Rc<dyn Exchange>,
-    coord: MeshCoord,
-    device: Device,
-    samples: ValueLabel,
-    full: Rc<SemanticPlan>,
-    tail: Option<Rc<SemanticPlan>>,
-}
-
-fn order(rank: usize, ranks: usize, batches: usize) -> impl Iterator<Item = (usize, bool)> {
-    let fill = (ranks - rank - 1).min(batches);
-    (0..fill)
-        .map(|i| (i, false))
-        .chain((fill..batches).flat_map(move |i| [(i, false), (i - fill, true)]))
-        .chain((batches - fill..batches).map(|i| (i, true)))
-}
-
+mod links;
+mod order;
+use links::Links;
+use order::Action;
 fn check_row<'a>(
     row: &'a SemanticPlan,
     coord: MeshCoord,
@@ -106,38 +84,116 @@ fn check_row<'a>(
     Ok(output)
 }
 
-impl OneFOneB {
-    /// Before loading weights or starting the World, supply one row per stage
-    /// in forward order, plus its short final row iff the batch is uneven.
-    /// Input 0 is data or the preceding activation, input 1 on the last stage
-    /// is labels. Remaining inputs are named weights. The sole output is the
-    /// activation for the next stage, or the F32 losses on the last one.
+pub use order::PipelineOp;
+
+/// One logical partition per rank, or two distinct ones in opposite directions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipelineSchedule {
+    OneFOneB,
+    DualPipeV,
+}
+
+/// Host observations. `wait` is time outside local compute spent on hand-offs,
+/// including copying and draining. `work` can include progress on earlier sends.
+/// Neither is a GPU activity counter. Counts are per rank after this operation.
+#[derive(Clone, Copy, Debug)]
+pub struct PipelineEvent {
+    pub partition: usize,
+    pub microbatch: usize,
+    pub op: PipelineOp,
+    pub wait: Duration,
+    pub work: Duration,
+    /// Forward tapes still awaiting their backward pass.
+    pub live: usize,
+    /// Input backwards whose saved activations still have a weight reader.
+    pub deferred: usize,
+    /// Packets queued or in flight. A pending send is not evidence of overlap.
+    pub sending: usize,
+}
+
+struct Partition {
+    index: usize,
+    last: bool,
+    full: Rc<SemanticPlan>,
+    tail: Option<Rc<SemanticPlan>>,
+}
+
+impl Partition {
+    fn row(&self, batch: usize, plan: &PipelinePlan) -> &Rc<SemanticPlan> {
+        if batch + 1 == plan.batches
+            && let Some(tail) = &self.tail
+        {
+            tail
+        } else {
+            &self.full
+        }
+    }
+}
+
+/// The agreed schedule and the partition rows owned by this process. The
+/// optimizer sees one inventory and one window, even on the return leg.
+pub struct PipelinePlan {
+    exchange: Rc<dyn Exchange>,
+    coord: MeshCoord,
+    device: Device,
+    inventory: SemanticPlan,
+    local: Box<[Partition]>,
+    schedule: PipelineSchedule,
+    ranks: usize,
+    batches: usize,
+}
+
+type Updates<'a> = Box<[Option<&'a str>]>;
+
+struct Pending<'a> {
+    inputs: Box<[Option<Tensor>]>,
+    sums: Box<[Option<Tensor>]>,
+    live: VecDeque<Run<Box<[MeshValue]>, 1>>,
+    deferred: VecDeque<(WeightGradients, Updates<'a>)>,
+}
+
+impl PipelinePlan {
+    /// Supply one row per logical partition, in decoder order, and its tail
+    /// row iff the last microbatch is short. Input 0 is data or activation,
+    /// input 1 at the loss is labels. Remaining inputs are named weights.
     pub async fn agree(
         world: &World,
         device: &Device,
+        schedule: PipelineSchedule,
         samples: usize,
-        mut rows: Vec<(SemanticPlan, Option<SemanticPlan>)>,
+        rows: Vec<(SemanticPlan, Option<SemanticPlan>)>,
     ) -> Result<Self> {
         let [coord] = *world.coords() else {
-            bail!("1F1B needs one process per stage")
+            bail!("pipeline needs one process per rank")
         };
         let mesh = world.mesh();
         let ranks = mesh.extent(MeshAxis::Stage) as usize;
         ensure!(
-            ranks >= 2 && rows.len() == ranks && mesh.extent(REPLICA) == 1 && mesh.extent(MeshAxis::Slice) == 1,
-            "1F1B needs one partition per stage and no replica or slice cuts"
+            mesh.extent(REPLICA) == 1 && mesh.extent(MeshAxis::Slice) == 1 && rows.len() == schedule.partitions(ranks),
+            "wrong partition count or replica/slice cuts in pipeline"
         );
         let mut label = rows[0].0.values().first().context("missing data input")?.label.clone();
         let width = *label.dims.first().context("missing batch dimension")?;
         ensure!(width > 0 && samples >= width, "empty or oversized microbatch");
-        u32::try_from(samples.div_ceil(width)).context("too many microbatches for one pass")?;
+        let batches = samples.div_ceil(width);
+        schedule.check(ranks, batches)?;
         label.dims[0] = samples;
         let mut previous = None;
         let mut short = None;
-        for (rank, (row, tail)) in rows.iter().enumerate() {
-            let here = MeshCoord::new(0, rank as u32, 0);
-            let last = rank + 1 == ranks;
+        let mut names = BTreeSet::new();
+        for (index, (row, tail)) in rows.iter().enumerate() {
+            let here = MeshCoord::new(0, schedule.rank(index, ranks) as u32, 0);
+            let last = index + 1 == rows.len();
             previous = Some(check_row(row, here, previous, last, width)?);
+            for i in 0..row.inputs() {
+                if let Some(binding) = row.binding(i) {
+                    ensure!(
+                        names.insert(&binding.name) && row.update_shard(i).is_none(),
+                        "duplicate or sharded pipeline update for {}",
+                        binding.name
+                    );
+                }
+            }
             ensure!(
                 tail.is_none() == samples.is_multiple_of(width),
                 "wrong final microbatch at {here}"
@@ -154,33 +210,66 @@ impl OneFOneB {
                 );
             }
         }
-        for (row, tail) in &rows {
-            world.agree(row).await?;
-            if let Some(tail) = tail {
-                world.agree(tail).await?;
+        // The full sample label is part of agreement too: identical microbatch
+        // rows alone do not tell a peer how many transfers to expect.
+        let mut inventory = None;
+        for rank in 0..ranks {
+            let mut inputs = vec![Declared::new(label.clone(), false)];
+            for (row, _) in std::iter::once(&rows[rank])
+                .chain((schedule == PipelineSchedule::DualPipeV).then(|| &rows[rows.len() - 1 - rank]))
+            {
+                for (i, value) in row.values()[..row.inputs()].iter().enumerate() {
+                    if let Some(binding) = row.binding(i) {
+                        inputs.push(Declared {
+                            label: value.label.clone(),
+                            tracked: value.tracked,
+                            binding: Some(binding.clone()),
+                        });
+                    }
+                }
+            }
+            let bindings = dry_run(mesh, inputs.into_boxed_slice(), async |_: Box<[MeshValue]>| Ok([])).await?;
+            world.agree(&bindings).await?;
+            if rank == coord.index(MeshAxis::Stage) as usize {
+                inventory = Some(bindings);
             }
         }
-        let (full, tail) = rows.swap_remove(coord.index(MeshAxis::Stage) as usize);
+        let mut local = Vec::new();
+        let count = rows.len();
+        for (index, (full, tail)) in rows.into_iter().enumerate() {
+            world.agree(&full).await?;
+            if let Some(tail) = &tail {
+                world.agree(tail).await?;
+            }
+            if schedule.rank(index, ranks) == coord.index(MeshAxis::Stage) as usize {
+                local.push(Partition {
+                    index,
+                    last: index + 1 == count,
+                    full: Rc::new(full),
+                    tail: tail.map(Rc::new),
+                });
+            }
+        }
         Ok(Self {
             exchange: world.exchange(),
             coord,
             device: device.clone(),
-            samples: label,
-            full: Rc::new(full),
-            tail: tail.map(Rc::new),
+            schedule,
+            ranks,
+            batches,
+            inventory: inventory.unwrap(),
+            local: local.into(),
         })
     }
 
-    /// Local weight bindings for AdamW and [`Trainer::step`].
+    /// All local weight bindings for AdamW and [`Trainer::step`].
     pub fn plan(&self) -> &SemanticPlan {
-        &self.full
+        &self.inventory
     }
-
-    /// The whole window, not one trip through the partition. Count axis 0.
+    /// The whole window, not one trip through a partition. Count axis 0.
     pub fn samples(&self) -> &ValueLabel {
-        &self.samples
+        &self.inventory.values()[0].label
     }
-
     pub fn coord(&self) -> MeshCoord {
         self.coord
     }
@@ -188,162 +277,191 @@ impl OneFOneB {
         &self.device
     }
 
-    /// Run inside [`Trainer::step`] instead of [`At::backward`]. Pass the
-    /// window's data at rank zero, labels at the final rank, `None` elsewhere.
-    /// Accumulation stays on the compute device. The budget applies to the
-    /// completed gradients retained for the verdict, as in `At::backward`.
+    fn key(&self, pass: u64, action: Action, send: bool) -> ExchangeKey {
+        let here = self.local[action.leg].index;
+        let peer = if send == (action.op == PipelineOp::Forward) {
+            here + 1
+        } else {
+            here - 1
+        };
+        let there = MeshCoord::new(0, self.schedule.rank(peer, self.ranks) as u32, 0);
+        let (from, to) = if send { (self.coord, there) } else { (there, self.coord) };
+        // A forward and an opposite leg's backward can have the same
+        // endpoints. Encode the leg of the boundary, not just its ranks.
+        let entry = action.batch * self.local.len() + action.leg;
+        ExchangeKey::new(pass, entry as u32, from, to)
+    }
+
+    /// Run once inside [`Trainer::step`] instead of [`At::backward`]. Supply
+    /// `[tokens, labels]` only where the corresponding endpoints live. The
+    /// forward callback gets the local leg (outward 0, returning 1). As with
+    /// `At::backward`, the budget covers completed gradients, not running sums.
     pub async fn run<T: OptimizerElement + Serialize + DeserializeOwned>(
         &self,
         at: &At<'_, T>,
-        data: Option<&Tensor>,
+        data: [Option<&Tensor>; 2],
         mut gpu_gradient_budget: u64,
-        forward: impl AsyncFn(Box<[MeshValue]>) -> Result<[RegionOutput; 1]>,
+        forward: impl AsyncFn(usize, Box<[MeshValue]>) -> Result<[RegionOutput; 1]>,
         mut observe: impl FnMut(PipelineEvent),
     ) -> Result<()> {
-        // follow and backward guard individual runs. The peer also needs to
-        // hear about a cancellation between them (e.g. during loss readback).
         let window = Underway::new(self.exchange.clone());
+        let count = self.samples().dims[0];
         let rank = self.coord.index(MeshAxis::Stage) as usize;
-        let ranks = self.full.mesh().extent(MeshAxis::Stage) as usize;
-        let last = rank + 1 == ranks;
-        let count = self.samples.dims[0];
-        let width = self.full.values()[0].label.dims[0];
-        let batches = count.div_ceil(width);
         if at.samples.end - at.samples.start != count as u64
-            || data.is_some() != (rank == 0 || last)
-            || data.is_some_and(|x| x.shape().first() != Some(&count))
+            || data[0].is_some() != (rank == 0)
+            || data[1].is_some() != self.local.last().unwrap().last
+            || data.iter().flatten().any(|x| x.shape().first() != Some(&count))
         {
             return Err(refused(format!(
-                "wrong window or data for partition {rank}, expected {count} samples"
+                "wrong window or data at rank {rank}, expected {count} samples"
             )));
         }
         at.begin_backward(self.coord, at.pass(), self.plan())?;
         let inputs: Box<[Option<Tensor>]> = at.inputs(|_| Ok(None))?;
+        let mut weights = inputs.into_vec().into_iter().skip(1);
+        let mut pending: Box<[_]> = self
+            .local
+            .iter()
+            .map(|part| {
+                let len = part.full.inputs();
+                let ports = 1 + usize::from(part.last);
+                Pending {
+                    inputs: std::iter::repeat_n(None, ports)
+                        .chain(weights.by_ref().take(len - ports))
+                        .collect(),
+                    sums: vec![None; len].into(),
+                    live: VecDeque::new(),
+                    deferred: VecDeque::new(),
+                }
+            })
+            .collect();
         let mut step = at.seat.optimizer.prepare_step(at.controls)?;
         let mut veto = false;
-        let mut sums: Box<[Option<Tensor>]> = vec![None; inputs.len()].into();
-        let mut live = VecDeque::new();
-        let mut pending: Option<(ExchangeKey, Tensor)> = None;
-        let send = async |pending: Option<(ExchangeKey, Tensor)>| -> Result<()> {
-            if let Some((key, payload)) = pending {
-                self.exchange.send(key, &payload).await?;
-            }
-            Ok(())
-        };
-        for (i, backward) in order(rank, ranks, batches) {
-            let start = i * width;
-            let n = width.min(count - start);
-            let row = if n == width {
-                &self.full
-            } else {
-                self.tail.as_ref().unwrap()
-            };
-            // One partition per rank: the ordered endpoints name both the
-            // boundary and direction. No two microbatches share a key.
-            let key = |from: usize, to: usize| {
-                ExchangeKey::new(
-                    at.pass,
-                    i as u32,
-                    MeshCoord::new(0, from as u32, 0),
-                    MeshCoord::new(0, to as u32, 0),
-                )
-            };
-            let receive = async {
-                let incoming = if backward && !last {
-                    row.cotangent(row.outputs()[0])
-                        .map(|label| (key(rank + 1, rank), label))
-                } else if !backward && rank > 0 {
-                    Some((key(rank - 1, rank), row.values()[0].label.clone()))
-                } else {
-                    None
-                };
-                let Some((key, label)) = incoming else { return Ok(None) };
-                let landing = Landing {
-                    dtype: label.format.value_dtype(),
-                    dims: &label.dims,
-                    device: &self.device,
-                };
-                self.exchange.receive(key, landing).await.map(Some)
-            };
-            // Opposite sends meet in steady state. Poll the last send and the
-            // next receive together: neither side may wait for send credit first.
-            let waiting = Instant::now();
-            let (_, incoming) = try_join(send(pending.take()), receive).await?;
-            let mut wait = waiting.elapsed();
+        let mut links = Links::default();
+        let mut order = self.schedule.order(rank, self.ranks, self.batches).peekable();
+        while let Some(action) = order.next() {
+            let Action { leg, op, batch } = action;
+            let part = &self.local[leg];
+            let row = part.row(batch, self);
+            let n = row.values()[0].label.dims[0];
+            let start = batch * part.full.values()[0].label.dims[0];
+            let before = Instant::now();
+            let incoming = links.receive(self, action, at.pass).await?;
+            let mut wait = before.elapsed();
             let work = Instant::now();
-            if !backward {
-                let mut ports = inputs.clone();
-                ports[0] = incoming;
-                if let Some(data) = data {
-                    ports[usize::from(last)] = Some(data.narrow(0, start, n)?);
-                }
-                let run = follow(
-                    row,
-                    self.coord,
-                    at.pass,
-                    &self.device,
-                    self.exchange.clone(),
-                    ports,
-                    &forward,
-                )
-                .await?;
-                let output = run.outputs()[0].as_ref().context("missing partition output")?;
-                if last {
-                    let losses = output.detach().to_device(&Device::Cpu).await?.contiguous().await?;
-                    at.loss(losses.as_slice::<f32>()?.iter().copied().map(f64::from).sum());
-                } else {
-                    pending = Some((key(rank, rank + 1), output.detach()));
-                }
-                live.push_back(run);
-            } else {
-                let run = live.pop_front().unwrap();
-                let updates = at.updates(&run)?;
-                // The loss stage seeds each sequence with the *window* weight.
-                // Upstream activation cotangents already include that factor.
-                let seed = if last && row.cotangent(row.outputs()[0]).is_some() {
-                    Some(
-                        TensorMut::full(at.weight.unwrap() as f32, &[n], &self.device)
-                            .await?
-                            .into_tensor(),
-                    )
-                } else {
-                    incoming
-                };
-                run.backward_with([seed], async |input, grad| {
-                    if input == 0 {
-                        pending = Some((key(rank, rank - 1), grad));
-                    } else if let Some(name) = updates[input] {
-                        let sum = match sums[input].take() {
-                            Some(sum) => sum.add(&grad).await?,
-                            None => grad,
-                        };
-                        if i + 1 == batches {
-                            veto |= at
-                                .seat
-                                .stage_gradient(&mut step, input, name, &sum, &mut gpu_gradient_budget)
-                                .await?;
-                        } else {
-                            sums[input] = Some(sum);
+            let state = &mut pending[leg];
+            let outgoing = links
+                .drive(async {
+                    if op == PipelineOp::Forward {
+                        let mut ports = state.inputs.clone();
+                        ports[0] = incoming;
+                        if part.index == 0 {
+                            ports[0] = Some(data[0].unwrap().narrow(0, start, n)?);
                         }
+                        if part.last {
+                            ports[1] = Some(data[1].unwrap().narrow(0, start, n)?);
+                        }
+                        let run = follow(
+                            row,
+                            self.coord,
+                            at.pass,
+                            &self.device,
+                            self.exchange.clone(),
+                            ports,
+                            async |inputs: Box<[MeshValue]>| forward(leg, inputs).await,
+                        )
+                        .await?;
+                        let output = run.outputs()[0].as_ref().context("missing partition output")?;
+                        let payload = if part.last {
+                            let losses = output.detach().to_device(&Device::Cpu).await?.contiguous().await?;
+                            at.loss(losses.as_slice::<f32>()?.iter().copied().map(f64::from).sum());
+                            None
+                        } else {
+                            Some(output.detach())
+                        };
+                        state.live.push_back(run);
+                        return Ok(payload);
                     }
-                    Ok(())
+                    let mut outgoing = None;
+                    let mut accumulate = async |input: usize, gradient: Tensor, name: Option<&str>| -> Result<()> {
+                        if input == 0 {
+                            outgoing = Some(gradient);
+                        } else if let Some(name) = name {
+                            let sum = match state.sums[input].take() {
+                                Some(sum) => sum.add(&gradient).await?,
+                                None => gradient,
+                            };
+                            if batch + 1 == self.batches {
+                                veto |= at
+                                    .seat
+                                    .stage_gradient(&mut step, input, name, &sum, &mut gpu_gradient_budget)
+                                    .await?;
+                            } else {
+                                state.sums[input] = Some(sum);
+                            }
+                        }
+                        Ok(())
+                    };
+                    if op == PipelineOp::Weights {
+                        let (weights, updates) = state.deferred.pop_front().unwrap();
+                        weights.finish(async |i, g| accumulate(i, g, updates[i]).await).await?;
+                    } else {
+                        let run = state.live.pop_front().unwrap();
+                        let updates = at.updates(&run)?;
+                        // The loss alone seeds each sequence with the window weight.
+                        let seed = if part.last && row.cotangent(row.outputs()[0]).is_some() {
+                            Some(
+                                TensorMut::full(at.weight.unwrap() as f32, &[n], &self.device)
+                                    .await?
+                                    .into_tensor(),
+                            )
+                        } else {
+                            incoming
+                        };
+                        if op == PipelineOp::Input {
+                            let (input, weights) = run.backward_input([seed]).await?;
+                            state.deferred.push_back((weights, updates));
+                            return Ok(input);
+                        }
+                        run.backward_with([seed], async |i, g| accumulate(i, g, updates[i]).await)
+                            .await?;
+                    }
+                    Ok(outgoing)
                 })
                 .await?;
-            }
             let work = work.elapsed();
-            if backward && i + 1 == batches {
-                let drain = Instant::now();
-                send(pending.take()).await?;
-                wait += drain.elapsed();
+            let sending = Instant::now();
+            if let Some(payload) = outgoing {
+                links
+                    .send(
+                        &self.exchange,
+                        self.key(at.pass, action, true),
+                        payload,
+                        op != PipelineOp::Forward,
+                    )
+                    .await?;
             }
+            if order.peek().is_none() {
+                links.drain().await?;
+            }
+            wait += sending.elapsed();
             observe(PipelineEvent {
-                microbatch: i,
-                backward,
+                partition: part.index,
+                microbatch: batch,
+                op,
                 wait,
                 work,
-                live: live.len(),
+                live: pending.iter().map(|p| p.live.len()).sum(),
+                deferred: pending.iter().map(|p| p.deferred.len()).sum(),
+                sending: links.pending(),
             });
         }
+        ensure!(
+            pending
+                .iter()
+                .all(|part| part.live.is_empty() && part.deferred.is_empty()),
+            "unfinished pipeline backward"
+        );
         at.finish_backward(step, veto);
         window.end(Ok(()))
     }

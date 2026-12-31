@@ -485,7 +485,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// starts at `from`.
     ///
     /// `samples` describes the whole window: the row's input of samples or, for a pipeline,
-    /// [`super::OneFOneB::samples`], not a microbatch. A replica takes as many samples as
+    /// [`super::PipelinePlan::samples`], not a microbatch. A replica takes as many samples as
     /// it holds along tensor axis `axis`. Only the replica axis may split the samples:
     /// slices and stages of a replica work on the same range.
     ///
@@ -1101,7 +1101,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
 
     /// Run one window, and say what it came to.
     ///
-    /// Pass the agreed `plan` that `each` follows, or [`super::OneFOneB::plan`] for a
+    /// Pass the agreed `plan` that `each` follows, or [`super::PipelinePlan::plan`] for a
     /// pipeline stage's local weight bindings. Before calling `each`, the driver
     /// checks that the sealed gangs still hold every named input range, even when
     /// the run keeps no lineage. Losing the only owner ends this attempt.
@@ -1110,7 +1110,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// for it. `each` is then called once for every coordinate this process runs, all of them
     /// together: it follows the row under [`At::pass`] on the samples of [`At::samples`], says
     /// the [loss](At::loss), and hands its run and its seeds to [`At::backward`], or runs
-    /// its stage with [`super::OneFOneB`]. On commit every seat takes its step.
+    /// its stage with [`super::PipelinePlan`]. On commit every seat takes its step.
     ///
     /// Nothing is returned, and `each` is not called, once the run has reached the version or
     /// the cursor of `until`, whichever comes first, or once the process that opens the
@@ -1446,7 +1446,7 @@ async fn run<T: OptimizerElement + Serialize + DeserializeOwned>(
         let (coord, kept) = (at.seat.coord, at.kept.into_inner());
         let Some(step) = at.step.into_inner() else {
             return Err(refused(format!(
-                "{coord} sent nothing back in window {pass}: call At::backward or OneFOneB::run once"
+                "{coord} sent nothing back in window {pass}: call At::backward or PipelinePlan::run once"
             )));
         };
         if let Some(name) = at.seat.optimizer.missing(&step) {
@@ -1572,7 +1572,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
     }
 
     /// Prepared gradient payload by location after [`Self::backward`] or
-    /// [`super::OneFOneB::run`], zero before it.
+    /// [`super::PipelinePlan::run`], zero before it.
     pub fn gradient_bytes(&self) -> GradientBytes {
         self.step
             .borrow()
@@ -1680,7 +1680,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
             refusing(
                 self.seat
                     .optimizer
-                    .check_shard(name, self.plan, coord, input)
+                    .check_shard(name, run.plan(), coord, input)
                     .with_context(|| format!("input {input} at {coord}")),
             )?;
             // An optimizer exclusion skips the update, not the input's autograd history.
