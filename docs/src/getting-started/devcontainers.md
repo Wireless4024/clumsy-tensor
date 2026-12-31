@@ -132,11 +132,15 @@ NVPTX target and NVIDIA's assembler. AMD builds rebuild `core` and `alloc` and
 link ROCm device bitcode with LLVM 23. The AMD-only image installs
 `hip-runtime-amd` and `rocm-device-libs` on Ubuntu, not a second C++ toolchain.
 
-For HIP C++ builds or [HIP profiling](../development/hip-debugging.md), select
-`full` and rebuild. For [CUDA profiling](../development/cuda-debugging.md),
-the `profiling` feature needs NVTX headers; NVIDIA's `cuda-nvtx-13-3` package
-supplies them. Install the profiler for your target separately. Selecting a GPU
-image does not grant profiling permissions.
+Rust builds with `hip` use Clumsy's checked-in bindings by default. For HIP C++,
+[HIP profiling](../development/hip-debugging.md) or regenerating the HIP bindings
+with `hip,vendor-header`, select `full` and rebuild. To regenerate the hipBLASLt
+bindings too (`hipblaslt,vendor-header`), install `hipblaslt-dev` in `full`.
+
+For [CUDA profiling](../development/cuda-debugging.md), the `profiling` feature
+needs NVTX headers; NVIDIA's `cuda-nvtx-13-3` package supplies them. Install the
+profiler for your target separately. Selecting a GPU image does not grant
+profiling permissions.
 
 The Docker build installs tools only. Source is mounted by the editor or
 `docker run`; no model downloads, Cargo dependency builds or kernel catalogue
