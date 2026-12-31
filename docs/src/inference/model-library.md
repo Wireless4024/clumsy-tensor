@@ -25,7 +25,9 @@ repository. An explicitly conflicting revision is rejected.
 The browser sends requests to the Clumsy server, which uses its startup Hub
 endpoint and credentials. Server-path suggestions refer to the server's filesystem,
 including its home directory when using `~/`. They do not refer to the browser's
-computer. Alias and local-file completion work independently of Hub rate limits.
+computer. Explicit paths such as `/` and `~/` browse files and directories
+without competing with matching aliases. Use `@` to look up an alias.
+Alias and local-file completion work independently of Hub rate limits.
 When completing a child name, the picker ignores case in the typed prefix and
 keeps the original spelling in the suggestion. Parent paths still need to match.
 

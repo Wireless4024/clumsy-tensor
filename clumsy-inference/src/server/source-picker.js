@@ -1,8 +1,13 @@
 "use strict";
 
-function sourceSearchKey(query, scope = "all") { return scope === "all" && /^(?:@|[./~\\])/.test(query) ? "local" : scope; }
+function filesystemSource(query) { return /^(?:[./~\\]|[a-z]:[\\/])/i.test(query); }
+function localSource(query) { return query.startsWith("@") || filesystemSource(query); }
+function sourceSearchKey(query, scope = "all") { return scope === "all" && localSource(query) ? "local" : scope; }
 
 function sourceCompletionUrl(query, scope, revision, prefix) {
+  // Mixed searches put aliases first. Don't let them exhaust the bounded
+  // result list when the user has explicitly started a filesystem path.
+  if ((scope === "local" || scope === "all") && filesystemSource(query)) scope = "filesystem";
   let url = `/api/sources/complete?q=${encodeURIComponent(query)}&scope=${encodeURIComponent(scope)}`;
   if (revision) url += `&revision=${encodeURIComponent(revision)}`;
   if (prefix) url += `&prefix=${encodeURIComponent(prefix)}`;

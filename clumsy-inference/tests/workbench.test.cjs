@@ -102,8 +102,11 @@ test('Hub cooldown does not prevent local and alias suggestions', async () => {
   assert.deepEqual(calls, ['Qwen', '@saved']);
 });
 
-test('source completion sends the chosen scope, revision and folder', () => {
-  assert.equal(sourceCompletionUrl('/models/q', 'local'), '/api/sources/complete?q=%2Fmodels%2Fq&scope=local');
+test('explicit paths browse files without losing aliases or Hub folders', () => {
+  assert.equal(sourceCompletionUrl('/models/q', 'local'), '/api/sources/complete?q=%2Fmodels%2Fq&scope=filesystem');
+  assert.equal(sourceCompletionUrl('~/models/', 'all'), '/api/sources/complete?q=~%2Fmodels%2F&scope=filesystem');
+  assert.equal(sourceCompletionUrl('@saved/q', 'local'), '/api/sources/complete?q=%40saved%2Fq&scope=local');
+  assert.equal(sourceCompletionUrl('@repo', 'all'), '/api/sources/complete?q=%40repo&scope=all');
   assert.equal(
     sourceCompletionUrl('owner/model', 'hub', 'revision/a', 'text/'),
     '/api/sources/complete?q=owner%2Fmodel&scope=hub&revision=revision%2Fa&prefix=text%2F',

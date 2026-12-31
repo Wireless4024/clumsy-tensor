@@ -157,14 +157,30 @@ async function main() {
     assert.equal(await composer.inputValue(), 'draft across workspaces');
     await button('Use a local model Open a model file or folder.').click();
     const local = page.locator('#local-source');
-    // Observe the first slash without reading the machine's root directory.
-    const slash = `${base}/api/sources/complete?q=%2F&scope=local`;
-    await page.route(slash, (route) => route.abort());
+    // Fill the mixed completion window without adding any training models.
+    for (let i = 0; i < 12; i++) {
+      const added = await page.request.post(base + '/api/library', {
+        data: { alias: `hint-${i}`, source: path.join(model, 'tokenizer.json'), kind: 'file', download: false },
+      });
+      assert(added.ok(), await added.text());
+    }
+    // Substitute only the directory, not the scope or results. Never read the host root.
+    await page.route(
+      (url) => url.pathname === '/api/sources/complete' && url.searchParams.get('q') === '/',
+      (route) => {
+        const url = new URL(route.request().url());
+        url.searchParams.set('q', root + '/');
+        return route.continue({ url: url.href });
+      },
+    );
     await local.and(page.locator(':focus')).waitFor();
-    await Promise.all([page.waitForRequest(slash), local.press('/')]);
-    await local.fill(root + '/');
-    await page.locator('#local-source-suggestions').getByText('models', { exact: true }).click();
+    await local.press('/');
+    const suggestions = page.locator('#local-source-suggestions');
+    await suggestions.getByText('models', { exact: true }).click();
     assert.equal(await local.inputValue(), parent + '/');
+    await local.fill('@');
+    await suggestions.getByText('hint-0', { exact: true }).click();
+    assert.equal(await local.inputValue(), '@hint-0');
     await local.fill(parent);
     await button('Review model', dialog).click();
     await dialog.getByText('Advanced configuration', { exact: true }).click();

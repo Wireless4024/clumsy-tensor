@@ -1,6 +1,5 @@
 'use strict';
 
-const localSource = (s) => /^(?:@|[./~\\]|[a-z]:[\\/])/i.test(s);
 const sourceName = (s) => s.split(/[\\/]/).filter(Boolean).at(-1) || s;
 const aliasIssue = (alias, list) =>
   !/^[A-Za-z0-9][\w.-]{0,79}$/.test(alias)

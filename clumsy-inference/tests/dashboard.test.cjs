@@ -23,7 +23,7 @@ function studio(fetch) {
     setTimeout,
     clearTimeout,
   });
-  for (const name of ['operations', 'library', 'catalog', 'placement', 'conversations', 'media', 'engineering']) {
+  for (const name of ['../source-picker', 'operations', 'library', 'catalog', 'placement', 'conversations', 'media', 'engineering']) {
     const filename = path.join(__dirname, '../src/server/studio', name + '.js');
     vm.runInContext(fs.readFileSync(filename, 'utf8'), context, { filename });
   }
