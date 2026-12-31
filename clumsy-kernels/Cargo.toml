@@ -164,6 +164,8 @@ backend = ["dep:anyhow"]
 cuda-carrier = ["dep:clumsy-kernels-builtin"]
 cuda = ["autotune", "dep:clumsy-simd", "cuda-carrier", "dep:clumsy-kernels-artifact", "clumsy-kernels-artifact/archive", "dep:clumsy-gpu-driver", "clumsy-gpu-driver/cuda", "dep:cudaforge"]
 hip = ["autotune", "dep:clumsy-gpu-driver", "clumsy-gpu-driver/hip", "dep:clumsy-kernels-artifact", "clumsy-kernels-artifact/archive"]
+# Opt in to fetching the matching GitHub release for enabled native backends only.
+download-kernels = []
 # Embed each family's shader archives from target/kernels/images (or
 # CLUMSY_KERNEL_BUNDLE) as its WGPU variant; `cargo xtask spirv` publishes
 # them. A family with no receipt there has no such variant. `shaders` alone

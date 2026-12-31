@@ -7,7 +7,8 @@ A checkout is not publishable as it stands:
   is uploaded from a checkout by accident. Each named package gets its own
   `publish = true`; the rest of the export stays unpublishable.
 - `clumsy-kernels` names the CUDA carrier, which a registry package cannot
-  carry. `strip-cuda-carrier.py` removes it.
+  carry. `strip-cuda-carrier.py` removes it. Pin the two complete kernel tars
+  from the same release's `deploy/inference/release.py` output in the package.
 - A package may have a dev-dependency that depends back on it, directly or
   through other packages. A registry accepts an upload only when every
   dependency that carries a version is already there, dev-dependencies
@@ -22,7 +23,7 @@ Run it on an export of the tree being published, never on a checkout, and name
 the packages of the release:
 
     git archive TAG | tar -x -C EXPORT
-    tools/prepare-publication.py EXPORT clumsy-tensor clumsy-nn ... > order.txt
+    tools/prepare-publication.py --kernel-assets DOWNLOADS EXPORT clumsy-tensor clumsy-nn ... > order.txt
 
 Each printed package has its dependencies printed before it, dev-dependencies
 included. A second run with the same names changes no manifest and prints the
@@ -31,6 +32,7 @@ same order.
 
 import argparse
 import graphlib
+import hashlib
 import pathlib
 import re
 import subprocess
@@ -99,6 +101,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("export", type=pathlib.Path, help="root of the exported tree")
     parser.add_argument("packages", nargs="+", help="the packages being published")
+    parser.add_argument("--kernel-assets", type=pathlib.Path, help="directory with the release's cuda.tar and hip.tar")
     args = parser.parse_args()
     root, release = args.export, set(args.packages)
     if (root / ".git").exists():
@@ -119,6 +122,17 @@ def main() -> int:
             sys.exit(f"{name} sets its own `publish`")
         if name not in release and (inherited if declared == {"workspace": True} else declared) is not False:
             sys.exit(f"{name} is publishable and not in the release")
+    if "clumsy-kernels" in release:
+        if not args.kernel_assets:
+            parser.error("publishing clumsy-kernels requires --kernel-assets from the full release build")
+        version = workspace["workspace"]["package"]["version"]
+        pins = manifests["clumsy-kernels"].parent / "build" / "release.sha256"
+        lines = []
+        for name in ("cuda.tar", "hip.tar"):
+            with (args.kernel_assets / name).open("rb") as handle:
+                digest = hashlib.file_digest(handle, "sha256").hexdigest()
+            lines.append(f"{digest}  v{version}/{name}\n")
+        pins.write_text("".join(lines))
     for name in sorted(release):
         enable_publication(manifests[name])
     (root / "Cargo.lock").unlink(missing_ok=True)

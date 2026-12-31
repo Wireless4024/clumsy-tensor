@@ -18,6 +18,7 @@ access stay synchronous; applications choose their executor.
 | --- | --- |
 | `built-in` (default) | Package the ordinary kernel families. Disable for externally supplied images or custom-kernel-only consumers. |
 | `bundle` | `built-in`, plus CUDA images for `CLUMSY_BUNDLE_SMS`. The ordinary cubin build uses `ptxas`; `CLUMSY_CUDA_PORTABLE=1` embeds PTX for driver JIT instead. HIP embeds its images without `bundle`. See [embedded images](environment.md#device-bitcode-and-embedded-images). |
+| `download-kernels` | [Download and embed release archives](installation.md#gpu-kernels-for-a-registry-package) for the enabled CUDA and HIP backends. Enables neither backend by itself. |
 | `ggml` | GGML block formats, their decoders, the packed matmul and the Q8_0 paged cache. Off by default in Tensor. |
 | `fast-cpu-compile` | Reduce compiler work on selected expensive CPU kernel workers; can substantially slow CPU execution. Off by default; see [fast CPU compilation](#fast-cpu-compilation). |
 | `cuda` | CUDA storage and native execution. |
@@ -33,8 +34,8 @@ access stay synchronous; applications choose their executor.
 | `fastrace` | Async-aware host spans and CUDA/HIP event durations; the application enables collection and owns its reporter. |
 
 A [registry package](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/builtin/README.md#registry-packages)
-builds no CUDA PTX, so `built-in` and `bundle` embed no CUDA image there. See
-[CUDA](../backends/cuda.md) for the stores that supply them.
+builds no CUDA PTX, so `built-in` and `bundle` alone supply no CUDA image there.
+See [CUDA](../backends/cuda.md) for image sources.
 
 NN forwards its supported Tensor features, including `fastrace`. Do not assume a feature on one
 package is automatically a feature of another.
@@ -65,6 +66,7 @@ These features belong to `clumsy-kernels`; they do not add Tensor device variant
 | Transformer `hf-hub` | Optional Hub resolution; `HubRuntime::Owned` owns a download runtime, `CurrentTokio` explicitly uses the caller's driven runtime |
 | Transformer `ggml` | GGML codecs and Q8_0 as the SmolLM3/Qwen3.5 inference KV default; without it the default is BF16 |
 | Transformer / inference `cuda` / `hip` | Select either or both native backends with built-in math; neither backend requests libdevice or OCML |
+| Transformer `download-kernels` | Forward [automatic release downloads](#tensor-and-nn) for enabled native backends |
 | Transformer / inference `vendor-math` | Opt into [vendor math](../backends/vendor-math.md) for the selected GPUs, e.g. `--features hip,vendor-math`; independent of GEMM selection. For HIP, build matching images with `xtask amdgpu --vendor-math`. |
 | Transformer `fastrace` | Instrumentation; executable enables collection and installs a reporter |
 | Transformer / inference `unpacked-weights` | Default to individual weight allocations; explicit packing options can still enable packing |

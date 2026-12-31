@@ -5,7 +5,8 @@ A registry package cannot carry `clumsy-kernels-builtin`: Cargo parses its
 artifact dependencies only under `-Z bindeps`, and the default `built-in`
 feature names it through weak dependency features, so every consumer would
 need that flag. The published facade keeps `cuda`; without the carrier it
-embeds no CUDA image and loads them at run time.
+embeds CUDA archives from `download-kernels` or `CLUMSY_KERNEL_BUNDLE`,
+or takes its images at run time.
 
 Run this on an export of the tree being published. The development manifest
 keeps the carrier.

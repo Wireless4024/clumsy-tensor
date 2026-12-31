@@ -25,6 +25,10 @@ use std::path::{
 #[cfg(feature = "cuda")]
 use std::fs;
 
+#[cfg(all(feature = "download-kernels", any(feature = "cuda", feature = "hip")))]
+#[path = "build/download.rs"]
+mod download;
+
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=families.rs");
@@ -37,7 +41,7 @@ fn main() {
 #[cfg(any(feature = "cuda", feature = "hip", feature = "shaders"))]
 fn embed(out: &Path) {
     #[cfg(any(feature = "cuda", feature = "hip"))]
-    let store = image_store();
+    let store = image_store(out);
     #[cfg(any(feature = "cuda", feature = "hip"))]
     let archives = store
         .as_ref()
@@ -338,9 +342,13 @@ fn amd_rebuild(gfx: &str) -> String {
 // Native archives embed without decoding. Development HIP images are read
 // individually; development CUDA uses the current builtin PTX.
 #[cfg(any(feature = "cuda", feature = "hip"))]
-fn image_store() -> Option<ImageStore> {
+fn image_store(_out: &Path) -> Option<ImageStore> {
     println!("cargo::rerun-if-env-changed=CLUMSY_KERNEL_BUNDLE");
     let explicit = env::var_os("CLUMSY_KERNEL_BUNDLE").map(PathBuf::from);
+    #[cfg(feature = "download-kernels")]
+    if explicit.is_none() {
+        return Some(download::store(_out).unwrap_or_else(|error| panic!("download-kernels: {error}")));
+    }
     let package = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let store = explicit.as_ref().map(ImageStore::new).unwrap_or_else(|| {
         ImageStore::workspace(

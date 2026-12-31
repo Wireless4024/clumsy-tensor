@@ -127,7 +127,9 @@ rules above apply to every family.
 `CLUMSY_AMDGPU_<FAMILY>` explicitly overrides a code object at build time; the
 override needs its receipt beside it too. It replaces the store entry for that
 processor and preserves the other processors. `CLUMSY_KERNEL_BUNDLE` selects the
-whole store instead of the default. HIP collection does not require `bundle`.
+whole store instead of the default and takes precedence over
+[`download-kernels`](../getting-started/installation.md#gpu-kernels-for-a-registry-package).
+HIP collection does not require `bundle`.
 `CLUMSY_KERNEL_IMAGES` can supply prebuilt runtime images. The loader checks target,
 entry names, and argument sizes/alignment. Do not suppress those checks to load an
 image from different operation sources.

@@ -1084,6 +1084,7 @@ levels and the cache layout.
 | --- | --- |
 | `built-in`, on by default | The built-in kernel families for every enabled backend |
 | `bundle` | `built-in`, with the CUDA images assembled per target and embedded at build time |
+| `download-kernels` | [Verified release archives](../getting-started/installation.md#gpu-kernels-for-a-registry-package) embedded for the enabled CUDA and HIP backends |
 | `cuda`, `hip` | The native backends, pinned tensors, native graphs and tuning |
 | `cublaslt`, `hipblaslt` | The backend, and the vendor GEMM route |
 | `dynamic` | `Device::dynamic` and registered providers |

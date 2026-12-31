@@ -33,6 +33,7 @@ use std::{
 
 #[cfg(feature = "cli")]
 mod distribution;
+mod release;
 #[cfg(feature = "cli")]
 pub use distribution::publish_archives;
 

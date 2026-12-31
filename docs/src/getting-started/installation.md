@@ -318,10 +318,29 @@ ordinal for individual layers.
 
 ### GPU kernels for a registry package
 
-A package from a registry builds no GPU kernel images, and this version does
-not download them. With `cuda` or `hip` enabled and nothing supplied, the build
-succeeds and the first operation that loads a kernel reports the module and
-target that have no image. Supply the images in one of two ways:
+To embed kernels automatically, add `download-kernels` alongside `cuda`, `hip`
+or both in your dependency's `features` list, for example
+`features = ["cuda", "download-kernels"]`. Build as usual. `clumsy-tensor`,
+`clumsy-nn` and `clumsy-transformer` forward the feature to `clumsy-kernels`.
+The **published 0.1.0 crates** do not have this feature; use the manual route
+below with that version.
+
+The build script uses `curl` on `PATH` to fetch one tar per enabled native
+backend from the GitHub release matching the `clumsy-kernels` version. Each tar
+contains all of that backend's targets. Before unpacking, the script checks the
+tar against the SHA-256 pinned in the crate, including on reuse from Cargo's
+`OUT_DIR`. A mismatched tar fails the build with both hashes. Remove the named
+cache file to fetch a fresh copy. The same HIP compatibility checks apply as
+for manual embedding below.
+
+Without `download-kernels` the build script makes no kernel download. For
+offline or vendored builds, supply `CLUMSY_KERNEL_BUNDLE` to override the
+feature, or set `CARGO_NET_OFFLINE=true` to use only cached downloads. Cargo's
+`--offline` flag alone does not control programs run by build scripts.
+
+**Manual setup.** A registry package builds no GPU kernel images. With `cuda`
+or `hip` enabled and no images, the build succeeds but the first operation
+that loads a kernel reports the missing module and target. Either:
 
 - **Embed them at build time.** Put the kernel archives published with the
   matching [release](https://github.com/Wireless4024/clumsy-tensor/releases) in

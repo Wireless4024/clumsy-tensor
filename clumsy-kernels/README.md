@@ -4,8 +4,9 @@ For manual optimized diagnostics and target selection, see [CUDA debugging](../d
 
 This host aggregator reexports `unary`, `binary`, `ternary`, `data`, `nn`, `ggml`, `optim`, `reduce`, `indexing`, `conv` and `transformer` and embeds their GPU artifacts
 when `built-in` and the selected CUDA or HIP feature are enabled. It does not contain a second implementation of their algorithms.
-A [registry package](builtin/README.md#registry-packages) builds no CUDA PTX: for
-CUDA it embeds only the archives of a `CLUMSY_KERNEL_BUNDLE` store.
+A [registry package](builtin/README.md#registry-packages) builds no CUDA PTX.
+For CUDA and HIP, [enable `download-kernels`](../docs/src/getting-started/installation.md#gpu-kernels-for-a-registry-package)
+to embed verified release archives or supply a local `CLUMSY_KERNEL_BUNDLE` store.
 
 Building this crate needs nightly Rust; the [installation guide](../docs/src/getting-started/installation.md#rust-toolchain)
 names the tested toolchain.

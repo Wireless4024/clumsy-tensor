@@ -64,6 +64,7 @@ default = ["built-in"]
 # Disable defaults for custom-kernel/device-only consumers.
 built-in = ["clumsy-kernels/built-in"]
 bundle = ["built-in", "clumsy-kernels/bundle"]
+download-kernels = ["clumsy-kernels/download-kernels"]
 vendor-math = ["clumsy-kernels/vendor-math"]
 fastrace = ["dep:fastrace", "clumsy-kernels/fastrace", "clumsy-runtime/fastrace", "clumsy-wgpu-backend?/fastrace"]
 cuda = ["clumsy-kernels/cuda"]

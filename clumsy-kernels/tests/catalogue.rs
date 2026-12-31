@@ -63,10 +63,11 @@ fn downstream_override_is_scoped_to_one_backend() {
                 }
                 if let Some(variant) = variant {
                     assert!(variant.get_artifact::<Shader>().is_none());
-                    if backend == BackendKey::CUDA {
+                    if let Some(archive) = variant.archive() {
+                        assert!(!archive.is_empty());
+                    } else if backend == BackendKey::CUDA {
                         assert!(variant.ptx().is_some());
-                    }
-                    if backend == BackendKey::HIP {
+                    } else {
                         assert!(!variant.hsaco().is_empty());
                     }
                 } else if backend == BackendKey::HIP {

@@ -58,6 +58,8 @@ before building, testing or describing them.
   the reported `zstd` version in the release notes so others can reproduce the
   compressed bytes. Never attach, or propose attaching, an archive or executable
   built another way, including one built in a development container.
+- Retain that exact output directory for [crate publication](../../../docs/src/development/distribution.md#publishing-the-crates):
+  `tools/prepare-publication.py --kernel-assets` pins both tar hashes in `clumsy-kernels`.
 - The recipe is the provenance. Do not audit an asset by listing SDK inputs
   that might have leaked into it; rebuild it and compare hashes.
 - The Fast numerical policy and PTX-only CUDA archives are the distribution's
