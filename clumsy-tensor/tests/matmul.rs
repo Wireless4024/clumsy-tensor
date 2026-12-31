@@ -260,7 +260,7 @@ async fn matrix_validation_precedes_execution() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires a CUDA driver/device; run explicitly with --ignored"]
 async fn reference_cuda_matmul_uses_the_shared_family_and_ordered_lifetimes() -> Result<()> {
-    let device = Device::cuda(0)?;
+    let device = clumsy_tensor::DeviceSelector::Cuda(0).open_with_env_images()?;
     rectangular(&device).await?;
     strided_and_batched(&device).await?;
     empty_and_nonfinite(&device).await?;
@@ -386,7 +386,7 @@ mod gradients {
 #[clumsy_compute_macros::test]
 #[ignore = "requires native HIP NN family"]
 async fn reference_hip_matmul() -> Result<()> {
-    let device = Device::hip(0)?;
+    let device = clumsy_tensor::DeviceSelector::Hip(0).open_with_env_images()?;
     rectangular(&device).await?;
     strided_and_batched(&device).await?;
     empty_and_nonfinite(&device).await?;

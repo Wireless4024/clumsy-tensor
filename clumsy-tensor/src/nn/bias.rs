@@ -98,17 +98,11 @@ pub(super) fn execute(
         ($a:ident, $b:ident, $variant:ident, $allocation:ty, $upload:ident) => {{
             use clumsy_gpu_driver::UseGuard;
             let device = &$a.device;
-            let stream = device.stream();
             let mut output = <$allocation>::new(bytes, device)?;
             if bytes == 0 {
                 return Ok(Allocation::$variant(output));
             }
             device.context().bind_to_thread()?;
-            let metadata = if prepared.metadata().is_empty() {
-                None
-            } else {
-                Some(device.$upload(prepared.metadata())?)
-            };
             {
                 let (a, _a_guard) = $a.read();
                 let (b, _b_guard) = $b.read();
@@ -121,17 +115,12 @@ pub(super) fn execute(
                     _ => unreachable!("BF16 bias validated on the matrix owner"),
                 };
                 let (out, _out_guard) = output.write();
-                let (axes, _axes_guard) = match &metadata {
-                    Some(data) => data.device_ptr(stream)?,
-                    None => (0, UseGuard::empty()),
-                };
-                let mut gemm = prepared.gemm(
+                let gemm = prepared.gemm(
                     (a + lhs.start_offset() as u64 * 2) as *const BF16,
                     (b + rhs.start_offset() as u64 * 2) as *const BF16,
                     out as *mut BF16,
                 )?;
-                gemm.axes = Global::new(axes as *const u64);
-                let args = Bf16Args {
+                let mut args = Bf16Args {
                     gemm,
                     bias: Global::new(c as *const BF16),
                     bias_stride,
@@ -139,16 +128,23 @@ pub(super) fn execute(
                 // SAFETY: validated layouts bind same-owner guarded inputs and
                 // a fresh disjoint output; the prepared metadata is unchanged.
                 if !unsafe { vendor(lhs.device(), &args, prepared.metadata(), _operation)? } {
-                    // SAFETY: the same guards span both launches. The device's
-                    // stream owner keeps the partial planes private and ordered.
-                    unsafe {
-                        super::dense::launch(
-                            device.modules(),
-                            device.dense_gemm(),
-                            clumsy_kernels::gemm::Product::Bf16(args),
-                            prepared,
-                        )?;
-                    }
+                    super::with_device_axes(
+                        prepared,
+                        |axes| device.$upload(axes),
+                        |axes| {
+                            args.gemm.axes = axes;
+                            // SAFETY: the input, output and axes guards span both launches.
+                            // The stream owner keeps the partial planes private and ordered.
+                            unsafe {
+                                super::dense::launch(
+                                    device.modules(),
+                                    device.dense_gemm(),
+                                    clumsy_kernels::gemm::Product::Bf16(args),
+                                    prepared,
+                                )
+                            }
+                        },
+                    )?;
                 }
             }
             device.context().check_err()?;

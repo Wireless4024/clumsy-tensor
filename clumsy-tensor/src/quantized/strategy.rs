@@ -182,14 +182,18 @@ impl<B: EncodedBlock> QuantizeBuffers<B> {
         }
         self.write_prepared_header(source).await
     }
-    /// The built-in strategy has already established header validity, on CPU or
-    /// in its device preparation kernel. Public arbitrary bytes use write_header.
-    pub(super) async fn write_prepared_header(&mut self, source: &Tensor) -> Result<()> {
-        self.verify_bytes(source, self.plan.header_bytes())?;
+    fn check_header_write(&self) -> Result<()> {
         ensure!(
             !self.payload_ready || self.plan.payload_bytes() == 0,
             "quantize header cannot be rewritten after payload encoding"
         );
+        Ok(())
+    }
+    /// The built-in strategy has already established header validity, on CPU or
+    /// in its device preparation kernel. Public arbitrary bytes use write_header.
+    pub(super) async fn write_prepared_header(&mut self, source: &Tensor) -> Result<()> {
+        self.verify_bytes(source, self.plan.header_bytes())?;
+        self.check_header_write()?;
         if self.plan.header_bytes() != 0 {
             crate::data::copy_into(source, &mut self.output, 0).await?;
             #[cfg(feature = "dynamic")]
@@ -200,7 +204,7 @@ impl<B: EncodedBlock> QuantizeBuffers<B> {
         self.header_ready = true;
         Ok(())
     }
-    /// Convenience for small CPU-built headers; copied once to the source owner.
+    /// Write a validated CPU-built header without staging it on a native device.
     pub async fn write_header_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         ensure!(
             bytes.len() == self.plan.header_bytes(),
@@ -211,8 +215,14 @@ impl<B: EncodedBlock> QuantizeBuffers<B> {
             self.header_ready = true;
             return Ok(());
         }
-        let source = Tensor::from_slice_on(bytes, &[bytes.len()], &self.output.device().to_owned()).await?;
-        self.write_prepared_header(&source).await
+        self.check_header_write()?;
+        let _header = super::fp8::write_header(&mut self.output, self.plan.format(), bytes).await?;
+        #[cfg(feature = "dynamic")]
+        {
+            self.header = _header;
+        }
+        self.header_ready = true;
+        Ok(())
     }
     /// Copy a packed U8 payload directly into the unpublished destination.
     /// This is device-to-device for CUDA/HIP owners, without a host roundtrip.

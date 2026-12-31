@@ -408,6 +408,11 @@ These low-level artifacts do not by themselves enable operations through
 Tensor's WGPU provider or inference. The [provider guide](../backends/wgpu.md)
 describes its separate execution coverage.
 
+For known FP8 headers, CPU, CUDA and HIP use `clumsy_fp8_init` to write
+the 16-byte tensor scale or 32-byte grid header and any grid padding.
+This entry has no shader export. Shader encoders read the header through
+a separate read-only binding.
+
 Decimal casts are **host entries only**, not shaders. The Data family's
 `bigdecimal` feature supplies the [Decimal cast pairs](clumsy-tensor.md#casts),
 with a status byte per element for float imports, narrowing and integer exports.

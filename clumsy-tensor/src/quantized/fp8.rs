@@ -16,6 +16,7 @@ use crate::{
 use anyhow::ensure;
 use clumsy_compute::encoding::{
     E5M2Source,
+    FP8_GRID_HEADER_BYTES,
     FP8_TRANSCODE_CHUNK,
     Fp8Header,
     ScaledF8E4M3FN,
@@ -34,6 +35,72 @@ pub use block::{
 };
 #[cfg(test)]
 mod tests;
+
+/// Initialize the final allocation before encoding or importing any codes.
+/// Only a shader needs a second, read-only binding for the same header.
+pub(super) async fn write_header(
+    output: &mut Allocation,
+    format: QuantizedFormat,
+    bytes: &[u8],
+) -> Result<Option<Tensor>> {
+    use clumsy_compute::memory::Global;
+    use clumsy_kernels::data::block_codec::init::{
+        Fp8InitArgs,
+        clumsy_fp8_init,
+    };
+
+    let (header, grid_tail, padding) = match (format, bytes.as_chunks::<16>()) {
+        (QuantizedFormat::BlockScaledF8E4M3FN(layout), ([head, tail], [])) => (
+            *head,
+            *tail,
+            (FP8_GRID_HEADER_BYTES + layout.values()?)..layout.scale_offset()?,
+        ),
+        (QuantizedFormat::ScaledF8E4M3FN | QuantizedFormat::ScaledF8E5M2, ([head], [])) => (*head, [0; 16], 0..0),
+        _ => anyhow::bail!("invalid FP8 header"),
+    };
+    ensure!(
+        output.num_bytes() >= bytes.len().max(padding.end),
+        "invalid FP8 header extent"
+    );
+    let args = |dst| Fp8InitArgs {
+        output: Global::new_mut(dst),
+        header,
+        grid_tail,
+        grid_payload_end: padding.start as u64,
+    };
+    #[cfg(any(feature = "cuda", feature = "hip"))]
+    macro_rules! native {
+        ($allocation:ident) => {{
+            let device = $allocation.device.clone();
+            device.context().bind_to_thread()?;
+            let (ptr, _guard) = $allocation.write();
+            // SAFETY: the checked aligned header and gap are exclusive until
+            // enqueue, ordered before payload writes on this same stream.
+            unsafe { device.launch(&DATA, &clumsy_fp8_init::TYPED, &args(ptr as *mut u8), &())? };
+            device.context().check_err()?;
+        }};
+    }
+    match output {
+        // SAFETY: exclusive aligned allocation; the extent check covers both writes.
+        Allocation::Cpu(a) => unsafe { clumsy_fp8_init::TYPED.dispatch(args(a.as_mut_ptr())) },
+        #[cfg(feature = "cuda")]
+        Allocation::Cuda(a) => native!(a),
+        #[cfg(feature = "hip")]
+        Allocation::Hip(a) => native!(a),
+        #[cfg(feature = "dynamic")]
+        Allocation::Dynamic(allocation) => {
+            if !padding.is_empty() {
+                let mut pad = allocation.region(padding.clone(), crate::StorageFormat::Encoded(format))?;
+                // SAFETY: the gap ends at the aligned scale table, outside both payloads.
+                unsafe { pad.write(&[0u8; 15][..padding.len()]).await? };
+            }
+            let header = Tensor::from_slice_on(bytes, &[bytes.len()], &output.device().to_owned()).await?;
+            crate::data::copy_into(&header, output, 0).await?;
+            return Ok(Some(header));
+        }
+    }
+    Ok(None)
+}
 
 pub(super) fn e5m2_source(input: &[crate::operation::kernel::Input<'_>]) -> Result<E5M2Source> {
     use clumsy_compute::memory::Global;
@@ -252,20 +319,10 @@ pub async fn with_fp8_scale(input: &Tensor, scale: f32) -> Result<Tensor> {
         input.device(),
     )
     .await?;
-    match input.device() {
-        #[cfg(feature = "dynamic")]
-        crate::DeviceRef::Dynamic(_) => {
-            let bytes = Tensor::from_slice_on(&header, &[header.len()], &input.device().to_owned()).await?;
-            crate::data::copy_into(&bytes, &mut output, 0).await?;
-        }
-        _ => {
-            crate::data::fill_allocation(&mut output, 0, 1, scale)?;
-            crate::data::fill_allocation(&mut output, 1, 3, 0f32)?;
-        }
-    }
+    write_header(&mut output, format, &header).await?;
     // Both FP8 dtypes occupy one byte, so the copy's element offset is bytes.
     crate::data::copy_into(input, &mut output, format.header_bytes()).await?;
-    // SAFETY: the fills or copy write the 16-byte header (the validated scale, then zeros) and `copy_into` writes
+    // SAFETY: `write_header` initializes the 16-byte header (validated scale then zeros) and `copy_into` writes
     // all numel one-byte codes after it, exactly `bytes_for_shape`; every FP8 bit pattern is a valid scaled-FP8
     // payload.
     Tensor::from_storage(
