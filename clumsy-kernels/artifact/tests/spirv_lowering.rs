@@ -5940,6 +5940,33 @@ declare ptr @__clumsy_spv_workgroup_ptr(ptr, i32)
 
 #[test]
 #[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
+fn bf16_step_requires_native_subgroups_and_complete_shared_panels() {
+    let body = format!(
+        r#"{WORKGROUP_MARKER}
+declare void @__clumsy_spv_bf16_step(ptr, ptr, ptr)
+define void @step() {{
+  %a = call ptr @__clumsy_spv_workgroup_ptr(ptr @site, i32 512)
+  %b = call ptr @__clumsy_spv_workgroup_ptr(ptr @site, i32 508)
+  %c = call ptr @__clumsy_spv_workgroup_ptr(ptr @site, i32 1024)
+  call void @__clumsy_spv_bf16_step(ptr %a, ptr %b, ptr %c)
+  ret void
+}}
+"#
+    );
+    reject(
+        "clumsy-spirv-prepare,function(infer-address-spaces,clumsy-spirv-accesses)",
+        &body,
+        "BF16 matrices require the native subgroup profile",
+    );
+    reject(
+        "clumsy-spirv-prepare<native=subgroup>,function(infer-address-spaces,clumsy-spirv-accesses<native=subgroup>)",
+        &body,
+        "workgroup access exceeds its declaration",
+    );
+}
+
+#[test]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn lowers_shared_memory_accesses_to_workgroup_leaves() {
     let body = format!(
         r#"{WORKGROUP_MARKER}

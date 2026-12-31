@@ -96,7 +96,7 @@
 
 ## HIP bindings
 
-34 bindings in `clumsy_gpu_intrinsics::amdgpu`, all with one gate: Any `amdgpu`.
+35 bindings in `clumsy_gpu_intrinsics::amdgpu`, all with one gate: Any `amdgpu`.
 
 | Binding | LLVM intrinsic |
 | --- | --- |
@@ -115,6 +115,7 @@
 | `wmma_f32_16x16x16_bf16(arg0: [u32; 4], arg1: [u32; 4], arg2: [f32; 8]) -> [f32; 8]` | `llvm.amdgcn.wmma.f32.16x16x16.bf16.v8f32.v8i16` |
 | `wmma_f32_16x16x16_bf16_gfx11(arg0: [u32; 8], arg1: [u32; 8], arg2: [f32; 8]) -> [f32; 8]` | `llvm.amdgcn.wmma.f32.16x16x16.bf16.v8f32.v16i16` |
 | `wmma_f32_16x16x16_f16(arg0: [u32; 4], arg1: [u32; 4], arg2: [f32; 8]) -> [f32; 8]` | `llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v8f16` |
+| `wmma_f16_16x16x16_f16<const ARG3: u32>(arg0: [u32; 4], arg1: [u32; 4], arg2: [u32; 4]) -> [u32; 4]` | `llvm.amdgcn.wmma.f16.16x16x16.f16.v8f16.v8f16` |
 | `wmma_i32_16x16x16_iu8<const ARG0: u32, const ARG2: u32, const ARG5: u32>(arg1: [u32; 2], arg3: [u32; 2], arg4: [u32; 8]) -> [u32; 8]` | `llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v2i32` |
 | `wmma_i32_16x16x16_iu8_gfx11<const ARG0: u32, const ARG2: u32, const ARG5: u32>(arg1: [u32; 4], arg3: [u32; 4], arg4: [u32; 8]) -> [u32; 8]` | `llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v4i32` |
 | `sudot4<const ARG0: u32, const ARG2: u32, const ARG5: u32>(arg1: u32, arg3: u32, arg4: u32) -> u32` | `llvm.amdgcn.sudot4` |

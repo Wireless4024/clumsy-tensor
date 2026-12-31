@@ -161,7 +161,7 @@ define i32 @__clumsy_spv_workgroup_load_bits(ptr addrspace(3) %words, i32 %byte_
 entry:
   %word = lshr i32 %byte_offset, 2
   %low_ptr = getelementptr i32, ptr addrspace(3) %words, i32 %word
-  %low = load atomic i32, ptr addrspace(3) %low_ptr syncscope("device") monotonic, align 4
+  %low = load atomic i32, ptr addrspace(3) %low_ptr syncscope("workgroup") monotonic, align 4
   %lane = and i32 %byte_offset, 3
   %shift = shl i32 %lane, 3
   %low_bits = lshr i32 %low, %shift
@@ -171,7 +171,7 @@ entry:
 cross_word:
   %next_word = add i32 %word, 1
   %high_ptr = getelementptr i32, ptr addrspace(3) %words, i32 %next_word
-  %high = load atomic i32, ptr addrspace(3) %high_ptr syncscope("device") monotonic, align 4
+  %high = load atomic i32, ptr addrspace(3) %high_ptr syncscope("workgroup") monotonic, align 4
   ; A crossing value has a nonzero lane, so both shifts are below 32.
   %left_shift = sub i32 32, %shift
   %high_bits = shl i32 %high, %left_shift
@@ -212,8 +212,8 @@ partial:
   %first_clear = xor i32 %first_mask, -1
   %shifted_bits = shl i32 %bits, %shift
   %first_bits = and i32 %shifted_bits, %first_mask
-  %old_clear = atomicrmw and ptr addrspace(3) %low_ptr, i32 %first_clear syncscope("device") monotonic, align 4
-  %old_set = atomicrmw or ptr addrspace(3) %low_ptr, i32 %first_bits syncscope("device") monotonic, align 4
+  %old_clear = atomicrmw and ptr addrspace(3) %low_ptr, i32 %first_clear syncscope("workgroup") monotonic, align 4
+  %old_set = atomicrmw or ptr addrspace(3) %low_ptr, i32 %first_bits syncscope("workgroup") monotonic, align 4
   br i1 %fits, label %done, label %cross_word
 cross_word:
   %next_word = add i32 %word, 1
@@ -225,8 +225,8 @@ cross_word:
   %last_clear = xor i32 %last_mask, -1
   %remaining_bits = lshr i32 %bits, %first_width
   %last_bits = and i32 %remaining_bits, %last_mask
-  %old_high_clear = atomicrmw and ptr addrspace(3) %high_ptr, i32 %last_clear syncscope("device") monotonic, align 4
-  %old_high_set = atomicrmw or ptr addrspace(3) %high_ptr, i32 %last_bits syncscope("device") monotonic, align 4
+  %old_high_clear = atomicrmw and ptr addrspace(3) %high_ptr, i32 %last_clear syncscope("workgroup") monotonic, align 4
+  %old_high_set = atomicrmw or ptr addrspace(3) %high_ptr, i32 %last_bits syncscope("workgroup") monotonic, align 4
   br label %done
 done:
   ret void
@@ -296,8 +296,25 @@ define void @__clumsy_spv_workgroup_barrier() convergent alwaysinline {
 declare %MC @__clumsy_matrix_splat(float) convergent
 declare %MA @__clumsy_matrix_load_a(ptr addrspace(11) byref(i32), i32, i32) convergent
 declare %MB @__clumsy_matrix_load_b(ptr addrspace(11) byref(i32), i32, i32) convergent
+declare %MA @__clumsy_matrix_load_shared_a(ptr addrspace(3) byref(i32), i32, i32) convergent
+declare %MB @__clumsy_matrix_load_shared_b(ptr addrspace(3) byref(i32), i32, i32) convergent
+declare %MC @__clumsy_matrix_load_shared_c(ptr addrspace(3) byref(i32), i32, i32) convergent
 declare %MC @__clumsy_matrix_multiply_add(%MA, %MB, %MC) convergent
 declare void @__clumsy_matrix_store(ptr addrspace(3) byref(i32), %MC, i32, i32) convergent
+
+; One staged row-major K step. Strides count words: two BF16s or one F32.
+define void @__clumsy_spv_bf16_step_words(ptr addrspace(3) %lhs, i32 %a, ptr addrspace(3) %rhs, i32 %b, ptr addrspace(3) %scratch, i32 %dst) convergent alwaysinline {
+entry:
+  %pa = getelementptr i32, ptr addrspace(3) %lhs, i32 %a
+  %pb = getelementptr i32, ptr addrspace(3) %rhs, i32 %b
+  %out = getelementptr i32, ptr addrspace(3) %scratch, i32 %dst
+  %x = call %MA @__clumsy_matrix_load_shared_a(ptr addrspace(3) %pa, i32 0, i32 8)
+  %y = call %MB @__clumsy_matrix_load_shared_b(ptr addrspace(3) %pb, i32 0, i32 8)
+  %sum = call %MC @__clumsy_matrix_load_shared_c(ptr addrspace(3) %out, i32 0, i32 16)
+  %updated = call %MC @__clumsy_matrix_multiply_add(%MA %x, %MB %y, %MC %sum)
+  call void @__clumsy_matrix_store(ptr addrspace(3) %out, %MC %updated, i32 0, i32 16)
+  ret void
+}
 
 ; Row-major activations and column-major weights have the same physical
 ; pitch, K/2 words. Keep the accumulator opaque across the entire reduction.

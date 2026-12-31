@@ -1037,124 +1037,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires CUDA SM89 and CLUMSY_DENSE_LOW_CUBIN with an NN sm_89 / PTX 8.3 image"]
-    fn dense_selection_uses_the_compiled_image_mode() {
-        use crate::nn::{
-            arguments::WideMatmulArgs,
-            matmul::{
-                GemmLaunch,
-                MatmulChoice,
-                mma::{
-                    MmaMatmulKernel,
-                    MmaTile,
-                },
-            },
-        };
-        use clumsy_compute::{
-            F8E4M3FN,
-            F16,
-            Scalar,
-            image::MmaImplementation,
-            memory::Global,
-            nn::Gemm,
-        };
-        fn args<T: Scalar>() -> WideMatmulArgs<T> {
-            let k = MmaTile::Wide.shape::<T>()[2] as u64;
-            WideMatmulArgs {
-                lhs: Global::new(core::ptr::null()),
-                rhs: Global::new(core::ptr::null()),
-                output: Global::new_mut(core::ptr::null_mut()),
-                len: 64 * 128,
-                m: 64,
-                n: 128,
-                k,
-                lhs_strides: [k, 1],
-                rhs_strides: [128, 1],
-                axes: Global::new(core::ptr::null()),
-                batch_rank: 0,
-            }
-        }
-        let bytes = std::fs::read(std::env::var_os("CLUMSY_DENSE_LOW_CUBIN").unwrap()).unwrap();
-        let module = Module::new("dense_low_ptx");
-        let context = CudaContext::new(0).unwrap();
-        let stream = context.new_stream().unwrap();
-        let mut modules = Modules::with_images(
-            context.clone(),
-            std::vec![Image::Raw {
-                module: Cow::Borrowed(module.name()),
-                target: Target::Sm(89),
-                bytes: Cow::Owned(bytes),
-            }],
-        )
-        .unwrap();
-        assert_eq!(modules.gpu().compute_capability, (8, 9));
-        let record = &modules
-            .image_fact::<crate::image_fact::ManifestRecord<0>>(&module)
-            .unwrap()
-            .0;
-        assert_eq!(record.cpu, "sm_89");
-        assert_eq!(record.ptx, Some(83));
-        let modes = *modules.image_fact::<crate::gemm::DenseMma>(&module).unwrap();
-        assert_eq!(modes.e4m3_f32, MmaImplementation::Software);
-        assert_eq!(modes.e4m3_f16, MmaImplementation::Software);
-        assert_eq!(modes.f16_f32, MmaImplementation::Native);
-        let fp8 = args::<F8E4M3FN>();
-        let kernel = F8E4M3FN::mma_kernel(Gemm::default(), MmaTile::Wide).unwrap();
-        // The software MMA entry exists and its real resources admit this work.
-        // Image implementation, rather than absence or geometry, must reject it.
-        assert!(matches!(
-            modules.plan(&module, &kernel, &fp8, &GemmLaunch::default()).unwrap(),
-            clumsy_compute::launch::LaunchDecision::Run(_)
-        ));
-        let mut runtime = crate::ModuleRuntime::cuda(&module, &mut modules, &stream);
-        assert!(matches!(
-            runtime.dense_kernel(&fp8, Gemm::default()).unwrap(),
-            Some(MatmulChoice::Alu(_))
-        ));
-        assert!(matches!(
-            runtime.dense_kernel(&args::<F16>(), Gemm::default()).unwrap(),
-            Some(MatmulChoice::Mma { .. } | MatmulChoice::NarrowMma { .. })
-        ));
-        context.synchronize().unwrap();
-    }
-
-    #[test]
-    #[ignore = "requires a CUDA device; run explicitly with --ignored"]
-    fn dense_alu_selection_does_not_load_an_image() {
-        use crate::nn::{
-            arguments::WideMatmulArgs,
-            matmul::MatmulChoice,
-        };
-        use clumsy_compute::memory::Global;
-        let context = CudaContext::new(0).unwrap();
-        let stream = context.new_stream().unwrap();
-        let mut modules = Modules::lazy(context).unwrap();
-        let module = Module::new("missing_dense_image");
-        let args = WideMatmulArgs::<f32> {
-            lhs: Global::new(core::ptr::null()),
-            rhs: Global::new(core::ptr::null()),
-            output: Global::new_mut(core::ptr::null_mut()),
-            len: 1024,
-            m: 32,
-            n: 32,
-            k: 32,
-            lhs_strides: [32, 1],
-            rhs_strides: [32, 1],
-            axes: Global::new(core::ptr::null()),
-            batch_rank: 0,
-        };
-        let mut runtime = crate::ModuleRuntime::cuda(&module, &mut modules, &stream);
-        assert!(matches!(
-            runtime
-                .dense_kernel(&args, clumsy_compute::nn::Gemm::default())
-                .unwrap(),
-            Some(MatmulChoice::Alu(_))
-        ));
-        assert!(modules.external.is_empty());
-        assert!(modules.source(&module).is_none());
-    }
-
-    #[test]
     #[ignore = "requires CUDA; --no-default-features --features cuda,kernel-udiv,dtype-f64"]
     fn selected_builtin_keeps_empty_slots_and_eager_loading() {
         use crate::DATA;
@@ -1380,7 +1262,7 @@ mod tests {
             modules
                 .module_tuning(&Module::new(name).with_variant(Variant::new(BackendKey::CUDA).with_ptx(PTX)))
                 .unwrap()
-                .cache::<crate::gemm::GemmImpl>()
+                .cache::<crate::binary_tuning::BinaryImpl<f32, clumsy_compute::ops::Add>>()
         };
         let a = cache("external_a");
         assert!(!Rc::ptr_eq(&a, &cache("external_b")));

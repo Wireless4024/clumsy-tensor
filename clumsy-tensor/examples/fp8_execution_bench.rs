@@ -12,6 +12,8 @@
 //!
 //! Arguments: BACKEND MODE M N K REPEATS LAYOUT. BACKEND: cuda|hip (ordinal 0).
 //! MODE: absmax|rows|block|mx|bf16. LAYOUT: contiguous|strided (activation K stride 2).
+//! MX needs K divisible by 32. Short or strided K runs the public path only;
+//! the prepared MX worker and its optional dump need contiguous K >= 64.
 //! CLUMSY_TEST_KERNEL_IMAGES selects the supplied current device-image directory.
 //! Weights are prepared once outside timing. Public wall time includes allocation,
 //! activation preparation, validation readback, dispatch and completion. Prepared
@@ -28,21 +30,27 @@ mod native {
         Fp8Grid,
         ScaledF8E4M3FN,
     };
+    use clumsy_compute::memory::Global;
     use clumsy_gpu_driver::{
         GpuBackend,
         Stream,
     };
     use clumsy_kernels::nn::{
         PreparedMatmul,
-        fp8::{
-            Fp8MatmulArgs,
-            Fp8MatmulKernel,
-        },
-        quantized::{
-            QuantizedMatmulArgs,
-            QuantizedMatmulKernel,
+        gemm::{
+            Bf16Args,
+            Fp8Scales,
+            Fp8Weight,
+            Fp8WeightArgs,
+            Fp8WeightProduct,
+            HalfImage,
+            ScaledFp8Args,
+            ScaledFp8Image,
+            select_bf16,
         },
     };
+    #[cfg(any(feature = "cublaslt", feature = "hipblaslt"))]
+    use clumsy_tensor::Gemm;
     use clumsy_tensor::{
         BF16,
         DType,
@@ -50,7 +58,6 @@ mod native {
         DynLayout,
         F8E4M3FN,
         Fp8Scale,
-        Gemm,
         QuantizedFormat,
         Result,
         Tensor,
@@ -592,33 +599,39 @@ mod native {
             let (eb, _eb) = encoded_b.device_ptr(stream)?;
             let (c, _c) = raw_output.device_ptr_mut(stream)?;
             if o.fp8_activations() {
-                let args = Fp8MatmulArgs::new_encoded(
-                    prepared.bind(core::ptr::null(), core::ptr::null(), c as *mut BF16),
-                    ea as *const u8,
-                    eb as *const u8,
-                    0,
-                    0,
-                    lhs_format.expect("encoded A"),
-                    rhs_format.expect("encoded W"),
-                )?;
-                let kernel = <BF16 as Fp8MatmulKernel>::kernel(rhs_format.expect("encoded W")).expect("FP8 entry");
+                let (left, lhs) = Fp8Scales::operand::<F8E4M3FN>(ea as *const u8, lhs_format.expect("encoded A"), 0)?;
+                let (right, rhs) = Fp8Scales::operand::<F8E4M3FN>(eb as *const u8, rhs_format.expect("encoded W"), 0)?;
+                let mut gemm = prepared.gemm(left, right, c as *mut BF16)?;
+                gemm.axes = Global::new(core::ptr::null());
+                let args = ScaledFp8Args { gemm, lhs, rhs };
+                let kernel = device.with_module(&clumsy_kernels::NN, |rt| {
+                    let image = rt.image_fact::<ScaledFp8Image<ScaledFp8Args<F8E4M3FN, BF16>>>()?;
+                    args.select(Some(image))
+                        .ok_or_else(|| anyhow::anyhow!("no scaled FP8 entry in NN image"))
+                })?;
                 let selected = plan(&device, &kernel, &args, &())?;
                 let t = event_times(stream, o.repeats, || unsafe { launch(&device, &kernel, &args, &()) })?;
                 (t, kernel.name(), selected, "scaled_fp8")
             } else if o.mode == "mx" {
-                let args = QuantizedMatmulArgs::new(
-                    prepared.bind(a as *const BF16, core::ptr::null(), c as *mut BF16),
-                    eb as *const u8,
-                    0,
-                );
-                let kernel = <BF16 as QuantizedMatmulKernel>::kernels(rhs_format.expect("encoded W"), DType::BF16)
-                    .expect("MX entries")
-                    .optimized(&args)
-                    .expect("a contiguous contraction of at least 64 has an MX entry");
+                let mut gemm = prepared.gemm(a as *const BF16, eb as *const u8, c as *mut BF16)?;
+                gemm.axes = Global::new(core::ptr::null());
+                let weight = Fp8Weight::new(rhs_format.expect("encoded W"), DType::BF16, 0).expect("MX weights");
+                let args = Fp8WeightArgs { gemm, weight };
+                let Some(kernel) = args.select() else {
+                    let reason = "prepared MX worker requires contiguous K >= 64";
+                    anyhow::ensure!(o.dump_directory.is_none(), "cannot dump MX outputs: {reason}");
+                    emit(o, "prepared_custom_skip", json!({"reason":reason}));
+                    emit(
+                        o,
+                        "prepared_vendor_skip",
+                        json!({"reason":"vendor adapter does not support MX"}),
+                    );
+                    return Ok(());
+                };
                 let selected = plan(&device, &kernel, &args, &())?;
                 // Keep the report labels, but identify the worker from the entry actually launched.
                 let algorithm = match kernel.name().rsplit('_').next() {
-                    Some("matrix") => "Mxfp8Bf16Matrix",
+                    Some("mxfp8") => "Mxfp8Bf16Matrix",
                     Some("mmvq") => "Mmvq",
                     Some("mmq") => "Mmq",
                     _ => kernel.name(),
@@ -626,32 +639,19 @@ mod native {
                 let t = event_times(stream, o.repeats, || unsafe { launch(&device, &kernel, &args, &()) })?;
                 (t, kernel.name(), selected, algorithm)
             } else {
-                use clumsy_kernels::nn::matmul::{
-                    GemmLaunch,
-                    select,
+                let mut gemm = prepared.gemm(a as *const BF16, b as *const BF16, c as *mut BF16)?;
+                gemm.axes = Global::new(core::ptr::null());
+                let args = Bf16Args {
+                    gemm,
+                    bias: Global::new(core::ptr::null()),
+                    bias_stride: 0,
                 };
-                let args = prepared.bind(a as *const BF16, b as *const BF16, c as *mut BF16);
-                let choice = match &device {
-                    #[cfg(feature = "cuda")]
-                    Device::Cuda(d) => select(&args, Gemm::default(), d.gpu(), None),
-                    #[cfg(feature = "hip")]
-                    Device::Hip(d) => select(&args, Gemm::default(), d.gpu(), None),
-                    _ => None,
-                }
-                .ok_or_else(|| anyhow::anyhow!("no dense BF16 custom choice"))?;
-                use clumsy_kernels::nn::matmul::MatmulChoice;
-                let work = GemmLaunch::default();
-                let (selected, t) = match &choice {
-                    MatmulChoice::NarrowMma { kernel, args } => (
-                        plan(&device, kernel, args, &work)?,
-                        event_times(stream, o.repeats, || unsafe { launch(&device, kernel, args, &work) })?,
-                    ),
-                    MatmulChoice::Mma { kernel, .. } | MatmulChoice::Alu(kernel) => (
-                        plan(&device, kernel, &args, &work)?,
-                        event_times(stream, o.repeats, || unsafe { launch(&device, kernel, &args, &work) })?,
-                    ),
-                };
-                (t, choice.name(), selected, "dense_custom_selector")
+                let kernel = device.with_module(&clumsy_kernels::NN, |rt| {
+                    Ok(select_bf16(&args, Some(rt.image_fact::<HalfImage>()?)).direct)
+                })?;
+                let selected = plan(&device, &kernel, &args, &())?;
+                let t = event_times(stream, o.repeats, || unsafe { launch(&device, &kernel, &args, &()) })?;
+                (t, kernel.name(), selected, "dense_custom_direct")
             }
         };
         let raw_values = stream.clone_dtoh(&raw_output)?;

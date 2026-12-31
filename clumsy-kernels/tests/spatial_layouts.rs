@@ -130,10 +130,25 @@ impl<B: TestBackend> fixtures::Runner for Native<B> {
         Ok(())
     }
 }
-fn run<B: TestBackend>() -> Result<()> {
+fn supplied<B: TestBackend>() -> Result<Native<B>> {
     let directory = std::env::var_os("CLUMSY_KERNEL_IMAGES")
         .context("set CLUMSY_KERNEL_IMAGES to a directory containing the rebuilt conv image")?;
-    let mut runner = Native::<B>::new(Path::new(&directory))?;
+    Native::<B>::new(Path::new(&directory))
+}
+#[test]
+#[ignore = "requires a supplied CUDA conv image and a CUDA device"]
+#[cfg(feature = "cuda")]
+fn cuda_pointwise() -> Result<()> {
+    fixtures::pointwise(&mut supplied::<clumsy_gpu_driver::Cuda>()?)
+}
+#[test]
+#[ignore = "requires a supplied HIP conv image and a HIP device"]
+#[cfg(feature = "hip")]
+fn hip_pointwise() -> Result<()> {
+    fixtures::pointwise(&mut supplied::<clumsy_gpu_driver::Hip>()?)
+}
+fn run<B: TestBackend>() -> Result<()> {
+    let mut runner = supplied::<B>()?;
     fixtures::convolutions(&mut runner)?;
     fixtures::columns(&mut runner)?;
     fixtures::pooling(&mut runner)?;

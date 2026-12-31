@@ -1,4 +1,5 @@
 #![cfg(feature = "ggml")]
+use clumsy_compute::nn::quantized::QuantizedMatmulArgs;
 use clumsy_compute::{
     BF16,
     DType,
@@ -21,8 +22,7 @@ use clumsy_kernels_ggml::{
 };
 use clumsy_kernels_nn::{
     PreparedMatmul,
-    arguments::WideMatmulArgs,
-    quantized::QuantizedMatmulArgs,
+    arguments::MatmulArgs,
 };
 #[path = "../../../clumsy-compute/tests/common/ggml_reference.rs"]
 mod reference;
@@ -193,7 +193,7 @@ fn typed_packet<T>(m: usize, n: usize, k: usize, batch: usize) -> QuantizedMatmu
     // These geometry-only fixtures supply their own one-axis metadata, including
     // malformed tables. Keep that raw packet contract independent of preparation.
     QuantizedMatmulArgs::new(
-        WideMatmulArgs {
+        MatmulArgs {
             lhs: Global::new(core::ptr::null()),
             rhs: Global::new(core::ptr::null()),
             output: Global::new_mut(core::ptr::null_mut()),

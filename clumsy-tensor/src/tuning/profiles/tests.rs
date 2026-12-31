@@ -507,20 +507,24 @@ async fn explicit_operation_prediction_keeps_its_row_coordinate_in_model_reports
     let model = ModelProfile::new();
     let workload = model.workload("tokens", 1..=512, partition("prefill", 2), &[])?;
     workload
-        .scope_at(100, || async {
-            record_selection_at(
-                &active_context().unwrap(),
-                ProfileFamily::PackedMatmul,
-                ProfileProvenance::Prediction { measured_at: 64 },
-                PredictionCoordinate::PackedRows,
-            );
-            Ok(())
+        .scope_at(100, || {
+            observe(ProfileFamily::Matmul, || async {
+                record_selection_at(
+                    &active_context().unwrap(),
+                    ProfileFamily::PackedMatmul,
+                    ProfileProvenance::Prediction { measured_at: 64 },
+                    PredictionCoordinate::PackedRows,
+                );
+                Ok(())
+            })
         })
         .await?;
     let report = model.report();
     let point = &report.workloads[0].points[0];
     assert_eq!(point.extent, 100);
+    assert_eq!(point.groups[0].families.len(), 1);
     let selection = &point.groups[0].families[0];
+    assert_eq!(selection.family, ProfileFamily::PackedMatmul);
     assert_eq!(selection.last, Some(ProfileProvenance::Prediction { measured_at: 64 }));
     assert_eq!(selection.prediction_coordinate, Some(PredictionCoordinate::PackedRows));
     assert_eq!(selection.counts.predicted, 1);

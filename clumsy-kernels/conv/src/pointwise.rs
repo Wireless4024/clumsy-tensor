@@ -1,20 +1,17 @@
 //! Fast pointwise contractions. Narrow physical channel steps use subgroup-owned
-//! dots; wider BF16 planes use a shared 32-by-16 matrix tile on wave32 targets.
-//! Both keep the accumulator wide and convert once at the final output store.
+//! dots. A BF16 channel projection over a wide spatial plane uses shared
+//! matrix panels. Both round once, at the final store.
 use crate::arguments::{
     Conv1dArgsView,
     Conv2dArgsView,
     ConvValue,
 };
 use clumsy_compute::{
+    BF16,
     memory::Memory,
+    nn::tile::projection,
     ops::NumericalPolicy,
 };
-
-pub(crate) const MATRIX_COLUMNS: usize = 16;
-const MATRIX_SHARED: clumsy_compute::memory::LaunchShared<clumsy_compute::BF16> =
-    clumsy_compute::nn::quantized::matrix::strided_shared::<MATRIX_COLUMNS>();
-const MATRIX_WORKGROUP_SIZE: u32 = (clumsy_compute::nn::quantized::matrix::SUBGROUPS * 32) as u32;
 
 pub(crate) struct Lifted1d<'a, A>(pub &'a A);
 impl<T, A: Conv1dArgsView<T>> Conv2dArgsView<T> for Lifted1d<'_, A> {
@@ -89,11 +86,11 @@ impl<T, A: Conv1dArgsView<T>> Conv2dArgsView<T> for Lifted1d<'_, A> {
 enum Implementation {
     Scalar,
     Rows,
-    Matrix,
+    Matrix { positions: u64 },
 }
 
 #[inline(always)]
-fn implementation<T: ConvValue>(args: &impl Conv2dArgsView<T>, matrix: bool) -> Implementation {
+fn implementation<T: ConvValue>(args: &impl Conv2dArgsView<T>) -> Implementation {
     let channels = args.input_channels_per_group();
     if cfg!(clumsy_spirv)
         || !matches!(NumericalPolicy::default(), NumericalPolicy::Fast)
@@ -103,23 +100,21 @@ fn implementation<T: ConvValue>(args: &impl Conv2dArgsView<T>, matrix: bool) -> 
     {
         return Implementation::Scalar;
     }
-    let size = args.output_size();
-    if matrix
-        && T::POINTWISE_MATRIX
+    let [h, w] = args.output_size();
+    if T::POINTWISE_MATRIX
         && channels >= 64
         && args.output_channels() >= 16
         && args.output_channels() == args.output_channels_per_group()
-        && args.input_size() == size
+        && args.input_size() == [h, w]
         && args.stride() == [1, 1]
         && args.padding_before() == [0, 0]
         && args.weight_strides()[1] == 1
-        && (size[0] == 1 || size[1].checked_mul(args.source_strides()[3]) == Some(args.source_strides()[2]))
-        && let Some(positions) = size[0].checked_mul(size[1])
+        && (h == 1 || w.checked_mul(args.source_strides()[3]) == Some(args.source_strides()[2]))
+        && let Some(positions) = h.checked_mul(w)
         && positions >= 16
         && args.output_channels().checked_mul(positions) == Some(args.len())
-        && channels.checked_mul(positions).is_some_and(|n| n <= isize::MAX as u64)
     {
-        return Implementation::Matrix;
+        return Implementation::Matrix { positions };
     }
     // Small physical channel steps keep each subgroup's source transactions compact.
     // Wider NCHW rows already coalesce across outputs in the scalar schedule.
@@ -135,59 +130,13 @@ pub(crate) fn plan<T: ConvValue>(
     args: &impl Conv2dArgsView<T>,
     context: &clumsy_compute::launch::LaunchContext<'_>,
 ) -> clumsy_compute::launch::PlanResult {
-    use clumsy_compute::{
-        launch::{
-            Backend,
-            LaunchDecision,
-            LaunchPlan,
-        },
-        matrix::{
-            AluBf16,
-            CudaBf16,
-            MatrixEngine,
-        },
-        nn::quantized::matrix,
-    };
-    let matrix_schedule = context.gpu.subgroup_size == 32;
-    // A workgroup size of 128 identifies the shared matrix schedule to an image
-    // built with Fast, whichever policy built the host. Resource limits may
-    // shrink a direct launch to 128, so every direct launch reserves that size.
-    let direct = || {
-        let direct = LaunchPlan::elementwise(args.len(), context)?;
-        if matches!(&direct, LaunchDecision::Run(plan) if plan.config.workgroup_size[0] == MATRIX_WORKGROUP_SIZE) {
-            LaunchPlan::linear(args.len(), 64, 4, context)
-        } else {
-            Ok(direct)
-        }
-    };
-    match implementation(args, matrix_schedule) {
-        Implementation::Scalar => direct(),
+    match implementation(args) {
+        Implementation::Scalar => clumsy_compute::launch::LaunchPlan::elementwise(args.len(), context),
         Implementation::Rows => clumsy_compute::row::plan(args.len(), context),
-        Implementation::Matrix => {
-            let size = args.output_size();
-            let tiles = args.output_channels().div_ceil(matrix::BM as u64)
-                * (size[0] * size[1]).div_ceil(MATRIX_COLUMNS as u64);
-            // The N8 CUDA layout uses four accumulator subgroups; the N16 HIP
-            // layout uses two. Require two independent accumulator subgroups per
-            // compute unit before paying for shared staging and workgroup barriers.
-            let (atom_rows, atom_columns) = match context.gpu.backend {
-                Backend::Cuda => (CudaBf16::M, CudaBf16::N),
-                Backend::Hip => (AluBf16::M, AluBf16::N),
-            };
-            let accumulator_subgroups = (matrix::BM / atom_rows * (MATRIX_COLUMNS / atom_columns)) as u64;
-            let workgroups = tiles
-                .min(u64::from(context.gpu.compute_unit_count) * 8)
-                .min(u64::from(context.gpu.max_grid(0, MATRIX_WORKGROUP_SIZE)));
-            if workgroups * accumulator_subgroups < u64::from(context.gpu.compute_unit_count) * 2 {
-                return direct();
-            }
-            LaunchPlan::subgroups(
-                tiles,
-                matrix::SUBGROUPS as u32,
-                workgroups,
-                MATRIX_SHARED.end(),
-                context,
-            )
+        Implementation::Matrix { positions } => {
+            let jobs = projection::tiles(args.output_channels(), positions);
+            let groups = projection::THREADS as u32 / context.gpu.lanes()?.get();
+            clumsy_compute::launch::LaunchPlan::subgroups(jobs, groups, jobs, 0, context)
         }
     }
 }
@@ -202,19 +151,16 @@ pub(crate) unsafe fn dispatch<T: ConvValue<Accumulator: clumsy_compute::subgroup
         Strides4,
         window::Axis,
     };
-    // Complete wave32 targets and the CPU use the same matrix schedule.
-    // The adapter owns native/software selection; host GPU facts do not describe
-    // a loaded image's instruction set. Wave64 retains the row/direct schedule.
-    match implementation(args, clumsy_compute::subgroup::DEFAULT_LANES == 32) {
+    match implementation(args) {
         Implementation::Scalar => false,
-        Implementation::Matrix => {
-            // The planner may choose direct ownership when the matrix grid
-            // has too few active subgroups. That launch never uses this workgroup size.
+        Implementation::Matrix { .. } => {
+            // A host built for a different numerical policy may request a
+            // direct grid. Only run the collective with its exact geometry.
             #[cfg(any(clumsy_cuda, clumsy_hip))]
-            if clumsy_compute::execution::workgroup_size_x() != MATRIX_WORKGROUP_SIZE {
+            if clumsy_compute::execution::workgroup_size_x() != projection::THREADS as u32 {
                 return false;
             }
-            T::pointwise_matrix(args);
+            unsafe { T::pointwise_matrix(args) };
             true
         }
         Implementation::Rows => {
@@ -244,46 +190,33 @@ pub(crate) unsafe fn dispatch<T: ConvValue<Accumulator: clumsy_compute::subgroup
     }
 }
 
-#[cfg(not(clumsy_spirv))]
 #[inline(always)]
-pub(crate) unsafe fn matrix(args: &impl Conv2dArgsView<clumsy_compute::BF16>) {
-    use clumsy_compute::{
-        matrix::Bf16Engine,
-        memory::Global,
-        nn::quantized::{
-            Matmul,
-            matrix,
-        },
-    };
-    let [height, width] = args.output_size().map(|n| n as usize);
-    let channels = args.input_channels_per_group() as usize;
-    let source = args.source();
-    let strides = args.source_strides().map(|n| n as usize);
-    let work = Matmul {
-        lhs: args.weight(),
-        rhs: source.cast::<u8>(),
-        output: args.output(),
-        axes: Global::<u64>::new(core::ptr::null()),
-        len: args.len() as usize,
-        m: args.output_channels() as usize,
-        n: height * width,
-        k: channels,
-        lhs_strides: [args.weight_strides()[0] as usize, 1],
-        rhs_strides: [strides[1], strides[3]],
-        batch_rank: 0,
-        rhs_offset: 0,
-    };
-    MATRIX_SHARED.with_scratch::<{ MATRIX_SHARED.len() }>(
-        #[inline(always)]
-        |scratch| {
-            matrix::run_strided::<Bf16Engine, 1, MATRIX_COLUMNS>(
-                &work,
-                scratch,
-                #[inline(always)]
-                |index| source.get(index),
-            );
-        },
+pub(crate) unsafe fn matrix(args: &impl Conv2dArgsView<BF16>) {
+    #[cfg(any(clumsy_host, clumsy_cuda_cap = "mma_m16n8k16_bf16_f32", clumsy_gfx12_wave32_wmma))]
+    type Step = clumsy_compute::nn::tile::mma::Mma<BF16>;
+    #[cfg(not(any(clumsy_host, clumsy_cuda_cap = "mma_m16n8k16_bf16_f32", clumsy_gfx12_wave32_wmma)))]
+    type Step = clumsy_compute::nn::tile::Fma<f32, 16, 2, 8, BF16>;
+    let [h, w] = args.output_size();
+    let (m, n, k) = (
+        args.output_channels() as usize,
+        (h * w) as usize,
+        args.input_channels_per_group() as usize,
     );
+    let [_, cs, _, xs] = args.source_strides().map(|x| x as usize);
+    let ws = args.weight_strides()[0] as usize;
+    // Static scratch keeps a direct plan safe even if host and image
+    // disagree about Fast. Each plane is one [out,in] × [in,space] product.
+    clumsy_compute::with_workgroup_scratch!(|scratch: [BF16; projection::SIZE]| {
+        unsafe {
+            projection::run::<BF16, Step>(
+                [m, n, k],
+                scratch,
+                |r, d| args.weight().get(r * ws + d),
+                |d, c| args.source().get(d * cs + c * xs),
+                |r, c, sum| args.output().set(r * n + c, BF16::from_f32(sum)),
+            );
+        }
+    });
 }
 
 #[cfg(not(clumsy_spirv))]

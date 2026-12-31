@@ -13,12 +13,12 @@ use clumsy_compute::{
     memory::Global,
 };
 use clumsy_kernels_data::row_sort::RowSortArgs;
-use clumsy_kernels_nn::{
-    arguments::WideMatmulArgs,
-    spectral::TransformArgs,
-};
+use clumsy_kernels_nn::spectral::TransformArgs;
 use clumsy_kernels_reduce::arguments::LayerNormArgs;
 use std::ops::Range;
+
+#[path = "../../../nn/tests/support/gemm.rs"]
+mod gemm_cases;
 
 fn floats(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|value| value.to_le_bytes()).collect()
@@ -476,134 +476,6 @@ fn ternary_tiles2_transpose_clamp_gradients_with_padded_columns() {
 }
 
 #[test]
-#[ignore = "requires prequalified Vulkan subgroups, float controls and prebuilt NN entries"]
-fn nn_rows_combine_splits_and_publish_lse_at_byte_zero() {
-    use clumsy_kernels_nn::paged::flash::CombineArgs;
-    let (info, gpu) = passthrough();
-    eprintln!("SPIRV_NN {}", info.name);
-    for (entry, rows, dim, splits) in [
-        ("clumsy_flash_combine_basis_d32_s2", 19, 29, 2),
-        ("clumsy_flash_combine_basis_d512_s128", 7, 509, 93),
-    ] {
-        // The first and last splits carry masses 1 and 3. Row zero is
-        // completely masked; its final marker is opposite to the partials'.
-        let mut lse = vec![f32::NEG_INFINITY; rows * splits];
-        let mut partial = vec![0.; rows * splits * dim];
-        let mut expected = vec![99.; rows * dim + 2];
-        expected[1..=dim].fill(0.);
-        for row in 1..rows {
-            let last = (splits - 1) * rows + row;
-            lse[row] = 0.;
-            lse[last] = 3f32.ln();
-            for col in 0..dim {
-                let x = (row + col % 7) as f32;
-                partial[row * dim + col] = x;
-                partial[last * dim + col] = x + 4.;
-                expected[1 + row * dim + col] = x + 3.;
-            }
-        }
-        let packet = CombineArgs::<f32> {
-            partial: Global::new(at(0)),
-            lse: Global::new(at(0)),
-            output: Global::new_mut(at_mut(4)),
-            final_lse: Global::new_mut(at_mut(0)),
-            rows: rows as u32,
-            dim: dim as u32,
-            splits: splits as u32,
-        };
-        let storage = [
-            floats(&partial),
-            floats(&lse),
-            floats(&vec![99.; expected.len()]),
-            floats(&vec![99.; rows + 1]),
-        ];
-        let views = storage.each_ref().map(Vec::as_slice);
-        let mut final_lse = vec![4f32.ln(); rows + 1];
-        final_lse[0] = f32::INFINITY;
-        final_lse[rows] = 99.;
-        for shader in arithmetic_records(&gpu, &info, entry) {
-            assert_eq!(shader.workgroup_x, 128);
-            for groups in [1, 3] {
-                let result = gpu.dispatch_packet_outputs(&shader, &packet, &views, &[2, 3], groups);
-                check_floats(&result[0], &expected, 1..1 + rows * dim, 3e-5);
-                check_floats(&result[1], &final_lse, 1..rows, 3e-5);
-            }
-        }
-    }
-}
-
-#[test]
-#[ignore = "requires prequalified Vulkan subgroups, float controls and prebuilt NN entries"]
-fn nn_rows_append_and_read_nonconsecutive_pages() {
-    use clumsy_kernels_nn::paged::{
-        AppendArgs,
-        AttentionArgs,
-    };
-    let (info, gpu) = passthrough();
-    let append = AppendArgs::<f32> {
-        key: Global::new(at(0)),
-        value: Global::new(at(0)),
-        slots: Global::new(at(0)),
-        cache: Global::new_mut(at_mut(0)),
-        key_strides: [3, 2, 1],
-        value_strides: [1, 2, 2],
-        key_offset: 1,
-        value_offset: 7,
-        len: 4,
-        heads: 1,
-        dim: 2,
-    };
-    let cache = floats(&[99., 3., 4., 99., 99., 1., 2., 6., 8., 99., 99., 2., 4., 99.]);
-    for shader in arithmetic_records(&gpu, &info, "clumsy_kv_append_f32") {
-        let views: &[&[u8]] = &[
-            &floats(&[1., 2., 99., 3., 4.]),
-            &floats(&[2., 6., 4., 8.]),
-            &words(&[2, 0]),
-            &floats(&[99.; 14]),
-        ];
-        assert_eq!(gpu.dispatch_packet(&shader, &append, views, 3, 1), cache);
-    }
-    let packet = AttentionArgs {
-        query: Global::new(at(0)),
-        cache: Global::new(at(0)),
-        tables: Global::new(at(0)),
-        queries: Global::new(at(0)),
-        weights: Global::new(at(0)),
-        output: Global::new_mut(at_mut(4)),
-        query_strides: [4, 2, 1],
-        key_offset: 1,
-        value_offset: 7,
-        len: 6,
-        heads: 2,
-        kv_heads: 1,
-        dim: 2,
-        block_size: 1,
-        max_len: 3,
-        scale: 0.5,
-    };
-    let views: &[&[u8]] = &[
-        &floats(&[2., 0., 0., 2.]),
-        &cache,
-        &words(&[2, 0]),
-        &words(&[0, 1]),
-        &floats(&[0.25, 0.75, 0., 0.5, 0.5, 0.]),
-        &floats(&[99.; 8]),
-    ];
-    for shader in arithmetic_records(&gpu, &info, "clumsy_paged_qk_f32") {
-        assert_eq!(
-            gpu.dispatch_packet(&shader, &packet, views, 5, 2),
-            floats(&[99., 1., 3., f32::NEG_INFINITY, 2., 4., f32::NEG_INFINITY, 99.])
-        );
-    }
-    for shader in arithmetic_records(&gpu, &info, "clumsy_paged_av_f32") {
-        assert_eq!(
-            gpu.dispatch_packet(&shader, &AttentionArgs { len: 4, ..packet }, views, 5, 2),
-            floats(&[99., 5., 7., 4., 6., 99., 99., 99.])
-        );
-    }
-}
-
-#[test]
 #[ignore = "requires prequalified Vulkan float controls and prebuilt NN entries"]
 fn nn_rows_rotary_preserves_unrotated_bf16_channels() {
     use clumsy_kernels_nn::rotary::Rotary64Args;
@@ -631,129 +503,6 @@ fn nn_rows_rotary_preserves_unrotated_bf16_channels() {
             gpu.dispatch_packet(&shader, &packet, views, 3, 1),
             expected.as_flattened()
         );
-    }
-}
-
-#[test]
-#[ignore = "requires prequalified Vulkan subgroups, float controls and prebuilt NN entries"]
-fn nn_attention_prepare_keeps_dot_rows_separate_from_scratch_padding() {
-    use clumsy_kernels_nn::paged::flash::prepare::PrepareArgs;
-    let (info, gpu) = passthrough();
-    eprintln!("SPIRV_NN {}", info.name);
-    let bf16 = |x: f32| BF16::from_f32(x).to_bits().to_le_bytes();
-    for shader in arithmetic_records(&gpu, &info, "clumsy_attention_backward_prepare") {
-        assert_eq!(shader.workgroup_x, 32);
-        for (rows, dim, wide) in [(129, 31, false), (65, 33, false), (67, 127, false), (5, 65, true)] {
-            let n = rows * dim;
-            let scratch = if wide { n } else { n + 8193 };
-            let packet = PrepareArgs {
-                output: Global::new(at(2)),
-                grad: Global::new(at(0)),
-                delta: Global::new_mut(at_mut(4)),
-                dq: Global::new_mut(at_mut(4)),
-                rows: rows as u64,
-                dim: dim as u32,
-                grad_is_f32: wide.into(),
-                dq_elements: scratch as u64,
-            };
-            let mut output = vec![bf16(99.); n + 1];
-            let mut delta = vec![99.; rows + 2];
-            for (row, values) in output[1..].chunks_exact_mut(dim).enumerate() {
-                values.fill(bf16(row as f32));
-                delta[1 + row] = row as f32 * dim as f32 * 0.5;
-            }
-            let grad = if wide {
-                floats(&vec![0.5; n])
-            } else {
-                bf16(0.5).repeat(n)
-            };
-            let mut dq = vec![99.; scratch + 2];
-            let storage = [
-                padded(output.as_flattened().to_vec(), 0),
-                padded(grad, 0),
-                floats(&vec![99.; rows + 2]),
-                floats(&dq),
-            ];
-            dq[1..=scratch].fill(0.);
-            let result =
-                gpu.dispatch_packet_outputs(&shader, &packet, &storage.each_ref().map(Vec::as_slice), &[2, 3], 1);
-            assert_eq!(result[0], floats(&delta));
-            assert_eq!(result[1], floats(&dq));
-        }
-    }
-}
-
-#[test]
-#[ignore = "requires prequalified Vulkan subgroups, float controls and prebuilt NN entries"]
-fn nn_attention_finalize_rounds_before_grouping_heads() {
-    use clumsy_kernels_nn::paged::flash::finalize::FinalizeArgs;
-    let (info, gpu) = passthrough();
-    for shader in arithmetic_records(&gpu, &info, "clumsy_attention_backward_finalize") {
-        for group in [1, 4, 33] {
-            let packet = FinalizeArgs {
-                source: Global::new(at(0)),
-                output: Global::new_mut(at_mut(2)),
-                elements: 6,
-                dim: 3,
-                group,
-                scale: 0.5,
-                scaled: 1,
-            };
-            // The low bits in 2.006 disappear before cancellation, not after.
-            let mut input = vec![0.; group as usize * 6];
-            let mut expected = [[0x55; 2]; 8];
-            for row in 0..2 {
-                let base = row * group as usize * 3;
-                input[base..base + 3].copy_from_slice(&[2.006, 4., 6.]);
-                let mut values = [1., 2., 3.];
-                if group > 1 {
-                    let last = base + (group as usize - 1) * 3;
-                    input[last..last + 3].copy_from_slice(&[-2., 6., 2. * row as f32]);
-                    values = [0., 5., 3. + row as f32];
-                }
-                expected[1 + row * 3..4 + row * 3]
-                    .copy_from_slice(&values.map(|v| BF16::from_f32(v).to_bits().to_le_bytes()));
-            }
-            let result = gpu.dispatch_packet(&shader, &packet, &[&floats(&input), &[0x55; 16]], 1, 2);
-            assert_eq!(result, expected.as_flattened());
-        }
-    }
-}
-
-#[test]
-#[ignore = "requires prequalified Vulkan float controls and prebuilt NN entries"]
-fn nn_attention_turboquant_rotations_use_strided_heads_and_opposite_bases() {
-    use clumsy_kernels_nn::paged::turboquant::TransformArgs;
-    let (info, gpu) = passthrough();
-    let packet = TransformArgs::<BF16, f32> {
-        input: Global::new(at(0)),
-        rotation: Global::new(at(0)),
-        output: Global::new_mut(at_mut(0)),
-        strides: [6, 1, 3],
-        len: 8,
-        heads: 2,
-        dim: 2,
-    };
-    let rotation = floats(&[0., -1., 1., 0.]);
-    let bf16 = |x: f32| BF16::from_f32(x).to_bits().to_le_bytes();
-    let input = [1., 3., 99., 2., 4., 99., 5., 7., 99., 6., 8., 99.].map(bf16);
-    let rotated = floats(&[-2., 1., -4., 3., -6., 5., -8., 7.]);
-    for shader in arithmetic_records(&gpu, &info, "clumsy_turboquant_query") {
-        let out = gpu.dispatch_packet(&shader, &packet, &[input.as_flattened(), &rotation, &[0; 32]], 2, 1);
-        assert_eq!(out, rotated);
-    }
-    let inverse = TransformArgs::<f32, BF16> {
-        input: Global::new(at(0)),
-        rotation: Global::new(at(0)),
-        output: Global::new_mut(at_mut(0)),
-        strides: [4, 2, 1],
-        len: 8,
-        heads: 2,
-        dim: 2,
-    };
-    for shader in arithmetic_records(&gpu, &info, "clumsy_turboquant_output") {
-        let out = gpu.dispatch_packet(&shader, &inverse, &[&rotated, &rotation, &[0; 16]], 2, 1);
-        assert_eq!(out, [1., 2., 3., 4., 5., 6., 7., 8.].map(bf16).as_flattened());
     }
 }
 
@@ -2544,154 +2293,6 @@ fn fft_reuses_static_workgroup_scratch() {
     }
 }
 
-fn matrix_packet<T>(m: usize, n: usize, k: usize, batches: usize, transposed: bool) -> WideMatmulArgs<T> {
-    WideMatmulArgs {
-        lhs: Global::new(at(16)),
-        rhs: Global::new(at(16)),
-        output: Global::new_mut(at_mut(16)),
-        len: (batches * m * n) as u64,
-        m: m as u64,
-        n: n as u64,
-        k: k as u64,
-        lhs_strides: [k as u64, 1],
-        rhs_strides: if transposed { [1, k as u64] } else { [n as u64, 1] },
-        axes: Global::new(at(8)),
-        batch_rank: u64::from(batches > 1),
-    }
-}
-
-#[test]
-#[ignore = "requires prebuilt NN tiles and a Vulkan adapter with 48 KiB workgroup storage, matching subgroups and float controls"]
-fn nn_mma_reuses_panels_and_masks_the_m_tail() {
-    let (info, gpu) = super::passthrough_with_limits(wgpu::Limits {
-        max_compute_workgroup_storage_size: 48 * 1024,
-        ..Default::default()
-    });
-    eprintln!("SPIRV_NN_TILES {}", info.name);
-    let (m, n, k) = (65, 128, 128);
-    let encode = |values: &[f32]| {
-        let mut bytes = vec![0x5a; 16];
-        bytes.extend(values.iter().flat_map(|&v| BF16::from_f32(v).to_bits().to_le_bytes()));
-        bytes.resize(bytes.len() + 16, 0x5a);
-        padded(bytes, 0x5a)
-    };
-    let lhs: Vec<_> = (0..m * k).map(|i| (i % 11) as f32 - 5.).collect();
-    let rhs: Vec<_> = (0..n * k).map(|i| (i % 7) as f32 - 3.).collect();
-    for bt in [false, true] {
-        let mut expected = Vec::new();
-        for row in 0..m {
-            for col in 0..n {
-                let mut sum = 0.;
-                for x in 0..k {
-                    sum += lhs[row * k + x] * rhs[if bt { col * k + x } else { x * n + col }];
-                }
-                expected.push(sum);
-            }
-        }
-        let expected = encode(&expected);
-        for entry in [
-            "clumsy_matmul_mma_bf16_f32_compact_m_tail",
-            "clumsy_matmul_mma_bf16_f32_wide_s1_m_tail",
-            "clumsy_matmul_mma_bf16_f32_wide_m_tail",
-        ] {
-            for shader in arithmetic_records(&gpu, &info, entry) {
-                assert_eq!(shader.workgroup_x, 128);
-                let result = gpu.dispatch_packet(
-                    &shader,
-                    &matrix_packet::<BF16>(m, n, k, 1, bt),
-                    &[&encode(&lhs), &encode(&rhs), &vec![0x5a; expected.len()], &[0; 16]],
-                    2,
-                    1,
-                );
-                assert_eq!(result, expected, "{entry}, transposed={bt}");
-            }
-        }
-    }
-}
-
-#[test]
-#[ignore = "requires prequalified Vulkan subgroups, float controls and prebuilt NN entries"]
-fn nn_matrix_fp8_uses_original_grid_and_external_batch_strides() {
-    use clumsy_compute::encoding::{
-        Fp8BlockLayout,
-        Fp8Grid,
-    };
-    use clumsy_kernels_nn::quantized::QuantizedMatmulArgs;
-    let (info, gpu) = passthrough();
-    eprintln!("SPIRV_NN_MATRIX {}", info.name);
-    // Skip one physical weight row. Row32 scales vary across both complete
-    // K panels and the one-element tail. Both batches read the same grid.
-    let (n, k) = (33, 65);
-    let grid = Fp8BlockLayout::new(n + 1, k, Fp8Grid::Row32).unwrap();
-    let mut weights = grid.header().unwrap().to_vec();
-    weights.resize(32 + (n + 1) * k, 0x38); // E4M3FN 1
-    weights.resize(grid.scale_offset().unwrap(), 0);
-    for i in 0..=n {
-        weights.extend(floats(&[1., 2., (i + 1) as f32]));
-    }
-    grid.validate_bytes(&weights).unwrap();
-    for (suffix, m) in [("mmvq", 1), ("mmq", 17)] {
-        let entry = format!("clumsy_matmul_f32_block_scaled_f8e4m3fn_f32_{suffix}");
-        let args = QuantizedMatmulArgs::new(matrix_packet::<f32>(m, n, k, 2, true), at(0), k);
-        let mut input = vec![99.; 4];
-        input.extend((0..2 * m * k).map(|i| (i / k + 1) as f32));
-        let axes = [99, 2, (m * k) as u64, 0].map(u64::to_le_bytes);
-        let mut expected = vec![99.; 8 + 2 * m * n];
-        let initial = floats(&expected);
-        for i in 0..2 * m * n {
-            expected[4 + i] = (i / n + 1) as f32 * (98 + i % n) as f32;
-        }
-        let views: &[&[u8]] = &[&floats(&input), &weights, &initial, axes.as_flattened()];
-        for shader in arithmetic_records(&gpu, &info, &entry) {
-            for groups in [1, 9] {
-                let result = gpu.dispatch_packet(&shader, &args, views, 2, groups);
-                check_floats(&result, &expected, 4..4 + 2 * m * n, 0.);
-            }
-        }
-    }
-}
-
-#[test]
-#[ignore = "requires prequalified Vulkan subgroups, float controls and prebuilt NN entries"]
-fn nn_matrix_split_k_preserves_planes_and_reduces_in_a_second_launch() {
-    use clumsy_kernels_nn::matmul::splitk::{
-        SplitKArgs,
-        SplitKReduceArgs,
-    };
-    let (info, gpu) = passthrough();
-    let args = SplitKArgs {
-        lhs: Global::new(at(0)),
-        rhs: Global::new(at(0)),
-        partial: Global::new_mut(at_mut(0)),
-        m: 64,
-        n: 128,
-        k: 64,
-        partitions: 2,
-    };
-    let lhs = floats(&vec![1.; 64 * 64]);
-    let mut rhs = vec![2.; 64 * 128];
-    rhs[32 * 128..].fill(-1.);
-    let mut expected = vec![64.; 2 * 64 * 128];
-    expected[64 * 128..].fill(-32.);
-    let mut planes = Vec::new();
-    for shader in arithmetic_records(&gpu, &info, "clumsy_gemm_alu_splitk_64x128_f32") {
-        let views: &[&[u8]] = &[&lhs, &floats(&rhs), &vec![0x5a; expected.len() * 4]];
-        planes = gpu.dispatch_packet(&shader, &args, views, 2, 1);
-        check_floats(&planes, &expected, 0..expected.len(), 0.);
-    }
-    let reduce = SplitKReduceArgs {
-        partial: Global::new(at(0)),
-        output: Global::new_mut(at_mut(0)),
-        m: 64,
-        n: 128,
-        partitions: 2,
-    };
-    for shader in arithmetic_records(&gpu, &info, "clumsy_gemm_alu_splitk_reduce_f32") {
-        let output = gpu.dispatch_packet(&shader, &reduce, &[&planes, &vec![0x5a; 4 * 64 * 128]], 1, 3);
-        check_floats(&output, &vec![32.; 64 * 128], 0..64 * 128, 0.);
-    }
-}
-
 #[test]
 #[ignore = "requires prequalified Vulkan float controls and prebuilt NN entries"]
 fn nn_matrix_triangular_reuses_bands_and_crosses_the_local_limit() {
@@ -2730,99 +2331,61 @@ fn nn_matrix_triangular_reuses_bands_and_crosses_the_local_limit() {
 }
 
 #[test]
-#[ignore = "requires prequalified Vulkan float controls and prebuilt NN entries"]
-fn nn_matrix_empty_k_copies_bf16_bias_bits() {
-    use clumsy_kernels_nn::matmul::bias::MatmulBiasArgs;
-    let (info, gpu) = passthrough();
-    let args = MatmulBiasArgs {
-        product: matrix_packet(2, 2, 0, 1, false),
-        bias: Global::new(at(0)),
-        bias_stride: 2,
-    };
-    let bias = words(&[0x5555_8000, 0x5555_7fc3]);
-    let mut expected = vec![0x5a; 28];
-    let initial = expected.clone();
-    expected[16..24].copy_from_slice(&words(&[0x7fc3_8000; 2]));
-    for shader in arithmetic_records(&gpu, &info, "clumsy_matmul_bias_bf16") {
-        let views: &[&[u8]] = &[&[0; 16], &[0; 16], &initial, &[0; 8], &bias];
-        assert_eq!(gpu.dispatch_packet(&shader, &args, views, 2, 1), expected);
-    }
+#[ignore = "requires the prebuilt NN matrix entry"]
+fn nn_bf16_gemm_has_only_a_cooperative_record() {
+    let receipt = super::receipt(clumsy_kernels_nn::gemm::clumsy_gemm_bf16_f32_16x16::TYPED.name());
+    let records = receipt["records"].as_array().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(receipt["workgroup_size"], serde_json::json!([64, 1, 1]));
+    let required = &records[0]["requirements"];
+    assert_eq!(required["bf16_mma"], serde_json::json!([16, 16, 16]));
+    assert_eq!(required["workgroup_bytes"], 2048);
 }
 
 #[test]
-#[ignore = "requires prequalified Vulkan float controls and prebuilt shader integration entries"]
-fn matmul_uses_declared_metadata_and_workgroup_staging() {
+#[ignore = "requires prequalified Vulkan float controls and prebuilt NN entries"]
+fn nn_gemm_every_layout_matches_the_ordered_scalar_product() {
+    use clumsy_kernels_nn::gemm::{
+        clumsy_gemm_f32_32x32,
+        clumsy_gemm_f32_64x64,
+        select_f32_tiled,
+    };
     let (info, gpu) = passthrough();
-    for (entry, narrow, m, n, k, batches) in [
-        ("clumsy_matmul_f32_f32", false, 65usize, 129usize, 20usize, 1usize),
-        ("clumsy_matmul_f32_f32", false, 3, 5, 7, 2),
-        ("clumsy_matmul_bf16_f32_bt_small", true, 9, 65, 20, 1),
-    ] {
-        let lhs: Vec<f32> = (0..batches * m * k)
-            .map(|i| ((i * 3 + 5) % 11) as f32 * 0.25 - 1.0)
-            .collect();
-        let rhs: Vec<f32> = (0..batches * n * k)
-            .map(|i| ((i * 7 + 3) % 13) as f32 * 0.25 - 1.5)
-            .collect();
-        let encode = |values: &[f32]| {
-            let mut bytes = vec![0x5a; 16];
-            for &value in values {
-                if narrow {
-                    bytes.extend(BF16::from_f32(value).to_bits().to_le_bytes());
-                } else {
-                    bytes.extend(value.to_le_bytes());
-                }
-            }
-            bytes.extend([0x5a; 16]);
-            padded(bytes, 0x5a)
-        };
-        let mut values = Vec::with_capacity(batches * m * n);
-        for batch in 0..batches {
-            for row in 0..m {
-                for col in 0..n {
-                    let mut sum = 0.0f32;
-                    for p in 0..k {
-                        let right = batch * n * k + if narrow { col * k + p } else { p * n + col };
-                        sum = lhs[(batch * m + row) * k + p].mul_add(rhs[right], sum);
-                    }
-                    values.push(sum);
-                }
-            }
+    let mut entries = [clumsy_gemm_f32_32x32::TYPED, clumsy_gemm_f32_64x64::TYPED]
+        .map(|entry| (entry.name(), arithmetic_records(&gpu, &info, entry.name()), 0));
+    gemm_cases::every_layout(core::convert::identity, None, |case| {
+        let output = case.output();
+        let args = case.args(at(0), at(0), at_mut(0), at(0));
+        let entry = select_f32_tiled(&args);
+        let work = entry.admission().unwrap()(&args).unwrap();
+        if work == 0 {
+            return output;
         }
-        let expected = encode(&values);
-        let initial = vec![0x5a; expected.len()];
-        let mut axes = vec![0x63; 8];
-        axes.extend(
-            [batches as u64, (m * k) as u64, (n * k) as u64]
+        let (_, records, dispatches) = entries.iter_mut().find(|(name, ..)| *name == entry.name()).unwrap();
+        let axes: Vec<u8> = case.axes.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let views: &[&[u8]] = &[&floats(&case.lhs), &floats(&case.rhs), &floats(&output), &axes];
+        *dispatches += 1;
+        let mut results = records.iter().map(|shader| {
+            let groups = work / u64::from(shader.workgroup_x);
+            gpu.dispatch_packet(shader, &args, views, 2, groups as u32)
+                .as_chunks::<4>()
+                .0
                 .iter()
-                .flat_map(|value| value.to_le_bytes()),
-        );
-        axes.extend([0x63; 8]);
-        let lhs = encode(&lhs);
-        let rhs = encode(&rhs);
-        for shader in arithmetic_records(&gpu, &info, entry) {
-            assert_eq!(shader.workgroup_x, if narrow { 32 } else { 256 });
-            for groups in [1, 3] {
-                let buffers = [&lhs[..], &rhs[..], &initial[..], &axes[..]];
-                let actual = if narrow {
-                    gpu.dispatch_packet(
-                        &shader,
-                        &matrix_packet::<BF16>(m, n, k, batches, true),
-                        &buffers,
-                        2,
-                        groups,
-                    )
-                } else {
-                    gpu.dispatch_packet(
-                        &shader,
-                        &matrix_packet::<f32>(m, n, k, batches, false),
-                        &buffers,
-                        2,
-                        groups,
-                    )
-                };
-                assert_eq!(actual, expected, "{entry}, batches={batches}, groups={groups}");
-            }
+                .map(|bytes| f32::from_le_bytes(*bytes))
+                .collect::<Box<[f32]>>()
+        });
+        let first = results.next().expect("portable F32 record");
+        for other in results {
+            case.check(&other);
         }
+        first
+    });
+    for (name, records, dispatches) in entries {
+        eprintln!(
+            "SPIRV_GEMM {} {name}: {dispatches} matches per record ({})",
+            info.name,
+            records.len()
+        );
+        assert_ne!(dispatches, 0);
     }
 }

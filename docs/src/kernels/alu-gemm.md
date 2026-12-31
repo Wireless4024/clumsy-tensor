@@ -1,387 +1,582 @@
-# Dense GEMM architecture
+# Dense GEMM
 
-`clumsy-compute::nn::gemm` owns computation. `clumsy-kernels-nn::matmul`
-owns concrete kernel exports, launch plans and shared-memory allocation.
-`clumsy-tensor` owns dtype policy, layout validation and backend dispatch.
-The same compute workers are used by the exported kernels, not duplicated
-behind a second kernel implementation.
+Choose a product in `clumsy_kernels_nn::gemm`. F64 stays F64. F32, F16 and BF16
+inputs accumulate in F32 by default. Store F32 or the input type.
+[Raw FP8](#raw-fp8) also supports F16 accumulation and always stores FP8.
+[Scaled FP8](#scaled-fp8) takes two encoded inputs and returns F32, F16 or BF16.
+[Weight-only FP8 and MXFP8](#weight-only-fp8-and-mxfp8) keep activations dense.
+[Decimal](#decimal-on-cpu) uses a wider decimal accumulator on CPU only.
+Either input may be transposed, padded, stepped or broadcast across batches.
+Scale grids and weight-only products have additional stride requirements.
+The output is dense and row-major. Empty outputs need no launch.
 
-## Building blocks
+Pass `None` for the image on CPU. On CUDA and HIP, use the loaded `NN` image's
+facts. For `op`, start with `clumsy_compute::nn::Gemm::default()`.
 
-`Dense<T>` supplies matrix dimensions, strides, batch metadata and typed
-memory handles independently of the NN argument ABI. The reference traversal
-works with native global pointers. Dense workers that stage tiles with `TiledCopy`
-request 128 B of L2 read-ahead. This is a cache hint, not a wider load or a
-padding requirement. The same copy call works on CPU, CUDA and HIP; a backend
-may ignore the hint. Workers that do not stage via tiled copies are unchanged.
+- `select_f64(&args, Some(modules.gpu()))` takes `GemmArgs<f64>`. Use `None`
+  on CPU. It uses F64 fused multiply-adds in ascending K order except for
+  [Fast GEMV](#short-rows-and-vectors).
+- `select_f32(&args, op, Some(modules.image_fact::<F32Image>(&NN)?))` takes
+  `GemmArgs<f32>`. By default it uses F32 fused multiply-adds in ascending K
+  order except for [Fast GEMV](#short-rows-and-vectors). Set `op.reduced_precision`
+  to permit [TF32 input rounding](../features/clumsy-compute.md#matrix-tiles)
+  with F32 sums. CPU emulates it. CUDA uses it when the image exports
+  `clumsy_gemm_tf32_32x32` (`sm_80+`). Other images, including HIP, keep full F32.
+  For [SPIR-V](../backends/spirv.md#current-profile-and-numerical-policy)
+  use `select_f32_tiled(&args)`: K stays ordered and the device decides
+  whether each multiply-add rounds once or twice.
+- `select_f16_f32(&args, Some(image))` takes `GemmArgs<F16, F16, f32>` by reference.
+- For BF16 inputs and F32 output use `Product::Bf16F32(args)` on CUDA or HIP
+  with `GemmArgs<BF16, BF16, f32>`. On CPU dispatch `select_bf16_f32(&args, None).direct`.
+  For [SPIR-V cooperative matrices](../backends/spirv.md#bf16-cooperative-matrices),
+  use `clumsy_gemm_bf16_f32_16x16::TYPED` directly.
+- `select_f16(&args, op, Some(image))` takes `GemmArgs<F16>` and stores F16.
+  Set `op.reduced_accumulator_precision` for F16 sums. This can lose small
+  terms or overflow before cancellation, unlike rounding one final F32 sum.
+- For BF16 output use `Product::Bf16(args)` on CUDA or HIP
+  with `Bf16Args`. On CPU dispatch `select_bf16(&args, None).direct`.
+  Set `gemm` to `GemmArgs<BF16>`. For a plain product set `bias` to
+  `Global::new(core::ptr::null())` and `bias_stride` to zero. Otherwise
+  point `bias` at column zero of a BF16 `[n]` view and set `bias_stride`
+  in elements (zero broadcasts a scalar). Each row in every batch adds the
+  same bias in F32 before conversion. For shader products without bias,
+  use the [matching input and output entries](../features/clumsy-kernels.md#additional-nn-matrix-shader-builds).
 
-`AluGemm<T, SUBGROUPS, SUBGROUPS_N, SUBGROUP_M, SUBGROUP_N, BK, STAGES>` derives logical tile
-geometry. Each worker owns its actual scratch constants, including padding
-and auxiliary state;
-the kernel entrypoint allocates from those constants. In particular, direct-A
-and overlap transpose A into padded rows and therefore need more than the
-packed operand footprint.
-
-`MmaGemm<Atom, SUBGROUPS, SUBGROUPS_N, MR, NR, BK, STAGES>` derives geometry from
-`MmaAtom::M/N/K` and `Input` storage width. Native atoms cover TF32/F32,
-FP16 with FP16 or FP32 accumulators, BF16/FP32, and E4M3FN/E5M2 with FP16
-or FP32 accumulators. Narrow storage stays narrow in global/shared memory;
-packed register fragments feed the actual native instruction. CPU atoms are
-mathematical/layout oracles, not bitwise models of hardware reduction order.
-Unsupported device targets have no native atom implementation.
-
-The concrete forward ALU exports also cover FP64/FP32, BF16 with FP32
-accumulation, and FP16/E4M3FN/E5M2 with FP32 or FP16 accumulation. Storage and
-register arithmetic are separate policies. Inputs and output currently share
-one storage dtype; FP8 scaling and mixed input/output storage are not added.
-These exports can be loaded and benchmarked directly. `operation::linalg::gemm`
-dispatches the narrow forward modes on CPU/CUDA/HIP, and ordinary `matmul`
-takes dense F16, BF16, F8E4M3FN and F8E5M2 with the default policy. See [ALU precision variants](https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/benchmark-alu-gemm.md)
-and [native MMA benchmarks](https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/benchmark-mma-gemm.md).
-
-## Workers and dispatch
-
-- `arithmetic`: storage, decoded operand, accumulator and final conversion policy.
-- `alu`: storage-generic 64x128 forward tile with K16 panels on CPU/CUDA/HIP
-  and K8 panels for FP64 shaders, with an 8x4 output fragment
-  per work item, aligned storage transfers, transposed A shared layout, two ordered
-  K steps and workgroup-local shared barriers. Arithmetic pairs remain two
-  independent adjacent output columns. The FP64 and FP16/FP32 workers, the
-  dedicated BF16, F16/F16 and raw-FP8 `_bt` exports, and the BF16 shader entry also stage
-  dense transposed B directly into the same shared panel at M>=64 and N>=128.
-- `alu::small`: a separate 8x16x16 BT worker with one row and four columns per
-  work item in a 32-item workgroup. It stages BF16, F16 with F32 or F16 accumulation,
-  and raw FP8 with the same arithmetic policies. Automatic selection uses the
-  [packed small-tile policy](../features/clumsy-kernels.md#packed-small-bt-policy).
-- `reference`: common batched/strided traversal with the selected FMA accumulation mode.
-  Empty K initializes positive zero.
-- `fallback`: shared 64x64 FMA tiles for row-major A and row-major or transposed
-  dense B. Staging reads B in physical order without a separate transpose.
-  The transposed panel uses an XOR bank mapping shared by its producer and
-  consumer, preserving the consumer's constant second-half displacement.
-  The tile handles edges, K tails and unaligned logical input origins.
-- `fragment`: 64x64 register-fragment worker retained for small/skinny F32.
-- `direct`: aligned complete 64x128 F32 tiles with row-major A. CUDA and HIP
-  also stage dense transposed B directly from its N×K storage. Both layouts use
-  FP32 FMA; neither requires an operand copy or TF32 conversion.
-- `overlap`: two-stage direct-A loading for the large long-K band.
-- `splitk`, `fused`: bounded independent-K partitions with ordered F32
-  reduction, optionally performed by the last arriving workgroup.
-- `mma`: storage-generic matrix worker, with typed atoms, swizzled shared
-  layouts, asynchronous copies and a physical grid stride. Distinct M-tail
-  entries zero-fill missing activation rows and mask output stores.
-
-Eager GPU FP64 without a qualifying vendor route probes the existing typed ALU
-tile for supported dense layouts. The probe retains the reference fallback for
-a missing optional entry or insufficient launch resources. Capture, batching,
-unsupported layouts and empty K keep the established reference route. The
-operation preserves its input-owner, transfer and autograd behavior.
-
-Nonbatched F32 without a qualifying vendor route uses the host `clumsy_kernels::gemm` operation.
-GEMM binds `NN` on the device's stream with `with_module` and calls
-`ModuleRuntime::execute_tuned::<GemmImpl>(&cache, args, TuningOptions::new(level))` with the typed
-family bucket retained by that execution owner. The runtime handles CUDA/HIP
-submission; GEMM owns the tile checks, split counts and reduction.
-`AutotunableImpl` declares typed keys, candidates, heuristic preparation and complete
-execution; `TuningCache<I>` shares a [backend-independent search loop](autotune.md)
-with other operation families. Concrete CUDA/HIP adapters supply native event
-timing. The thread-local registry groups native records by backend, versioned GPU
-facts, module name and a fingerprint of that module's loaded bytes (driver JIT
-input for CUDA PTX). Compatible execution owners on the same thread reuse the
-same records; replacing a module invalidates only that module's lookups. The
-cache keeps one `{searched_level, parameters}` per exact M/N/K, pair of input
-stride vectors and input/output alignment classes. Storage and accumulation are
-always F32 in this family; the output is contiguous. Buffers and scratch are
-bound afresh, not part of the record. `gpu.module_tuning(&NN)?.cache::<GemmImpl>()`
-gives typed access to these records (`borrow().get(&key)` or `borrow_mut().clear()`).
-Keep this typed bucket across calls to avoid rediscovering its module and family.
-Prepared GEMM candidates retain validated native entry handles for all their
-stages, so measurement repetitions do not resolve names or ABI metadata again.
-Arguments and scratch are still rebound for each new invocation, and launch
-planning still consults current work and resources.
-By default records live only in memory. Set `CLUMSY_KERNEL_AUTOTUNE_CACHE_DIR`
-to a private writable directory before starting the process to reuse tuning
-across runs. For example, set it to `"$HOME/.cache/clumsy/tuning"` on a tuning
-run and again on a later effort-0 run. JSON files live under
-`<dir>/v3/<backend compatibility hash>/<module>/<executable identity hash>/<signature hash>.<level>.json`.
-The shared selection policy uses the `v3` directory; older cache files are
-ignored and may be removed. See [persistence](autotune.md#compatibility-and-persistence).
-The signature includes the operation family's policy version. Only completed
-nonzero search levels are saved, never timings, buffers or scratch. On a memory
-miss the tuner checks the deepest saved level first, verifies the choice and
-prepares it against the current buffers. Missing or malformed files are misses;
-unwritable storage leaves in-memory tuning available. `clear()` affects memory
-only; remove the directory to discard the saved results.
-
-With the inference CLI's default logger, set `RUST_LOG=clumsy_kernels::autotune=debug`
-to see the operation signature, candidates ranked by median GPU microseconds per
-invocation, and the selected winner. Only measured searches log a summary.
-Cache hits and untimed heuristic choices stay silent. Eligible
-[packed GGML products](packed-ggml.md) use the same scheduler and logging contract.
-
-To tune a model, run its ordinary forward once on representative inputs:
+For [optional local measurement](autotune.md#dense-matrix-products) or
+[split K](#split-k-for-bf16), keep one `DenseGemm` per native stream. Pass
+the host batch metadata corresponding to the uploaded axes (`&[]` when
+unbatched) and the current guarded packet:
 
 ```rust,ignore
-use clumsy_tensor::{do_tuning, TuningLevel};
-let level = TuningLevel::from_env()?.unwrap_or(TuningLevel::Plans);
-let output = do_tuning(level, || model.forward(&tokens)).await?;
+use clumsy_kernels::{gemm::{DenseGemm, Product}, TuningLevel, TuningPolicy};
+
+let mut gemm = DenseGemm::new(stream.clone());
+let policy = TuningPolicy::Enabled(TuningLevel::Heuristic);
+unsafe { gemm.launch(&mut modules, Product::Bf16(args), host_axes, policy)? };
 ```
 
-`from_env()` reads `CLUMSY_KERNEL_AUTOTUNE_EFFORT` (`0`, `1`, `2`, or `9`).
-Unset returns `Ok(None)`; an invalid value is an error. Only the caller chooses
-a default: the example uses `Plans`, while `clumsy-inference` uses `Parameters`.
+With K = 0, a biased product copies each bias value bit for bit; a plain
+product writes positive zero. Neither reads the matrix inputs or batch planes.
 
-`do_tuning` scopes effort across directly awaited operations, not other futures on
-the thread. Outside the scope and during graph capture the tuner reuses a
-valid winner or falls back to the heuristic without timing. Native graph
-resource recording follows the same rule. Vendor dispatch keeps its own policy;
-packed GGML has its [own enrolled recipe family](packed-ggml.md).
+Get `image` with `modules.image_fact::<HalfImage>(&NN)?`. This checks the
+optional wide, packet and split-K exports once per image, including when the driver
+loads code built for an older GPU. CUDA `sm_80+` and HIP `gfx1200`/`gfx1201`
+wave32 images use matrix instructions for tiled F16 and BF16 products. Other
+native images omit those variants. They use the general direct entries,
+keeping both inputs in their original format and
+widening in registers only for F32 sums. No conversion buffer is needed.
+The CPU also uses fused multiply-adds at the requested precision. Matrix
+instructions can round differently from scalar K order.
 
-For an explicit bypass, use `without_tuning(|| model.forward(&tokens)).await`.
-It prepares and runs GEMM's ordinary heuristic directly, without a tuning key,
-candidate vector, cache lookup, fingerprint, disk setup or timer. It also ignores
-existing winners. Nested scopes override the outer policy while their future is
-polled; capture preserves explicit bypass. Effort 0 remains cache-enabled.
+Select after applying input offsets, not from dimensions alone. For a direct
+launch, use the returned `TypedKernel` with that same packet. Each entry has
+a fixed tile, so the compiler allocates registers for that tile alone.
 
-| Requested level | On a miss in native nonbatched F32 GEMM |
-| --- | --- |
-| `Heuristic` (0, default) | Take the first usable direct, fragment, shared or reference kernel without timing. |
-| `Plans` (1) | Compare eligible kernels, including split-K with two partitions, with and without fused reduction. |
-| `Parameters` (2) | Compare split-K with 2, 4, or 8 partitions. Tile geometries are compiled into the kernel entries. |
-| `AbsoluteCinema` (9) | Same search and cached result as `Parameters`; no extra timing. |
+## Decimal on CPU
 
-An equal or lower request runs the cached winner without timing, even at level
-0. A higher request compares the incumbent once alongside the new candidates
-and updates the same record. If the winner no longer prepares (for example
-because its scratch no longer fits), selection uses the current request.
+Use `unsafe { clumsy_gemm_decimal128::dispatch_checked(args)? }` with
+`GemmArgs<BigDecimal<3>>` or `clumsy_gemm_decimal512::dispatch_checked` with
+`GemmArgs<BigDecimal<15>>`. Both use the [same strided packet](#launch-packet)
+without an image or binary precision flags. The check rejects a partial
+output matrix; the caller still owns pointer, extent and aliasing safety.
 
-CUDA compares eligible reference, shared, fragment, direct, overlap and split-K
-implementations, including split-K with a separate or last-workgroup reduction. Input
-and output alignment, exact 256-work-item participation, layouts and loaded
-function resources constrain eligibility. Split-K scratch remains bounded to
-128 MiB; out-of-memory rejection retains nonsplit choices. Counters are zeroed
-on the same stream before **every** fused invocation, with partials and counters
-alive through completion. Timings include reduction/counter initialization,
-not compilation or allocation. A measured search starts with four untimed
-operation runs **in total**, cycling through shuffled eligible candidates.
-Two candidates warm up twice each; with sixteen, four distinct candidates warm
-up once. Every eligible candidate then gets a timed pilot and three timed batches,
-with the order reshuffled each round. The median batch time per invocation decides
-the winner. Trials reuse the same inputs and overwrite the fresh output, and the
-winner executes last. Prewarm the requested level before latency-sensitive
-work or native graph capture.
+Products and running sums use [wider half-even arithmetic](../development/bigdecimal-scientific.md#portable-gemm-contract)
+in ascending K order. Each completed sum rounds to the input format. A final
+result outside that format's range aborts at the CPU kernel boundary.
 
-HIP uses the same cache and reads the compiled wave width from the loaded code
-object. A specialized F32 worker is eligible only if the shape, layout and
-alignment fit, its entries are present, their launch plans are supported, and
-any required scratch is available. Batched requests use the general traversal, the [batched Shared64 route](../features/clumsy-kernels.md#batched-f32-policy) or a qualified vendor route. New operation
-families provide their own keys, candidate set and repeated-execution contract;
-they do not duplicate timing or add another backend submission path.
+## Raw FP8
 
-`linalg::gemm` permits TF32 through the regular MMA or vendor implementation
-and retains full-F32 fallback on unsupported shapes or backends. Vendor kernels
-use their native conversion without parity-only input packing. F32 and F64 have one FMA recurrence. Performance
-tiles, split-K and vendor schedules may produce different rounded sums.
+Use `select_f8e4m3fn(&args, op, image)` with `GemmArgs<F8E4M3FN>` or
+`select_f8e5m2(&args, op, image)` with `GemmArgs<F8E5M2>`. Neither takes scales.
+Pass `None` on CPU and `Some(modules.image_fact::<Fp8Image>(&NN)?)` on
+CUDA or HIP. Select after applying input offsets. A missing tile can fall
+back to a smaller one, but never to another accumulator precision. If no
+suitable entry is present, the selector returns `None`.
 
-## Native MMA policy and launch tuning
+`op` is `clumsy_compute::nn::Gemm`. The default accumulates in F32.
+Set `reduced_accumulator_precision` for F16 accumulation, which can overflow
+before later terms cancel. `reduced_precision` has no effect. Both modes
+round the final sum to nearest, ties to even, saturating overflow and
+infinities to the signed finite limit. NaNs remain NaNs.
+Under `Fast` the same selectors can use [cooperative GEMV](#short-rows-and-vectors),
+including on images without FP8 matrix instructions.
 
-`Gemm::reduced_precision` permits TF32 for F32 storage on supported NVIDIA
-hardware; it does not require a lower-precision emulation on AMD. Full F32 and
-F64 remain ALU in the custom implementation. `reduced_accumulator_precision` selects the explicit FP16
-accumulator for FP16/FP8, while BF16 always accumulates in FP32.
-Custom CUDA images targeting SM80 through SM89 round TF32 inputs to nearest
-with ties away from zero. Building the image with `clumsy-compute/strict-math` keeps ties-to-even;
-other custom targets also use ties-to-even. Accumulation remains FP32.
-Neither the custom nor vendor route overrides a full-F32 request.
+Every format and accumulator has a masked 32×32 entry for short grids,
+batches, tails and general strides. It stages K32 with native FP8 matrix
+instructions. With K-contiguous B it can copy complete, aligned K packets
+even at a short right edge, zero-filling the missing columns. Without native
+FP8 instructions it widens inputs exactly to F16 while loading K16,
+using half matrix instructions when available or scalar fused multiply-adds.
+The plan checks offsets for K32 in either case. Widening needs no conversion
+buffer and exports no larger tile.
 
-`clumsy.gemm.mode=Alu|Mma` selects the custom implementation at build time;
-`Mma` is the default and retains the same capability/geometry fallback rules.
-The optional `cublaslt` and `hipblaslt` Tensor features prefer their vendor
-library first, then use this custom selector for unsupported modes or layouts.
-Build without those features for direct custom-kernel comparisons. See
-[vendor GEMM](https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/vendor-gemm.md) for routing, numerical contracts and measurement commands.
+With [native FP8 matrix instructions](../features/clumsy-compute.md#instruction-gates)
+for the requested accumulator, the selector can use [specialized tiles](../features/clumsy-kernels.md).
+These require one unbatched product, positive K and 16-byte aligned input
+addresses and pitches. A is row-major; B may be row-major or
+transposed. The output can start at an odd byte offset. Matrix instructions
+can round differently from scalar FMAs.
 
-The low-level `matmul::select` resolves one typed `MatmulChoice` before
-launch. Unsupported targets, remaining batch axes, strides, alignment and incomplete N/K panels
-fall back to the storage-specific ALU export. M need not fill a tile when the
-selected image supplies the corresponding `_m_tail` entry. Explicit entries may use software
-atoms. Automatic HIP dispatch instead reads the loaded NN image's native dense
-atom flags: FP16, BF16, E4M3FN and E5M2 with F32 accumulation can use WMMA.
-FP16 also requires the single-stage FP16 export; an unavailable tile or an
-explicit FP16 accumulator uses ALU. The gfx12 wave32 half-input path keeps whole
-16×16 FP32 accumulators through K and narrows only at the final store.
-Automatic HIP FP16/F32 and BF16/F32 dispatch normally prefers a 64×128 tile with a single 12 KiB
-shared-memory panel for either B layout. HIP copies are synchronous, and the
-workgroup need only synchronize that panel before consuming or reusing it.
-This preference also applies to large BF16 projections. Callers can request the
-128×128 `Large` tile explicitly when N/K panels fit and the loaded function can launch.
-On gfx12 wave32, the `Wide` FP8/F32 worker uses all 16 columns of each WMMA
-for both E4M3FN and E5M2. A transposed B supplies consecutive K values per
-lane; a row-major B supplies four adjacent columns, gathered into four
-fragments. Both keep FP32 partial sums until the final FP8 store.
-NVIDIA native atoms require SM80 for
-TF32/FP16/BF16 and SM89 for FP8. An FP8 atom also depends on the image's PTX
-level: the FP32-accumulator atom is an instruction from 8.4 and the
-FP16-accumulator atom from 8.7. Between the two, the FP16-accumulator atom runs
-the FP32 instruction and rounds to FP16 once per atom; below 8.4 both are the
-software atom. Every level exports the same entries. A software atom and an
-instruction may round a sum differently, so results are not bit-identical
-across levels. The processor does change the entries: an image for a processor
-without a storage type's instruction, below SM80 for TF32/FP16/BF16 and below
-SM89 for FP8, exports only that type's Compact tile and its `_m_tail` entry,
-and an image below SM89 exports no paged FP8 attention. Those are the entries
-where a software atom at every matrix site multiplies the code. The low-level selector checks CUDA SM capability; the owning
-`ModuleRuntime::dense_kernel` additionally checks the selected image's native
-matrix flags and loaded function before choosing a native entry.
+For row-major B with at most 32 rows of A, CPU and native HIP (F32 sums
+on HIP) can prefetch a 32×32 tile with masked rows. This needs K in
+multiples of 64 and N in multiples of 32. The ordinary selector waits
+for K ≥ 256 and limits the grid to two groups per compute unit (64 units
+on CPU or when unknown). If the selector prefers `Fast` GEMV for a single
+row, it keeps that choice when the 16-column strips give more than one
+workgroup per compute unit.
 
-CUDA can prefer the 128×128 `Large` tile for long-K TF32, F16/F32, BF16/F32
-and transposed E4M3FN/F32 projections when the output has enough tiles to fill
-the SMs. Automatic selection checks the loaded function before launching: a
-missing entry or insufficient function resources let it try the next tile,
-then ALU. Explicit kernel launches still report their own planning errors.
-For row-major FP16/BF16 inputs with FP32 accumulation, CUDA prefers `Compact`
-when halving the N tile provides two workgroups per SM and `Wide` cannot.
-CUDA's TF32, FP16 and BF16 `Large` workers visit eight M tiles per
-B panel before moving along N, so nearby workgroups can reuse the weights in L2.
-Both B layouts use this traversal. FP16/BF16 `Wide` and `Deep` workers factor
-the swizzled B address into panel origins and invariant packet displacements.
-An incomplete final group keeps row-major tile order. Grouping changes tile
-ownership without changing the K reduction order or the physical grid.
-Automatic selection tries eligible complete tiles before padded candidates,
-preserving an existing Wide route when Large alone would need M padding.
-An explicit `MmaTile` overrides this geometry preference. The independent
-`MmaLaunch { workgroup_count }` setting controls the grid: zero caps the grid
-at four workgroups per compute unit, and a positive count requests that exact
-grid subject to validation. Each workgroup loops over the remaining logical
-tiles. Changing the count cannot change the required workgroup dimensions,
-shared allocation or instruction shape. For the three-stage native
-BF16 `Wide` tile, transposed weights use a `u32` traversal when M, N, K
-and the logical tile count all fit. The host passes that entry a `MatmulArgs<T>`
-packet with `u32` dimensions. The shared MMA worker uses the packet's `Dense::Dim`
-for tile and K-panel arithmetic. The `WideMatmulArgs<T>` entry therefore
-traverses in `u64`; neither entry narrows storage strides or addresses. The
-ceiling M-tile count, rather than a floor division of output length, must fit
-the coordinate type.
+For transposed B with at most 32 rows, CUDA and CPU use 32×64 when N and K
+are both multiples of 64. CPU waits for K ≥ 256. At K ≥ 256, native HIP
+with F32 sums, and CPU when the 32×64 tile doesn't fit, use 16×16 for N
+divisible by 16 and K divisible by 32. This tile loads both inputs directly
+into registers and limits the GPU grid to eight groups per compute unit.
+Both tiles mask unused rows and defer to preferred `Fast` GEMV jobs.
 
-### M edges and image compatibility
+Larger tiles require complete panels. With transposed B, CUDA prefers the
+three-slot K64 pipeline and HIP has a dedicated K32 copy. Both can use
+64×64 even on small grids, as can CUDA when only K32 fits. With row-major
+B, CUDA can switch to 64×64 as soon as the 32×32 grid exceeds one group
+per SM. HIP normally waits for 64 full tiles.
 
-`Mma<STAGES>` retains the complete-tile contract. `Mma<STAGES, true>` supplies
-the same arithmetic with an M edge. Every missing A row is zero-filled for
-each K panel, and only rows below M are published. K is unchanged: valid
-outputs do not acquire extra reduction terms. HIP's direct global A loads
-remain available on complete tiles; an edge uses the padded shared A panel.
+When a 64×64 tile competes with 128×64, the CUDA K64 pipeline and both HIP
+layouts wait for at least three tall groups per two compute units before
+doubling the tile height. This halves the reads of B but also halves the grid.
 
-The entry names are distinct because a supplied or archived image can be older
-than its host. An old symbol does not prove that its worker masks M. The
-runtime caches actual tail exports from the selected executable, independently
-of a multi-target embedded archive's union symbol table, and probes only
-present tail entries. Missing tail entries retain the ALU fallback. Old typed
-plans still reject incomplete M, including explicit launches.
+The general 64×64 and 128×64 tiles use K32. With F32 sums, 128×128 uses
+K64 on CUDA and K32 on HIP. CPU can run 128×128 with either accumulator
+and K64. The selector considers this square for transposed B when the
+CUDA pipeline above isn't selected. [Parameter tuning](autotune.md#dense-matrix-products)
+can also try it for row-major B.
 
-### Built-in coverage and scalar fallbacks
+For 256×128, HIP uses K32 for either layout and the selector waits for
+K ≥ 64. CUDA uses K64 with F32 sums or K32 with F16 sums. Its selector
+waits for K ≥ 768 and at least five-sixths of the SM slots filled across
+all passes. It considers row-major B only with F16 sums and at least 128
+tiles. CPU emulates the CUDA tiles without the GPU grid or occupancy checks.
 
-The [kernel capability page](../features/clumsy-kernels.md#gemm-routes) records
-which shape, layout and storage conditions reach a cooperative worker or the
-serial-per-output reference path. An ALU selection alone does not imply a
-scalar dot: staged ALU, Shared64, MMVQ and MMQ cooperate across lanes.
+## Scaled FP8
 
-`PreparedMatmul` preserves the logical output shape and omits execution batch
-axes only when every output batch dimension is one. For example,
-`[1,M,K] @ [K,N]` retains output shape `[1,M,N]` and binds one matrix with no batch
-table. Native arguments, borrowed traversal and uploaded metadata describe the
-same execution domain. Real and zero batches keep their axes; native preparation
-does not fold them into M. Matrix strides, logical origins and `Gemm` precision
-permissions remain unchanged, so eligibility for an existing MMA entry can change
-the rounding schedule only under its existing numerical contract.
+Use `ScaledFp8Args<T, D>` with matching E4M3FN or E5M2 codes and a dense
+output. Set `gemm` to the [launch packet](#launch-packet) with both input pointers
+at their logical origins. For each `Fp8Scales`, point `values` at the first
+F32 decode multiplier of the **original** payload, not the view.
 
-The forward Tensor binding uses that metadata with the original views and
-offsets, so the ALU route still handles broadcasting and empty K. Narrow modes
-require both inputs on the same device and reject graph capture; their backward is first-order. Inputs and output share one storage dtype;
-mixed operand types and a distinct output dtype are not supported. Scaled FP8 operands use `operation::linalg::scaled_mm`.
+After binding the pointers, call `args.select(None)` on CPU. On GPU, use
+`args.select(Some(modules.image_fact::<ScaledFp8Image<ScaledFp8Args<T, D>>>(&NN)?))`.
+`None` as a result means no compatible entry is exported. Use the selected
+entry's CPU admission or native plan with launch options `()`. Aligned,
+unbatched products can use [packed tiles](../features/clumsy-kernels.md#gemm-routes)
+instead of the general masked worker.
 
-Shared allocation is dynamic and derived from the same compiled geometry used
-by the worker. The three-stage Deep configuration requests 72 KiB and has been
-validated on SM89 through the normal opt-in allocation path. It is an explicit
-tuning option, not the RTX4080 default: its lower occupancy/register pressure
-tradeoff lost in the initial measurements.
+- For tensorwide scales, set both `columns` fields to zero. The inputs keep
+  the usual strided and broadcast layouts.
+- For E4M3FN with a scale per activation row, set only `lhs.columns` to the
+  physical row width. The weights still use one scale.
+- For E4M3FN with Row128 activations and Cell128 weights, set both widths.
+  Each K origin must be a multiple of 128 within its physical row.
 
-## Earlier custom/vendor baseline measurements
+For each nonzero width, set `offset` to the view origin in codes from the
+payload base. K must be contiguous and stay in one physical row. Step by
+the physical width between rows (columns of B) and by whole rows between
+batches. A zero batch stride still broadcasts.
 
-The following tables preserve the measurements from before the later dense-GEMM
-address, staging and traversal optimizations. They are historical baselines,
-not estimates for the current kernels; repeat a matched comparison for a
-current workload.
+The [order of scaling and summing K32 partials](../tensors/scaled-fp8.md#fp8-weight-computation)
+is fixed, though rounding within a partial can vary. CPU emulates the packed
+matrix step. GPU images
+with [FP8 instructions](../features/clumsy-compute.md#instruction-gates) load
+packed bytes. For short products with transposed B, CPU and native HIP can
+load directly into registers when N is divisible by 16 and K by 32. The
+selector prefers this up to 32 rows for K ≥ 512. With tensorwide or row
+scales it also covers 33–63 rows for K ≥ 1024 and 64 rows for K ≥ 4096.
+Other images widen to F16 exactly during staging, using CUDA half
+matrix instructions where available or scalar FMAs. Even on widening images,
+one partial covers 32 K terms, not 16. K = 0 reads no scales.
 
-The gap depends on batch size as well as dtype and layout. With **2 GiB of input
-activations**, the custom RX 9070 XT forward projection took **6.76×** hipBLASLt
-time for FP16 and **6.60×** for BF16 with the default `Wide` tile. On the RTX 4080, both took less than 3×
-cuBLASLt time. For workloads sensitive to these gaps, enable the matching `hipblaslt` or
-`cublaslt` feature so supported operations can use the vendor route.
+## Weight-only FP8 and MXFP8
 
-### Forward projection with 2 GiB of input activations
+Use `Fp8WeightArgs<T>` for F32, F16 or BF16 activations and output.
+Set `gemm` to `GemmArgs<T, u8>` with `rhs` pointing at the **16-byte-aligned
+header** of the original [encoded allocation](../tensors/scaled-fp8.md), not
+at the first code. `Fp8Weight::new(format, dtype, offset)` returns `Some(weight)`
+for tensor-scaled E4M3FN and E5M2 or grid-scaled E4M3FN with F32, F16 or BF16
+reconstruction. Choose `dtype` independently of `T`. Count `offset` in codes
+from the start of the payload to the view origin.
 
-One GEMM computes `A[M, 4096] × W[11008, 4096]ᵀ`. At **M = 262,144 token
-rows**, the FP16 or BF16 input occupies exactly **2 GiB**, the weights **86 MiB**,
-and the output **5.375 GiB**. Each launch processes the full matrix with FP32
-accumulation. For comparison, M = 4,096 uses 32 MiB of input and the same weights.
+Import `Fp8WeightProduct` and call `args.select()` on CPU, CUDA or HIP.
+For K < 64 or a nonunit K stride on either input, it returns `None`: decode
+the weights once at their working precision and use dense GEMM on the same
+device. Otherwise use the entry's CPU admission or native plan with `()`.
 
-| GPU | Input | 32 MiB input: custom/vendor | 2 GiB input: custom | 2 GiB input: vendor | 2 GiB input: custom/vendor |
-|---|---|---:|---:|---:|---:|
-| RX 9070 XT | FP16 | 4.43× | 1,170.9 ms | 173.1 ms | **6.76×** |
-| RX 9070 XT | BF16 (default `Wide`) | 4.34× | 1,162.9 ms | 176.3 ms | **6.60×** |
-| RX 9070 XT | BF16 (explicit `Large`) | 3.18× | 552.4 ms | 176.7 ms | **3.13×** |
-| RTX 4080 | FP16 | 2.54× | 307.3 ms | 125.9 ms | 2.44× |
-| RTX 4080 | BF16 | 2.62× | 293.2 ms | 126.9 ms | 2.31× |
+At load time the kernel selects the scale by original physical position,
+multiplies in F32 and rounds to `dtype` before the dot product. Sums are F32,
+with one final conversion to `T`.
 
-Both HIP half-input kernels use native wave matrix multiply-accumulate (WMMA)
-with FP32 accumulation. The default single-stage 64×128 tile uses 12 KiB of
-shared memory; the explicit BF16 128×128 tile uses 48 KiB.
-These measurements cover the forward multiply only, not a training step or
-an FP8 projection with a 2 GiB input.
+- M < 16: MMVQ reduces each output across 32 lanes, independent of the dense
+  GEMV policy.
+- M ≥ 16: MMQ shares decoded weights across a 32×32 output tile. For BF16
+  activations and [Row32 MXFP8 weights](../tensors/scaled-fp8.md#imported-1x32-weights)
+  reconstructed to BF16, the tile uses the BF16 matrix step where available
+  and scalar FMAs otherwise. This is weight-only, not FP8 activation quantization.
 
-### Smaller dense shapes
+## Short rows and vectors
 
-On the two shapes below, none of the 20 HIP or 18 CUDA cases exceeded 5×
-vendor time.
-Each entry is **custom kernel time / vendor operation time** (lower is better).
-The projection is **M×N×K = 512×4096×4096**; the other shape is **1024³**.
-B is stored row-major or transposed, as indicated. All cases accumulate in FP32.
+Build with `CLUMSY_CONFIG_SET=clumsy.numerical.policy=Fast` to let the CPU,
+CUDA and HIP selectors use cooperative GEMV. F64 keeps F64 lane sums and
+reduction. F32, F16 and BF16 use F32. Raw FP8 uses the requested F32 or F16 precision
+for both the lane sums and the reduction tree. Bias and output conversion
+come after the reduction. Splitting K can lose a small cancellation residual;
+use `Pytorch` (default) or `Accuracy` to keep tiled GEMM. TF32 and
+F16 inputs with F16 accumulation use tiled GEMM even under `Fast`.
 
-| GPU | Input mode | 1024³, row B | 1024³, transposed B | Projection, row B | Projection, transposed B |
-|---|---|---:|---:|---:|---:|
-| RX 9070 XT | Full FP32 | 0.87× | 2.14× | 0.94× | 2.31× |
-| RX 9070 XT | FP16 | 2.07× | 1.73× | 2.03× | 1.38× |
-| RX 9070 XT | BF16 | 2.35× | 1.83× | 2.04× | 1.35× |
-| RX 9070 XT | FP8 E4M3FN | 1.30× | 2.67× | 0.99× | 2.55× |
-| RX 9070 XT | FP8 E5M2 | 1.33× | 2.57× | 0.93× | 2.49× |
-| RTX 4080 | Full FP32 | 1.32× | 1.45× | 1.42× | 1.63× |
-| RTX 4080 | TF32 | 1.48× | 1.58× | 1.39× | 1.45× |
-| RTX 4080 | FP16 | 1.66× | 1.57× | 1.36× | 1.30× |
-| RTX 4080 | BF16 | 1.65× | 1.59× | 1.40× | 1.29× |
-| RTX 4080 | FP8 E4M3FN | — | 1.67× | — | 1.24× |
+GEMV needs at least 128 terms in K. For an N=1 result the same worker
+computes the transposed product. In the general case, a single vector with
+the matrix's shorter stride along K can stream the whole matrix once. For
+other layouts or several rows, the general preference limits GEMV to eight
+rows and 64 output elements per compute unit across batches (64 units on CPU
+or when unknown). On HIP, multiple rows also need at least 32 terms per lane:
+K ≥ 256 for adjacent columns (K ≥ 512 for F64) or K ≥ 1024 when lanes
+follow K. Larger jobs benefit from sharing the weights in a tile. For BF16
+on GPU, [split K](#split-k-for-bf16) can change this choice in either direction.
 
-Among these smaller shapes, the largest ratio was the transposed-B E4M3FN
-1024³ GEMM on HIP: **42.1 µs vs 15.8 µs**. With the larger
-**4096×11008×4096** transposed-B projection, HIP E4M3FN took **4.803 vs
-1.352 ms (3.55×)**, E5M2 **4.848 vs 1.392 ms (3.48×)**, and full FP32
-**60.08 vs 24.30 ms (2.47×)**. The full-FP32 kernels kept their tile sizes
-and FMA instructions; limiting K-panel synchronization to shared memory
-avoided system-wide cache writebacks and invalidations.
+For F16 inputs with F32 sums and for raw FP8, GPU selectors instead compare
+**vector groups** with the available tile for one unbatched product with
+K-contiguous A and row-major or transposed B. Each group covers up to 16
+adjacent columns or four outputs when lanes follow K. Even a tall, narrow
+result can favor GEMV over a small grid of tiles that gather B. With F16
+output, an eligible [packet tile](#tiled-products) can win much sooner.
 
-These are warmed device timings from November 28, 2026, not end-to-end Tensor
-latencies. Each pair used the same GPU, input buffers, output dtype and layout.
-The benchmark checked sampled outputs and buffer guards and timed repeated
-launches after vendor algorithm selection (32 MiB workspace cap). It excludes
-setup, host transfers and dispatch overhead. The results cover these dense,
-unbatched cases only; a dash means no matched comparison was measured.
+For raw FP8, the choice depends on the image for the requested accumulator.
+GEMV can beat a masked tile that widens the inputs, yet lose to a direct or
+pipelined tile at the same shape. With transposed B, aligned inputs can feed
+each lane four values at a time. A pitch or offset that prevents 16-byte tile
+copies can still allow these four-byte loads. Even when both workers fit,
+the HIP 64×64 tile gains ground when both input pitches are multiples of
+64 bytes. Bind the actual views before selecting.
 
-## ALU-only NVIDIA performance target
+## Tiled products
 
-The standalone [cuBLASLt baseline](https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/benchmark-cublaslt-alu.md) uses
-pedantic FP32 computation, excludes tensor-operation implementations, verifies
-FP32 FMA capability flags, checks outputs, and times eligible heuristic choices.
-Use the same shapes, numeric mode and workspace budget for comparisons.
-The baseline does not promise every narrow-storage/accumulator combination.
+F64 uses masked 32×32 tiles when the output has at least 65,536 elements
+across batches and offsets within both panels fit `u32`. Otherwise it uses
+16×16 tiles. Both use K16 panels.
+
+TF32 and F16 with F16 sums use masked 32×32 tiles for general views. CPU
+and CUDA `sm_80+` also have packet variants for one unbatched product with
+aligned 16-byte origins and pitches, row-major A, row-major or transposed B
+and complete K panels. The 128×128 (transposed B only), 128×64, 64×64 and
+32×32 variants require complete output tiles. Narrower strips can also
+handle partial outputs: 32×16 for F16; 32×16 for whole TF32 tiles and
+16×16 for TF32 edges. No input packing step or change to the accumulation
+order is required.
+
+CUDA normally wants 64 or more complete tiles before choosing a larger
+worker over a strip. With transposed B it avoids a sparsely filled last
+pass of 128×128 tiles. F16 also needs K ≥ 512 and at least one such tile
+per SM; TF32 prefers 64×64 over 128×64 below three tall tiles per two SMs.
+If the smaller workers need deeper K panels than the product supplies,
+CUDA keeps the smallest eligible packet tile rather than gathering.
+
+For F32, F16 and BF16 the usual threshold for a 64×64 tile is 64 tiles'
+worth of output. Offsets within both staged panels must fit `u32`. Otherwise
+the host selects 32×32. For F16 and BF16 on HIP, the usual threshold here
+and for larger tiles is one tile per physical compute unit (CU), not per
+workgroup processor (WGP). An unknown CU count defaults to 64.
+
+For `Fast` F16 with F32 sums on GPU, the host also weighs the cost of the
+copies for a single unbatched product. Below two 64×64 tiles' worth of output
+per SM or CU, the general 32×32 worker can win by exposing more parallelism
+or avoiding a masked column load. For example, a multiple of 32 columns can
+fill every small tile but leave the last large tile half empty. An eligible
+packet worker can still favor 64×64 on the same shape.
+
+For `Fast` BF16 with K ≥ 512 on a split-capable image, the host can keep
+32×32 to expose more parallelism when 64×64 would give less than two
+tiles' worth of output per unit. This applies to unbatched views with
+partial K16 panels (row-major B on HIP, less than one tile per SM on
+CUDA) or two input origins lacking 16-byte alignment on CUDA.
+
+F16 and BF16 with F32 sums can share inputs across larger, unmasked tiles
+for a single unbatched product with both inputs row-major and 16-byte aligned
+origins and pitches. These require whole tiles. The host tries them in order:
+
+- **128×256**, when exported, reuses each activation across four times as many columns as
+  128×64. CUDA needs complete K32 panels, K ≥ 768 and normally at least five
+  sixths of the SM slots filled across all passes (one block per SM). HIP
+  needs complete K16 panels and K ≥ 64. CPU exercises the K32 pipeline at
+  K ≥ 64. At K ≥ 768, `Fast` F16 can use a smaller grid: three quarters of
+  a pass on CUDA or five sixths on HIP. CUDA still avoids a nearly empty
+  second pass.
+- **128×64** provides four times as many blocks for the same output and
+  needs only a nonzero multiple of 16 terms in K. Half the usual tile count
+  suffices on GPU for `Fast` F16 if K ≤ 256 or no packet worker is selected,
+  and for `Fast` BF16 to F32 at K ≥ 512 on a split-capable image.
+
+For **F16 or BF16 output with F32 sums**, CPU and matrix-instruction images
+can also stage packets directly from either orientation of B. This needs one
+unbatched product, 16-byte aligned input origins and K-contiguous A with a
+16-byte aligned pitch. Transposed B needs the same K layout. Row-major B
+needs only an even column count and even pitch in elements: the worker copies
+pairs when it cannot copy eight values at a time.
+
+- With transposed B, **128×128** needs complete output tiles, whole K32
+  panels and normally two tiles per SM or physical CU on GPU. One per two
+  SMs suffices on CUDA under `Fast` for both output types. On HIP, `Fast`
+  F16 can use the **128×256** grid threshold above at K ≥ 768. For `Fast`
+  BF16 on a split-capable HIP image, one tile per CU suffices at K ≥ 512.
+- **64×64** and **32×32** can mask both output edges. CUDA needs whole K32
+  and K64 panels respectively. HIP and CPU use K16, except for 32×32 with
+  row-major B, which uses K32. On CUDA under `Fast`, a small grid can
+  still use **64×64** when K ends halfway through a K64 panel. This avoids
+  gathering transposed B without padding K. A single K32 panel is too short
+  to pay for that switch. Short row-major products with complete 32-column
+  strips can also favor the smaller tile. For BF16, a pitch that needs
+  four-byte copies favors **64×64** even on complete strips.
+  [GEMV](#short-rows-and-vectors) can still win on narrow products.
+  When both packet depths fit, `Fast` BF16 on CUDA favors **64×64**
+  above two 32×32 tiles' worth of output per SM at K ≥ 512. If either
+  input's rows (columns for transposed B) can start partway through a
+  32-byte sector, K ≥ 256 suffices. This choice does not require split K.
+  With four-byte copies of row-major B, keep **32×32** through three rounds
+  of jobs if N ≤ 64, or if the final 64-column tile is short and A rows
+  start on 32-byte boundaries. This keeps more jobs in flight without
+  giving up the deeper K64 panels.
+
+For **BF16 inputs and F32 output**, `Fast` on CUDA and HIP matrix images
+also offers direct packet tiles for transposed B. Both inputs need unit K
+stride and 16-byte aligned origins, with a 16-byte A pitch and at least
+4-byte alignment for B's column pitch. Use one unbatched product with K > 0.
+
+- **128×128** needs complete output tiles, K32 panels and a 16-byte B pitch.
+- **64×64** and **32×32** mask output edges. They use the same panel depths
+  as for BF16 output. When K ends mid-panel or B has only word alignment,
+  they copy B in pairs and gather any short K tail.
+- For the two larger tiles, the output must cover at least `ceil(SMs / 2)`
+  tiles on CUDA or one per physical CU on HIP.
+
+These copies keep the K16 steps in order and need no packing buffer. An
+ineligible view still works through the general strided tiles.
+
+## Split K for BF16
+
+When there are too few output tiles to keep the GPU busy, `Fast` can give
+several workgroups different parts of the same dot product. This is only for
+BF16 inputs, BF16 or F32 output and a native matrix-instruction image with
+the matching finish. `Pytorch` and `Accuracy` never split K in these kernels.
+
+`select_bf16` and `select_bf16_f32` return a direct entry and an optional
+split plan. From K ≥ 512, a preference for GEMV or a direct
+tile does not rule out a split. The ordinary selector ranks the actual
+views and loaded workers without timing. [Local measurement](autotune.md#dense-matrix-products)
+can compare the direct and split schedules within the same workspace bounds.
+
+Count 32×32 output tiles across all batches **before** partitioning.
+Above four tiles per CUDA SM or HIP CU, or if even two planes exceed
+the workspace budget, use the direct entry.
+
+For a single unbatched row or column, both backends compare GEMV against
+complete split plans. This requires K-contiguous A and either row-major or
+transposed B. For a single column, B must also have unit K stride.
+Each plan pays for its longest K chain, the work per SM or CU, the extra
+launch and the actual F32 planes. A single column keeps GEMV as the
+direct fallback. A single row can also use a direct 32×32 packet tile.
+The fastest copy per tile need not win: pairing columns can leave too few
+groups, while splitting again can turn whole panels into masked copies.
+For example, K = 3136 divides into four whole K16 partitions but not
+four whole K64 partitions.
+
+With row-major B, a pitch that forces narrow copies can favor splitting
+even when a direct tile covers the same columns. The final column tile
+matters too. The general K16 worker can read aligned rows in 16-byte
+packets, but a partial tile must gather at every K step. More partitions
+shorten that wait without increasing the total number of K16 steps.
+Synchronous word copies need separate half loads for an odd final column.
+
+On wider rows, GEMV's lanes read short fragments from many different rows
+of B. The cost of sustaining those reads can tip the balance back toward
+splitting, especially for long reductions. But splitting still reads B
+once. When B outgrows the reported L2 on a pipelined image, interleaving
+more planes of four-byte copies can lose to fewer planes or to GEMV.
+Here the general K16 worker can win by visiting adjacent column tiles
+within a plane. With synchronous copies, the advantage of aligned K16
+reads diminishes as the bytes of B per compute unit grow. Masked K32
+copies can then win even at the same partition count.
+
+With transposed B, the host counts how many 32-column tiles each unit
+would get **without** a split. A pipelined copy can already overlap work
+from several tiles, so splitting just to fill the last round may not pay.
+With synchronous copies, staggered row starts can favor shorter K chains.
+Pairing columns to reuse A also becomes less attractive on wide grids when
+B rows repeatedly start at the same offset within 1 KiB, especially 4 KiB.
+When a short final K panel or B pitch forces narrower word copies, a wide
+grid of short dots can still favor tiles: GEMV must set up and reduce many
+independent groups. On larger inputs the cost of streaming B in words can
+favor GEMV again. Splitting K doesn't reduce the amount of B to read.
+For a single output column, the relevant K16 pitch is A's row stride instead.
+
+For other products:
+
+- On HIP, prefer GEMV for fewer than 1024 terms and at most 64 outputs
+  per CU. For longer dots this preference narrows to 16 outputs per CU
+  with both K strides equal to one and B's column stride greater than one.
+- Short dots need a smaller grid to pay for the extra launch. When a
+  direct packet worker is preferred, only split if the partitions can
+  also copy packets, including masked copies. At 1024 ≤ K < 2048 the
+  usual limit is half a 32×32 tile per unit. HIP allows one tile per CU
+  for a single row of tiles or when whole wave halves replace masked
+  quarters. On a small CUDA grid, the **64×64** fallback for BF16 output
+  when K64 doesn't fit improves the direct option without displacing a
+  preferred split.
+- For transposed B with F32 output, CUDA prefers direct packets below
+  K = 1024, or below K = 4096 when the 32×32 tile can copy whole panels
+  with a 16-byte B pitch. Above two 32×32 tiles' worth of output per unit,
+  CUDA normally keeps direct packets even for longer dots. HIP prefers direct
+  packets on these larger grids below K = 2048, except from K = 1024
+  when halves can pair columns and copy B in words. For longer dots with
+  no whole-panel halves, direct packets can still win on a grid with an
+  odd number of complete 32-column tiles per row.
+- Use two or four F32 planes, or up to eight for BF16 output. Smaller
+  grids can use more partitions to shorten the serial K loop. For example,
+  5×608×5568 with row-major inputs on 76 SMs or 64 CUs has 19 output tiles.
+  Eight partitions give 152 jobs that share B across the five rows, using
+  95 KiB of scratch. F32 output uses four partitions.
+- On CUDA, normally allow up to three SM rounds of 32×32 jobs for
+  staged quarters. A fourth round would cost as many serial K steps as
+  two rounds of halves and twice the scratch traffic. At K ≥ 2048 with
+  B rows or columns crossing sectors and N > 64, the masked word worker
+  can also use **five** rounds of quarters instead of three of halves.
+  Don't break whole K64 halves to do this. Above four rounds of split
+  jobs, staggered B copies favor the masked word worker even when whole
+  packets would fit.
+- For BF16 output on CUDA with M ≥ 32 and K ≥ 2048, compare halves to
+  the direct 32×32 packet grid the same way. With row-major B, stop
+  splitting above one direct round for wide copies, but allow three
+  rounds of halves when both choices use four-byte copies.
+  With either B order and either output, a B pitch that rules out 16-byte
+  copies can favor masked halves again at K ≥ 4096. If the 32×32 grid
+  just entered its third round, halves shorten the K loop. To pay for
+  the extra launch, require at most half a fifth round of split jobs.
+- On HIP, irregular gathers can use four planes even above one tile per
+  CU. For one matrix with transposed B, M ≥ 32 and N a multiple of 32,
+  the general gather keeps every column lane busy. Use at most two planes
+  once halves supply three rounds of jobs; stay direct once the third
+  unsplit round is at least half full. Count jobs including padding for
+  these comparisons, but only real cells against the storage limit.
+
+The split plan selects its first pass in `split.partial`. Packet copies
+require one unbatched matrix, 16-byte aligned input origins and K-contiguous
+A with 16-byte aligned rows. The staged workers allow partial M and N tiles.
+Their preferred copies require equal numbers of whole K panels per partition:
+
+| B layout | Required alignment | CUDA panel | HIP panel |
+| --- | --- | --- | --- |
+| Transposed (unit K stride) | Even column pitch in elements | K64 | K16, or K32 for paired tiles |
+| Row-major (unit N stride) | Even N and even row pitch in elements | K64 | K32 |
+
+For transposed B, the word-copy entry reads pairs along K when the column
+pitch prevents 16-byte copies. Even when both widths work, CUDA prefers
+pairs for a single row if B columns can start between 32-byte sector
+boundaries. For matrices, require at least one full 32×32 tile. If B
+columns can cross sectors and the unsplit grid exceeds ¾ tile per SM,
+B alone can justify the extra copy instructions. At K ≥ 2048 this can
+favor splitting even two direct rounds of wide copies. On smaller grids,
+A rows must also cross sectors. Count one slot per SM per round of
+workgroups: the split grid must fill at least 5/6 of the slots or cover
+more than one and a half rounds.
+
+If a partition ends in a short panel or row-major B has odd N, the edge
+entry can still read pairs along either contiguous axis with an even pitch.
+It copies a lone final column without reading past it, and gathers just
+the short K panel of each 32×32 tile.
+For example, K = 5145 split four ways gives 81, 81, 80 and 80 K16 steps;
+the final step uses nine real terms.
+
+The selector can use fewer planes to keep whole packets when no masked
+worker is available. For matrices with at least two rows and columns,
+CUDA prefers whole K64 panels when extra masked groups would take more
+than one round of SM slots and either the rows are sector-aligned or B
+is row-major with fewer than 32 rows of A.
+Non-packet direct products can also split with a general gather.
+
+On HIP a workgroup can share A across two adjacent 32-column tiles in
+either B order. The 32×64 worker requires whole K32 panels per partition.
+For matrices with at least two rows and columns, the selector normally
+pairs an even number of column tiles with at least three 32×32 jobs per
+CU, counting all partitions. It can also pair on smaller grids or leave
+one column tile unpaired:
+
+- With row-major B, at least four column tiles save two or more reads of
+  each A panel. Require enough real output cells across the planes to
+  fill one 32×64 tile per CU. Padding doesn't count. For BF16 output above
+  two 32×32 tiles' worth of cells per CU, an unpaired column can favor
+  direct packets instead: the split must save at least two A reads, and
+  with wide copies it needs K > 2048.
+- With transposed B and N > 32, prefer pairs whenever the single-wave
+  worker cannot run. This also halves the number of K panels to stage.
+  Even against a wave, use pairs above two 32×32 tiles' worth of cells
+  per CU if they save at least two A reads per row of tiles.
+
+Above one 32×32 tile per CU and K > 2048, count the **paired** jobs
+before choosing the number of planes. For example, 192×480×3200 with a
+transposed B pitch of 3206 on 64 CUs has 90 square tiles but only 48
+pairs per partition. Four planes give three rounds of work, shortening
+the K loop compared with two rounds of halves. A pitch that forces
+transposed word copies can justify a fourth round to overlap more loads.
+With no whole halves, masked K16 copies of transposed B can benefit
+from four planes up to two square tiles per CU.
+
+On gfx12 wave32 images, a single wave can compute a 16×16 tile instead.
+Both M and N must be multiples of 16 and each partition must contain the
+same number of whole K16 steps. The wave reads A and B directly into
+registers. Transposed B needs a 16-byte aligned column pitch. Row-major B
+needs an even row pitch in elements; neighboring lanes exchange BF16 values
+to form columns.
+
+A single-wave tile exposes more parallel work, so its availability can
+reduce the number of partitions. When K16 panels divide evenly into halves
+but not quarters, prefer halves over masked quarters if each plane fills
+at least one wave tile per CU. For row-major B, require padding in the
+32×32 grid to offset the cost of the lane exchanges.
+Above one square tile per CU, don't add
+planes to pair columns when N < 64 and a wave can compute halves without
+padding. At a given partition count, prefer a wave even on a grid that
+favors pairing if N < 64, B is tightly packed in row-major order and each
+partition has at least 1024 terms.
+
+Each partition writes one F32 plane of `M × N × batches` elements in GPU global
+memory, separate from the workgroup's shared panels. A second kernel
+adds pairs of planes in a fixed order, without atomics. On HIP it strides
+over the output with at most four groups per CU. For BF16 output it adds
+the optional bias once and rounds only the final result. Regrouping can
+change rounding or lose a small cancellation residual.
+
+For 512×48 output, two, four and eight planes take 192, 384 and 768 KiB.
+Workspace is limited to **24 KiB per SM or physical CU** for an unbatched
+matrix and 16 KiB per unit for batches and vectors. Count real output cells, not tile
+padding. This is a ceiling, not a reservation. `DenseGemm` reuses
+the allocation for both output types and grows it only as needed. Warm
+up before recording a `CaptureFrame` to retain the workspace for replay.
+Allocation failure due to insufficient memory, a frame without enough warm
+storage or bare graph capture selects the direct entry before either pass.
+
+## Launch packet
+
+Point each input at its logical origin except for the
+[weight-only FP8 header](#weight-only-fp8-and-mxfp8). Strides count elements, not bytes.
+`m`, `n`, `k`, the batch rank and matrix strides are `u32`. On devices and
+for packet-only CPU entries, offsets inside each staged panel must also fit
+`u32`. Masked CPU entries gather wider views using pointer-width offsets.
+`len` counts output elements across all
+batches. `axes` holds three planes of `u64`: batch dimensions, then left and
+right batch strides in elements. A zero stride broadcasts that axis. Rank
+zero reads no metadata. See [shader limits](../features/clumsy-kernels.md#additional-nn-matrix-shader-builds).
+
+- [Packed GGML products](packed-ggml.md) (MMQ and MMVQ) are unaffected. They own
+  the separate `MatmulArgs` launch packet.
+- The cuBLASLt and hipBLASLt adapters in `clumsy-gpu-driver` and the
+  `clumsy_compute::nn::Gemm` numerical policy are unchanged.
+
+The [tile interface](../features/clumsy-compute.md#matrix-tiles) takes its
+separation of loads, arithmetic and final stores from the designs of CUTLASS
+(BSD-3-Clause) and Tensile (MIT). Device launches have no CPU fallback.
 
 ## AMD RDNA4: peak FP32 needs dual issue
 
@@ -427,121 +622,3 @@ Sources: [RX 9070 XT specifications](https://www.amd.com/en/products/graphics/de
 [RDNA4 ISA section 7.8](https://docs.amd.com/api/khub/documents/uQpkEvk3pv~kfAb2x~j4uw/content),
 [NVIDIA RTX 4080 announcement](https://www.nvidia.com/en-us/geforce/news/rtx-40-series-graphics-cards-announcements/).
 Use `llvm-objdump-23 --disassemble IMAGE.hsaco` for these LLVM 23 GFX1201 artifacts.
-
-## Shared scratch: layout and backend provisioning
-
-The ALU entry describes one `LaunchShared<T>` region through
-`matmul::alu::scratch::<T>()`. The device views that region and the checked host
-plan requests the same `end()` byte count. A/B storage remains narrow in shared
-memory. The CPU/CUDA/HIP 64x128x16 geometry requires 25,088 bytes for FP64,
-12,544 for FP32, 6,400 for FP16/BF16, and 3,328 for FP8 per tiled block.
-The FP64 shader uses K8 panels and 12,544 bytes. The two-stage F32 overlap
-shader also uses K8 panels and 12,544 bytes, while retaining its complete-K16
-input admission. Both keep their accumulators live across panels and preserve
-the ordered contraction.
-Reference paths for unsupported strides, remaining batch axes or K=0 request
-zero shared scratch.
-
-BF16/F32, F16/F16 and raw E4M3FN/E5M2 with F32 or F16 accumulation have separate `_bt`
-exports so adding transposed staging does not alter the native compilation of
-their ordinary NN/reference entries. The automatic selector tries eligible
-native MMA first, then an eligible transposed-weight entry, then the ordinary ALU entry.
-Separate `_bt_small` exports cover the smaller-output policy, including F16/F32,
-without changing the reference or wide-tile bodies. The optional entry is checked
-against the selected executable, including an embedded archive's selected target, and its
-actual function resources. Missing
-optional exports or unsupported launch geometry retain the ordinary fallback;
-image, ABI and invalid-work errors propagate.
-
-### Cooperative BF16 GEMV
-
-Under `Fast`, an unbatched BF16 projection can use
-[cooperative GEMV](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/nn/gemm/alu/gemv.rs)
-for **1–7 input rows** when native MMA declines, or **one input row** on the
-[inline shader route](../backends/spirv.md#work-items-and-workgroup-values).
-The input `[M,K]` and weights `[N,K]` must have
-contiguous rows and 8-byte-aligned origins. K must be at least 1024 and
-divisible by four. Each of the M × N outputs gets a 256-thread reduction
-across K, with workgroups reused if the grid is capped. The reduction changes
-the F32 addition order and rounds once to BF16. No rows or columns are padded.
-
-### Staged transposed weights
-
-Wide BT worker legality requires dense unbatched A with strides [K,1], B with strides
-[1,K], positive K, M>=64 and N>=128. N/K need not be tile multiples. Each input
-independently uses packed loads only when its stride and view alignment permit
-them. The guarded scalar-copy path handles other element-aligned views. Only
-actual K terms participate, in the original order: F32 accumulators remain F32,
-and F16 accumulators still round after each fused operation before the final
-storage conversion. Automatic F16/F16 wide selection additionally applies the
-[packed wide work budget](../features/clumsy-kernels.md#packed-wide-f16f16-policy);
-explicit launches retain the complete legal domain. After native MMA declines,
-smaller outputs can use the
-8x16x16 worker under the [packed small-tile policy](../features/clumsy-kernels.md#packed-small-bt-policy).
-Its `small_scratch::<T>()` plan allocates 1,024 bytes for BF16/F16 or 640 bytes for
-FP8 and requires exactly 32 work items per workgroup. The default grid contains one workgroup
-per logical output tile, clamped to the device's grid limit; explicit smaller
-grids reuse scratch through grid-stride traversal. The worker also implements
-masked scalar copies for direct low-level launches. Cases outside automatic
-admission and remaining batch axes retain the ordinary ALU reference path.
-
-`LaunchShared` supports aligned offsets and multiple typed regions via
-`first`/`after`; its base is 16-aligned. The worker accepts a `Memory` handle,
-so its arithmetic does not own an allocation API. Global staging uses four
-contiguous storage elements when row strides and `MemoryInfo::is_aligned_by`
-prove alignment: SIMD128 for FP32, two SIMD128 groups for FP64, u64 for half
-storage and u32 for FP8. Masked scalar staging handles other alignments/tails.
-A is transposed into padded K-major shared rows. Widened FP8 retains scalar
-inner-loop B byte loads to avoid unpack overhead; its global staging is packed.
-Every adapter must uphold the worker's alignment and publication/reuse barriers.
-
-| Backend | Provisioning | Limits and accounting |
-| --- | --- | --- |
-| CPU | Caller-owned 16-byte-aligned stack array passed as a pointer | Uses the worker's compiled element count; the array stays live through the call and requires no `alloc` feature. |
-| CUDA | Launch-sized shared region; actual bytes in `LaunchConfig::dynamic_shared_bytes` | The configured function maximum and device opt-in ceiling are separate. Static plus dynamic bytes must fit; driver overhead also affects occupancy. |
-| HIP/AMDGPU | Launch-sized LDS base plus the dynamic byte count in the module launch | Fixed LDS metadata excludes the additional dispatch allocation. Query the loaded function/device limits. |
-| Shader | A `shared_memory!` declaration of the worker's compiled element count | FP64 ALU and F32 overlap use K8 panels to fit the [16 KiB default](../backends/spirv.md#workgroup-memory-and-barriers). See [shared execution shader entries](../features/clumsy-kernels.md#shared-execution-shader-builds) for the current surface and capability requirements. |
-
-CUDA allocations above 48 KiB require a dynamic declaration and explicit opt-in.
-`Modules<Cuda>::set_max_dynamic_shared_bytes` sets that function
-attribute and refreshes cached resources; call it before planning a kernel that
-needs the larger limit. The configured maximum is not the amount allocated on
-every launch. Current ALU tiles fit the default; future larger tiles/stage counts
-can use the same region/plan contract. The CUDA runtime test
-`lazy_modules_load_external_ptx_on_first_use_and_configure_dynamic_shared` now
-stores and reloads the last 512 bytes of a real 64 KiB allocation after checking
-that planning rejects it before opt-in.
-
-Source: [CUDA shared-memory opt-in](https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/advanced-kernel-programming.html).
-
-## Verification
-
-```sh
-cargo test --release --locked --offline -p clumsy-compute \
-  --test gemm_components --test gemm_policy
-cargo test --release --locked --offline -p clumsy-kernels-nn \
-  --features std,alloc --test gemm_tf32
-cargo test --release --locked --offline -p clumsy-tensor \
-  --test matmul --test gemm_policy --test alu_gemm --test tf32_gemm
-cargo xtask cuda --family nn --sm 89 --ptx 8.8 --release --line-info
-CLUMSY_BUNDLE_SMS=89 cargo test --release --locked --offline -p clumsy-tensor \
-  --features cuda,clumsy-kernels/bundle \
-  --test matmul --test gemm_policy --test alu_gemm --test tf32_gemm \
-  -- --include-ignored --test-threads=1
-cargo xtask amdgpu --gfx gfx1201 --family nn --wave 32 --plugin require
-CLUMSY_BUNDLE_SMS=89 cargo test --release --locked --offline -p clumsy-kernels \
-  --features cuda,hip,bundle --lib autotune::tests
-CLUMSY_BUNDLE_SMS=89 cargo test --release --locked --offline -p clumsy-tensor \
-  --features cuda,hip,clumsy-kernels/bundle --test gemm_autotune \
-  -- --include-ignored --test-threads=1
-```
-
-The `hip` host build embeds every family's image: `--family nn` rebuilds one of a set that `--all-families` [published first](../backends/hip.md#build-images-for-your-gpu).
-
-Compare rebuilt old/new images using identical launches and interleaved CUDA
-event measurements before consolidating production-selected variants. Check
-FP64-oracle error and unchanged arithmetic separately from timing; noisy
-measurements are not proof of a speedup or regression. Tensor tests exercise
-real dispatch, including newly consolidated shapes, unaligned fallbacks and
-repeated split-K counter reuse. Component tests are not full-model quality or
-end-to-end inference performance evidence.

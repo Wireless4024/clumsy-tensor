@@ -146,8 +146,8 @@ optimization owners were below the attention algorithm:
   reference only inside that guard. This preserves in-place updates and avoids
   reading inactive `MaybeUninit` payloads. It is an observed code-generation
   problem, not a rule that all `Option` values or references are expensive.
-- `clumsy-compute/src/matrix/row.rs`: `RowEngine::narrow` used
-  `c[column / 16]`. That dynamic address kept the enclosing state allocation
+- A BF16 attention fragment lookup used `c[column / 16]`.
+  That dynamic address kept the enclosing state allocation
   alive. Selecting fragment **values** through a fully unrolled, constant-indexed
   loop removed the large state object while retaining the same conversion.
   Selecting a pointer/reference instead can leave the addressability problem
@@ -165,8 +165,8 @@ when scalarization itself creates excessive live state.
 
 ## Separate loop policy from inlining
 
-`MatrixEngine::for_each` and `for_each_mut` take `const UNROLL: bool` for full
-versus disabled tile/value-loop unrolling. Their implementations and callback
+Give a shared tile traversal a `const UNROLL: bool` parameter for full
+versus disabled tile/value-loop unrolling. Keep its implementation and callback
 adapters remain always-inline. Inlining exposes the operations; unrolling decides
 how much loop work is expanded. Changing one is not a substitute for the other.
 

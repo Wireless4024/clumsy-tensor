@@ -75,7 +75,6 @@ a faster kernel.
 | Where and pointwise traversal | Complete larger-size, contiguous and strided performance coverage, including inline-metadata limits and wide fallbacks. Rebuild host/device argument contracts together. |
 | Large one-axis launch caps | Evaluate the actual selected math configuration and layout; CUDA and HIP occupancy choices require separate evidence. |
 | Contiguous packet scheduling and dense Abs | Complete small/tail and scalar-control performance coverage before generalizing specialized entries to other operations. |
-| Custom GEMM schedules | Compare each optional worker against the matching reference mode and workload. Candidate-only autotuning and unrelated vendor comparisons do not close these gates. |
 | Cooperative tile copies and byte splats | Preserve alignment proofs, bounds/assertion behavior, collective participation and shared CPU/native semantics while evaluating performance. |
 | Non-vendor CUDA math | Exercise the actual CUDA fallback configuration. CPU software leaves do not qualify CUDA-only algorithms. |
 | RNG bounded logarithms | Preserve the declared radial-input domains and RNG sequence contract. Treat these separately from general Log/ATen comparisons. |

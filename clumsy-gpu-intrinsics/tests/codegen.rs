@@ -115,7 +115,7 @@ fn amdgpu_bindings_are_tablegen_derived_and_match_build_output() {
         .map(str::trim)
         .filter(|line| line.starts_with("pub unsafe fn "))
         .collect();
-    assert_eq!(signatures.len(), 34);
+    assert_eq!(signatures.len(), 35);
     assert!(rendered.contains("#[link_name = \"llvm.amdgcn.ds.swizzle\"]"));
     assert!(rendered.contains("pub unsafe fn ds_swizzle<const ARG1: u32>(arg0: u32) -> u32"));
     assert!(rendered.contains("abi::ds_swizzle(arg0, ARG1)"));
@@ -127,6 +127,9 @@ fn amdgpu_bindings_are_tablegen_derived_and_match_build_output() {
     );
     assert!(rendered.contains("llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v8f16"));
     assert!(rendered.contains("fn wmma_f32_16x16x16_f16(arg0: __V8F16, arg1: __V8F16, arg2: __V8F32) -> __V8F32"));
+    assert!(rendered.contains("llvm.amdgcn.wmma.f16.16x16x16.f16.v8f16.v8f16"));
+    assert!(rendered.contains("pub unsafe fn wmma_f16_16x16x16_f16<const ARG3: u32>(arg0: [u32; 4], arg1: [u32; 4], arg2: [u32; 4]) -> [u32; 4]"));
+    assert!(rendered.contains("assert!(ARG3 == 0"));
     assert!(rendered.contains("llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v2i32"));
     assert!(rendered.contains("llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v4i32"));
     assert!(rendered.contains("pub unsafe fn wmma_i32_16x16x16_iu8_gfx11<const ARG0: u32, const ARG2: u32, const ARG5: u32>(arg1: [u32; 4], arg3: [u32; 4], arg4: [u32; 8]) -> [u32; 8]"));

@@ -146,7 +146,6 @@ pub use anyhow::{
 };
 pub use clumsy_compute::nn::{
     Gemm,
-    GemmKernelMode,
     GemmMode,
 };
 pub use clumsy_compute::ops::{

@@ -18,11 +18,10 @@ values. The same physical ordinal opened again is not the same execution owner.
 
 The `cublaslt` feature includes `cuda` and prefers cuBLASLt for supported dense
 GEMMs. Building it needs `cublasLt.h` from a CUDA SDK and libclang, because the
-[driver generates those bindings](../getting-started/features.md#driver) instead of shipping them. Full FP32 uses pedantic computation; the historical FP32 bit-exact
-override bypasses the library. `linalg::gemm` also supports the qualified
-FP64/TF32/FP16/BF16/FP8 numerical modes. Unsupported modes use custom kernels.
-TF32 operands are submitted directly to Lt without a conversion pass. See the
-[custom and vendor precision policies](../kernels/alu-gemm.md#native-mma-policy-and-launch-tuning).
+[driver generates those bindings](../getting-started/features.md#driver) instead of shipping them.
+Full FP32 uses pedantic computation. TF32 operands are submitted directly
+to Lt without a conversion pass. `linalg::gemm` uses [custom kernels](../kernels/alu-gemm.md)
+when the vendor does not support the requested precision or layout.
 
 The explicit [scaled-FP8 matrix API](../tensors/scaled-fp8.md#fp8-weight-computation)
 also uses cuBLASLt for eligible E4M3FN inputs with F32/F16/BF16 output. The

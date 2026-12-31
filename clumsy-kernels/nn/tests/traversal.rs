@@ -6,7 +6,6 @@ use clumsy_compute::{
 use clumsy_kernels_nn::{
     MatmulTraversal,
     PreparedMatmul,
-    arguments::MatrixStrides,
 };
 
 fn assert_bound(prepared: &PreparedMatmul, expected: MatmulTraversal<'_>) {
@@ -68,14 +67,6 @@ fn singleton_batches_preserve_logical_shape_and_matrix_strides() {
                 rhs_batch_strides: &[],
             },
         );
-        let inline = prepared
-            .bind_inline::<f32>(core::ptr::null(), core::ptr::null(), core::ptr::null_mut())
-            .unwrap();
-        assert_eq!((inline.m, inline.n, inline.k, inline.batches), (2, 4, 3, 1));
-        assert_eq!(inline.batch_axes.rank(), 0);
-        assert_eq!(inline.lhs_strides, MatrixStrides { row: 7, column: 1 });
-        assert_eq!(inline.rhs_strides, MatrixStrides { row: 1, column: 5 });
-        assert!(!inline.tiled());
         let mut expected = vec![1; left_rank.max(right_rank)];
         expected.extend_from_slice(&[2, 4]);
         assert!(prepared.output_layout().dims().eq(expected.iter().copied()));
@@ -153,34 +144,6 @@ fn contiguous_and_broadcast_transposed_matrices_match_bound_arguments() {
             rhs_batch_strides: &[0, 24],
         },
     );
-
-    let lhs: Vec<f32> = (0..18).map(|value| value as f32).collect();
-    let rhs: Vec<f32> = (0..68).map(|value| value as f32).collect();
-    let mut output = [f32::NAN; 48];
-    // The two input spans cover all pitched/transposed reads and output is fresh.
-    unsafe {
-        prepared
-            .bind(lhs.as_ptr(), rhs.as_ptr(), output.as_mut_ptr())
-            .dispatch()
-    };
-    let traversal = prepared.traversal();
-    for batch in 0..6 {
-        let a = batch / 3 * traversal.lhs_batch_strides[0] as usize;
-        let b = batch % 3 * traversal.rhs_batch_strides[1] as usize;
-        for row in 0..traversal.m as usize {
-            for column in 0..traversal.n as usize {
-                let expected: f32 = (0..traversal.k as usize)
-                    .map(|inner| {
-                        lhs[a + row * traversal.lhs_strides[0] as usize + inner * traversal.lhs_strides[1] as usize]
-                            * rhs[b
-                                + inner * traversal.rhs_strides[0] as usize
-                                + column * traversal.rhs_strides[1] as usize]
-                    })
-                    .sum();
-                assert_eq!(output[batch * 8 + row * 4 + column], expected);
-            }
-        }
-    }
 }
 
 #[test]
@@ -280,120 +243,4 @@ fn wide_batch_strides_are_not_truncated() {
             rhs_batch_strides: &[0],
         },
     );
-}
-
-#[test]
-fn inline_packet_exists_for_a_single_product_that_fits_32_bits() {
-    let bind = |lhs: &DynLayout, rhs: &DynLayout| {
-        PreparedMatmul::new(lhs, rhs).unwrap().bind_inline::<f32>(
-            core::ptr::null(),
-            core::ptr::null(),
-            core::ptr::null_mut(),
-        )
-    };
-    // A pitched left operand against a transposed right one.
-    let packet = bind(
-        &DynLayout::strided(&[2, 3], &[5, 1]).unwrap(),
-        &DynLayout::strided(&[3, 4], &[1, 3]).unwrap(),
-    )
-    .unwrap();
-    assert_eq!((packet.m, packet.n, packet.k), (2, 4, 3));
-    assert_eq!(packet.lhs_strides, MatrixStrides { row: 5, column: 1 });
-    assert_eq!(packet.rhs_strides, MatrixStrides { row: 1, column: 3 });
-    assert_eq!((packet.batches, packet.batch_axes.rank()), (1, 0));
-    assert!(!packet.tiled());
-    let dense = bind(
-        &DynLayout::contiguous(&[2, 3]).unwrap(),
-        &DynLayout::contiguous(&[3, 4]).unwrap(),
-    )
-    .unwrap();
-    assert!(dense.tiled());
-    let wide = u32::MAX as usize + 1;
-    assert!(
-        bind(
-            &DynLayout::strided(&[2, 3], &[wide, 1]).unwrap(),
-            &DynLayout::contiguous(&[3, 4]).unwrap(),
-        )
-        .is_none()
-    );
-    assert!(
-        bind(
-            &DynLayout::contiguous(&[2, 3]).unwrap(),
-            &DynLayout::strided(&[3, 4], &[4, wide]).unwrap(),
-        )
-        .is_none()
-    );
-}
-
-#[test]
-fn inline_packet_keeps_a_batch_in_its_simplest_form() {
-    let bind = |lhs: &DynLayout, rhs: &DynLayout| {
-        PreparedMatmul::new(lhs, rhs).unwrap().bind_inline::<f32>(
-            core::ptr::null(),
-            core::ptr::null(),
-            core::ptr::null_mut(),
-        )
-    };
-    // The packet's dimensions, batch count and inline batch planes.
-    let shape = |lhs: &DynLayout, rhs: &DynLayout| {
-        let packet = bind(lhs, rhs).unwrap();
-        let rank = packet.batch_axes.rank();
-        // SAFETY: a bound packet's axes are flat or inline.
-        let planes = unsafe { packet.batch_axes.inline_planes() };
-        (
-            [packet.m, packet.n, packet.k, packet.batches],
-            planes.map(|plane| plane[..rank].to_vec()),
-            packet.tiled(),
-        )
-    };
-    let dense = |dims: &[usize]| DynLayout::contiguous(dims).unwrap();
-    // A stack of row vectors against one matrix is one product with more rows.
-    assert_eq!(
-        shape(&dense(&[2, 3, 4, 5]), &dense(&[5, 6])),
-        ([24, 6, 5, 1], [vec![], vec![], vec![]], true)
-    );
-    // A weight stored [out, in] is read transposed and the rows still become
-    // one product, which the tile takes as it lies under an output of at
-    // least one tile and leaves to the reference worker under a smaller one.
-    let weight = DynLayout::strided(&[5, 130], &[1, 5]).unwrap();
-    let packet = bind(&dense(&[2, 40, 5]), &weight).unwrap();
-    assert_eq!([packet.m, packet.n, packet.k, packet.batches], [80, 130, 5, 1]);
-    assert!(packet.tiled() && packet.transposed());
-    let packet = bind(&dense(&[2, 20, 5]), &weight).unwrap();
-    assert_eq!([packet.m, packet.n, packet.k, packet.batches], [40, 130, 5, 1]);
-    assert!(!packet.tiled() && !packet.transposed());
-    // An axis of one matrix names nothing.
-    assert_eq!(
-        shape(&dense(&[1, 4, 5]), &dense(&[1, 1, 5, 6])),
-        ([4, 6, 5, 1], [vec![], vec![], vec![]], true)
-    );
-    // Axes that are contiguous in both operands are one axis.
-    assert_eq!(
-        shape(&dense(&[2, 3, 4, 5]), &dense(&[2, 3, 5, 6])),
-        ([4, 6, 5, 6], [vec![6], vec![20], vec![30]], false)
-    );
-    // The right operand follows the inner axis only, so the outer one stays;
-    // nothing becomes rows past an axis that is kept.
-    assert_eq!(
-        shape(&dense(&[2, 3, 4, 5]), &dense(&[3, 5, 6])),
-        ([4, 6, 5, 6], [vec![2, 3], vec![60, 20], vec![0, 30]], false)
-    );
-    // Matrices that share the left operand cannot be its rows.
-    assert_eq!(
-        shape(&dense(&[4, 5]), &dense(&[3, 5, 6])),
-        ([4, 6, 5, 3], [vec![3], vec![0], vec![30]], false)
-    );
-    // Rows that do not continue into the next matrix stay a batch.
-    assert_eq!(
-        shape(&DynLayout::strided(&[2, 4, 5], &[40, 5, 1]).unwrap(), &dense(&[5, 6])),
-        ([4, 6, 5, 2], [vec![2], vec![40], vec![0]], false)
-    );
-    // Four axes fit the packet and a fifth does not.
-    let stepped = |rank: usize| {
-        let dims: Vec<usize> = std::iter::repeat_n(2, rank).chain([4, 5]).collect();
-        let strides: Vec<usize> = (0..rank).map(|axis| 100 << (2 * (rank - axis))).chain([5, 1]).collect();
-        DynLayout::strided(&dims, &strides).unwrap()
-    };
-    assert_eq!(bind(&stepped(4), &dense(&[5, 6])).unwrap().batches, 16);
-    assert!(bind(&stepped(5), &dense(&[5, 6])).is_none());
 }

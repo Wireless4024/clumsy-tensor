@@ -8,6 +8,7 @@ use clumsy_compute::{
     DynLayout,
     F16,
     encoding::QuantizedFormat,
+    nn::quantized::QuantizedMatmulArgs,
 };
 use clumsy_gpu_driver::{
     GpuBackend,
@@ -32,10 +33,7 @@ use clumsy_kernels::{
         PackedProduct,
         PackedRecipe,
     },
-    nn::{
-        PreparedMatmul,
-        quantized::QuantizedMatmulArgs,
-    },
+    nn::PreparedMatmul,
     packed_ggml::{
         PackedAxis,
         PackedFixed,

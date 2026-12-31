@@ -1,8 +1,7 @@
 # cuBLASLt FP32 ALU baseline
 
 This benchmark uses FP32 inputs, accumulation and output, with alpha=1, beta=0
-and the default epilogue. It uses the same deterministic input values and
-row-major layouts as `benchmark-alu-gemm.cpp`.
+and the default epilogue, over deterministic input values in row-major layouts.
 
 ## Selection contract
 

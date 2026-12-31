@@ -48,7 +48,7 @@ as a dispatch gate.
 A PTX level is a requirement of its own: a processor accepts levels older than
 some of its instructions, as `sm_89` does for the FP8
 [conversions](conversions.md#compile-time-native-leaves) and
-[matrix atoms](alu-gemm.md#native-mma-policy-and-launch-tuning). In
+[matrix instructions](../features/clumsy-compute.md#instruction-gates). In
 `clumsy-compute`, `#[cfg(clumsy_min_ptx = "84")]` holds when the NVPTX flags name
 level 8.4 or later. Flags that leave no level enabled
 [stop the device build](../backends/cuda.md#toolchain-and-images), as flags
@@ -57,21 +57,11 @@ without a processor do. Use the combined instruction predicates emitted by
 `#[cfg(clumsy_cuda_cap = "ocp_fp8_conversion")]`, to pair the PTX requirement
 with the actual compiler processor feature. A crate has these predicates only
 when its build script prints them with `TargetProfile::emit_cfgs`; anywhere else
-the name is an undeclared `cfg`. Keep the
-fallback, software for the FP8 paths, for everything else: every level then has
-the same operations and entries, and the level decides only how one is carried
-out. The processor sets the lowest level that compiles, 7.8 for `sm_89`.
-
-A processor without the instruction is the one exception to equal entries. A
-software matrix atom is many times the code of the instruction, at every site
-that would use it, and the driver compiles a whole module on its
-[first load](../backends/cuda.md#first-load-of-a-ptx-image). An image for such a
-processor therefore exports
-[only the smallest dense matrix tile and no FP8 attention](alu-gemm.md#native-mma-policy-and-launch-tuning).
-The host never selects a software dense matrix tile automatically, so dense
-matrix products are unchanged there. FP8 attention has no other CUDA route:
-it is [unavailable](../tensors/paged-attention.md#scaled-fp8-attention) on such
-an image.
+the name is an undeclared `cfg`. The processor sets the lowest level that
+compiles, 7.8 for `sm_89`. Distinguish an export's target from its arithmetic:
+[paged FP8 attention](../tensors/paged-attention.md#scaled-fp8-attention)
+requires an `sm_89+` image, but below PTX 8.4 it widens the FP8 operands
+in registers rather than issuing FP8 matrix instructions.
 
 Report compilation, native correctness, and measured performance separately.
 For example, a compatible target whose image builds but has not run on hardware

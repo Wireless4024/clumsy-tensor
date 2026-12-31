@@ -664,7 +664,6 @@ cfg_if::cfg_if! {
         pub use native::{Entry, Modules, NativeLoader};
         mod image_fact;
         pub use image_fact::{ImageFact, ImageReader};
-        #[cfg(feature = "hip")]
         mod family_facts;
 
         #[cfg(feature = "cuda")]

@@ -174,7 +174,7 @@ fn pointwise_channel_tails_and_groups_match_exact_dyadic_products() {
 }
 
 #[test]
-fn pointwise_matrix_tails_match_single_rounding() {
+fn pointwise_tails_match_single_rounding() {
     let (channels, outputs, positions) = (65, 19, 17);
     let source = (0..channels * positions)
         .map(|i| BF16::from_f32((i as i32 % 17 - 8) as f32 / 8.))

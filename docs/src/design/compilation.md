@@ -41,16 +41,9 @@ functions into every host specialization can make LLVM optimize much larger
 bodies. Keep explicit inlining and loop-unrolling policy separate from the shared
 algorithm, and measure both compilation and execution when changing those hints.
 
-The shared [FP8 attention forward](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/nn/src/paged/flash/fp8.rs)
-and [backward](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/nn/src/paged/flash/fp8_backward.rs)
-matrix helpers apply their explicit `inline(always)` hints only on `nvptx64`
-and `amdgpu`. The separate delta row reduction retains explicit callback inlining
-on CPU.
-[Matrix traversal](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/matrix.rs)
-uses its `UNROLL` parameter to request full or disabled unrolling on those native
-targets. CPU builds leave FP8 matrix helper inlining and matrix traversal
-unrolling to the compiler, which can still choose either optimization through
-its heuristics.
+For instance, [scaled FP8 attention](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/nn/src/flash/fp8.rs)
+shares page traversal across targets. It disables loop unrolling for selected
+staging loops on CUDA and HIP, leaving that decision to the host compiler on CPU.
 
 These policies keep the same exported variants, numerical operations, indexing
 and cooperative phases. Normal builds retain each kernel owner's compiler hints;
@@ -104,7 +97,7 @@ This separates three stages:
 | Device/module setup | GPU facts and resource usage of the actual compiled kernel. |
 | Submission | The host evaluates the export-owned policy for the requested work and validates the resulting launch. |
 
-For example, `GemmConfig<E, T, const SHAPE: Shape>` specializes tile dimensions
+For example, [dense GEMM](../kernels/alu-gemm.md#tiled-products) specializes tile dimensions
 and shared-memory requirements at compilation. Export wrappers fix that shape;
 it is not a device-side runtime argument. The host launch policy is a separate
 calculation and can still use the workload and actual GPU resources.

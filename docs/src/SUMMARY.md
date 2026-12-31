@@ -162,7 +162,7 @@
 - [Storage blocks and codecs](kernels/encoding.md)
 - [Kernel arguments and launch policies](kernels/launch.md)
 - [Subgroup collectives and cooperative copies](kernels/subgroup.md)
-- [Dense GEMM architecture](kernels/alu-gemm.md)
+- [Dense GEMM](kernels/alu-gemm.md)
 - [Shared autotuning](kernels/autotune.md)
 - [Packed GGML selection](kernels/packed-ggml.md)
 - [RDNA4 FP32 ALU/VOPD throughput](kernels/rdna4-fp32-vopd.md)

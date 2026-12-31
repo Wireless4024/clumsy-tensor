@@ -1,10 +1,5 @@
 //! Validate matrix shapes and own batch metadata before binding either backend.
-use crate::arguments::{
-    BatchAxes,
-    InlineMatmulArgs,
-    MatrixStrides,
-    WideMatmulArgs,
-};
+use crate::arguments::MatmulArgs;
 use alloc::{
     boxed::Box,
     vec::Vec,
@@ -12,7 +7,6 @@ use alloc::{
 use clumsy_compute::{
     DynLayout,
     LayoutError,
-    element::packet::Dividers,
     memory::Global,
 };
 
@@ -34,8 +28,7 @@ impl From<LayoutError> for PrepareError {
 }
 
 /// Shapes and strides only: no data ownership, dtype or device policy. Metadata
-/// is borrowed by bound CPU args, or uploaded and rebound before CUDA execution;
-/// an inline packet carries its own simplified copy of the batch axes.
+/// is borrowed by CPU args, or uploaded and rebound for device execution.
 pub struct PreparedMatmul {
     output: DynLayout,
     k: usize,
@@ -157,9 +150,40 @@ impl PreparedMatmul {
     pub fn metadata(&self) -> &[u64] {
         &self.axes
     }
-    pub fn bind<T>(&self, lhs: *const T, rhs: *const T, output: *mut T) -> WideMatmulArgs<T> {
+    /// Bind physical origins to the logical GEMM traversal. Empty outputs
+    /// use no matrix dimensions. Replace only unrepresentable, unused fields
+    /// with zero; the logical traversal stays wide. Rebind `axes` on device.
+    pub fn gemm<A, B, D>(
+        &self,
+        lhs: *const A,
+        rhs: *const B,
+        output: *mut D,
+    ) -> Result<crate::gemm::GemmArgs<A, B, D>, LayoutError> {
+        let t = self.traversal();
+        let empty = t.len == 0;
+        let narrow = |x: u64, unused: bool| match u32::try_from(x) {
+            Ok(value) => Ok(value),
+            Err(_) if unused => Ok(0),
+            Err(_) => Err(LayoutError::ArithmeticOverflow),
+        };
+        let stride = |x, extent| narrow(x, empty || t.k == 0 || extent <= 1);
+        Ok(crate::gemm::GemmArgs {
+            lhs: Global::new(lhs),
+            rhs: Global::new(rhs),
+            output: Global::new_mut(output),
+            axes: Global::new(self.axes.as_ptr()),
+            len: t.len,
+            m: narrow(t.m, empty)?,
+            n: narrow(t.n, empty)?,
+            k: narrow(t.k, empty)?,
+            batch_rank: narrow(t.batch_dims.len() as u64, empty)?,
+            lhs_strides: [stride(t.lhs_strides[0], t.m)?, stride(t.lhs_strides[1], t.k)?],
+            rhs_strides: [stride(t.rhs_strides[0], t.k)?, stride(t.rhs_strides[1], t.n)?],
+        })
+    }
+    pub fn bind<T>(&self, lhs: *const T, rhs: *const T, output: *mut T) -> MatmulArgs<T> {
         let matrix_axis = self.output.rank() - 2;
-        WideMatmulArgs {
+        MatmulArgs {
             lhs: Global::new(lhs),
             rhs: Global::new(rhs),
             output: Global::new_mut(output),
@@ -172,78 +196,5 @@ impl PreparedMatmul {
             axes: Global::new(self.axes.as_ptr()),
             batch_rank: (self.axes.len() / 3) as u64,
         }
-    }
-    /// The packet for an entry that reads no batch table, with the batch in
-    /// its simplest form: an axis of one matrix is dropped, the innermost
-    /// axes become rows of the left operand where the right one is shared and
-    /// the rows continue from one matrix into the next, and neighbouring axes
-    /// that are contiguous in both operands become one. The output's elements
-    /// keep their order, so a stack of row vectors against one matrix is a
-    /// single product with more rows.
-    ///
-    /// There is no packet when more than [`BatchAxes::CAPACITY`] axes remain
-    /// or a dimension or stride does not fit 32 bits; the entry's admission
-    /// judges the extents.
-    pub fn bind_inline<T>(&self, lhs: *const T, rhs: *const T, output: *mut T) -> Option<InlineMatmulArgs<T>> {
-        const CAPACITY: usize = BatchAxes::CAPACITY;
-        let traversal = self.traversal();
-        let narrow = |value: u64| u32::try_from(value).ok();
-        let strides = |[row, column]: [u64; 2]| {
-            Some(MatrixStrides {
-                row: narrow(row)?,
-                column: narrow(column)?,
-            })
-        };
-        let mut m = traversal.m;
-        // Dimension, left stride and right stride of each axis kept, innermost first.
-        let (mut kept, mut count) = ([[0u64; 3]; CAPACITY], 0);
-        let mut rows = true;
-        for axis in (0..traversal.batch_dims.len()).rev() {
-            let [dim, left, right] = [
-                traversal.batch_dims[axis],
-                traversal.lhs_batch_strides[axis],
-                traversal.rhs_batch_strides[axis],
-            ];
-            if dim == 1 {
-                continue;
-            }
-            if rows && right == 0 && m.checked_mul(traversal.lhs_strides[0]) == Some(left) {
-                m = m.checked_mul(dim)?;
-                continue;
-            }
-            rows = false;
-            if let Some(inner) = kept[..count].last_mut()
-                && inner[0].checked_mul(inner[1]) == Some(left)
-                && inner[0].checked_mul(inner[2]) == Some(right)
-            {
-                inner[0] = inner[0].checked_mul(dim)?;
-                continue;
-            }
-            if count == CAPACITY {
-                return None;
-            }
-            kept[count] = [dim, left, right];
-            count += 1;
-        }
-        let (mut planes, mut batches) = ([[0u32; CAPACITY]; 3], 1u64);
-        for (axis, values) in kept[..count].iter().rev().enumerate() {
-            for (plane, value) in planes.iter_mut().zip(values) {
-                plane[axis] = narrow(*value)?;
-            }
-            batches = batches.checked_mul(values[0])?;
-        }
-        let [dims, left, right] = &planes;
-        Some(InlineMatmulArgs {
-            lhs: Global::new(lhs),
-            rhs: Global::new(rhs),
-            output: Global::new_mut(output),
-            m: narrow(m)?,
-            n: narrow(traversal.n)?,
-            k: narrow(traversal.k)?,
-            lhs_strides: strides(traversal.lhs_strides)?,
-            rhs_strides: strides(traversal.rhs_strides)?,
-            batches: narrow(batches)?,
-            batch_axes: BatchAxes::inline(&dims[..count], [&left[..count], &right[..count]], Dividers::None),
-        })
     }
 }

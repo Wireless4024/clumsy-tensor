@@ -62,7 +62,7 @@ int main(int argc,char** argv) {
         lt_check(cublasLtMatmulPreferenceSetAttribute(lt.preference,CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,&workspace_bytes,sizeof workspace_bytes));
         const std::uint64_t allowed=~std::uint64_t(CUBLASLT_NUMERICAL_IMPL_FLAGS_TENSOR_OP_MASK);
         lt_check(cublasLtMatmulPreferenceSetAttribute(lt.preference,CUBLASLT_MATMUL_PREF_IMPL_MASK,&allowed,sizeof allowed));
-        // Same 32-byte output guard/alignment as benchmark-alu-gemm; inputs are cudaMalloc-aligned.
+        // 32-byte output guard/alignment; inputs are cudaMalloc-aligned.
         const std::uint32_t output_alignment=32;
         for(const auto attribute:{CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES,CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES})
             lt_check(cublasLtMatmulPreferenceSetAttribute(lt.preference,attribute,&output_alignment,sizeof output_alignment));

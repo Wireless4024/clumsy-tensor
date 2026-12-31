@@ -173,6 +173,7 @@ const AMDGPU_SELECTED: &[(&str, Gate)] = &[
     ("int_amdgcn_log", Gate::Amdgpu),
     ("int_amdgcn_wmma_f32_16x16x16_bf16", Gate::Amdgpu),
     ("int_amdgcn_wmma_f32_16x16x16_f16", Gate::Amdgpu),
+    ("int_amdgcn_wmma_f16_16x16x16_f16", Gate::Amdgpu),
     ("int_amdgcn_wmma_i32_16x16x16_iu8", Gate::Amdgpu),
     ("int_amdgcn_sudot4", Gate::Amdgpu),
     ("int_amdgcn_wmma_f32_16x16x16_fp8_fp8", Gate::Amdgpu),
@@ -550,7 +551,7 @@ fn expected_amd_properties(name: &str) -> Option<BTreeSet<String>> {
             "IntrNoCreateUndefOrPoison",
         ],
         "mfma_f32_16x16x16bf16_1k" => &["IntrNoMem", "IntrConvergent", "IntrNoCreateUndefOrPoison", "ImmArg"],
-        "wmma_i32_16x16x16_iu8" => &[
+        "wmma_i32_16x16x16_iu8" | "wmma_f16_16x16x16_f16" => &[
             "IntrNoMem",
             "IntrConvergent",
             "ImmArg",
@@ -647,18 +648,21 @@ fn resolve(source: &Path, text: &str, selected: &[(&str, Gate)]) -> Result<Vec<B
         }
         let f32_overload = matches!(key, "int_nvvm_ex2_approx" | "int_nvvm_ex2_approx_ftz");
         let matrix_load = target == "nvvm" && name.starts_with("ldmatrix_sync_aligned_");
-        let integer_wmma = key == "int_amdgcn_wmma_i32_16x16x16_iu8";
-        let wmma = matches!(
-            key,
+        let wmma_result = match key {
+            "int_amdgcn_wmma_f16_16x16x16_f16" => Some(Ty::V8F16),
+            "int_amdgcn_wmma_i32_16x16x16_iu8" => Some(Ty::V8I32),
             "int_amdgcn_wmma_f32_16x16x16_bf16"
-                | "int_amdgcn_wmma_f32_16x16x16_f16"
-                | "int_amdgcn_wmma_f32_16x16x16_fp8_fp8"
-                | "int_amdgcn_wmma_f32_16x16x16_bf8_bf8"
-                | "int_amdgcn_wmma_i32_16x16x16_iu8"
-        );
+            | "int_amdgcn_wmma_f32_16x16x16_f16"
+            | "int_amdgcn_wmma_f32_16x16x16_fp8_fp8"
+            | "int_amdgcn_wmma_f32_16x16x16_bf8_bf8" => Some(Ty::V8F32),
+            _ => None,
+        };
+        let wmma = wmma_result.is_some();
+        let integer_wmma = wmma_result == Some(Ty::V8I32);
+        let half_wmma = wmma_result == Some(Ty::V8F16);
         let amd_overloads: &[Option<Ty>] = match key {
             "int_amdgcn_wmma_f32_16x16x16_bf16" => &[Some(Ty::V8I16), Some(Ty::V16I16)],
-            "int_amdgcn_wmma_f32_16x16x16_f16" => &[Some(Ty::V8F16)],
+            "int_amdgcn_wmma_f32_16x16x16_f16" | "int_amdgcn_wmma_f16_16x16x16_f16" => &[Some(Ty::V8F16)],
             "int_amdgcn_wmma_f32_16x16x16_fp8_fp8" | "int_amdgcn_wmma_f32_16x16x16_bf8_bf8" => &[Some(Ty::V2I32)],
             "int_amdgcn_wmma_i32_16x16x16_iu8" => &[Some(Ty::V2I32), Some(Ty::V4I32)],
             "int_amdgcn_rcp" | "int_amdgcn_exp2" | "int_amdgcn_log" => &[Some(Ty::F32)],
@@ -740,7 +744,8 @@ fn resolve(source: &Path, text: &str, selected: &[(&str, Gate)]) -> Result<Vec<B
                     || types[1].name()? != ab
                     || returns.len() != 1
                     || returns[0].name()? != "llvm_anyfloat_ty"
-                    || parameter_types.len() != 3
+                    || parameter_types.len() != 3 + usize::from(half_wmma)
+                    || (half_wmma && parameter_types[3].name()? != "llvm_i1_ty")
                     || parameter_types[0].name()? != ab
                     || !parameter_types[1].subclass_of("LLVMMatchType")
                     || parameter_types[1].int_value("OverloadIndex")? != 1
@@ -784,10 +789,7 @@ fn resolve(source: &Path, text: &str, selected: &[(&str, Gate)]) -> Result<Vec<B
                 return Err(format!("expected non-overloaded GPU intrinsic: {key}").into());
             }
             let single = overload.into_iter().collect::<Vec<_>>();
-            let wmma_types = [
-                if integer_wmma { Ty::V8I32 } else { Ty::V8F32 },
-                amd_overload.unwrap_or(Ty::V8I16),
-            ];
+            let wmma_types = [wmma_result.unwrap_or(Ty::V8F32), amd_overload.unwrap_or(Ty::V8I16)];
             let overloads = if wmma { &wmma_types[..] } else { single.as_slice() };
             let returns = returns
                 .into_iter()
@@ -879,6 +881,7 @@ fn resolve(source: &Path, text: &str, selected: &[(&str, Gate)]) -> Result<Vec<B
                     Some(Ty::V2I32) if integer_wmma => ".v8i32.v2i32",
                     Some(Ty::V4I32) if integer_wmma => ".v8i32.v4i32",
                     Some(Ty::V16I16) => ".v8f32.v16i16",
+                    Some(Ty::V8F16) if half_wmma => ".v8f16.v8f16",
                     Some(Ty::V8F16) => ".v8f32.v8f16",
                     Some(Ty::V2I32) => ".v8f32.v2i32",
                     _ => ".v8f32.v8i16",
@@ -1094,6 +1097,8 @@ fn render(bindings: &[Binding]) -> String {
                     out.push_str("        /// C/D contain eight I32 accumulators. ARG0/ARG2 select signed operands, ARG5 clamp.\n");
                 } else if binding.name.ends_with("_gfx11") {
                     out.push_str("        /// Requires gfx11 wmma-256b-insts and wave32. All 32 lanes participate.\n        /// A/B contain sixteen BF16 encodings, replicated between half-waves;\n        /// C/D contain eight F32 accumulators in the gfx11 register layout.\n");
+                } else if binding.result == Ty::V8F16 {
+                    out.push_str("        /// Requires gfx12 wave32 WMMA. All lanes participate. A/B/C/D contain eight FP16 encodings, low half first. ARG3 (op_sel) must be zero.\n");
                 } else if binding.parameters.contains(&Ty::V8F16) {
                     out.push_str("        /// Requires gfx12 wave32 WMMA. A/B contain eight FP16 encodings, low half first; C/D are eight F32 accumulators.\n");
                 } else if binding.parameters.contains(&Ty::V2I32) {
@@ -1136,7 +1141,9 @@ fn render(bindings: &[Binding]) -> String {
             let signature = binding.signature();
             let mut checks = String::new();
             for &index in &binding.immediates {
-                if binding.parameters[index] == Ty::I1 {
+                if binding.name == "wmma_f16_16x16x16_f16" {
+                    checks.push_str("            const { assert!(ARG3 == 0, \"gfx12 requires op_sel = 0\"); }\n");
+                } else if binding.parameters[index] == Ty::I1 {
                     checks.push_str(&format!(
                         "            const {{ assert!(ARG{index} <= 1, \"word selector must be 0 or 1\"); }}\n"
                     ));

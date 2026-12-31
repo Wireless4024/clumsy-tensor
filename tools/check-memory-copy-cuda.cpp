@@ -17,12 +17,12 @@ int main(int argc,char**argv){try{
     check(cuModuleGetFunction(&prefix,module.p,"copy_prefix"));check(cuModuleGetFunction(&stages,module.p,"copy_stages"));
     uint64_t comparisons=0,launches=0;
     Buffer dst(224);std::vector<uint8_t> out(224);
-    for(uint32_t bytes:{0u,4u,8u,12u,16u,20u,28u,32u,48u,64u})for(uint32_t valid=0;valid<=bytes;valid++){
+    auto check_prefix=[&](uint32_t bytes,uint32_t valid,CUdeviceptr empty=0){
         // Readable allocation ends EXACTLY at valid bytes, not rounded or padded.
         Buffer src(std::max(valid,1u));std::vector<uint8_t> input(std::max(valid,1u)),after(input.size());
         for(size_t i=0;i<input.size();i++)input[i]=static_cast<uint8_t>(i*37+11);
         check(cuMemcpyHtoD(src.p,input.data(),input.size()));check(cuMemsetD8(dst.p,0xcd,out.size()));
-        CUdeviceptr a=valid?src.p:0,b=dst.p+64;void* args[]={&a,&b,&bytes,&valid};
+        CUdeviceptr a=valid?src.p:empty,b=dst.p+64;void* args[]={&a,&b,&bytes,&valid};
         check(cuLaunchKernel(prefix,1,1,1,1,1,1,0,nullptr,args,nullptr));check(cuCtxSynchronize());
         check(cuMemcpyDtoH(out.data(),dst.p,out.size()));check(cuMemcpyDtoH(after.data(),src.p,after.size()));
         if(after!=input)throw std::runtime_error("source changed");
@@ -33,6 +33,12 @@ int main(int argc,char**argv){try{
             if(out[i]!=expected)throw std::runtime_error("prefix mismatch bytes="+std::to_string(bytes)+" valid="+std::to_string(valid));
             comparisons++;
         }launches++;
+    };
+    for(uint32_t bytes:{0u,4u,8u,12u,16u,20u,28u,32u,48u,64u}){
+        for(uint32_t valid=0;valid<=bytes;valid++)check_prefix(bytes,valid);
+        // An empty prefix also accepts misaligned and aligned non-null placeholders.
+        check_prefix(bytes,0,1);
+        check_prefix(bytes,0,16);
     }
     constexpr size_t payload=12288,guard=64;
     Buffer a(payload+guard*2),b(payload+guard*2);

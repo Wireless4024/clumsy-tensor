@@ -1,24 +1,18 @@
-//! Tensor binding for the shared reference matrix family.
-use crate::storage::{
-    Allocation,
-    CpuAllocation,
-};
+//! Tensor binding for dense and encoded matrix products.
+use crate::storage::Allocation;
 use crate::{
     DType,
     Gemm,
     GemmMode,
-    LayoutError,
     Result,
     Storage,
     Tensor,
-    TensorElement,
     TensorError,
 };
 use anyhow::Context;
 use clumsy_kernels::nn::{
     PrepareError,
     PreparedMatmul,
-    arguments::MatmulKernel,
 };
 use futures_util::FutureExt;
 mod backward;
@@ -48,8 +42,7 @@ impl Tensor {
     /// a tracked input, a captured forward and dense matmul derivatives keep
     /// the refusal, including for an unsupported seed or direction layout.
     /// WGPU accepts dense F32, BF16, F16, F8E4M3FN and F8E5M2 products with
-    /// up to four batch axes after simplification. A dense product can pack
-    /// strided views on the device to merge axes. All accumulate in F32.
+    /// F32 accumulation and separate batch metadata for broadcast views.
     /// F32 and BF16 gradients require the casts, transposed F32 products and
     /// batch reductions to fit. Narrow operands or gradients are first-order only.
     /// Encoded right operands decode on the device first, and those products are
@@ -70,13 +63,21 @@ impl Tensor {
     /// dX and the original activation by the cotangent for dW, not packed codes.
     /// Dense F32/F64 use fused multiply-add accumulation. Parallel and vendor
     /// GEMM schedules may differ in floating-point rounding.
+    /// Native F16, BF16 and raw FP8 reuse a compatible measured schedule or
+    /// select without timing. Use [`crate::do_tuning`] to compare schedules.
+    /// Under `Fast`, dense BF16 kernels on CUDA and HIP may split long dot
+    /// products into F32 partial sums. They reuse stream-local workspace and
+    /// add any bias once, after combining the partials. Regrouping can lose
+    /// small residuals even though only the final result rounds to BF16.
     /// Optional `cublaslt`/`hipblaslt` features prefer the corresponding vendor
     /// library when its storage/accumulator mode and layout qualify. BF16 cuBLASLt
     /// permits BF16-rounded split-K partials, as ATen does by default; the matrix
     /// accumulators remain F32. Full-F32 computation retains F32 accumulators.
     /// Tracked execution uses the same Tensor backward compositions.
-    /// Arbitrary readable strides/offsets are supported. When K is zero,
-    /// the product is zero before adding any bias.
+    /// Dense inputs may be offset, transposed or broadcast. For nonempty
+    /// outputs, M, N, K and the matrix strides used to read inputs must fit
+    /// `u32`. Device kernels also require panel-relative offsets to fit `u32`.
+    /// When K is zero, the product is zero before adding any bias.
     ///
     /// `bias`, if supplied, must be a dense vector `[N]` in the output
     /// dtype (or autocast-compatible). For dense BF16 products on CPU, CUDA
@@ -162,10 +163,12 @@ fn default_matmul(lhs: &Tensor, rhs: &Tensor) -> impl Future<Output = Result<Ten
 /// geometry/backend uses full-F32 FMA when available.
 /// `reduced_accumulator_precision` does not affect F32/F64/BF16.
 /// WGPU has no F16 accumulator for F16 or FP8 inputs.
-/// Dense F16/BF16/FP8 prefer the enabled vendor library, otherwise custom
-/// kernels selected by `clumsy.gemm.mode=Alu|Mma` (default Mma). Mma uses
-/// qualified NVIDIA tiles, otherwise ALU. Inputs/output share storage dtype.
-/// These modes require the same device and do not support graph capture.
+/// Dense F16/BF16/FP8 prefer the enabled vendor library. Otherwise the
+/// kernel family chooses a tile supported by the loaded image. On CUDA and HIP,
+/// [`crate::do_tuning`] can time these alternatives and permitted TF32 tiles,
+/// not full-F32 or F64 products. Inputs and output share a storage dtype.
+/// The same `Fast` BF16 split and workspace rules apply as for [`Tensor::matmul`].
+/// These modes require the same device and do not support Tensor graph capture.
 /// First-order backward uses saved storage values and F32 matrix products
 /// and batch reductions (F64 for F64 primals or selected F64 gradients), then
 /// converts to each input's BF16/F32/F64 gradient dtype. Narrow output
@@ -379,19 +382,7 @@ async fn wide_matmul(lhs: &Tensor, rhs: &Tensor, prepared: PreparedMatmul, polic
     let _ = policy;
     if mixed {
         check_mixed_output(lhs, &prepared)?;
-        match lhs.dtype() {
-            DType::F32 => preflight::<f32>(lhs, &prepared)?,
-            DType::F64 => preflight::<f64>(lhs, &prepared)?,
-            DType::DECIMAL128 => preflight::<clumsy_compute::BigDecimal<3>>(lhs, &prepared)?,
-            DType::DECIMAL512 => preflight::<clumsy_compute::BigDecimal<15>>(lhs, &prepared)?,
-            dtype => {
-                return Err(TensorError::UnsupportedOperation {
-                    operation: "matmul",
-                    dtype,
-                }
-                .into());
-            }
-        }
+        dense::preflight(lhs, &prepared)?;
     }
     let rhs = crate::transfer::prepare_input(rhs, lhs.device()).await?;
     lhs.device().cooperate().await;
@@ -399,19 +390,7 @@ async fn wide_matmul(lhs: &Tensor, rhs: &Tensor, prepared: PreparedMatmul, polic
 }
 
 fn native_dense(lhs: &Tensor, rhs: &Tensor, prepared: PreparedMatmul, tracked: bool) -> Result<Tensor> {
-    let allocation = match lhs.dtype() {
-        DType::F32 => execute::<f32>(lhs, rhs, &prepared)?,
-        DType::F64 => execute::<f64>(lhs, rhs, &prepared)?,
-        DType::DECIMAL128 => execute::<clumsy_compute::BigDecimal<3>>(lhs, rhs, &prepared)?,
-        DType::DECIMAL512 => execute::<clumsy_compute::BigDecimal<15>>(lhs, rhs, &prepared)?,
-        dtype => {
-            return Err(TensorError::UnsupportedOperation {
-                operation: "matmul",
-                dtype,
-            }
-            .into());
-        }
-    };
+    let allocation = dense::execute(lhs, rhs, &prepared, Gemm::default())?;
     finish_dense(lhs, rhs, prepared, allocation, tracked)
 }
 
@@ -438,315 +417,4 @@ fn finish_dense(
         output
     };
     Ok(output)
-}
-
-fn preflight<T: TensorElement + MatmulKernel>(lhs: &Tensor, prepared: &PreparedMatmul) -> Result<()> {
-    let args = prepared.bind::<T>(core::ptr::null(), core::ptr::null(), core::ptr::null_mut());
-    if args.len == 0 || matches!(lhs.device(), crate::DeviceRef::Cpu) {
-        return Ok(());
-    }
-    #[cfg(feature = "cublaslt")]
-    if matches!(T::DTYPE, DType::F32 | DType::F64)
-        && let crate::DeviceRef::Cuda(device) = lhs.device()
-    {
-        return device.prepare_cublaslt();
-    }
-    #[cfg(feature = "hipblaslt")]
-    if T::DTYPE == DType::F32
-        && let crate::DeviceRef::Hip(device) = lhs.device()
-    {
-        return device.prepare_hipblaslt();
-    }
-    #[cfg(any(feature = "cuda", feature = "hip"))]
-    {
-        lhs.device()
-            .to_owned()
-            .plan(&clumsy_kernels::NN, &args.kernel(), &args, &())?;
-        Ok(())
-    }
-    #[cfg(not(any(feature = "cuda", feature = "hip")))]
-    {
-        let _ = prepared;
-        Err(TensorError::UnsupportedBackend {
-            operation: "automatic matmul transfer",
-        }
-        .into())
-    }
-}
-fn execute<T: TensorElement + MatmulKernel>(
-    lhs: &Tensor,
-    rhs: &Tensor,
-    prepared: &PreparedMatmul,
-) -> Result<Allocation> {
-    let bytes = prepared
-        .output_layout()
-        .numel()
-        .checked_mul(size_of::<T>())
-        .filter(|&n| n <= isize::MAX as usize)
-        .ok_or(TensorError::Layout(LayoutError::ArithmeticOverflow))?;
-    let left = lhs.storage().read()?;
-    let right = rhs.storage().read()?;
-    match (&*left, &*right) {
-        (Allocation::Cpu(a), Allocation::Cpu(b)) => {
-            let mut output = CpuAllocation::new(bytes, 64)?;
-            let args = prepared.bind(
-                a.as_ptr().cast::<T>().wrapping_add(lhs.start_offset()),
-                b.as_ptr().cast::<T>().wrapping_add(rhs.start_offset()),
-                output.as_mut_ptr().cast::<T>(),
-            );
-            let kernel = args.kernel();
-            // SAFETY: `PreparedMatmul::new` derived the packet from both layouts, whose spans lie in their storages;
-            // both inputs are T (dtypes checked in `matmul`) and stay borrowed, and `output` is a fresh disjoint
-            // allocation of `len` values.
-            unsafe {
-                kernel.dispatch(args);
-            }
-            Ok(Allocation::Cpu(output))
-        }
-        #[cfg(feature = "cuda")]
-        (Allocation::Cuda(a), Allocation::Cuda(b)) => {
-            use clumsy_kernels::cuda::UseGuard;
-            let device = &a.device;
-            let stream = device.stream();
-            let mut output = crate::CudaAllocation::new(bytes, device)?;
-            if bytes == 0 {
-                return Ok(Allocation::Cuda(output));
-            }
-            device.context().bind_to_thread()?;
-            let metadata = if prepared.metadata().is_empty() {
-                None
-            } else {
-                Some(
-                    device
-                        .layout_axes(prepared.metadata())
-                        .context("upload matmul batch metadata")?,
-                )
-            };
-            {
-                let (left, _left_guard) = a.read();
-                let (right, _right_guard) = b.read();
-                let (destination, _output_guard) = output.write();
-                let (axes, _axes_guard) = match &metadata {
-                    Some(data) => data.device_ptr(stream)?,
-                    None => (0, UseGuard::empty()),
-                };
-                let args = prepared
-                    .bind(
-                        (left + (lhs.start_offset() * size_of::<T>()) as u64) as *const T,
-                        (right + (rhs.start_offset() * size_of::<T>()) as u64) as *const T,
-                        destination as *mut T,
-                    )
-                    .with_metadata(axes as *const u64);
-                // Keep all access guards through enqueue; the native allocation orders owners'
-                // freeing after use, including this temporary metadata allocation.
-                #[cfg(feature = "cublaslt")]
-                let vendor = if matches!(T::DTYPE, DType::F32 | DType::F64) {
-                    // SAFETY: `args` binds the prepared in-bounds operands under the guards above and a fresh disjoint
-                    // output on this device; vendor work is stream-ordered, and `false` leaves the whole output to the
-                    // kernels below.
-                    unsafe { device.gemm_vendor(&args, prepared.metadata(), Gemm::default())? }
-                } else {
-                    false
-                };
-                #[cfg(not(feature = "cublaslt"))]
-                let vendor = false;
-                if vendor {
-                } else if T::DTYPE == DType::F32 && args.batch_rank == 0 {
-                    use clumsy_compute::memory::Memory;
-                    let float = prepared
-                        .bind(
-                            args.lhs.as_ptr().cast::<f32>(),
-                            args.rhs.as_ptr().cast::<f32>(),
-                            destination as *mut f32,
-                        )
-                        .with_metadata(axes as *const u64);
-                    // SAFETY: this branch has F32 operands and batch_rank 0; `float` binds the prepared in-bounds
-                    // operands under the guards above and a fresh output disjoint from both read-only inputs on this
-                    // device.
-                    unsafe {
-                        device.gemm_f32(&float)?;
-                    }
-                } else {
-                    let allow_f64_tile = T::DTYPE == DType::F64
-                        && args.batch_rank == 0
-                        && !crate::capture::is_active()
-                        && !stream.has_capture_frame()
-                        && !stream.is_capturing()?;
-                    // SAFETY: the packet's operands and uploaded metadata are in bounds
-                    // under the guards above, and the fresh output is disjoint.
-                    device.with_module(&clumsy_kernels::NN, |runtime| unsafe {
-                        launch_gpu_fallback(runtime, prepared, &args, allow_f64_tile)
-                    })?;
-                }
-            }
-            device.context().check_err()?;
-            Ok(Allocation::Cuda(output))
-        }
-        #[cfg(feature = "hip")]
-        (Allocation::Hip(a), Allocation::Hip(b)) => {
-            use clumsy_kernels::hip::UseGuard;
-            let device = &a.device;
-            let stream = device.stream();
-            let mut output = crate::HipAllocation::new(bytes, device)?;
-            if bytes == 0 {
-                return Ok(Allocation::Hip(output));
-            }
-            device.context().bind_to_thread()?;
-            let metadata = if prepared.metadata().is_empty() {
-                None
-            } else {
-                Some(
-                    device
-                        .upload(prepared.metadata())
-                        .context("upload matmul batch metadata")?,
-                )
-            };
-            {
-                let (left, _left_guard) = a.read();
-                let (right, _right_guard) = b.read();
-                let (destination, _output_guard) = output.write();
-                let (axes, _axes_guard) = match &metadata {
-                    Some(data) => data.device_ptr(stream)?,
-                    None => (0, UseGuard::empty()),
-                };
-                let args = prepared
-                    .bind(
-                        (left + (lhs.start_offset() * size_of::<T>()) as u64) as *const T,
-                        (right + (rhs.start_offset() * size_of::<T>()) as u64) as *const T,
-                        destination as *mut T,
-                    )
-                    .with_metadata(axes as *const u64);
-                // Keep all access guards through enqueue; the HIP runtime orders owners'
-                // freeing after use, including this temporary metadata allocation.
-                #[cfg(feature = "hipblaslt")]
-                let vendor = if matches!(T::DTYPE, DType::F32 | DType::F64) {
-                    // SAFETY: `args` binds the prepared in-bounds operands under the guards above and a fresh disjoint
-                    // output on this device; vendor work is stream-ordered, and `false` leaves the whole output to the
-                    // kernels below.
-                    unsafe { device.gemm_vendor(&args, prepared.metadata(), Gemm::default())? }
-                } else {
-                    false
-                };
-                #[cfg(not(feature = "hipblaslt"))]
-                let vendor = false;
-                if vendor {
-                } else if T::DTYPE == DType::F32 && args.batch_rank == 0 {
-                    use clumsy_compute::memory::Memory;
-                    let float = prepared
-                        .bind(
-                            args.lhs.as_ptr().cast::<f32>(),
-                            args.rhs.as_ptr().cast::<f32>(),
-                            destination as *mut f32,
-                        )
-                        .with_metadata(axes as *const u64);
-                    // SAFETY: this branch has F32 operands and batch_rank 0; `float` binds the prepared in-bounds
-                    // operands under the guards above and a fresh output disjoint from both read-only inputs on this
-                    // device.
-                    unsafe {
-                        device.gemm_f32(&float)?;
-                    }
-                } else {
-                    let allow_f64_tile = T::DTYPE == DType::F64
-                        && args.batch_rank == 0
-                        && !crate::capture::is_active()
-                        && !stream.has_capture_frame()
-                        && !stream.is_capturing()?;
-                    // SAFETY: the packet's operands and uploaded metadata are in bounds
-                    // under the guards above, and the fresh output is disjoint.
-                    device.with_module(&clumsy_kernels::NN, |runtime| unsafe {
-                        launch_gpu_fallback(runtime, prepared, &args, allow_f64_tile)
-                    })?;
-                }
-            }
-            device.context().check_err()?;
-            Ok(Allocation::Hip(output))
-        }
-        #[cfg(any(feature = "cuda", feature = "hip", feature = "dynamic"))]
-        _ => Err(TensorError::BackendMismatch.into()),
-    }
-}
-
-/// Launches the prepared native fallback while its operand guards remain live.
-///
-/// # Safety
-/// The packet must describe live, in-bounds operands on the runtime's owner,
-/// with writable output disjoint from the inputs and metadata. `prepared`
-/// must describe the same shapes and strides as `args`.
-#[cfg(any(feature = "cuda", feature = "hip"))]
-unsafe fn launch_gpu_fallback<T: TensorElement + MatmulKernel>(
-    runtime: &mut clumsy_kernels::ModuleRuntime<'_>,
-    prepared: &PreparedMatmul,
-    args: &clumsy_kernels::nn::arguments::WideMatmulArgs<T>,
-    allow_f64_tile: bool,
-) -> Result<()> {
-    use clumsy_compute::{
-        memory::Memory,
-        nn::gemm::alu,
-    };
-    use clumsy_kernels::{
-        Probe,
-        nn::matmul::{
-            GemmLaunch,
-            alu::AluMatmulKernel,
-            fallback,
-        },
-    };
-
-    // Keep at least half the tile's rows useful and half a useful 64x64
-    // output tile per compute unit. Small batches do not amortize the padded
-    // shared work; a batch count alone is not enough parallel output work.
-    if T::DTYPE == DType::F32
-        && args.batch_rank != 0
-        && args.m >= 32
-        && u128::from(args.len) >= u128::from(runtime.gpu().compute_unit_count) * 64 * 32
-    {
-        // Genuine batches retain their independent origins, including zero
-        // broadcast strides. The nonbatched tuner and its cache stay separate.
-        let float = prepared
-            .bind(
-                args.lhs.as_ptr().cast::<f32>(),
-                args.rhs.as_ptr().cast::<f32>(),
-                args.output.as_ptr().cast_mut().cast::<f32>(),
-            )
-            .with_metadata(args.axes.as_ptr());
-        let kernel = fallback::clumsy_gemm_alu_shared64_fma_f32::TYPED;
-        if fallback::eligible(&float)
-            && let Probe::Eligible((entry, _)) = runtime.probe(&kernel, &float, &())?
-        {
-            // SAFETY: F32 rebind preserves the prepared batch domains and
-            // owner; the planner requires the worker's 256 participants.
-            unsafe {
-                runtime.launch_resolved(&entry, &float, &())?;
-            }
-            return Ok(());
-        }
-    }
-    if allow_f64_tile && T::DTYPE == DType::F64 && (alu::tiled::<false, _>(args) || alu::tiled::<true, _>(args)) {
-        // DType and the existing guards justify the rebind. Prepared pointers
-        // already include each Tensor's start offset.
-        let double = prepared
-            .bind(
-                args.lhs.as_ptr().cast::<f64>(),
-                args.rhs.as_ptr().cast::<f64>(),
-                args.output.as_ptr().cast_mut().cast::<f64>(),
-            )
-            .with_metadata(args.axes.as_ptr());
-        let kernel = <f64 as AluMatmulKernel>::FULL;
-        let work = GemmLaunch::default();
-        if let Probe::Eligible((entry, _)) = runtime.probe(&kernel, &double, &work)? {
-            // SAFETY: the admitted entry uses the same guarded packet and owner.
-            unsafe {
-                runtime.launch_resolved(&entry, &double, &work)?;
-            }
-            return Ok(());
-        }
-    }
-    // Optional entry/resource rejection preserves the established scalar route.
-    // Other probe or launch errors propagate instead of submitting a second job.
-    // SAFETY: the original packet still satisfies the caller's guarded bounds,
-    // disjoint output and execution-owner contract.
-    unsafe {
-        runtime.launch(&args.kernel(), args, &())?;
-    }
-    Ok(())
 }

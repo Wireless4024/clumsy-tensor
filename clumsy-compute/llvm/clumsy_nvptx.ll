@@ -41,10 +41,24 @@ define hidden void @clumsy_nvptx_global_store(ptr %p, ptr %in, i64 %bytes, i64 %
 define hidden void @clumsy_nvptx_shared_load(ptr %out, i32 %addr, i64 %bytes, i64 %align) alwaysinline {
   %shared = inttoptr i32 %addr to ptr addrspace(3)
   call void @llvm.assume(i1 true) [ "align"(ptr addrspace(3) %shared, i64 %align) ]
-  %packet = icmp eq i64 %bytes, 16
+  ; As for global words, preserve alignment on the access. Otherwise an
+  ; inlined copy can turn a shared word into four byte loads and shifts.
+  %words = icmp uge i64 %align, 4
+  br i1 %words, label %typed, label %other
+typed:
+  switch i64 %bytes, label %other [ i64 4, label %w4  i64 8, label %w8  i64 16, label %packet ]
+w4:
+  %v4 = load i32, ptr addrspace(3) %shared, align 4
+  store i32 %v4, ptr %out, align 1
+  ret void
+w8:
+  ; [f32; 2] promises only word alignment, unlike f64.
+  %v8 = load <2 x i32>, ptr addrspace(3) %shared, align 4
+  store <2 x i32> %v8, ptr %out, align 1
+  ret void
+packet:
   %aligned = icmp uge i64 %align, 16
-  %wide = and i1 %packet, %aligned
-  br i1 %wide, label %w16, label %other
+  br i1 %aligned, label %w16, label %other
 w16:
   %value = load <2 x i64>, ptr addrspace(3) %shared, align 16
   store <2 x i64> %value, ptr %out, align 1
@@ -119,19 +133,20 @@ declare void @llvm.nvvm.cp.async.ca.shared.global.4.s(ptr addrspace(3), ptr addr
 declare void @llvm.nvvm.cp.async.ca.shared.global.8.s(ptr addrspace(3), ptr addrspace(1), i32)
 declare void @llvm.nvvm.cp.async.cg.shared.global.16.s(ptr addrspace(3), ptr addrspace(1), i32)
 
-; An empty prefix needs no source allocation. Issue a native zero fill with
-; literal src-size 0, without deriving any address from the caller's pointer.
-define hidden void @clumsy_nvptx_cp_async_zero(i32 %dst, i32 %width) alwaysinline {
+; The source operand is aligned bits, not a promise of a live generic pointer.
+; Use a literal src-size of zero and never cvta.to.global an absent source.
+define hidden void @clumsy_nvptx_cp_async_zero(i32 %dst, i64 %ignored, i32 %width) alwaysinline {
   %d = inttoptr i32 %dst to ptr addrspace(3)
+  %s = inttoptr i64 %ignored to ptr addrspace(1)
   switch i32 %width, label %invalid [ i32 4, label %w4  i32 8, label %w8  i32 16, label %w16 ]
 w4:
-  call void @llvm.nvvm.cp.async.ca.shared.global.4.s(ptr addrspace(3) %d, ptr addrspace(1) null, i32 0)
+  call void @llvm.nvvm.cp.async.ca.shared.global.4.s(ptr addrspace(3) %d, ptr addrspace(1) %s, i32 0)
   ret void
 w8:
-  call void @llvm.nvvm.cp.async.ca.shared.global.8.s(ptr addrspace(3) %d, ptr addrspace(1) null, i32 0)
+  call void @llvm.nvvm.cp.async.ca.shared.global.8.s(ptr addrspace(3) %d, ptr addrspace(1) %s, i32 0)
   ret void
 w16:
-  call void @llvm.nvvm.cp.async.cg.shared.global.16.s(ptr addrspace(3) %d, ptr addrspace(1) null, i32 0)
+  call void @llvm.nvvm.cp.async.cg.shared.global.16.s(ptr addrspace(3) %d, ptr addrspace(1) %s, i32 0)
   ret void
 invalid:
   unreachable

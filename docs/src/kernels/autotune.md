@@ -29,13 +29,42 @@ Both scopes follow the polled future and restore the outer policy on return,
 suspension, cancellation or unwind. Nested scopes temporarily override the outer
 policy. Tensor capture reduces enabled effort to Heuristic and preserves bypass;
 native resource recording and command capture independently disable measurement.
-Only enrolled operations participate. Tensor's native binary maps, custom
-nonbatched F32 GEMM and eligible native [packed GGML products](packed-ggml.md)
-and [WGPU BF16 RMSNorm on SPIR-V](../backends/wgpu.md#bf16-rmsnorm-tuning)
-are enrolled. Vendor routes retain their own selection behavior.
+Tensor enrolls native binary maps, [dense matrix products](#dense-matrix-products), native
+[packed GGML products](packed-ggml.md) and
+[WGPU BF16 RMSNorm on SPIR-V](../backends/wgpu.md#bf16-rmsnorm-tuning).
 
 `CLUMSY_KERNEL_AUTOTUNE_EFFORT=0` retains cache reuse. It does not request bypass.
 `TuningLevel::from_env()` reads effort but does not install a Tensor scope.
+
+## Dense matrix products
+
+On CUDA and HIP, vendor selection still runs first. If it declines,
+Clumsy can tune [dense GEMM](alu-gemm.md) for F16, BF16 (including a fused
+column bias), raw FP8 and explicitly permitted TF32 on images that support it.
+Full F32, F64, scaled and weight-only FP8 do not enter this search.
+
+```rust,ignore
+let result = do_tuning(TuningLevel::Plans, || a.matmul(&b, None)).await?;
+let next = a.matmul(&b, None).await?; // reuse the recipe, with current data
+```
+
+`Heuristic` reuses an eligible winner or uses the ordinary selector without
+timing. `Plans` tries up to three distinct recipes, starting with that
+selector's choice and keeping a direct alternative to a split. For F16
+and BF16 with F32 sums, it keeps a compact masked fallback and uses any
+remaining slots for eligible packet tiles, starting with 64×64, before
+other general tiles. `Parameters` tries the full eligible menu for the
+requested arithmetic. Only `Fast` can change K order
+with GEMV or [BF16 split K](alu-gemm.md#split-k-for-bf16). Event timing
+includes both the partial sums and the finish. Each trial overwrites the
+same fresh output; the winner runs last.
+
+Within a device and NN image, reuse requires matching dimensions, strides,
+batch axes, operand alignment, bias layout, dtypes and arithmetic policy.
+The record holds an entry name and, for a split, the worker width and plane
+count. The host matches these against typed choices for the current views
+and checks launch resources and scratch again. Recording or capturing a
+graph never starts a search or grows the split workspace.
 
 ## Binary mapping recipes
 
@@ -470,7 +499,7 @@ model-path lookup or trace-position matching.
 Root-coordinate sparse selection enrolls native packed matmul with a proven
 rank-two `M=scale*root` relation. Separate signatures keep gate/up and down geometry,
 encoding, reconstruction policy, layout and alignment apart. Other enrolled
-binary and F32 GEMM operations report exact or measured selection at the root
+binary operations report exact or measured selection at the root
 coordinate; they do not gain sparse prediction automatically. An absent or
 nonmatching root relation falls back to the eligible operation's actual M.
 Batched or unsupported operation axes keep ordinary selection and report that limit.
@@ -501,9 +530,13 @@ metadata; every later invocation still prepares its current resources.
 unenrolled operation counts by group/family, with workload phase, fixed context
 and root-coordinate points. These are successful observed selection counts,
 not end-to-end model timing or a claim that every operation has been enrolled.
-Direct unary work remains unenrolled. CPU numerical execution reports its actual
-unenrolled paths and does not initialize a native tuning cache. Absent scopes
-skip profile bookkeeping; explicit bypass also skips the bound metadata checks.
+Direct unary work remains unenrolled. Dense matrix selections report
+`Matmul` with their actual provenance, including a tuned BF16 bias product.
+Ordinary full F32 and F64 `Tensor::matmul` calls report unenrolled `Matmul`;
+the fused bias route has no separate unenrolled counter.
+CPU numerical execution reports its actual unenrolled paths and does not
+initialize a native tuning cache. Absent scopes skip profile bookkeeping;
+explicit bypass also skips the bound metadata checks.
 Normal Tensor execution validation still applies.
 
 Warm chosen anchors under `do_tuning`, then retain the bound scope for enabled

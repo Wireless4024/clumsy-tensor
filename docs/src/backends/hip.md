@@ -15,19 +15,15 @@ do not establish numerical parity with the saved PyTorch CUDA references.
 
 ## FP8 matrix adapter
 
-The shared FP8 matrix interface selects native WMMA for standard E4M3FN and E5M2
-operands with F32 accumulators when the code object is compiled for gfx1200 or
-gfx1201, wave32, with WMMA enabled. The capability comes from the device compiler
-flags and the matrix lane width. Other AMD processors, wave64 code objects and
-FP8 atoms with non-F32 accumulators retain the software implementation.
+On gfx1200 and gfx1201 wave32 images with WMMA enabled, tiled GEMM uses
+native E4M3FN and E5M2 instructions for F32 sums. For raw FP8 with F16
+sums it widens the inputs to F16 in shared memory and uses F16 WMMA.
+Other HIP images, including wave64, stage F16 inputs and use scalar FMAs
+at the requested accumulator precision.
 
-The adapter maps the logical `m16n8k32` fragments to two native K16 WMMA
-operations. Shared kernels use the same matrix interface and
-`Memory::get`/`Memory::set` IO; register adaptation and instruction selection
-belong to the backend adapter. This covers the explicit
-[scaled-FP8 weight computation](../tensors/scaled-fp8.md#fp8-weight-computation)
-and the E4M3FN matrix operations used by
-[paged FP8 attention](../tensors/paged-attention.md#scaled-fp8-attention).
+For [scaled FP8 GEMM](../kernels/alu-gemm.md#scaled-fp8), two native K16 WMMA
+instructions produce one K32 partial. Widening images use the same K32
+boundary. Register layout and instruction selection belong to the adapter.
 F16/BF16 Tensor outputs still accumulate in F32 and convert in the epilogue.
 Standard FP8 encodings are not interchangeable with the gfx942 FNUZ formats.
 

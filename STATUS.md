@@ -5,6 +5,15 @@ was written unsupervised and is a prototype that happens to work. This page says
 what is not supported and what is planned, so nobody has to find out by
 tripping over it.
 
+[Dense GEMM kernels](docs/src/kernels/alu-gemm.md)
+are available for F64, F32, TF32, F16, BF16, raw, scaled and weight-only FP8
+(including MXFP8) and, on CPU only, DECIMAL128 and DECIMAL512. [BF16 FlashAttention](docs/src/features/clumsy-kernels.md#bf16-flashattention)
+supports forward and first-order backward on CPU, CUDA and HIP. The kernels also
+cover [KV append, full F32 forward, paged products and encoded attention](docs/src/features/clumsy-kernels.md#kv-cache-and-encoded-attention)
+and [Fast BF16 pointwise convolution](docs/src/features/clumsy-kernels.md#pointwise-convolution).
+For Tensor support, see [matrix products](docs/src/features/clumsy-tensor.md#matmul-routes)
+and [paged attention](docs/src/tensors/paged-attention.md).
+
 ## How settled each crate is
 
 | Label | What it means |
@@ -117,9 +126,6 @@ depends on its target.
 - **Numerical Tensor operations are async, and `Tensor` is thread-local.**
   Keep tensors on their owning thread. An async call does not make a running CPU
   kernel preemptible. See [async execution and transfers](docs/src/design/async-execution.md).
-- **Dense matrix multiplication depends on the target, dtype and layout.** See
-  [built-in coverage and fallbacks](docs/src/kernels/alu-gemm.md#built-in-coverage-and-scalar-fallbacks)
-  and the optional [cuBLASLt and hipBLASLt paths](docs/src/kernels/alu-gemm.md).
 
 ## Not supported
 
@@ -130,10 +136,13 @@ one CPU fallback, for a dynamic-provider device such as WGPU, is off until you
 - **Decimal Tensor arithmetic on a GPU.** The CUDA and HIP kernel catalogues
   have no decimal entries. Use the CPU; no feature flag is needed. See the
   [decimal Li example](clumsy-tensor/examples/decimal_li.rs).
-- **FP8 paged attention on CUDA cards below SM89.** An image for such a
-  processor [exports no FP8 attention](docs/src/tensors/paged-attention.md#scaled-fp8-attention),
-  so `Fp8PagedKv`, `sdpa_fp8` and `--kv-format fp8` fail at the first attention
-  there. Use the BF16 or Q8_0 cache format.
+- **Reduced-precision accumulation on WGPU.** [Dense matrix shaders](docs/src/features/clumsy-kernels.md#additional-nn-matrix-shader-builds)
+  accumulate in F32. They decline F16 accumulation and use full F32 inputs even
+  when TF32 is permitted. Scaled and weight-only FP8 kernels have no shader entry.
+- **FP8 paged attention on CUDA.** [FP8 attention](docs/src/tensors/paged-attention.md#scaled-fp8-attention)
+  requires an image built for SM89 or later. With an older target,
+  `Fp8PagedKv`, `sdpa_fp8` and `--kv-format fp8` fail at the first attention.
+  Use the BF16 or Q8_0 cache format instead.
 - **FP8 `AbsMax` on small workgroups.** The [grid encoders](docs/src/features/clumsy-kernels.md#data-shader-entries)
   and F32 maximum reduction have WGSL translations, but `Fp8Scale::AbsMax`
   on nonempty input needs 512 invocations per workgroup. With a known
@@ -179,7 +188,7 @@ one CPU fallback, for a dynamic-provider device such as WGPU, is off until you
   tasks of one thread, as the processes of a gang, or as the gangs of one job that run a replica each, as host bytes over [the routes](docs/src/runtime/gangs.md#how-a-payload-crosses) of [one machine](docs/src/runtime/gangs.md#limits), where a gang's members may be in network namespaces of their own, or from card to card, in chunks of 1 MiB or more and with one copy from 4 MiB, between two members whose cards lend each other memory. Replicas in gangs have run on the CPU, and where they train also on a CUDA card and a HIP card, in F32 and F64. An optimizer over [values held in parts](docs/src/training/optimizers.md#values-held-in-parts) has run as tasks of one thread on the CPU, and as a job of gangs on the CPU, on CUDA and on HIP: AdamW with dense moments. On CPU, CUDA and HIP separately, a BF16 matrix without a master copy has trained with BNB8 moments across two local slices and resumed under a different cut. The small Qwen3.5 window also trains gated-delta weights with BNB8 moments on two CPU slices and on a CUDA + HIP pair. Each gate vector has one updater even when both slices use it. SGD, Muon and gradient clipping remain unavailable for a cut value. Other card tests cover a gated feed-forward block in F32 with CUDA at slot 0 and HIP at slot 1, whose values cross through the slots of host memory its routes keep, and a value of several chunks handed between those two cards. The same block is tested with both members on one CUDA card and on one HIP card: its values are short and cross through host slots, and a value of several chunks crosses in memory of that card. So is one job of three gangs that trains that block with AdamW in F32 and F64, with [a device for each gang](docs/src/training/mesh-training.md#replicas-on-other-devices).
 - **Everything else that no table lists.** The
   [capability tables](docs/src/features/index.md) cover `clumsy-compute`, the GPU
-  intrinsics, the GPU driver, Tensor, the `clumsy-kernels` GEMM routes and selected shader entries, and two kernel families. Anything missing from them is undocumented, which is
+  intrinsics, the GPU driver, Tensor, the `clumsy-kernels` packed GEMM routes and selected shader entries, and two kernel families. Anything missing from them is undocumented, which is
   not the same as unsupported.
 
 ## Planned
@@ -194,7 +203,7 @@ for the live list. Examples include:
   independently ([#22](https://github.com/Wireless4024/clumsy-tensor/issues/22)).
 - TMEM, WGMMA, NVFP4 and their relatives for Hopper and Blackwell
   ([#20](https://github.com/Wireless4024/clumsy-tensor/issues/20)).
-- Faster dense GEMM, measured against cuBLASLt and hipBLASLt
+- Faster dense GEMM measured against cuBLASLt and hipBLASLt
   ([#18](https://github.com/Wireless4024/clumsy-tensor/issues/18)).
 - Wider dynamic backend support and WGPU shader coverage
   ([#13](https://github.com/Wireless4024/clumsy-tensor/issues/13)).

@@ -97,9 +97,8 @@ directory with compiler tools unavailable.
 `CLUMSY_CONFIG_SET` accepts comma-separated `dotted.path=value` assignments:
 
 ```sh
-CLUMSY_CONFIG_SET='clumsy.gemm.mode=Alu' \
-  cargo test --release --locked -j 2 -p clumsy-tensor \
-  --no-default-features --test gemm_policy -- --nocapture
+CLUMSY_CONFIG_SET='clumsy.fp16.fma.policy=Approx' \
+  cargo check --locked -p clumsy-compute
 ```
 
 Bare enum choices are strings. Values can also be JSON5 scalars, but cannot
@@ -129,24 +128,6 @@ discovered automatically. Inline assignments override matching file paths and
 preserve unrelated settings. Dots traverse nested objects, so a literal JSON
 key containing dots is a different key.
 
-## GEMM implementation
-
-`clumsy.gemm.mode` selects the custom dense GEMM implementation:
-
-| Value | Selection |
-| --- | --- |
-| `Mma` (default) | Prefer a supported native matrix kernel, with an ALU fallback |
-| `Alu` | Select the dtype-specific ALU implementation |
-
-Precision remains a separate choice: TF32 requires the appropriate explicit
-permission. F32/F64 GEMM uses fused multiply-add accumulation, with no
-separate reference-rounding mode. [GEMM configuration][nn] owns these choices;
-[dispatch][gemm-selection] owns dtype, target and geometry admission.
-
-Optional `cublaslt` / `hipblaslt` features independently prefer qualified
-vendor paths. Build without them to compare custom Alu/Mma implementations.
-See [vendor GEMM][vendor] and [arithmetic policy](arithmetic-policy.md).
-
 ## Numerical algorithm policy
 
 `clumsy.numerical.policy` selects the build-time
@@ -172,6 +153,8 @@ retain the scalar algorithm, and so does a kernel whose host did not prepare the
 tiled launch. Kernel images built with `Fast` therefore run under a host built
 with any policy. A host built with `Fast` needs `Fast` kernel images, because it
 prepares that launch plan and shared storage.
+For [dense F32, F16 and BF16 products](alu-gemm.md#short-rows-and-vectors), `Fast`
+allows a parallel reduction across K for vectors and short stacks of rows.
 [LayerNorm statistics][rows] always use the
 shared one-pass Welford algorithm, independently of this setting. Use independent
 accuracy checks as well as any operation-specific reference comparisons.
@@ -472,7 +455,7 @@ the ordinary catalogue. Whole-family selectors include `kernel-unary`,
 `kernel-optim`, `kernel-reduce`, `kernel-indexing`, `kernel-conv` and `kernel-transformer`.
 Dtype selectors cannot create signatures absent from the owning catalogue.
 `kernel-ggml` selects GGML codecs and packed products. With `built-in`, enable
-`ggml` to include them and the nn family's `paged::q8` entries. With supplied-only images,
+`ggml` to include them and the NN family's `cache::q8` entries. With supplied-only images,
 `ggml` enables host dispatch without requesting a CUDA artifact.
 
 Decimal Tensor kernels are CPU-only. No selector, including `built-in` or
@@ -793,14 +776,11 @@ infer slots from an obsolete combined-family layout.
 [config]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute-macros/src/build_config.rs
 [exporter]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute-macros/export-config.py
 [ops]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/ops.rs
-[nn]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/nn.rs
-[gemm-selection]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/nn/src/matmul/selection.rs
 [rows]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/reduce/src/rows.rs
 [cpu-fork]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/src/execution/parallel.rs
 [bound]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/ops/bound.rs
 [math]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/math.rs
 [sqrt]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/ops/sqrt.rs
-[vendor]: https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/vendor-gemm.md
 [artifact-cli]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/artifact/src/cli.rs
 [amdgpu]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/artifact/src/amdgpu.rs
 [ptxas]: https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/ptxas-entries.py

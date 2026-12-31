@@ -56,17 +56,11 @@ Each line links to the page, code or test that owns it.
 - **FP8** follows its Full and Approx leaves on that page. Full rounds once
   from an F32 FMA. Approx, the scalar multiply and division pass through native
   binary16 on targets that have it.
-- **The F16 and FP8 ALU GEMM** offer an explicit half accumulator that rounds
-  every multiply-add to binary16. Without native half arithmetic the Full
-  policy emulates it in software and does not silently switch to F32.
-  [ALU GEMM](../kernels/alu-gemm.md#native-mma-policy-and-launch-tuning) owns
-  it, and the harness guide lists the
-  [precision variants](https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/benchmark-alu-gemm.md).
-- **The FP8 matrix-instruction atoms** already depend on the image's PTX
-  level. The FP16-accumulator atom is one instruction from PTX 8.7, an FP32
-  instruction rounded to FP16 once per atom from 8.4 and a software atom below
-  that, and the same page states that results are not bit-identical across
-  levels.
+- **[Dense GEMM](../kernels/alu-gemm.md)** supports an explicit half
+  accumulator for F16 and raw FP8 inputs. The instruction depends on the
+  [image](../features/clumsy-compute.md#instruction-gates). For instance,
+  CUDA FP8 matrix arithmetic with F16 sums needs PTX 8.7. Without it the
+  tile widens inputs to F16. Results need not be bit-identical.
 - **Ordinary F32 and F64 Add, Sub and Mul operations**, and some composed
   operations, permit reassociation, contraction and signed-zero changes by
   default. `strict-math` restores ordinary evaluation, and Full and Accurate
@@ -121,8 +115,8 @@ and which already make one FP8 result depend on the PTX level.
 | **C. Native order per backend** | Every backend uses its best instruction. A backend that lacks one, such as the shader profile, which has no native narrow float computation, no longer sets the floor for the others. A native fused multiply-add is correctly rounded, and it is faster where arithmetic dominates. | Results differ between backends and between processors of one vendor. "Same output on CPU and both GPUs" stops being a usable check for the affected kernels, and every cross-backend comparison needs a tolerance. Where PyTorch does not use the same instruction, the strict element-wise model gates are at risk and need a tolerance or a new reference. No reference says which answer is right. |
 | **D. CUDA is the contract**: CUDA may use a native instruction, other backends follow a compatible path | One backend's result is the specification, and it is the backend whose PyTorch reference the strict gates use. CUDA never waits for another backend. | Every other backend either reproduces CUDA's rounding where it lacks the instruction, or is allowed to differ, which is option C for that backend. The only exact device reproduction in the tree is the binary16 one through F64, at the cost below; there is none for BF16. A native instruction that PyTorch does not use moves CUDA away from the PyTorch results the tree matches today, with the same risk to the strict gates as C. NVIDIA's behaviour becomes the specification, per architecture. |
 
-Facts that bear on the choice. The timings come from the in-tree
-[ALU GEMM harness](https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/benchmark-alu-gemm.md)
+Facts that bear on the choice. The timings come from the
+[ALU GEMM harness](https://github.com/Wireless4024/clumsy-tensor/blob/3719f7f621668cde731a4b5998c6d19c50651708/tools/benchmark-alu-gemm.md)
 on an RTX 4080 (`sm_89`, `release-ggml` image) at 1024³, 2048³ and
 4096×4096×512, median of nine samples.
 

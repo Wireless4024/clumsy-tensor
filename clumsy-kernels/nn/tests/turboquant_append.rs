@@ -7,19 +7,19 @@ use clumsy_compute::{
         Memory,
     },
 };
-use clumsy_kernels_nn::paged::turboquant::{
+use clumsy_kernels_nn::cache::turboquant::{
     AppendArgs,
-    clumsy_turboquant_append,
+    clumsy_cache_turboquant,
 };
 
 #[test]
 fn append_matches_codec_with_independent_layouts_and_packed_tails() {
-    const TOKENS: usize = 3;
+    const TOKENS: usize = 9;
     const HEADS: usize = 2;
     const CAPACITY: usize = 11;
     const CODE_GUARD: usize = 3;
     const NORM_GUARD: usize = 2;
-    let slots = [8u32, 1, 6];
+    let slots = [8u32, 1, 6, 3, 0, 10, 7, 4, 9];
     let cases = (1..=8)
         .flat_map(|bits| [13usize, 33, 65, 129].map(move |dim| (dim, [bits, 9 - bits])))
         .chain([1, 31, 32, 64, 128, 256, 512].map(|dim| (dim, [8, 8])))
@@ -81,7 +81,7 @@ fn append_matches_codec_with_independent_layouts_and_packed_tails() {
             }
         }
         unsafe {
-            clumsy_turboquant_append(AppendArgs {
+            clumsy_cache_turboquant(AppendArgs {
                 input: inputs.each_ref().map(|input| Global::from(input.as_ref())),
                 codes: codes
                     .each_mut()

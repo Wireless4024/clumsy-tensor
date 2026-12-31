@@ -9,12 +9,12 @@ use clumsy_compute::{
         MemoryValue,
     },
 };
-use clumsy_kernels_nn::paged::turboquant::{
+use clumsy_kernels_nn::cache::turboquant::{
     TransformArgs,
-    clumsy_turboquant_output,
-    clumsy_turboquant_output_tiled,
-    clumsy_turboquant_query,
-    clumsy_turboquant_query_tiled,
+    clumsy_rotate_output,
+    clumsy_rotate_output_tf32,
+    clumsy_rotate_query,
+    clumsy_rotate_query_tf32,
 };
 
 fn check<I, O>(transpose: bool, dispatch: impl Fn(TransformArgs<I, O>))
@@ -23,7 +23,6 @@ where
     O: MemoryValue + CastImpl<f32>,
     f32: CastImpl<I> + CastImpl<O>,
 {
-    assert_eq!(core::mem::size_of::<TransformArgs<I, O>>(), 64);
     for (tokens, heads, dim, strided, trim) in [
         (1usize, 1usize, 1usize, false, 0usize),
         (1, 3, 7, true, 1),
@@ -109,24 +108,20 @@ where
 
 #[test]
 fn query_and_inverse_match_the_dense_formula_with_strides_and_tails() {
-    check::<BF16, f32>(false, |args| unsafe { clumsy_turboquant_query::TYPED.dispatch(args) });
-    check::<f32, BF16>(true, |args| unsafe { clumsy_turboquant_output::TYPED.dispatch(args) });
+    check::<BF16, f32>(false, |args| unsafe { clumsy_rotate_query::TYPED.dispatch(args) });
+    check::<f32, BF16>(true, |args| unsafe { clumsy_rotate_output::TYPED.dispatch(args) });
 }
 
 #[test]
 fn tiled_rotations_match_the_same_dense_formula_with_strides_and_tails() {
-    check::<BF16, f32>(false, |args| unsafe {
-        clumsy_turboquant_query_tiled::TYPED.dispatch(args)
-    });
-    check::<f32, BF16>(true, |args| unsafe {
-        clumsy_turboquant_output_tiled::TYPED.dispatch(args)
-    });
+    check::<BF16, f32>(false, |args| unsafe { clumsy_rotate_query_tf32::TYPED.dispatch(args) });
+    check::<f32, BF16>(true, |args| unsafe { clumsy_rotate_output_tf32::TYPED.dispatch(args) });
 }
 
 #[test]
 fn empty_rotations_do_not_read_or_divide() {
     unsafe {
-        clumsy_turboquant_query::TYPED.dispatch(TransformArgs {
+        clumsy_rotate_query::TYPED.dispatch(TransformArgs {
             input: Global::new(core::ptr::null()),
             rotation: Global::new(core::ptr::null()),
             output: Global::new_mut(core::ptr::null_mut()),
@@ -135,7 +130,7 @@ fn empty_rotations_do_not_read_or_divide() {
             heads: 0,
             dim: 0,
         });
-        clumsy_turboquant_output::TYPED.dispatch(TransformArgs {
+        clumsy_rotate_output::TYPED.dispatch(TransformArgs {
             input: Global::new(core::ptr::null()),
             rotation: Global::new(core::ptr::null()),
             output: Global::new_mut(core::ptr::null_mut()),
@@ -144,7 +139,7 @@ fn empty_rotations_do_not_read_or_divide() {
             heads: 0,
             dim: 0,
         });
-        clumsy_turboquant_query_tiled::TYPED.dispatch(TransformArgs {
+        clumsy_rotate_query_tf32::TYPED.dispatch(TransformArgs {
             input: Global::new(core::ptr::null()),
             rotation: Global::new(core::ptr::null()),
             output: Global::new_mut(core::ptr::null_mut()),
@@ -153,7 +148,7 @@ fn empty_rotations_do_not_read_or_divide() {
             heads: 0,
             dim: 0,
         });
-        clumsy_turboquant_output_tiled::TYPED.dispatch(TransformArgs {
+        clumsy_rotate_output_tf32::TYPED.dispatch(TransformArgs {
             input: Global::new(core::ptr::null()),
             rotation: Global::new(core::ptr::null()),
             output: Global::new_mut(core::ptr::null_mut()),

@@ -26,7 +26,7 @@ impl<T> QuantizedMatmulArgs<T> {
     /// Reuse dense shape/broadcast preparation without giving encoded storage
     /// a fictitious scalar pointer. The dense RHS address is ignored.
     pub fn new(
-        args: impl crate::nn::gemm::Dense<
+        args: impl crate::nn::Dense<
             T,
             Dim = u64,
             LhsMemory = Global<T>,

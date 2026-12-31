@@ -37,6 +37,10 @@ impl fixtures::Runner for Cpu {
 }
 
 #[test]
+fn pointwise_channel_projection() {
+    fixtures::pointwise(&mut Cpu).unwrap();
+}
+#[test]
 fn grouped_convolution_and_both_adjoint_domains() {
     fixtures::convolutions(&mut Cpu).unwrap();
 }

@@ -76,8 +76,7 @@ pub struct ConvTranspose1dArgs<T> {
 
 /// Products and ordered accumulation use the stored floating dtype, except
 /// F16/BF16 widen to F32 and round once at output. Integers wrap at their width.
-/// Fast pointwise workers may partition/reassociate floating sums; the BF16
-/// matrix worker keeps BF16 operands and F32 accumulators until its final store.
+/// Fast pointwise workers may partition/reassociate floating sums.
 pub trait ConvValue: MemoryValue {
     /// Whether this storage type supplies the BF16 pointwise matrix worker.
     const POINTWISE_MATRIX: bool = false;
@@ -94,8 +93,8 @@ pub trait ConvValue: MemoryValue {
         false
     }
     /// # Safety
-    /// POINTWISE_MATRIX is true, and the view satisfies the selected pointwise
-    /// matrix layout, complete-subgroup launch and shared-memory contract.
+    /// Only for types with `POINTWISE_MATRIX`, on eligible pointwise views
+    /// with the planned complete workgroup and disjoint output.
     #[cfg(not(clumsy_spirv))]
     unsafe fn pointwise_matrix(_args: &impl Conv2dArgsView<Self>) {
         unreachable!("this convolution dtype has no matrix worker");
@@ -156,6 +155,11 @@ narrow!(clumsy_compute::F16);
 impl ConvValue for clumsy_compute::BF16 {
     cooperative!();
     const POINTWISE_MATRIX: bool = true;
+    #[cfg(not(clumsy_spirv))]
+    #[inline(always)]
+    unsafe fn pointwise_matrix(args: &impl Conv2dArgsView<Self>) {
+        unsafe { crate::pointwise::matrix(args) }
+    }
     type Accumulator = f32;
     #[inline(always)]
     fn zero() -> f32 {
@@ -172,11 +176,6 @@ impl ConvValue for clumsy_compute::BF16 {
     #[inline(always)]
     fn finish(sum: f32) -> Self {
         Self::from_f32(sum)
-    }
-    #[cfg(not(clumsy_spirv))]
-    #[inline(always)]
-    unsafe fn pointwise_matrix(args: &impl Conv2dArgsView<Self>) {
-        crate::pointwise::matrix(args);
     }
 }
 

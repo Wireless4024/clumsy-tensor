@@ -15,12 +15,24 @@ description: >-
    Reuse a matching baseline. Follow the [numerical reference policy](../../../AGENTS.md#numerical-parity-and-available-hardware);
    time the reference on the **same device and backend**. Use the agreed workload
    target or the [repository defaults](../../../AGENTS.md#aten-first-optimization-and-performance-targets).
-2. **Test one explanation.** Compare useful work or bytes with what the kernel
-   executes; count duplicated logical work before tuning its instructions.
-   Name one suspected cause and an observation that would rule it out.
+2. **Model the dispatch.** From the bound packet and selected worker, separate
+   independent outputs, the reduction or recurrence per output, and inputs reused
+   across outputs. Write down what one workgroup owns, how many useful jobs reach
+   the SMs/CUs and which addresses neighboring lanes read. Count duplicated
+   work and bytes against the useful minimum. Compare with the reference's
+   partition, not just its thread count. In attention, count visible keys per
+   query head, not cache capacity; a long history makes a row expensive without
+   creating another independent row.
+3. **Test one explanation.** Name what to reduce: idle units in the last pass,
+   padded arithmetic, repeated input reads, scattered transactions or exposed
+   load waits. Estimate the saving and the tradeoff (e.g. more jobs but less
+   reuse). State an observation that would rule out the suspected cause.
    Pick the cheapest check below that distinguishes it; don't run every probe.
    Change one cause at its owner and [rebuild the affected image](../build-and-verify/SKILL.md).
-3. **Decide on output, then time.** Check output against the reference, including
+   If a change of stride also selects a different worker, first compare both
+   layouts on a common legal worker. Otherwise a dispatch change can look like
+   a memory problem.
+4. **Decide on output, then time.** Check output against the reference, including
    affected tails, layouts and memory guards. Reject incorrect results. Time warmed
    baseline and trial outside the profiler, interleaving both orders on the same
    allocations when possible. Summarize paired rounds, not a ratio of unrelated
@@ -29,7 +41,7 @@ description: >-
    When changing ownership and input reuse together, compare the new ownership
    with the original computation before crediting caching or collectives. Keep
    the simplest winning version; discard layers the control shows are unnecessary.
-4. **Stop or qualify.** For a large isolated regression among useful gains,
+5. **Stop or qualify.** For a large isolated regression among useful gains,
    [diagnose the outlier](#diagnose-a-large-outlier) before rejecting the approach.
    Drop the losing version; retry only if noise could change the decision or new
    evidence changes the hypothesis. Check required cases before
@@ -38,10 +50,10 @@ description: >-
    tradeoff, retain its regressions alongside its gains. Stop when the target is
    verified or no evidence supports another experiment.
 
-For dense GEMM, read [GEMM diagnosis and transfer](references/gemm.md) before
-changing tile order, staging, launch geometry or a dtype policy. It covers exact
-vendor contracts, paired measurements, native scheduling evidence and backend
-occupancy/power-mode pitfalls. Keep commands in the owning backend guides.
+For dense GEMM, start with the [M, N, K work and traffic model](references/gemm.md#map-the-dispatch-to-work-and-reads).
+For a long contraction with few output tiles, [balance split K against panel reuse](references/gemm.md#balance-split-k-against-panel-reuse).
+The same reference covers individual reads, vendor contracts, paired measurements,
+native scheduling and dtype transfer. Keep commands in the owning backend guides.
 
 **For an ATen port:** Trace the specialization the reference actually ran: who
 owns each tile, who loads each operand, how long it is reused and where partials
@@ -185,14 +197,12 @@ qualify the approach against the agreed workload rather than hiding the outlier.
 - **Packed encoding or append:** Start from the logical codec block or output
   coordinate, then derive the byte writers. Byte ownership can duplicate expensive
   work when a code crosses bytes. Test computing each code once, then packing
-  byte-aligned groups with one writer per byte; see the
-  [TurboQuant append](../../../clumsy-kernels/nn/src/paged/turboquant.rs).
+  byte-aligned groups with one writer per byte.
   Compare bitwise and whole-code packing only when its cost matters; fewer
   exchanges can still perturb the rotation's schedule or live ranges.
   For cheap scalar codecs, compare small lane fragments or paired projections to
-  amortize indexing and argument selection; compare the
-  [scalar encoder](../../../clumsy-compute/src/encoding/scalar.rs) and
-  [Q8 append](../../../clumsy-kernels/nn/src/paged/q8.rs). Preserve independent
+  amortize indexing and argument selection; see the
+  [scalar encoder](../../../clumsy-compute/src/encoding/scalar.rs). Preserve independent
   strides, exact arithmetic, guards and packed tails. Keep collective loops
   subgroup-uniform and predicate lane-local work; never add shuffles inside callbacks
   with different trip counts. Measure small and bulk appends separately: fewer
@@ -201,14 +211,14 @@ qualify the approach against the agreed workload rather than hiding the outlier.
   For partial page updates, compare the occupied extent with allocation capacity.
   Masked loads and stores can leave expensive empty loop iterations. Check the
   native backedge and try shortening the traversal while preserving lane ownership
-  and active-value order; see the [FP8 append](../../../clumsy-kernels/nn/src/paged/fp8.rs).
+  and active-value order.
   Keep prior-data scans that determine scaling. Restore identical page contents
   before paired measurements so scale growth does not change subsequent work.
 - **Repeated global access in an inner loop:** Hoist loads, conversions and address
   math when both address and value are invariant; keep the guards that make access
   valid. For an exclusively owned reduction, initialize a local accumulator per
   output element, preserve precision, order and empty-loop behavior, and store
-  once after the loop. In the scalar [paged backward](../../../clumsy-kernels/nn/src/paged/backward.rs),
+  once after the loop. In a scalar paged-attention backward,
   reuse a lane's query and grad across KV positions and accumulate `dq[d]` in FP32
   before scaling; keys and values vary by position, and `dk`/`dv` are shared atomics.
   A local variable is not a register guarantee. Check that the repeated accesses

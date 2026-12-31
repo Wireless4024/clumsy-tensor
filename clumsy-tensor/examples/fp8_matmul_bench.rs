@@ -10,7 +10,7 @@
 //! Defaults: 64 256 256 10 e4m3fn cuda. FORMAT is e4m3fn or e5m2;
 //! BACKEND is cuda or hip, each using device ordinal 0. For HIP replace cuda
 //! in --features with hip and supply hip as the final argument.
-//! Supply matching NN/DATA/REDUCE/UNARY images.
+//! K must be at least 64 for the prepared weight-only baseline. Supply matching NN/DATA/REDUCE/UNARY images.
 //! The selected image is used as supplied, including a software FP8 baseline.
 //! Add cublaslt or hipblaslt to --features for the matched raw-FP8 vendor comparison.
 //! Unsupported vendor format/layout/device combinations are reported as skipped.
@@ -291,6 +291,7 @@ async fn run() -> Result<()> {
         [m, n, k].iter().all(|&x| x > 0 && x <= 8192) && repeats > 0 && repeats <= 1000,
         "dimensions must be 1..8192 and repetitions 1..1000"
     );
+    anyhow::ensure!(k >= 64, "weight-only baseline requires K >= 64");
     anyhow::ensure!(
         m * k + n * k + m * n <= 64 * 1024 * 1024,
         "combined matrix extent exceeds 64M elements"
@@ -356,15 +357,16 @@ async fn run_device<B: clumsy_gpu_driver::GpuBackend>(
     repeats: usize,
     format: QuantizedFormat,
 ) -> Result<()> {
+    use clumsy_compute::memory::Global;
     use clumsy_kernels::nn::{
         PreparedMatmul,
-        fp8::{
-            Fp8MatmulArgs,
-            Fp8MatmulKernel,
-        },
-        quantized::{
-            QuantizedMatmulArgs,
-            QuantizedMatmulKernel,
+        gemm::{
+            Fp8Scales,
+            Fp8Weight,
+            Fp8WeightArgs,
+            Fp8WeightProduct,
+            ScaledFp8Args,
+            ScaledFp8Image,
         },
     };
     let values = (0..m * k)
@@ -381,41 +383,50 @@ async fn run_device<B: clumsy_gpu_driver::GpuBackend>(
     let mut fp8_output = stream.clone_htod(&vec![f32::NAN; m * n])?;
     let mut weight_output = stream.clone_htod(&vec![f32::NAN; m * n])?;
     let prepared = PreparedMatmul::new(&DynLayout::contiguous(&[m, k])?, &DynLayout::strided(&[k, n], &[1, k])?)?;
-    let fp8_kernel = <f32 as Fp8MatmulKernel>::kernel(format).expect("registered FP8 kernel");
+    anyhow::ensure!(prepared.metadata().is_empty(), "rank-two benchmark needs no batch axes");
     let (fp8_samples, weight_samples) = {
         let (dense_a, _dense_a) = lhs.device_ptr(stream)?;
         let (a, _a) = encoded_lhs.device_ptr(stream)?;
         let (b, _b) = encoded_rhs.device_ptr(stream)?;
         let (fp8_c, _fp8_c) = fp8_output.device_ptr_mut(stream)?;
         let (weight_c, _weight_c) = weight_output.device_ptr_mut(stream)?;
-        let fp8_args = Fp8MatmulArgs::new(
-            prepared.bind(core::ptr::null(), core::ptr::null(), fp8_c as *mut f32),
-            a as *const u8,
-            b as *const u8,
-            0,
-            0,
-        );
-        let weight_args = QuantizedMatmulArgs::new(
-            prepared.bind(dense_a as *const f32, core::ptr::null(), weight_c as *mut f32),
-            b as *const u8,
-            0,
-        );
-        let weight_kernel = <f32 as QuantizedMatmulKernel>::kernels(format, DType::F32)
-            .expect("registered weight-only kernels")
-            .optimized(&weight_args)
-            .expect("a contiguous contraction of at least 64 has a weight-only entry");
-        println!(
-            "FP8_KERNEL name={} input=scaled_fp8 output=f32 plan={:?}",
-            fp8_kernel.name(),
-            plan(&device, &fp8_kernel, &fp8_args)?
-        );
+        macro_rules! scaled {
+            ($ty:ty) => {{
+                let (left, lhs) = Fp8Scales::operand::<$ty>(a as *const u8, format, 0)?;
+                let (right, rhs) = Fp8Scales::operand::<$ty>(b as *const u8, format, 0)?;
+                let mut gemm = prepared.gemm(left, right, fp8_c as *mut f32)?;
+                gemm.axes = Global::new(core::ptr::null());
+                let args = ScaledFp8Args { gemm, lhs, rhs };
+                let kernel = device.with_module(&clumsy_kernels::NN, |rt| {
+                    let image = rt.image_fact::<ScaledFp8Image<ScaledFp8Args<$ty, f32>>>()?;
+                    args.select(Some(image))
+                        .ok_or_else(|| anyhow::anyhow!("no matching scaled FP8 entry"))
+                })?;
+                println!(
+                    "FP8_KERNEL name={} input=scaled_fp8 output=f32 plan={:?}",
+                    kernel.name(),
+                    plan(&device, &kernel, &args)?
+                );
+                event_samples(&device, stream, &kernel, &args, repeats)?
+            }};
+        }
+        let scaled_samples = match format {
+            QuantizedFormat::ScaledF8E4M3FN => scaled!(F8E4M3FN),
+            QuantizedFormat::ScaledF8E5M2 => scaled!(F8E5M2),
+            _ => unreachable!("selected FP8 format"),
+        };
+        let mut gemm = prepared.gemm(dense_a as *const f32, b as *const u8, weight_c as *mut f32)?;
+        gemm.axes = Global::new(core::ptr::null());
+        let weight = Fp8Weight::new(format, DType::F32, 0).expect("selected FP8 format");
+        let weight_args = Fp8WeightArgs { gemm, weight };
+        let weight_kernel = weight_args.select().expect("contiguous contraction of at least 64");
         println!(
             "WEIGHT_ONLY_KERNEL name={} input=dense_f32 output=f32 plan={:?}",
             weight_kernel.name(),
             plan(&device, &weight_kernel, &weight_args)?
         );
         (
-            event_samples(&device, stream, &fp8_kernel, &fp8_args, repeats)?,
+            scaled_samples,
             event_samples(&device, stream, &weight_kernel, &weight_args, repeats)?,
         )
     };

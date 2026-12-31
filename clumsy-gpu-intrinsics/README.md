@@ -145,7 +145,9 @@ contracts must be reviewed independently.
 The matrix adapters keep LLVM's vector types private, bitcasting public
 arrays only at the ABI boundary. Gfx12 half-input WMMA uses `<8 x half>` for
 FP16 or `<8 x i16>` for BF16 with the same lane distribution and
-`<8 x float>` accumulators; `wmma_f32_16x16x16_bf16_gfx11` instead uses
+`<8 x float>` accumulators. `wmma_f16_16x16x16_f16::<0>` uses `<8 x half>`
+for all four fragments; gfx12 requires the `op_sel` immediate to be zero.
+`wmma_f32_16x16x16_bf16_gfx11` instead uses
 `<16 x i16>` inputs. `mfma_f32_16x16x16bf16_1k` uses `<4 x i16>` inputs and
 `<4 x float>` accumulators, with compile-time cbsz/abid/blgp controls.
 These definitions come from the same pinned `IntrinsicsAMDGPU-23.td` input;

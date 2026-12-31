@@ -198,7 +198,7 @@ mod sm80 {
 
     unsafe extern "C" {
         fn clumsy_nvptx_cp_async(dst: u32, src: *const u8, width: u32);
-        fn clumsy_nvptx_cp_async_zero(dst: u32, width: u32);
+        fn clumsy_nvptx_cp_async_zero(dst: u32, ignored: usize, width: u32);
         #[cfg(clumsy_min_ptx = "74")]
         fn clumsy_nvptx_cp_async_l2(dst: u32, src: *const u8, width: u32, prefetch: u32);
     }
@@ -216,7 +216,12 @@ mod sm80 {
             let d = dst + offset as u32;
             let valid = valid_bytes.saturating_sub(offset).min(WIDTH as usize);
             if valid == 0 {
-                clumsy_nvptx_cp_async_zero(d, WIDTH);
+                // Reuse the aligned base rather than materializing a null register pair
+                // for each padded packet. An empty source need not even be aligned:
+                // never offset it or require an allocation for these zero-byte reads.
+                let base = source.addr();
+                let ignored = if base.is_multiple_of(WIDTH as usize) { base } else { 0 };
+                clumsy_nvptx_cp_async_zero(d, ignored, WIDTH);
             } else if valid == WIDTH as usize {
                 let src = source.add(offset);
                 #[cfg(clumsy_min_ptx = "74")]

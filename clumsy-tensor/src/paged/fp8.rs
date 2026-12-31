@@ -9,15 +9,13 @@ use clumsy_compute::{
     },
     memory::Memory,
 };
-use clumsy_kernels::nn::paged::flash::fp8::{
-    self as kernel,
-    Args,
-    Source,
-};
-use clumsy_kernels::nn::paged::fp8::{
+use clumsy_kernels::nn::cache::fp8::{
     AppendArgs,
     Input as Projection,
-    clumsy_fp8_kv_append,
+};
+use clumsy_kernels::nn::flash::fp8::{
+    Pages,
+    Scaled,
 };
 mod training;
 #[derive(Clone, Copy)]
@@ -181,7 +179,7 @@ impl Fp8PagedKv {
             self.block_count,
             self.block_size,
             max_len,
-            flash::tile_rows(self.dim as usize),
+            flash::ROWS,
             &self.device,
         )
         .await?;
@@ -195,10 +193,7 @@ impl Fp8PagedKv {
                 && batch.exclusive_pages
                 && batch.block_count == self.block_count
                 && batch.block_size == self.block_size
-                && batch
-                    .flash
-                    .as_ref()
-                    .is_some_and(|f| f.rows == flash::tile_rows(self.dim as usize)),
+                && batch.flash.as_ref().is_some_and(|f| f.rows == flash::ROWS),
             "FP8 KV batch/layout mismatch"
         );
         ensure!(
@@ -265,35 +260,52 @@ impl Fp8PagedKv {
                 true,
             )?,
         )];
+        let tokens = u32::try_from(batch.tokens)?;
+        // Keep per-token peaks alive across both submissions. Single-token
+        // append fits in registers and needs no workspace.
+        let mut peaks = if tokens > 1 {
+            Some(TensorMut::full(0f32, &[batch.tokens, 4], &self.device).await?)
+        } else {
+            None
+        };
         // SAFETY: `validate_batch` requires exclusive pages (`validate_writers`), so each touched page gets one
         // increasing slot run below capacity; `projection` checked K/V, offsets select this layer's regions, and
         // `write_into` rejects aliasing.
         unsafe {
-            Kernel::new(&self.device, &MODULE, &clumsy_fp8_kv_append::TYPED)
-                .write_ranges(&writes)
-                .write_into(
-                    &[&detached[0], &detached[1], &batch.slots],
-                    &mut [&mut self.slab],
-                    &[],
-                    &(),
-                    |input, output, _| {
-                        let cache = Global::new_mut(output[0].dense::<u8>()?);
-                        Ok(AppendArgs {
-                            input: [projection(&input[0], key)?, projection(&input[1], value)?],
-                            cache: [
-                                cache.offset_elements(layer * 2 * region),
-                                cache.offset_elements((layer * 2 + 1) * region),
-                            ],
-                            slots: Global::new(input[2].dense()?),
-                            page_bytes: self.page_bytes as u64,
-                            tokens: u32::try_from(batch.tokens)?,
-                            block_size: self.block_size,
-                            heads: self.heads,
-                            dim: self.dim,
-                        })
-                    },
-                )
-                .await?;
+            for entry in AppendArgs::entries_for(tokens) {
+                let mut outputs = vec![&mut self.slab];
+                outputs.extend(peaks.as_mut());
+                Kernel::new(&self.device, &MODULE, &entry)
+                    .write_ranges(&writes)
+                    .write_into(
+                        &[&detached[0], &detached[1], &batch.slots],
+                        &mut outputs,
+                        &[],
+                        &(),
+                        |input, output, _| {
+                            let cache = Global::new_mut(output[0].dense::<u8>()?);
+                            Ok(AppendArgs {
+                                input: [projection(&input[0], key)?, projection(&input[1], value)?],
+                                cache: [
+                                    cache.offset_elements(layer * 2 * region),
+                                    cache.offset_elements((layer * 2 + 1) * region),
+                                ],
+                                slots: Global::new(input[2].dense()?),
+                                page_bytes: self.page_bytes as u64,
+                                tokens,
+                                peaks: Global::new_mut(if tokens > 1 {
+                                    output[1].dense()?
+                                } else {
+                                    std::ptr::null_mut()
+                                }),
+                                block_size: self.block_size,
+                                heads: self.heads,
+                                dim: self.dim,
+                            })
+                        },
+                    )
+                    .await?;
+            }
         }
         training::append(self, layer, batch, key, value).await?;
         Ok(())
@@ -441,7 +453,7 @@ pub(super) async fn sdpa(
         1,
         length,
         length,
-        flash::tile_rows(dim as usize),
+        flash::ROWS,
         &device,
     )
     .await?;
@@ -470,7 +482,7 @@ fn arguments(
     batch: &PagedBatch,
     [query, key, value]: [&Tensor; 3],
     options: Options,
-) -> Result<Args> {
+) -> Result<Scaled> {
     let Options {
         kv_heads,
         page_bytes,
@@ -480,8 +492,8 @@ fn arguments(
     let heads = u32::try_from(query.layout().dim(1))?;
     let head_dim = u32::try_from(query.layout().dim(2))?;
     let metadata = batch.flash.as_ref().context("missing FP8 attention metadata")?;
-    let source = |index: usize| -> Result<Source> {
-        Ok(Source {
+    let source = |index: usize| -> Result<Pages> {
+        Ok(Pages {
             bytes: Global::new(if page_bytes == 0 {
                 input[index].encoded_parameters::<ScaledF8E4M3FN>()?.cast::<u8>()
             } else {
@@ -502,37 +514,40 @@ fn arguments(
             [u64::from(kv_heads) * u64::from(head_dim), u64::from(head_dim), 1]
         }
     };
-    Ok(Args {
+    Ok(Scaled {
         query_scale: Global::new(input[0].encoded_parameters::<ScaledF8E4M3FN>()?.cast::<f32>()),
-        attention: FlashArgs {
-            query: Global::new(
-                input[0]
-                    .encoded::<ScaledF8E4M3FN>()?
-                    .cast::<crate::F8E4M3FN>()
-                    .wrapping_add(input[0].logical_offset()),
-            ),
-            key: source(1)?,
-            value: source(2)?,
-            tables: Global::new(input[3].dense()?),
-            tiles: Global::new(input[4].dense()?),
+        work: flash::Forward {
+            input: flash::Attention {
+                query: Global::new(
+                    input[0]
+                        .encoded::<ScaledF8E4M3FN>()?
+                        .cast::<crate::F8E4M3FN>()
+                        .wrapping_add(input[0].logical_offset()),
+                ),
+                key: source(1)?,
+                value: source(2)?,
+                tables: Global::new(input[3].dense()?),
+                tiles: Global::new(input[4].dense()?),
+                query_strides: std::array::from_fn(|i| query.layout().stride(i) as u64),
+                key_strides: strides(key),
+                value_strides: strides(value),
+                tokens: u32::try_from(batch.tokens)?,
+                tile_count: u32::try_from(metadata.tiles.layout().dim(0))?,
+                heads,
+                kv_heads,
+                dim: head_dim,
+                block_size: batch.block_size,
+                max_len: batch.max_len,
+                scale,
+                causal: 1,
+                window: window.unwrap_or(0),
+                masked: 0,
+            },
             output: Global::new_mut(std::ptr::null_mut()),
             partial: Global::new_mut(std::ptr::null_mut()),
             lse: Global::new_mut(std::ptr::null_mut()),
-            query_strides: std::array::from_fn(|i| query.layout().stride(i) as u64),
-            key_strides: strides(key),
-            value_strides: strides(value),
-            tokens: u32::try_from(batch.tokens)?,
-            tile_count: u32::try_from(metadata.tiles.layout().dim(0))?,
-            heads,
-            kv_heads,
-            dim: head_dim,
-            block_size: batch.block_size,
-            max_len: batch.max_len,
             splits: 1,
             grouped: u32::from(metadata.grouped),
-            scale,
-            causal: 1,
-            window: window.unwrap_or(0),
         },
     })
 }
@@ -548,69 +563,38 @@ async fn attention(
     let device = query.device().to_owned();
     let heads = u32::try_from(query.layout().dim(1))?;
     let head_dim = u32::try_from(query.layout().dim(2))?;
-    let dim = head_dim.next_power_of_two().max(32) as usize;
     let metadata = batch.flash.as_ref().context("missing FP8 attention metadata")?;
-    let (split_slots, shared_limit) = match &device {
-        Device::Cpu => (0, usize::MAX),
-        #[cfg(feature = "dynamic")]
-        Device::Dynamic(_) => anyhow::bail!("dynamic backend does not provide native FP8 attention"),
-        #[cfg(feature = "cuda")]
-        Device::Cuda(device) => (
-            device.gpu().compute_unit_count as usize * 2,
-            device.gpu().shared_bytes_per_workgroup_optin,
-        ),
-        #[cfg(feature = "hip")]
-        Device::Hip(device) => (
-            device.gpu().compute_unit_count as usize * 2,
-            device.gpu().shared_bytes_per_workgroup,
-        ),
-    };
-    let (entry, _shared) =
-        kernel::entry(dim, shared_limit).context("unsupported FP8 attention tile or insufficient shared memory")?;
-    #[cfg(feature = "cuda")]
-    if let Device::Cuda(device) = &device {
-        device
-            .set_max_dynamic_shared_bytes(&MODULE, entry, _shared)
-            .map_err(|error| match error.downcast_ref::<clumsy_kernels::SymbolError>() {
-                // An image for a processor without FP8 matrix instructions exports no FP8 attention.
-                Some(clumsy_kernels::SymbolError::Missing { .. }) => error.context(
-                    "the loaded CUDA image has no FP8 attention: only an image built for sm_89 or later exports it",
-                ),
-                _ => error,
-            })?;
-    }
-    let rows = flash::tile_rows(dim);
-    let tile_count = metadata.tiles.layout().dim(0);
-    let work_heads = if metadata.grouped {
-        kv_heads as usize * (heads / kv_heads).div_ceil(rows as u32) as usize
-    } else {
-        heads as usize
-    };
-    let splits = flash::num_splits(
-        tile_count * work_heads,
-        split_slots,
-        (batch.max_len as usize).div_ceil(kernel::columns(dim)),
-    );
-    let packet = |input: &[crate::operation::kernel::Input<'_>], output, partial, lse| -> Result<Args> {
+    let shape = metadata.shape(heads, kv_heads, head_dim, batch.max_len, options.window)?;
+    let splits = shape.splits(flash_units(&device)?, Scaled::columns(head_dim));
+    let entry = Scaled::select(head_dim);
+    let packet = |input: &[crate::operation::kernel::Input<'_>], output, partial, lse| -> Result<Scaled> {
         let mut packet = arguments(input, batch, [query, key, value], options)?;
-        packet.attention.output = Global::new_mut(output);
-        packet.attention.partial = Global::new_mut(partial);
-        packet.attention.lse = Global::new_mut(lse);
-        packet.attention.splits = splits as u32;
+        packet.work.output = Global::new_mut(output);
+        packet.work.partial = Global::new_mut(partial);
+        packet.work.lse = Global::new_mut(lse);
+        packet.work.splits = splits;
         Ok(packet)
     };
-    super::flash_outputs::<BF16, Global<BF16>, _>(
+    let result = super::flash_outputs::<BF16, _>(
         &device,
         &[query, key, value, &batch.tables, &metadata.tiles],
-        entry,
+        &entry,
         batch,
         heads,
         head_dim,
-        dim,
-        splits,
+        &flash::clumsy_flash_combine_bf16::TYPED,
+        splits as usize,
         save_lse,
         &|| batch.read_parts(&[(1, key), (2, value)]),
         packet,
     )
-    .await
+    .await;
+    #[cfg(feature = "cuda")]
+    let result = result.map_err(|error| match error.downcast_ref::<clumsy_kernels::SymbolError>() {
+        Some(clumsy_kernels::SymbolError::Missing { .. }) if matches!(&device, Device::Cuda(_)) => {
+            error.context("the loaded CUDA image has no FP8 attention: build for sm_89 or later")
+        }
+        _ => error,
+    });
+    result
 }

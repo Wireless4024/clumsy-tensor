@@ -566,20 +566,20 @@ async fn dense_gradients_preserve_projection_layouts() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires CUDA DATA/NN/UNARY/BINARY/TERNARY/REDUCE/INDEXING images"]
 async fn cuda_all_dense_gemm_gradients() -> Result<()> {
-    all_modes(Device::cuda(0)?).await
+    all_modes(clumsy_tensor::DeviceSelector::Cuda(0).open_with_env_images()?).await
 }
 #[cfg(feature = "cuda")]
 #[clumsy_compute_macros::test]
 #[ignore = "requires CUDA DATA/NN/UNARY/BINARY/TERNARY/REDUCE/INDEXING images"]
 async fn cuda_dense_gemm_gradient_contracts() -> Result<()> {
-    contracts(Device::cuda(0)?).await
+    contracts(clumsy_tensor::DeviceSelector::Cuda(0).open_with_env_images()?).await
 }
 
 #[cfg(feature = "cuda")]
 #[clumsy_compute_macros::test]
 #[ignore = "requires SM80+ and CUDA NN image"]
 async fn cuda_tracking_keeps_tf32_forward_policy() -> Result<()> {
-    let device = Device::cuda(0)?;
+    let device = clumsy_tensor::DeviceSelector::Cuda(0).open_with_env_images()?;
     let av = (0..64 * 32)
         .map(|i| ((i * 47 % 131) as f32 - 65.) / 83.)
         .collect::<Vec<_>>();
@@ -600,7 +600,7 @@ async fn cuda_tracking_keeps_tf32_forward_policy() -> Result<()> {
     )
     .await?;
     assert_eq!(host(&tracked).await?, expected);
-    if clumsy_compute::nn::GEMM_MODE == clumsy_compute::nn::GemmKernelMode::Mma {
+    if !cfg!(feature = "cublaslt") {
         assert_ne!(
             host(&a.matmul(&b, None).await?).await?,
             expected,
@@ -615,7 +615,7 @@ async fn cuda_tracking_keeps_tf32_forward_policy() -> Result<()> {
 #[ignore = "requires CUDA and gradient transfers"]
 async fn cuda_dense_mixed_owner_gradients() -> Result<()> {
     let cpu = Device::Cpu;
-    let cuda = Device::cuda(0)?;
+    let cuda = clumsy_tensor::DeviceSelector::Cuda(0).open_with_env_images()?;
     for (left, right) in [(&cpu, &cuda), (&cuda, &cpu)] {
         let a = Tensor::from_slice_on(&[1f32, 2., 3., 4.], &[2, 2], left)
             .await?

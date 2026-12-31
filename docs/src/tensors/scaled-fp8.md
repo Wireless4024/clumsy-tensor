@@ -44,11 +44,11 @@ Bounded checkpoint export aligns each shard's payload base (including the file's
 length prefix) and starts another shard when needed to preserve payload alignment.
 Save/reload copies encoded bytes into aligned storage.
 
-Ordinary quantized MMVQ/MMQ consumers read this representation without a full
-dequantized weight allocation and preserve dense activation precision. Explicit
-FP8 matrix computation is available separately, as described below. Native
-storage need not match NVIDIA BLAS layouts; vendor repacking is not required by
-the custom kernel. NVFP4 is not implemented.
+The [weight-only MMVQ and MMQ kernels](../kernels/alu-gemm.md#weight-only-fp8-and-mxfp8)
+read this representation without a full dequantized weight allocation and
+preserve dense activation precision. [FP8 weight computation](#fp8-weight-computation)
+also encodes the activations. Neither path requires vendor repacking or
+NVIDIA BLAS layouts. NVFP4 is not implemented.
 Encoded NN save/load preserves header and payload together through the existing
 U8 checkpoint representation.
 
@@ -163,8 +163,8 @@ assert_eq!(output.dtype(), input.dtype());
 # Ok::<(), clumsy_tensor::Error>(())
 ```
 
-The shared kernel keeps operands as raw FP8 bytes through staging and matrix
-loads. Each K32 product starts from zero. Scalar and full-row computation adds
+The [shared kernel](../kernels/alu-gemm.md#scaled-fp8) consumes both encoded
+operands. Each K32 product starts from zero. Tensorwide and full-row computation adds
 those partials in F32 and applies `(sum * activation_scale) * weight_scale` once
 at the end, selecting the activation row's scale for DynamicRows. Block
 computation first folds up to four K32 partials into each K128
@@ -192,28 +192,23 @@ K-contiguous rows and a physical K origin aligned to 128 that remains within
 its original row; batched offsets preserve whole physical rows. Dense activation
 views are encoded contiguously. Ordinary decoding and the decoded-weight matmuls
 used by backward retain arbitrary validated logical views. FP8 compute requires
-one execution owner. CUDA SM89+ uses native FP8 matrix instructions when the
-image's [PTX level](../kernels/alu-gemm.md#native-mma-policy-and-launch-tuning)
-has them. HIP code objects compiled for gfx1200/gfx1201 wave32 with WMMA enabled
-use native E4M3FN or E5M2 matrix operations with F32 accumulators. CPU, CUDA
-images for an older processor or level, and other HIP targets/wave
-configurations use the shared software matrix adapter. The HIP
-native gate concerns the accumulator; F16/BF16 Tensor outputs still use the
-F32 sum and final epilogue conversion. See the
-[HIP matrix adapter](../backends/hip.md#fp8-matrix-adapter).
+one execution owner. On GPU, the loaded image determines whether the kernel uses
+[native FP8 matrix instructions](../features/clumsy-compute.md#instruction-gates)
+or widens the codes during staging. Both use F32 accumulators even for
+F16/BF16 output.
 
 ## Linear execution policies
 
 `clumsy_nn::Linear` selects its default activation policy from the encoded weight
 format. Native tensorwide E4M3FN/E5M2 weights use per-forward AbsMax on supported
 owners and retain their weight-only fallback on CUDA devices below SM89, where
-the FP8 path would run software atoms. A Placement
+the custom kernel would widen the FP8 codes. A Placement
 builder for an imported HF tensorwide checkpoint automatically selects
 DynamicRows, including when used by `from_pretrained`. The 128x128 E4M3FN
 weight layout uses DynamicGroups and requires the FP8 execution path; unsupported
 owners fail rather than changing the activation arithmetic. DynamicRows and
 DynamicGroups have no weight-only fallback, so on a CUDA device below SM89 they
-run software atoms. Imported 1x32
+widen FP8 codes to F16. Imported 1x32
 weights select ordinary matmul with dense activations, including after native
 state reload. Dense and other quantized weights retain their existing paths,
 including a dense tied output head.
@@ -346,12 +341,9 @@ rejects quantization, quantized matmul and explicit `linalg::scaled_mm`. Native 
 replay support does not change that boundary or provide a captured training step.
 See [graph ownership](../design/graphs.md).
 
-Paged FP8 attention and explicit FP8 matrix computation share the FP8 matrix
-adapter. It selects native instructions on CUDA SM89+ images whose PTX level
-has them and, for F32 accumulators, HIP gfx1200/gfx1201 wave32. An SM89+ image
-at an older PTX level, other HIP configurations and CPU retain software
-execution of the same matrix interface. A CUDA image for a processor below SM89
-[exports neither paged FP8 attention nor the larger FP8 matrix tiles](../kernels/alu-gemm.md#native-mma-policy-and-launch-tuning).
+The [scaled matrix kernel](../kernels/alu-gemm.md#scaled-fp8) does not require
+native FP8 instructions. Its availability does not imply support for
+[paged FP8 attention](paged-attention.md#scaled-fp8-attention).
 Scalar and 128x128 FP8 Linear weights automatically select the activation
 conversion boundary above. Imported 1x32 and other encoded Linear weights retain
 their weight-only consumers. Dense Linear
@@ -431,6 +423,9 @@ to compare synthetic BF16-input/output paths. Its modes are `absmax`
 (tensorwide FP8), `rows` (HF tensorwide weights with activation-row scales),
 `block` (128x128 weights with K128 activation groups), `mx` (1x32 weight-only
 MXFP8), and `bf16` (dense BF16). Weights are prepared before timing.
+For `mx`, choose K divisible by 32. A strided contraction or K below 64
+measures the public path only; the prepared worker and dump need contiguous
+K of at least 64.
 
 Build with the example's documented features and select current matching
 NN/DATA/REDUCE/UNARY images. Replace the image directory below with your build:

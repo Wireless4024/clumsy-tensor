@@ -30,9 +30,9 @@ mod reference;
 #[allow(clippy::excessive_precision)] // Captured F32 values retain their full decimal expansions.
 async fn cuda_split_combine_respects_bf16_budget() -> Result<()> {
     use clumsy_compute::memory::Global;
-    use clumsy_kernels::nn::paged::flash::{
-        CombineArgs,
-        Element,
+    use clumsy_kernels::nn::flash::{
+        Combine,
+        clumsy_flash_combine_bf16,
     };
     use clumsy_tensor::{
         ValueSpec,
@@ -52,29 +52,25 @@ async fn cuda_split_combine_respects_bf16_budget() -> Result<()> {
     let partial = Tensor::from_slice_on(&values, &[2, 128], &device).await?;
     let lse = Tensor::from_slice_on(&[5.1933135986328125f32, -1.141383171081543], &[2], &device).await?;
     let [output] = unsafe {
-        Kernel::new(
-            &device,
-            &clumsy_kernels::NN,
-            <BF16 as Element>::combine(128, 2).unwrap(),
-        )
-        .allocate(
-            &[&partial, &lse],
-            [ValueSpec::dense::<BF16>(&[128], device.clone())?],
-            &[],
-            &(),
-            |input, output, _| {
-                Ok(CombineArgs {
-                    partial: Global::new(input[0].dense()?),
-                    lse: Global::new(input[1].dense()?),
-                    output: Global::new_mut(output[0].dense()?),
-                    final_lse: Global::new_mut(std::ptr::null_mut()),
-                    rows: 1,
-                    dim: 128,
-                    splits: 2,
-                })
-            },
-        )
-        .await?
+        Kernel::new(&device, &clumsy_kernels::NN, &clumsy_flash_combine_bf16::TYPED)
+            .allocate(
+                &[&partial, &lse],
+                [ValueSpec::dense::<BF16>(&[128], device.clone())?],
+                &[],
+                &(),
+                |input, output, _| {
+                    Ok(Combine {
+                        partial: Global::new(input[0].dense()?),
+                        lse: Global::new(input[1].dense()?),
+                        output: Global::new_mut(output[0].dense()?),
+                        final_lse: Global::new_mut(std::ptr::null_mut()),
+                        rows: 1,
+                        dim: 128,
+                        splits: 2,
+                    })
+                },
+            )
+            .await?
     };
     let output = output.to_device(&Device::Cpu).await?;
     for value in output.as_slice::<BF16>()?.iter() {
@@ -259,9 +255,7 @@ async fn dense_and_read_only_paged_windows_share_attention() -> Result<()> {
     }
     .max(2);
     for dim in [64, 128, 512] {
-        // D64 supplies enough head work to select M128 on native devices and
-        // crosses its second fragment and a later tile's tail. Paged metadata
-        // retains M64, so both traversal geometries share the window oracle.
+        // D64 crosses two full 64-row tiles and a tail in both layouts.
         let length = if dim == 64 { 147 } else { 49 };
         let blocks = if dim == 64 {
             (0..21).map(|i| (i * 8 + 6) % 21).collect::<Vec<u32>>()
@@ -331,13 +325,12 @@ async fn dense_and_read_only_paged_windows_share_attention() -> Result<()> {
     Ok(())
 }
 #[clumsy_compute_macros::test]
-async fn attention_rejects_a_batch_prepared_for_other_tile_rows() -> Result<()> {
+async fn attention_shares_query_tiles_across_head_widths() -> Result<()> {
     let device = Device::from_env()?;
     let blocks = [0u32, 1];
-    // Head dimensions up to 256 use 64-row tiles; 257..=512 use 32-row tiles. A batch
-    // prepared on the narrow cache would leave rows 32.. of each tile unwritten here.
+    // Rows 32..40 must also be written by the wide-head worker.
     let narrow = Bf16PagedKv::new(1, 2, 32, 1, 128, &device).await?;
-    let wide = Bf16PagedKv::new(1, 2, 32, 1, 512, &device).await?;
+    let mut wide = Bf16PagedKv::new(1, 2, 32, 1, 512, &device).await?;
     let foreign = narrow
         .prepare(&[KvSequence {
             position: 0,
@@ -346,8 +339,13 @@ async fn attention_rejects_a_batch_prepared_for_other_tile_rows() -> Result<()> 
         }])
         .await?;
     let query = projection(vec![0.; 40 * 512], [40, 1, 512], &device, true, DType::BF16).await?;
-    let error = wide.attention(0, &foreign, &query, 0.5, None).await.unwrap_err();
-    assert!(format!("{error:#}").contains("attention tiles"), "{error:#}");
+    let values = projection(vec![1.; 40 * 512], [40, 1, 512], &device, false, DType::BF16).await?;
+    wide.append_kv(0, &foreign, &query, &values).await?;
+    let result = wide.attention(0, &foreign, &query, 0.5, None).await?;
+    assert_eq!(
+        result.to_device(&Device::Cpu).await?.as_slice::<BF16>()?,
+        vec![BF16::from_f32(1.); 40 * 512].as_slice()
+    );
     Ok(())
 }
 #[clumsy_compute_macros::test]

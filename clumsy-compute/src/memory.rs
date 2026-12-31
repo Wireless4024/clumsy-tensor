@@ -1353,7 +1353,6 @@ pub fn fence(order: Ordering, scope: Scope) {
 }
 mod completion;
 mod staged;
-pub(crate) use staged::LoopIndex;
 mod tile;
 pub use completion::{
     Completion,

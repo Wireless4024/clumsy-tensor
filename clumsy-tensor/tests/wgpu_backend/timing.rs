@@ -4,8 +4,8 @@ use clumsy_compute::memory::Global;
 use clumsy_kernels::{
     nn::{
         PreparedMatmul,
-        matmul::alu::InlineMatmulKernel,
-        paged::portable::{
+        gemm::clumsy_gemm_shader_bf16,
+        stream::{
             StreamArgs,
             clumsy_attention_stream_bf16,
         },
@@ -126,13 +126,16 @@ async fn prepared_bf16_device_timing() -> Result<()> {
     unsafe {
         measure(
             &owner,
-            BF16::INLINE,
+            clumsy_gemm_shader_bf16::TYPED,
             &nn,
             &[&input, &w.to_device(&owner).await?],
             &product,
             |i, o| {
-                plan.bind_inline(i[0].dense()?, i[1].dense()?, o[0].dense()?)
-                    .ok_or_else(|| anyhow::anyhow!("matrix does not fit the inline packet"))
+                let lhs = i[0].dense::<BF16>()?;
+                let mut args = plan.gemm(lhs, i[1].dense()?, o[0].dense()?)?;
+                // No batch axes; bind a live read-only resource.
+                args.axes = Global::new(lhs.cast());
+                Ok(args)
             },
         )
         .await?;

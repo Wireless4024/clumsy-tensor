@@ -28,7 +28,7 @@ clumsy-rustflags.workspace = true
 
 [features]
 fast-cpu-compile = ["clumsy-compute/fast-cpu-compile"]
-# Q8_0 paged key and value stores: page append and flash-attention staging.
+# Q8_0 KV append and FlashAttention staging.
 ggml = []
 default = []
 bigdecimal = []

@@ -640,7 +640,6 @@ with csv_path.open(newline="") as source:
 expected = {
     "a.b.c": ("literal", 1, ["1", "2", "3", "4..7"]),
     "clumsy.f64.sqrt.execution": ("select", None, ["Software", "Native"]),
-    "clumsy.gemm.mode": ("select", "Mma", ["Alu", "Mma"]),
     "clumsy.fp16.fma.policy": ("select", "Full", ["Full", "Approx"]),
     "clumsy.fp8.fma.policy": ("select", "Full", ["Full", "Approx"]),
     "clumsy.layout.inline_rank": ("literal", 6, ["0..=255"]),

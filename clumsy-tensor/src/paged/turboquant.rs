@@ -29,18 +29,18 @@ use clumsy_compute::{
         Memory,
     },
 };
-use clumsy_kernels::nn::paged::{
-    flash,
-    turboquant::{
+use clumsy_kernels::nn::{
+    cache::turboquant::{
         AppendArgs,
-        Source,
+        Basis,
         TransformArgs,
-        clumsy_turboquant_append,
-        clumsy_turboquant_output,
-        clumsy_turboquant_output_tiled,
-        clumsy_turboquant_query,
-        clumsy_turboquant_query_tiled,
+        clumsy_cache_turboquant,
+        clumsy_rotate_output,
+        clumsy_rotate_output_tf32,
+        clumsy_rotate_query,
+        clumsy_rotate_query_tf32,
     },
+    flash,
 };
 
 /// TurboQuant-MSE paged KV with independent K/V plans, initially K8/V8.
@@ -270,7 +270,7 @@ impl TurboQuantPagedKv {
             self.block_count,
             self.block_size,
             max_len,
-            flash::tile_rows(self.dim as usize),
+            flash::ROWS,
             &self.device,
         )
         .await
@@ -281,10 +281,7 @@ impl TurboQuantPagedKv {
             layer < self.layers
                 && batch.block_count == self.block_count
                 && batch.block_size == self.block_size
-                && batch
-                    .flash
-                    .as_ref()
-                    .is_some_and(|flash| flash.rows == flash::tile_rows(self.dim as usize)),
+                && batch.flash.as_ref().is_some_and(|flash| flash.rows == flash::ROWS),
             "TurboQuant KV batch/layout mismatch"
         );
         ensure!(
@@ -334,7 +331,7 @@ impl TurboQuantPagedKv {
         // (`BatchMetadata::new`), offsets select this layer's code/norm regions, and `write_into` rejects destination
         // aliasing.
         unsafe {
-            Kernel::new(&self.device, &MODULE, &clumsy_turboquant_append::TYPED)
+            Kernel::new(&self.device, &MODULE, &clumsy_cache_turboquant::TYPED)
                 .write_ranges(&writes)
                 .write_into(
                     &[key, value, &batch.slots, &self.parameters[0], &self.parameters[1]],
@@ -400,7 +397,7 @@ impl TurboQuantPagedKv {
             .transform::<BF16, f32>(
                 query,
                 &self.parameters[0],
-                [&clumsy_turboquant_query::TYPED, &clumsy_turboquant_query_tiled::TYPED],
+                [&clumsy_rotate_query::TYPED, &clumsy_rotate_query_tf32::TYPED],
             )
             .await?;
         let vectors = self.capacity * self.heads as usize;
@@ -414,12 +411,12 @@ impl TurboQuantPagedKv {
         let knorm = norms.narrow(0, 0, vectors)?;
         let vnorm = norms.narrow(0, vectors, vectors)?;
         let inputs = [&key, &knorm, &self.parameters[0], &value, &vnorm, &self.parameters[1]];
-        let (basis, _) = flash_attention_from::<f32, Source>(
+        let (basis, _) = flash_attention_from::<f32, Basis>(
             &self.device,
             &inputs,
             |input| {
-                let source = |part: usize| -> Result<Source> {
-                    Ok(Source {
+                let source = |part: usize| -> Result<Basis> {
+                    Ok(Basis {
                         codes: Global::new(input[3 * part].dense()?),
                         norms: Global::new(input[3 * part + 1].dense()?),
                         centroids: Global::new(input[3 * part + 2].dense()?)
@@ -438,13 +435,12 @@ impl TurboQuantPagedKv {
             scale,
             window,
             false,
-            true,
         )
         .await?;
         self.transform::<f32, BF16>(
             &basis,
             &self.parameters[1],
-            [&clumsy_turboquant_output::TYPED, &clumsy_turboquant_output_tiled::TYPED],
+            [&clumsy_rotate_output::TYPED, &clumsy_rotate_output_tf32::TYPED],
         )
         .await
     }
@@ -459,16 +455,19 @@ impl TurboQuantPagedKv {
         let tiled = match &self.device {
             #[cfg(feature = "cuda")]
             Device::Cuda(device) => {
-                clumsy_kernels::nn::paged::turboquant::prefer_tiled_transform(
-                    input.numel() as u64,
-                    self.dim,
-                    device.gpu(),
-                ) && device.with_module(&MODULE, |runtime| {
-                    Ok(runtime
-                        .image_fact::<clumsy_kernels::gemm::DenseMma>()?
-                        .tf32
-                        .uses_matrix())
-                })?
+                use clumsy_compute::{
+                    nn::tile::projection,
+                    ops::NumericalPolicy,
+                };
+                let gpu = device.gpu();
+                matches!(NumericalPolicy::default(), NumericalPolicy::Fast)
+                    && gpu.compute_capability.0 >= 8
+                    && gpu.compute_unit_count > 0
+                    && projection::tiles((shape[0] * shape[1]) as u64, u64::from(self.dim))
+                        >= u64::from(gpu.compute_unit_count)
+                    && device.with_module(&MODULE, |runtime| {
+                        Ok(runtime.image_fact::<super::AttentionImage>()?.rotate)
+                    })?
             }
             _ => false,
         };

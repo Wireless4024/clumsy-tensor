@@ -43,7 +43,6 @@ and the packet's host bytes, written by `ShaderArg::encode`, in the next binding
 | `clumsy_fill_u32` | `FillArgs<u32>` | output 0, packet 1 |
 | `clumsy_{tanh,sigmoid,silu,powi,elu,erf,normcdf}_f32_contiguous` | `UnaryArgs<f32, P>` with `Tanh`, `Sigmoid`, `Silu`, `u32`, `f32`, `()`, `()` | input 0, output 1, packet 2 |
 | `clumsy_add_f32_contiguous` | `BinaryArgs<f32, f32, Add>` | LHS 0, RHS 1, output 2, packet 3 |
-| `clumsy_matmul_bf16_f32_inline` | `InlineMatmulArgs<BF16>` | LHS 0, RHS 1, output 2, packet 3 |
 | `clumsy_rmsnorm_{f32,bf16}_workgroup` | `RmsNormArgs<T, f32>` | source 0, weight 1, output 2, packet 3 |
 | `clumsy_sum_all_f32_inline` | `FullSumArgs<f32, InlineAxes>` | source 0, output 1, packet 2 |
 

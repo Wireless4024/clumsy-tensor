@@ -1,46 +1,39 @@
-//! Exercise scoped tuning and graph capture through the ordinary Tensor GEMM path.
+//! Dense selection and native graph replay with and without tuning scopes.
 #![cfg(any(feature = "cuda", feature = "hip"))]
-use clumsy_kernels::{
-    NN,
-    gemm::{
-        GemmImpl,
-        GemmKey,
-    },
-};
 use clumsy_tensor::{
+    BF16,
+    Cast,
+    CastImpl,
     Device,
+    F8E4M3FN,
+    F8E5M2,
+    F16,
+    Gemm,
+    NativeGraph,
     NativeGraphCapture,
     Result,
     Tensor,
+    TensorElement,
+    TensorMut,
     TuningLevel,
     do_tuning,
+    operation::linalg::gemm,
+    tuning::{
+        ModelProfile,
+        ProfileCounts,
+        ProfileFamily,
+    },
     without_tuning,
 };
 
 fn images() -> Result<Vec<clumsy_tensor::Image>> {
+    anyhow::ensure!(
+        std::env::var_os("CLUMSY_KERNEL_AUTOTUNE_CACHE_DIR").is_none_or(|path| path.is_empty()),
+        "unset CLUMSY_KERNEL_AUTOTUNE_CACHE_DIR: the search checks require a cold cache"
+    );
     let path = std::env::var_os("CLUMSY_GEMM_IMAGES")
         .ok_or_else(|| anyhow::anyhow!("set CLUMSY_GEMM_IMAGES to the exact NN artifacts under test"))?;
     clumsy_tensor::Image::from_directory(std::path::Path::new(&path))
-}
-fn key(m: u64, n: u64, k: u64) -> GemmKey {
-    GemmKey {
-        m,
-        n,
-        k,
-        lhs_strides: [k, 1],
-        rhs_strides: [n, 1],
-        aligned: [true; 3],
-    }
-}
-fn cache(device: &Device) -> Result<std::rc::Rc<std::cell::RefCell<clumsy_kernels::autotune::TuningCache<GemmImpl>>>> {
-    Ok(match device {
-        #[cfg(feature = "cuda")]
-        Device::Cuda(d) => d.module_tuning(&NN)?,
-        #[cfg(feature = "hip")]
-        Device::Hip(d) => d.module_tuning(&NN)?,
-        _ => unreachable!(),
-    }
-    .cache())
 }
 
 #[cfg(feature = "fastrace")]
@@ -60,229 +53,282 @@ fn tuning_counts() -> [u64; 10] {
     ]
 }
 
-#[expect(
-    clippy::await_holding_refcell_ref,
-    reason = "the intentionally borrowed tuning bucket must remain untouched by bypassed dispatch"
-)]
-async fn check_bypass(device: Device) -> Result<()> {
-    let (m, n, k) = (128, 128, 512);
-    let a = Tensor::from_slice_on(&vec![2f32; m * k], &[m, k], &device).await?;
-    let b = Tensor::from_slice_on(&vec![0.5f32; k * n], &[k, n], &device).await?;
+async fn capture(device: &Device, lhs: &Tensor, rhs: &Tensor, bias: Option<&Tensor>) -> Result<(Tensor, NativeGraph)> {
+    // Warm the image and workspace, but leave the requested tuning effort
+    // unsatisfied. A cache hit alone cannot prove capture prevents timing.
+    drop(without_tuning(|| lhs.matmul(rhs, bias)).await?);
     #[cfg(feature = "fastrace")]
-    let cold = tuning_counts();
-    let first = without_tuning(|| a.matmul(&b, None)).await?;
-    let mut frame = NativeGraphCapture::record(&device)?;
-    drop(without_tuning(|| a.matmul(&b, None)).await?);
-    // SAFETY: capture repeats the just-recorded operation on this exclusive
-    // stream; provisional outputs are neither published nor accessed elsewhere.
+    let before = tuning_counts();
+    let mut frame = NativeGraphCapture::record(device)?;
+    drop(lhs.matmul(rhs, bias).await?);
+    // SAFETY: repeat the same warmed product on the exclusive stream. No
+    // provisional output escapes the resource recording.
     unsafe { frame.begin_capture()? };
-    let captured = without_tuning(|| a.matmul(&b, None)).await;
+    let output = lhs.matmul(rhs, bias).await;
     let graph = frame.finish();
-    let captured = captured?;
-    let mut graph = graph?;
-    // SAFETY: both initialized inputs stay live and unchanged through replay.
-    unsafe { graph.launch()? };
     #[cfg(feature = "fastrace")]
-    assert_eq!(tuning_counts(), cold, "cold bypass must not enroll or enter tuning");
-    for output in [first, captured] {
-        assert!(
-            output
-                .to_device(&Device::Cpu)
-                .await?
-                .as_slice::<f32>()?
-                .iter()
-                .all(|&value| value == 512.)
+    assert_eq!(
+        &tuning_counts()[8..],
+        &before[8..],
+        "timing during recording or capture"
+    );
+    Ok((output?, graph?))
+}
+
+async fn replay<T: TensorElement + CastImpl<f32>>(device: &Device, [m, n, k]: [usize; 3]) -> Result<()>
+where
+    f32: CastImpl<T>,
+{
+    let mut values = vec![1f32.conv::<T>(); m * k];
+    let mut lhs = TensorMut::from_slice_on(&values, &[m, k], device).await?;
+    // Non-square transposed weights expose a mistaken row-major binding.
+    let weights: Vec<T> = (0..n * k).map(|i| (0.5 * (i / k % 5 + 1) as f32).conv()).collect();
+    let rhs = Tensor::from_slice_on(&weights, &[n, k], device)
+        .await?
+        .permute([1, 0])?;
+    let (output, mut graph) = capture(device, &lhs, &rhs, None).await?;
+    assert!(output.device().same_device(&device.as_ref()));
+    assert_eq!(output.shape(), [m, n]);
+
+    // Neither replay can pass by reading the provisional result or a stale input.
+    for scale in [3f32, -2.] {
+        values.fill(scale.conv());
+        lhs.set_slice(&values).await?;
+        // SAFETY: both addresses stay fixed. The upload completes before launch
+        // and the result is read back before the next mutation.
+        unsafe { graph.launch()? };
+        let host = output.to_device(&Device::Cpu).await?;
+        for (index, &value) in host.as_slice::<T>()?.iter().enumerate() {
+            let expected = scale * k as f32 * 0.5 * (index % n % 5 + 1) as f32;
+            assert_eq!(value.conv::<f32>(), expected, "{m}x{n}x{k} at {index}");
+        }
+    }
+    Ok(())
+}
+
+async fn replay_split(device: &Device) -> Result<()> {
+    use clumsy_compute::{
+        launch::Backend,
+        ops::NumericalPolicy,
+    };
+    use clumsy_kernels::{
+        NN,
+        nn::gemm::HalfImage,
+    };
+
+    let image = device.with_module(&NN, |rt| Ok(*rt.image_fact::<HalfImage>()?))?;
+    let vendor = match image.gpu.backend {
+        Backend::Cuda => cfg!(feature = "cublaslt"),
+        Backend::Hip => cfg!(feature = "hipblaslt"),
+    };
+    if vendor
+        || !matches!(NumericalPolicy::default(), NumericalPolicy::Fast)
+        || !image.split_bf16
+        || !image.split_packed_bf16_f32
+        || image.gpu.compute_unit_count < 2
+    {
+        return Ok(());
+    }
+    // A smaller BT product can legitimately prefer the streaming HIP
+    // vector reduction. Keep more than 16 outputs per CU for this split.
+    let (m, n, k) = (32, 32 * (1 + image.gpu.compute_unit_count as usize / 64), 4096);
+    let mut values = vec![BF16::from_f32(1.); m * k];
+    let mut lhs = TensorMut::from_slice_on(&values, &[m, k], device).await?;
+    let mut weights = vec![BF16::from_f32(0.); n * k];
+    // A direct product cancels the large terms, then adds one. A split
+    // loses that unit in the last plane. Column one still reads the input.
+    weights[0] = BF16::from_f32(-33554432.);
+    weights[k - 32] = BF16::from_f32(33554432.);
+    weights[k - 1] = BF16::from_f32(1.);
+    weights[k] = BF16::from_f32(1.);
+    weights[2 * k - 1] = BF16::from_f32(1. / 256.);
+    let rhs = Tensor::from_slice_on(&weights, &[n, k], device)
+        .await?
+        .permute([1, 0])?;
+    let bias = Tensor::from_slice_on(&vec![BF16::from_f32(1. / 256.); n], &[n], device).await?;
+    for bias in [None, Some(&bias)] {
+        let (output, mut graph) = capture(device, &lhs, &rhs, bias).await?;
+        let add = if bias.is_some() { 1. / 256. } else { 0. };
+        for scale in [-1., 1.] {
+            values.fill(BF16::from_f32(scale));
+            lhs.set_slice(&values).await?;
+            // SAFETY: all addresses stay fixed, mutations and readbacks
+            // are serialized with replay on the capture stream.
+            unsafe { graph.launch()? };
+            let host = output.to_device(&Device::Cpu).await?;
+            for row in host.as_slice::<BF16>()?.chunks_exact(n) {
+                assert_eq!(row[0].to_f32(), add, "expected the split, not the direct kernel");
+                assert_eq!(row[1], BF16::from_f32(scale * (1. + 1. / 256.) + add));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn search(device: &Device) -> Result<()> {
+    use clumsy_kernels::{
+        NN,
+        ProfileProvenance,
+        nn::gemm::HalfImage,
+    };
+
+    let image = device.with_module(&NN, |rt| Ok(*rt.image_fact::<HalfImage>()?))?;
+    let (m, n, k) = (32, 64, 1024);
+    let lhs = Tensor::from_slice_on(&vec![BF16::from_f32(1.); m * k], &[m, k], device).await?;
+    let fresh = Tensor::from_slice_on(&vec![BF16::from_f32(-2.); m * k], &[m, k], device).await?;
+    let rhs = Tensor::from_slice_on(&vec![BF16::from_f32(0.5); n * k], &[n, k], device)
+        .await?
+        .permute([1, 0])?;
+    let bias = Tensor::from_slice_on(&vec![BF16::from_f32(8.); n], &[n], device).await?;
+    let profile = ModelProfile::new();
+    let context = profile.context().child("dense");
+    let run = || lhs.matmul(&rhs, None);
+    #[cfg(feature = "fastrace")]
+    let before = tuning_counts();
+    let cold = context
+        .scope(|| do_tuning(TuningLevel::Parameters, || without_tuning(run)))
+        .await?;
+    assert!(profile.report().groups.is_empty());
+    #[cfg(feature = "fastrace")]
+    assert_eq!(tuning_counts(), before);
+
+    let heuristic = context.scope(run).await?;
+    #[cfg(feature = "fastrace")]
+    let ranked = tuning_counts();
+    #[cfg(feature = "fastrace")]
+    assert_eq!(&ranked[8..], &before[8..]);
+    let plans = context.scope(|| do_tuning(TuningLevel::Plans, run)).await?;
+    #[cfg(feature = "fastrace")]
+    let short = tuning_counts();
+    let full = context.scope(|| do_tuning(TuningLevel::Parameters, run)).await?;
+    #[cfg(feature = "fastrace")]
+    let searched = tuning_counts();
+    let rebind = || fresh.matmul(&rhs, None);
+    let hit = context.scope(rebind).await?;
+    let again = context.scope(|| do_tuning(TuningLevel::Parameters, rebind)).await?;
+    let vendor = match image.gpu.backend {
+        clumsy_compute::launch::Backend::Cuda => cfg!(feature = "cublaslt"),
+        clumsy_compute::launch::Backend::Hip => cfg!(feature = "hipblaslt"),
+    };
+    if !vendor {
+        let report = profile.report();
+        let product = &report.groups[0].families[0];
+        assert_eq!(product.family, ProfileFamily::Matmul);
+        assert_eq!(
+            product.counts,
+            ProfileCounts {
+                heuristic: 1,
+                measured: 2,
+                exact_cache: 2,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            product.last,
+            Some(ProfileProvenance::ExactCache {
+                searched_level: TuningLevel::Parameters
+            })
+        );
+        #[cfg(feature = "fastrace")]
+        {
+            let warm = tuning_counts();
+            assert!(short[9] > ranked[9]);
+            if image.packed_bf16 {
+                assert!(searched[9] - short[9] > short[9] - ranked[9]);
+            }
+            assert_eq!(&warm[..2], &searched[..2], "warm owner repeated discovery");
+            assert_eq!(&warm[3..], &searched[3..], "hit rebuilt the menu or timed");
+            eprintln!(
+                "BF16 timed batches: Plans={} Parameters={} warm={}",
+                short[9] - ranked[9],
+                searched[9] - short[9],
+                warm[9] - searched[9]
+            );
+        }
+    }
+    let biased = context
+        .scope(|| do_tuning(TuningLevel::Parameters, || lhs.matmul(&rhs, Some(&bias))))
+        .await?;
+    if !vendor {
+        assert_eq!(
+            profile.report().groups[0].families[0].counts.measured,
+            3,
+            "bias must not inherit the plain winner"
         );
     }
-    drop(graph);
+    for (output, value) in [
+        (cold, 512.),
+        (heuristic, 512.),
+        (plans, 512.),
+        (full, 512.),
+        (hit, -1024.),
+        (again, -1024.),
+        (biased, 520.),
+    ] {
+        let host = output.to_device(&Device::Cpu).await?;
+        assert!(host.as_slice::<BF16>()?.iter().all(|x| x.to_f32() == value));
+    }
+    Ok(())
+}
 
-    let choices = cache(&device)?;
-    choices.borrow_mut().clear();
-    drop(do_tuning(TuningLevel::Plans, || a.matmul(&b, None)).await?);
-    let shape = key(m as u64, n as u64, k as u64);
-    let record = *choices.borrow().get(&shape).unwrap();
-    assert_eq!(record.searched_level, TuningLevel::Plans);
-    // Holding this mutable borrow proves bypass does not touch the owner's
-    // already-enrolled bucket, even within a surrounding higher-effort scope.
-    let held = choices.borrow_mut();
+async fn precision<T: TensorElement + CastImpl<f32>>(device: &Device, half_sums: bool) -> Result<()>
+where
+    f32: CastImpl<T>,
+{
+    // Complete panels admit the raw FP8 128×128 tile with F32 sums in both orders.
+    // Alternating columns distinguish the two layouts even on a square.
+    let (m, n, k) = (128, 128, 128);
+    let a = Tensor::from_slice_on(&vec![0.5f32.conv::<T>(); m * k], &[m, k], device).await?;
+    let values = [1f32.conv::<T>(), (-1f32).conv::<T>()].repeat(k * n / 2);
+    let b = Tensor::from_slice_on(&values, &[k, n], device).await?;
+    let op = Gemm {
+        reduced_precision: true,
+        reduced_accumulator_precision: half_sums,
+    };
+    let bt = b.permute([1, 0])?;
+    for (rhs, pair) in [(&b, [64., -64.]), (&bt, [0., 0.])] {
+        let output = gemm(&a, rhs, op).await?.to_device(&Device::Cpu).await?;
+        for (i, &value) in output.as_slice::<T>()?.iter().enumerate() {
+            assert_eq!(value.conv::<f32>(), pair[i % 2], "{:?} at {i}", T::DTYPE);
+        }
+    }
+    Ok(())
+}
+
+async fn check(device: Device) -> Result<()> {
     #[cfg(feature = "fastrace")]
-    let warm = tuning_counts();
-    let output = do_tuning(TuningLevel::Parameters, || without_tuning(|| a.matmul(&b, None))).await?;
+    let before = tuning_counts();
+    do_tuning(TuningLevel::Parameters, || async {
+        without_tuning(|| replay::<f32>(&device, [65, 97, 33])).await?;
+        replay::<f32>(&device, [128, 256, 48]).await?;
+        without_tuning(|| replay_split(&device)).await
+    })
+    .await?;
     #[cfg(feature = "fastrace")]
-    assert_eq!(tuning_counts(), warm, "warm bypass must not inspect tuning state");
-    assert_eq!(held.get(&shape), Some(&record));
-    drop(held);
-    assert!(
-        output
-            .to_device(&Device::Cpu)
-            .await?
-            .as_slice::<f32>()?
-            .iter()
-            .all(|&value| value == 512.)
-    );
+    assert_eq!(tuning_counts(), before, "full F32 and bypass must skip tuning");
+    search(&device).await?;
+    do_tuning(TuningLevel::Parameters, || async {
+        replay::<BF16>(&device, [63, 128, 256]).await?;
+        precision::<F16>(&device, false).await?;
+        precision::<F16>(&device, true).await?;
+        precision::<F8E4M3FN>(&device, false).await?;
+        precision::<F8E5M2>(&device, true).await?;
+        precision::<f32>(&device, false).await
+    })
+    .await?;
     device.synchronize().await
 }
 
 #[cfg(feature = "cuda")]
 #[clumsy_compute_macros::test]
-#[ignore = "requires CUDA and current NN images in CLUMSY_GEMM_IMAGES"]
-async fn cuda_explicit_bypass_skips_enrollment_and_survives_capture() -> Result<()> {
-    check_bypass(Device::cuda_with_images(0, images()?)?).await
+#[ignore = "requires CUDA and the NN image in CLUMSY_GEMM_IMAGES"]
+async fn cuda_dense_selection_and_capture() -> Result<()> {
+    check(Device::cuda_with_images(0, images()?)?).await
 }
 
 #[cfg(feature = "hip")]
 #[clumsy_compute_macros::test]
-#[ignore = "requires HIP and current NN images in CLUMSY_GEMM_IMAGES"]
-async fn hip_explicit_bypass_skips_enrollment_and_survives_capture() -> Result<()> {
-    check_bypass(Device::hip_with_images(0, images()?)?).await
-}
-
-async fn check(device: Device, reload: Device) -> Result<()> {
-    let choices = cache(&device)?;
-    choices.borrow_mut().clear();
-    // A non-square weight view exposes a mistaken row-major read; the odd
-    // dimensions also exercise all three partial tile edges.
-    for (m, n, k, expected) in [
-        (16, 97, 33, GemmImpl::Reference),
-        (65, 97, 33, GemmImpl::Shared64),
-        (128, 256, 48, GemmImpl::Direct),
-    ] {
-        let weights: Vec<_> = (0..n * k).map(|i| (i / k) as f32).collect();
-        let b = Tensor::from_slice_on(&weights, &[n, k], &device)
-            .await?
-            .permute([1, 0])?;
-        let a = Tensor::from_slice_on(&vec![1f32; m * k], &[m, k], &device).await?;
-        let output = a.matmul(&b, None).await?.to_device(&Device::Cpu).await?;
-        assert!(
-            output
-                .as_slice::<f32>()?
-                .iter()
-                .enumerate()
-                .all(|(i, &x)| x == ((i % n) * k) as f32)
-        );
-        let mut transposed = key(m as u64, n as u64, k as u64);
-        transposed.rhs_strides = [1, k as u64];
-        assert_eq!(choices.borrow().get(&transposed).unwrap().parameters, expected);
-    }
-    let (m, n, k) = (128, 128, 512);
-    let shape = key(m as u64, n as u64, k as u64);
-    let run = |x: f32| {
-        let device = &device;
-        async move {
-            let a = Tensor::from_slice_on(&vec![x; m * k], &[m, k], device).await?;
-            let b = Tensor::from_slice_on(&vec![0.5f32; k * n], &[k, n], device).await?;
-            a.matmul(&b, None).await
-        }
-    };
-    let first = run(1.).await?;
-    assert_eq!(
-        choices.borrow().get(&shape).unwrap().searched_level,
-        TuningLevel::Heuristic
-    );
-    #[cfg(feature = "fastrace")]
-    let discovery = clumsy_kernels::profiling::discovery_counters();
-    let second = do_tuning(TuningLevel::Plans, || run(3.)).await?;
-    #[cfg(feature = "fastrace")]
-    {
-        let after = clumsy_kernels::profiling::discovery_counters();
-        assert_eq!(
-            (after.tuning_module_lookups, after.tuning_family_lookups),
-            (discovery.tuning_module_lookups, discovery.tuning_family_lookups),
-            "the initialized owner must retain its typed tuning bucket"
-        );
-    }
-    let tuned = *choices.borrow().get(&shape).unwrap();
-    assert_eq!(tuned.searched_level, TuningLevel::Plans);
-    for (value, expected) in [(first, 256.), (second, 768.)] {
-        assert!(
-            value
-                .to_device(&Device::Cpu)
-                .await?
-                .as_slice::<f32>()?
-                .iter()
-                .all(|&x| x == expected)
-        );
-    }
-    // A new context loading identical NN bytes gets the same plans, not old pointers.
-    let reloaded = cache(&reload)?;
-    assert_eq!(reloaded.borrow().get(&shape), Some(&tuned));
-    for rows in [m, m + 1] {
-        let a = Tensor::from_slice_on(&vec![5f32; rows * k], &[rows, k], &reload).await?;
-        let b = Tensor::from_slice_on(&vec![0.5f32; k * n], &[k, n], &reload).await?;
-        let mut frame = NativeGraphCapture::record(&reload)?;
-        // An enclosing higher effort must not add trials even on a cold shape.
-        drop(do_tuning(TuningLevel::Parameters, || a.matmul(&b, None)).await?);
-        if rows != m {
-            reloaded.borrow_mut().clear();
-        } // Force a miss during capture itself.
-        unsafe {
-            frame.begin_capture()?;
-        }
-        let result = do_tuning(TuningLevel::Parameters, || a.matmul(&b, None)).await;
-        let graph = frame.finish();
-        let output = result?;
-        let mut graph = graph?;
-        unsafe {
-            graph.launch()?;
-        }
-        assert!(
-            output
-                .to_device(&Device::Cpu)
-                .await?
-                .as_slice::<f32>()?
-                .iter()
-                .all(|&x| x == 1280.)
-        );
-        let record = *reloaded.borrow().get(&key(rows as u64, n as u64, k as u64)).unwrap();
-        if rows == m {
-            assert_eq!(record, tuned);
-        } else {
-            assert_eq!(record.searched_level, TuningLevel::Heuristic);
-        }
-    }
-    Ok(())
-}
-#[cfg(feature = "cuda")]
-#[clumsy_compute_macros::test]
-#[ignore = "requires CUDA and the current NN artifact"]
-async fn cuda_scoped_tuning_and_capture() -> Result<()> {
-    check(
-        Device::cuda_with_images(0, images()?)?,
-        Device::cuda_with_images(0, images()?)?,
-    )
-    .await
-}
-#[cfg(feature = "hip")]
-#[clumsy_compute_macros::test]
-#[ignore = "requires HIP and the current NN artifact"]
-async fn hip_scoped_tuning_and_capture() -> Result<()> {
-    check(
-        Device::hip_with_images(0, images()?)?,
-        Device::hip_with_images(0, images()?)?,
-    )
-    .await
-}
-
-/// Run twice with the same empty-then-populated cache: effort 2, then effort 0.
-#[cfg(feature = "cuda")]
-#[clumsy_compute_macros::test]
-#[ignore = "requires CUDA, NN images, CLUMSY_KERNEL_AUTOTUNE_CACHE_DIR and explicit effort 2 or 0"]
-async fn cuda_persistent_winner() -> Result<()> {
-    let level = TuningLevel::from_env()?.expect("set tuning effort");
-    assert!(matches!(level, TuningLevel::Parameters | TuningLevel::Heuristic));
-    let device = Device::cuda_with_images(0, images()?)?;
-    let a = Tensor::from_slice_on(&[2f32; 64 * 128], &[64, 128], &device).await?;
-    let b = Tensor::from_slice_on(&[0.5f32; 128 * 128], &[128, 128], &device).await?;
-    let c = do_tuning(level, || a.matmul(&b, None)).await?;
-    assert!(
-        c.to_device(&Device::Cpu)
-            .await?
-            .as_slice::<f32>()?
-            .iter()
-            .all(|&x| x == 128.)
-    );
-    let record = *cache(&device)?.borrow().get(&key(64, 128, 128)).unwrap();
-    assert_eq!(record.searched_level, TuningLevel::Parameters);
-    println!("requested={level:?} record={record:?}");
-    Ok(())
+#[ignore = "requires HIP and the NN image in CLUMSY_GEMM_IMAGES"]
+async fn hip_dense_selection_and_capture() -> Result<()> {
+    check(Device::hip_with_images(0, images()?)?).await
 }

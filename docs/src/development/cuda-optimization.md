@@ -32,10 +32,9 @@ It checks identical packed bytes before measuring the two pack kernels.
    Rebuild only the affected family during iteration; an old embedded image is
    not evidence for a source change.
 3. Inspect the production launch before selecting a profiler kernel filter.
-   In the saved short D64 BF16 attention case, CUDA selects
-   `clumsy_bf16_d64_n128_native`, while HIP selects `clumsy_bf16_d64_n64_native`.
-   The selection owner is `clumsy-tensor/src/paged.rs`; matching a name from the
-   other backend can miss the entry that actually executes.
+   For BF16 attention, `Forward::entry()` in `clumsy-kernels/nn/src/flash/forward.rs`
+   selects the key panel width from the head dimension and mask. Include the
+   combine entry when measuring a split forward.
 4. Match the timing boundary, including required packing, append or combine work.
    A main-kernel capture explains that entry, not necessarily the entire
    operation. Host annotation intervals alone are not device execution times.
@@ -69,9 +68,9 @@ a reason for speculative source changes or repeated timing runs.
 
 A smaller KV cache can still spend more time decoding its shared tiles. Profile
 the compiled storage specialization as well as the common matrix body. The
-[Q8 adapter](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/nn/src/paged/q8.rs) and
-[TurboQuant adapter](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/nn/src/paged/turboquant.rs) each
-stage eight BF16 coordinates into one sixteen-byte shared segment.
+[Q8 adapter](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/nn/src/cache/q8.rs) and
+[TurboQuant adapter](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/nn/src/cache/turboquant.rs)
+decode their own formats before BF16 attention.
 
 A scalar decoder interface can repeat block preparation for every coordinate.
 Check the emitted scale loads, conversions and block-address calculations before
@@ -114,21 +113,20 @@ At width 128, those F32 loads are 512 bytes apart. High L1 hit rates do not
 remove the cost of processing many separate requests. Inspect per-PC sectors
 and requests before attributing the gap to arithmetic or register spills.
 
-The [TurboQuant rotation worker](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/nn/src/paged/turboquant/rotation.rs)
-stages consecutive physical matrix elements into swizzled shared tiles and
-reuses them through the existing Compact TF32 atom. Query preserves physical
-`[N,K]` staging for the contiguous-K matrix load; inverse rotation stages
-`[K,N]`. The shared layout and its byte pitch belong together: doubling a panel
-pitch without changing its swizzle can introduce bank conflicts. An LDSM
-instruction can also require several *ideal* wavefronts; compare actual with
-ideal counts before calling its displayed N-way value a conflict.
+The [TurboQuant rotation worker](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/nn/src/cache/turboquant.rs)
+uses the [projection tile](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/nn/tile/projection.rs)
+to stage 16-wide input and rotation panels for 32×32 output tiles. Query and
+inverse rotations read the rotation matrix in opposite orders. The TF32 atom
+owns both shared layouts. An LDSM instruction can require several *ideal*
+wavefronts; compare actual with ideal counts before calling its displayed
+N-way value a conflict.
 
 Keep scalar and matrix implementations in separate entries when they need
 different register budgets. A uniform branch inside a large matrix kernel
 still gives the scalar path that kernel's static register allocation. The
-[selection helper](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/nn/src/paged/turboquant.rs)
-uses numerical policy, instruction capability and available tile parallelism;
-the Tensor caller also checks the selected image's native TF32 capability.
+[Tensor caller](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/src/paged/turboquant.rs)
+checks numerical policy, GPU capability, available tile parallelism and the
+presence of both TF32 rotation entries in the loaded image.
 The tiled entry retains masked rows, columns and K tails, arbitrary input
 strides, and the original output conversion boundary.
 
@@ -142,9 +140,9 @@ floating-point operand conversion.
 
 Register limits should target an actual residency threshold. On a device with
 65,536 registers per SM, four 128-thread blocks fit at 128 registers per thread;
-144 allocated registers permit only three. The tiled rotation entries use
-`max_threads=128, min_blocks=4`, which the artifact layer turns into CUDA
-launch bounds. This is per-entry guidance, not a global assembler cap. A few
+144 allocated registers permit only three. Launch bounds such as
+`max_threads=128, min_blocks=4` guide the compiler for one entry, not the
+entire image. A few
 setup-to-epilogue spills can be worthwhile if they improve occupancy; inspect
 where local accesses execute and measure the result. A decode grid containing
 only a few CTAs cannot benefit from raising the resident-block limit.
@@ -188,9 +186,8 @@ For shared matrix loads, inspect where fragment offsets are applied relative to
 shared-to-generic address conversion. The order changes the expressions seen by
 LLVM and ptxas. A separate integer offset and conversion for every fragment can
 hide common bases. A read-only pointer view of the shared base before mapping
-fragment offsets can expose lane bases with immediate displacements; the
-[BF16 backward key loads](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/nn/src/paged/flash/bf16_backward.rs)
-use this representation. Prove the lane/swizzle map and preserve the memory
+fragment offsets can expose lane bases with immediate displacements. Prove the
+lane/swizzle map and preserve the memory
 access contract before changing that boundary. Generic pointer arithmetic can
 also widen, so inspect both PTX and the executed SASS rather than assuming the
 pointer view is faster.
@@ -291,8 +288,8 @@ single kernel's tuning result does not qualify a default for every family.
 
 ## Lessons from shared attention
 
-- Keep loop-unrolling policy independent of inlining. The shared
-  `MatrixEngine::for_each` / `for_each_mut` traversal policy does not require
+- Keep loop-unrolling policy independent of inlining. A shared
+  `const UNROLL: bool` traversal policy does not require
   outlining the implementation or its callback adapters. AMD's PV loop can stay
   rolled while CUDA retains full unrolling, without duplicating the algorithm.
 - An AMD storage fix need not improve CUDA. Check its effect when CUDA hardware

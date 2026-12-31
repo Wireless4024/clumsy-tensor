@@ -32,7 +32,7 @@ uses `Variant::new(BackendKey::CUDA).with_ptx(...).with_symbols(...)`; a HIP
 variant uses `BackendKey::HIP` and `with_hsaco(...)`. Each selected CUDA kernel
 family has its own PTX, including [GGML](ggml/README.md).
 Compute's bare `Kernel` identifies an export and its erased host function.
-See [nn/README.md](nn/README.md) for the F32/F64 matmul contract, and [optim/README.md](optim/README.md)
+See [nn/README.md](nn/README.md) for the remaining NN entries, and [optim/README.md](optim/README.md)
 for the F32 AdamW update contract. [reduce/README.md](reduce/README.md) describes
 the shared F32/F64 reduction contract. [indexing/README.md](indexing/README.md)
 describes checked axis selection and how duplicate updates are applied.
@@ -169,7 +169,8 @@ a compatibility/executable namespace and a typed `Measurement<I>` adapter.
 `TuningCache<I>` keeps one `{searched_level, parameters}` record per exact
 operation signature in that namespace on this thread. A deeper request includes
 the incumbent in its search; equal or lower requests rebind it without measurement.
-The cache retains no invocation pointers or scratch. Binary maps, GEMM and
+The cache retains no invocation pointers or scratch. Binary maps,
+[dense matrix modes](../docs/src/kernels/autotune.md#dense-matrix-products) and
 packed GGML use concrete CUDA/HIP event adapters; Tensor's `do_tuning` scope
 opts a forward into measurement.
 `without_tuning` calls the family heuristic directly, before tuning setup, and
@@ -184,9 +185,9 @@ the retained typed bucket and remain separate from exact-winner disk records.
 `ModuleRuntime` borrows a module registry and its stream, binding one module for
 planning, submission and optionally tuning. Tensor's `device.with_module(&BINARY,
 |rt| ...)` lets an operation pass its `TypedKernel<A, W>`, arguments and work to
-`rt.plan` or `rt.launch` without matching CUDA and HIP. GEMM uses
-`rt.execute_tuned::<GemmImpl>(&cache, args, TuningOptions::new(level))` with `NN`; the typed bucket
-comes from `module_tuning(&NN)?.cache::<GemmImpl>()`. Tensor retains that bucket
+`rt.plan` or `rt.launch` without matching CUDA and HIP. A tuned family calls
+`rt.execute_tuned::<I>(&cache, args, TuningOptions::new(level))`; its typed bucket
+comes from `module_tuning(&MODULE)?.cache::<I>()`. Tensor retains that bucket
 once per execution owner. A candidate's preparation binds the current buffers
 and resolves its entries; repeated candidate execution retains those handles.
 Plain launches do not invoke the tuner.
@@ -209,17 +210,12 @@ borrowed value cached by reader type with that image. `ImageReader` exposes the
 retained bytes, selected wave/device facts, format sections and actual export
 presence. Successful absence is cached too; errors retain their context and can
 be retried. Aliases sharing an executable share its facts, so the logical module
-name is only diagnostic context. `gemm::DenseMma` projects the manifest's dense
-implementation modes, and `packed_ggml::NativeI8Mmq` projects its integer ABI.
-HIP validates the common manifest and caches both projections before native
-load or supplied-byte transfer, including builds without host GGML recipes.
-CUDA reads the same facts lazily; dense ALU selection remains independent of
-image loading. Automatic MMA selection requires a matrix implementation for
-the requested input/accumulator mode, then checks the actual typed entry and
-its launch plan. A newer GPU cannot turn a software atom in an older image
-into a native candidate. FP8 modes using an F32 instruction with an F16 round
-at each atom boundary remain eligible. On HIP, F16/F32 additionally uses only
-the typed single-stage worker; another F16 entry cannot substitute for it.
+name is only diagnostic context. `packed_ggml::NativeI8Mmq` projects the
+manifest's integer ABI. HIP validates the common manifest and caches that
+projection before native load or supplied-byte transfer, including builds
+without host GGML recipes. CUDA reads the same facts lazily. The manifest's
+dense matrix-mode bytes remain in the version 1 wire format; nothing reads them
+until the [dense GEMM rebuild](../docs/src/kernels/alu-gemm.md).
 
 `ImageReader::manifest()` exposes the common compile record. Each loaded image
 caches one successful decode, including absence, independently of its family
@@ -227,10 +223,8 @@ readers; errors leave that cache uninitialized. CUDA reads the actual retained
 cubin or JIT input lazily. HIP validates a present record against the code
 object's processor and wave before binding or transferring supplied storage.
 Foreign images may omit the record; malformed or unsupported records are errors.
-An absent record conservatively disables automatic dense MMA and integer MMQ.
-Dense and integer capability facts share this record; they have no separate
-ELF notes or marker kernels. Atom implementation facts come from the same
-compile gates as their instruction bodies.
+An absent record conservatively disables integer MMQ. Capability facts live in
+this record; they have no separate ELF notes or marker kernels.
 
 For repeated native submission, `Modules::resolve(&module, &kernel)` returns a
 typed `Entry<B, A, W>`. `plan_resolved` and `launch_resolved` use that
@@ -241,9 +235,8 @@ cannot use them even on the same GPU. Planning still uses current arguments,
 work and resources. CUDA shared-memory limit updates reach existing handles,
 and HIP handles keep the selected code object's wave width. Name-based launch
 remains the convenient resolving API.
-See [GEMM selection](../docs/src/kernels/alu-gemm.md) for opt-in disk caching
-(`CLUMSY_KERNEL_AUTOTUNE_CACHE_DIR`), debug timing summaries, first-use cost,
-numerical policy, workspace and current HIP eligibility limits.
+See [shared autotuning](../docs/src/kernels/autotune.md) for opt-in disk caching
+(`CLUMSY_KERNEL_AUTOTUNE_CACHE_DIR`), debug timing summaries and first-use cost.
 
 Raw arguments do not own data. Tensor's native adapters retain driver access guards
 through submission and allocation owners through an ordered free. The loaded

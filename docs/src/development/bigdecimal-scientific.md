@@ -773,12 +773,11 @@ The decimal row-max entries are host-only. No decimal-softmax performance claim
 is made.
 ## Portable GEMM contract
 
-`Tensor::matmul` and `linalg::gemm` use host decimal entries backed by the shared
-scalar worker. `clumsy-compute/src/nn/gemm/decimal.rs` reuses the dense traversal's
-batch broadcasting, matrix strides and empty-output behavior. Each logical
-worker computes one output dot product. It does not convert operands through a
-binary float or require a vendor BLAS/MMA implementation. Binary reduced-precision
-`Gemm` flags do not change decimal arithmetic.
+The [CPU decimal entries](../kernels/alu-gemm.md#decimal-on-cpu) use the
+shared dense worker for batch broadcasting, matrix strides and empty outputs.
+`clumsy_compute::nn::tile::Decimal` computes one dot product per logical
+worker, including the final conversion. It uses neither binary floats nor
+vendor BLAS/MMA. Binary `Gemm` flags do not change decimal arithmetic.
 
 | Stored input/output | Local working value | Working digits | Output digits |
 | --- | --- | --- | --- |
@@ -797,18 +796,19 @@ rounded exact dot product.
 The local I64 scale permits products whose scales exceed I32 to cancel before
 the final store. Finalization checks the coefficient and I32 scale, including
 exact re-expression at `i32::MIN` when possible. A final result outside the
-stored context remains an arithmetic failure. K=0 returns zero without reading
-inputs; zero output extents preserve the prepared shape.
+stored context is an arithmetic failure: a panic cannot unwind through the
+CPU kernel ABI. K=0 returns zero without reading inputs or batch metadata;
+empty outputs touch no pointers.
 
 GEMM and sums use `BigDecimal::load_widened_parts` and `round_then_narrow`.
 Elementary certification uses `narrow_then_round`: its coefficient must fit even
 before rounding. Reduction accumulation remains at its own
 6/30-limb precision and I32 scale; it does not acquire GEMM's wider policy.
 
-Decimal matmul keeps same-width cotangents and uses the existing graph-capable
+The Tensor contract for decimal matmul keeps same-width cotangents and the graph-capable
 matrix rule. Its VJP is `G @ Bᵀ` and `Aᵀ @ G`, reduced to the original broadcast
 shapes; JVP is `dA @ B + A @ dB`; Taylor uses matrix Cauchy convolution.
-The test `big_decimal_gemm.rs` checks both input adjoints, actual retained seeds,
+`clumsy-tensor/tests/big_decimal_gemm.rs` checks both input adjoints, actual retained seeds,
 strided/broadcast inputs, empty axes, Hessians, HVPs, and third-order Taylor/jet
 against independent matrix-polynomial formulas with sub-F64 decimal tails.
 

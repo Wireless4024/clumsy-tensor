@@ -89,9 +89,8 @@ per load. If you already have layers, `seq().add(hidden).add(output)` builds
 the same `Sequential` directly, without a recipe.
 
 `with_activation` applies GELU after bias and any LoRA update. The default is
-identity. An untracked dense F32/F64 CPU projection can compute the activation
-before storing its output. Other paths use the ordinary operations, including
-when recording gradients or capturing a graph. `Sequential` runs the layers you
+identity. The activation uses the same operation in ordinary execution, when
+recording gradients and during graph capture. `Sequential` runs the layers you
 give it; a separately added activation stays a separate layer.
 
 `linear` and `LinearConfig` look up `[out, in]` weights by default. For a

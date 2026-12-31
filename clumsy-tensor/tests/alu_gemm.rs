@@ -68,7 +68,7 @@ async fn cpu_fp32_meets_fp64_error_budget() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires NVIDIA NN CUDA artifact with the FP32 ALU GEMM entry"]
 async fn cuda_alu_gemm_meets_fp64_error_budget() -> Result<()> {
-    let device = Device::cuda(0)?;
+    let device = clumsy_tensor::DeviceSelector::Cuda(0).open_with_env_images()?;
     for (m, n, k) in [
         (4, 32, 32),
         (8, 32, 64),
@@ -164,7 +164,7 @@ async fn validate_sampled(device: &Device, m: usize, n: usize, k: usize) -> Resu
 #[clumsy_compute_macros::test]
 #[ignore = "requires SM80+ and the split-K/large NN CUDA artifacts"]
 async fn cuda_large_selected_fragment_meets_fp64_error_budget() -> Result<()> {
-    let gpu = Device::cuda(0)?;
+    let gpu = clumsy_tensor::DeviceSelector::Cuda(0).open_with_env_images()?;
     for (m, n, k) in [
         (128, 128, 4096),
         (128, 1024, 512),
@@ -198,12 +198,9 @@ async fn cuda_large_selected_fragment_meets_fp64_error_budget() -> Result<()> {
 
 #[cfg(feature = "cuda")]
 #[clumsy_compute_macros::test]
-#[ignore = "requires SM80+ with the direct-A and shared FMA NN CUDA artifacts"]
-async fn cuda_large_direct_a_unaligned_view_uses_safe_fallback() -> Result<()> {
-    // Both direct-A kernels require 128-bit-aligned input source vectors.
-    // A one-element-offset view in the long-K overlap regime must instead
-    // select the scalar-load tiled fallback, never issue a misaligned load.
-    let device = Device::cuda(0)?;
+#[ignore = "requires the current NN CUDA image"]
+async fn cuda_large_unaligned_view_preserves_the_fp64_error_budget() -> Result<()> {
+    let device = clumsy_tensor::DeviceSelector::Cuda(0).open_with_env_images()?;
     let (m, n, k) = (1024usize, 3072usize, 2048usize);
     let a = (0..m * k + 1)
         .map(|i| ((i * 31 + 17) % 251) as f32 / 1009. - 0.12)
@@ -247,113 +244,4 @@ async fn cuda_large_direct_a_unaligned_view_uses_safe_fallback() -> Result<()> {
     }
     println!("LARGE_UNALIGNED_FALLBACK_FP64_PASS M={m} N={n} K={k} samples=64 max_abs={max_abs:.9e}");
     device.synchronize().await
-}
-
-#[cfg(feature = "cuda")]
-#[clumsy_compute_macros::test]
-#[ignore = "requires SM80+ CUDA NN cubin with fused last-CTA split-K"]
-async fn cuda_fused_splitk_last_arrival_reuses_counters_safely() -> Result<()> {
-    use clumsy_compute::memory::Global;
-    use clumsy_kernels::nn::matmul::fused::{
-        SplitKFusedArgs,
-        clumsy_gemm_alu_splitk_fused_vec4_unroll8_f32,
-    };
-    use clumsy_tensor::{
-        CudaAllocation,
-        CudaDevice,
-    };
-    let gpu = CudaDevice::new(0)?;
-    for (m, n, k, parts) in [
-        (512usize, 256usize, 1024usize, 8usize),
-        (2048, 256, 2048, 8),
-        (256, 512, 1024, 4),
-    ] {
-        let a = (0..m * k)
-            .map(|i| ((i * 31 + 17) % 251) as f32 / 1009. - 0.12)
-            .collect::<Vec<_>>();
-        let b = (0..k * n)
-            .map(|i| ((i * 37 + 9) % 271) as f32 / 1031. - 0.13)
-            .collect::<Vec<_>>();
-        let aa = CudaAllocation::copy(
-            unsafe { core::slice::from_raw_parts(a.as_ptr().cast(), a.len() * 4) },
-            &gpu,
-        )?;
-        let bb = CudaAllocation::copy(
-            unsafe { core::slice::from_raw_parts(b.as_ptr().cast(), b.len() * 4) },
-            &gpu,
-        )?;
-        let elements = m * n;
-        let counters = (m / 64) * (n / 128);
-        let partial_bytes = parts * elements * 4;
-        let mut scratch = CudaAllocation::new(partial_bytes + counters * 4, &gpu)?;
-        let mut output = CudaAllocation::new(elements * 4, &gpu)?;
-        for repeat in 0..48usize {
-            {
-                let (pa, _a) = aa.read();
-                let (pb, _b) = bb.read();
-                let (pp, _scratch) = scratch.write();
-                let (pc, _output) = output.write();
-                let flags = pp + partial_bytes as u64;
-                // Even when reused scratch carries arbitrary previous data, every
-                // invocation has a fresh, stream-ordered all-zero counter state.
-                if repeat % 5 == 0 {
-                    unsafe {
-                        gpu.stream().memset_d32(flags, u32::MAX, counters)?;
-                    }
-                }
-                unsafe {
-                    gpu.stream().memset_d32(flags, 0, counters)?;
-                }
-                let args = SplitKFusedArgs {
-                    lhs: Global::new(pa as *const f32),
-                    rhs: Global::new(pb as *const f32),
-                    partial: Global::new_mut(pp as *mut f32),
-                    m: m as u64,
-                    n: n as u64,
-                    k: k as u64,
-                    partitions: parts as u64,
-                    output: Global::new_mut(pc as *mut f32),
-                    completed: Global::new_mut(flags as *mut u32),
-                };
-                unsafe {
-                    gpu.launch(
-                        &clumsy_kernels::NN,
-                        &clumsy_gemm_alu_splitk_fused_vec4_unroll8_f32::TYPED,
-                        &args,
-                        &(),
-                    )?;
-                }
-            }
-            if repeat % 12 == 11 {
-                let host = unsafe { output.download().await? };
-                let found = unsafe { host.slice::<f32>() };
-                assert!(found.iter().all(|v| v.is_finite()));
-                let mut max_abs = 0f64;
-                for sample in 0..128usize {
-                    let index = sample * 104729 % elements;
-                    let row = index / n;
-                    let col = index % n;
-                    let mut oracle = 0f64;
-                    let mut sum_abs = 0f64;
-                    for p in 0..k {
-                        let product = (a[row * k + p] as f64) * (b[p * n + col] as f64);
-                        oracle += product;
-                        sum_abs += product.abs();
-                    }
-                    let err = ((found[index] as f64) - oracle).abs();
-                    let tol = 2.5e-6 + 2.5e-6 * (oracle.abs() + sum_abs);
-                    max_abs = max_abs.max(err);
-                    assert!(
-                        err <= tol,
-                        "fused split-K failed after {repeat} launches at ({row},{col}): {err} > {tol}"
-                    );
-                }
-                println!(
-                    "FUSED_SPLITK_REUSE_FP64_PASS M={m} N={n} K={k} parts={parts} repeats={} samples=128 max_abs={max_abs:.9e}",
-                    repeat + 1
-                );
-            }
-        }
-    }
-    gpu.synchronize().await
 }
