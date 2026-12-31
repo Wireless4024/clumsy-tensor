@@ -76,9 +76,13 @@ nav, .bottom-nav { display: grid; gap: 4px; }
 nav button + .eyebrow { margin-top: 27px; }
 nav button, .bottom-nav button { padding: 0 13px; justify-content: flex-start; height: 41px; border-radius: 9px; color: var(--label); font-size: 14px; font-weight: 470; gap: 13px; letter-spacing: -.16px; }
 aside button .icon { color: var(--sub); }
-aside button:hover { color: var(--fg); background: #ffffff08; }
+aside button:where(:enabled):hover { color: var(--fg); background: #ffffff08; }
+button:disabled:has(.soon) { color: var(--muted); opacity: 1; }
+nav button:disabled .icon { color: inherit; }
+.nav-label { flex: 1; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; column-gap: 4px; line-height: 1.35; }
+.soon { padding: 2px 4px; border-radius: 5px; background: var(--line); color: var(--sub); font-size: 11px; white-space: nowrap; }
 nav button[aria-current="page"] { color: color-mix(in srgb, var(--ice) 90%, white); background: color-mix(in srgb, var(--accent) 13%, transparent); font-weight: 550; }
-nav button[aria-current="page"] .icon, aside button:hover .icon { color: inherit; }
+nav button[aria-current="page"] .icon, aside button:where(:enabled):hover .icon { color: inherit; }
 .counter { margin-left: auto; color: var(--ice); font-size: 11px; font-variant-numeric: tabular-nums; }
 .bottom-nav { margin-top: auto; }
 .server { border-top: 1px solid var(--line); margin: 14px 2px 0; padding: 18px 10px 21px 14px; text-align: left; justify-content: flex-start; gap: 14px; }

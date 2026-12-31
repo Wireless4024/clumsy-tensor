@@ -421,12 +421,20 @@ async function main() {
     assert(await copyRules.isDisabled());
     await jsonPanel.click();
     await close();
-    await nav('Fine-tune');
-    await button('Use sample data').click();
-    await button('Configure training').click();
-    await button('Review run').click();
-    assert(await button('Start training').isDisabled());
-    await nav('Model library');
+    const sidebar = page.locator('nav');
+    assert(await button('Fine-tune Coming soon', sidebar).isDisabled());
+    await button('Speech', sidebar).press('Tab');
+    assert(await button('Model library', sidebar).evaluate((el) => el === document.activeElement));
+    await page.keyboard.press('Enter');
+    const savedModel = page.locator('.library-row').filter({ hasText: 'target-b' });
+    assert(await button('Fine-tune', savedModel).isDisabled());
+    await button('Model details and settings', savedModel).click();
+    assert(await button('Fine-tune Coming soon', dialog).isDisabled());
+    assert(await button('Load settings', dialog).isEnabled());
+    await close();
+    await button('Fine-tuned').click();
+    assert(await button('Fine-tune a model Coming soon').isDisabled());
+    await screenshot('fine-tuned');
     await button('Drafters').click();
     const drafterForm = page.locator('.draft-entry');
     for (const [name, target, type] of [['draft-mtp', 'target-b', 'draft-mtp'], ['donor-b', 'models', 'draft-dspark']]) {
@@ -439,10 +447,7 @@ async function main() {
       await page.locator('.library-row').getByText(name, { exact: true }).waitFor();
     }
     const donor = page.locator('.library-row').filter({ hasText: 'draft-mtp' });
-    await button('Fine-tune', donor).click();
-    await page.getByText('Frozen target · target-b', { exact: true }).waitFor();
-    await nav('Model library');
-    await button('Drafters').click();
+    assert(await button('Fine-tune', donor).isDisabled());
     await button('Attach', donor).click();
     assert.equal(await dialog.getByRole('combobox', { name: 'Target model', exact: true }).inputValue(), 'target-b');
     assert.equal(await input('libBindSpec').inputValue(), 'draft-mtp');
@@ -601,8 +606,13 @@ async function main() {
     await page.locator('.bottom-nav').getByText('Settings', { exact: true }).click();
     await dialog.locator('select:visible').selectOption('th');
     await close();
-    await page.keyboard.press('Escape');
     await wait(() => document.documentElement.lang === 'th');
+    const unavailable = button('ปรับแต่งโมเดล เร็ว ๆ นี้', sidebar);
+    assert(await unavailable.isDisabled());
+    await unavailable.click({ force: true });
+    assert(await unavailable.isVisible(), 'tapping the disabled workspace must not close the drawer');
+    await screenshot('thai-sidebar');
+    await page.keyboard.press('Escape');
     await page.getByText('ยังสร้างคำตอบใหม่แทนคำตอบเดิมไม่ได้ โปรดส่งข้อความใหม่', { exact: true }).filter({visible:true}).waitFor();
     await screenshot('thai-mobile');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);

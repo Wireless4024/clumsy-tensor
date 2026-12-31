@@ -939,10 +939,11 @@ The runner checks the server schema and CSP, local completion and first chat,
 model-bound context and sampling controls, temporary and saved options, placement,
 workspace drafts, keyboard navigation, English and Thai desktop, tablet and phone
 layout, interrupted streams before and after commit, reconnection, stopping,
-session selection/deletion, media setup and unavailable training. It does not
-qualify trained checkpoints or GPUs. Set `CLUMSY_IMAGE_MODEL` to a compatible
-vision checkpoint with chat assets for image-only input, preview, removal and
-retained history. Include `ggml` for GGUF weights.
+session selection/deletion, media setup and disabled Fine-tune actions in the
+sidebar and library. It does not qualify trained checkpoints or GPUs. Set
+`CLUMSY_IMAGE_MODEL` to a compatible vision checkpoint with chat assets for
+image-only input, preview, removal and retained history. Include `ggml` for
+GGUF weights.
 
 The focused Library runner starts a disposable Clumsy server and a loopback Hub
 fixture, with its own profile and cache directories. It checks repository/tree
@@ -958,10 +959,11 @@ node clumsy-inference/tests/library.http.cjs
 ```
 
 Add `--browser` to exercise the embedded Studio UI. Use `--browser-only` for
-first-run acquisition, cancellation, retry, streamed chat and file selection
-without the preceding HTTP scenarios. Use `--followup-only --browser` for
-export tiers, layer selection, plans, removal and alias restoration. The browser
-uses the real Clumsy APIs; only the upstream Hub is a fixture.
+first-run acquisition, cancellation, retry, streamed chat, file selection and
+the adapter attachment dialog without the preceding HTTP scenarios. Use
+`--followup-only --browser` for export tiers, layer selection, plans, removal
+and alias restoration. The browser uses the real Clumsy APIs; only the upstream
+Hub is a fixture.
 
 ```sh
 CLUMSY_PLAYWRIGHT="$PWD/target/dashboard-browser-tools/node_modules/playwright" \

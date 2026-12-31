@@ -94,6 +94,7 @@ document.addEventListener('alpine:init', () => {
         return this.page === page ? 'page' : null;
       },
       navigate(page) {
+        if (page === 'Fine-tune' && !this.trainingAvailable) return;
         this.close();
         this.drawer = false;
         this.page = page;

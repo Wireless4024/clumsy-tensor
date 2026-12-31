@@ -25,18 +25,18 @@ survive a reload.
   executable can use. **Downloads** shows attempts and file progress. Retry
   creates a new attempt with the original options. The catalog does not scan
   the entire Hub cache.
-  In **Drafters**, the architecture and target you choose for each alias carry
-  into attachment and fine-tuning plans until the page reloads. The Library
-  stores the alias, not that pairing. Loading checks compatibility.
+  In **Drafters**, Studio remembers the architecture and target for each alias
+  until you reload the page. The library stores the alias, not that pairing.
+  Loading checks compatibility.
 - **Images** and **Speech** each have a **Configure** panel above their workspace.
   [Image recipes and local components](image-generation.md) and [speech profiles
   and voices](audio-speech.md) have separate active configurations.
 - **Runtime** shows the active configuration, queue, timing and cache counters,
   device observations, loading and memory admission. A dash is not zero. Use
   **Unload model** to release the chat model without deleting conversations.
-- **Fine-tune** lets you inspect a sample of a dataset locally, choose layers and
-  settings, review the plan and download it. The server cannot execute a training
-  run, cancel one or register its results.
+- **Fine-tune** is disabled because the inference server cannot run training jobs.
+  You can still load existing fine-tuned checkpoints from **Models** and attach
+  registered LoRA adapters from **Model library → Fine-tuned**.
 
 Review a model to change how it loads. **Load settings** offers the device and
 image input. **Advanced configuration** groups the server's settings into

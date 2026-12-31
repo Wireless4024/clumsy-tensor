@@ -37,6 +37,8 @@ const Training = () => {
   const limit = 1024 * 1024;
   let readId = 0;
   return {
+    // Keep the planner closed until the inference server can run training jobs.
+    trainingAvailable: false,
     trainStep: 0,
     trainSourceId: '',
     trainReading: false,

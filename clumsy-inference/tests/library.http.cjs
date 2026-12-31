@@ -286,11 +286,15 @@ async function browserAcceptance(base, adapterPath) {
     await advanced(adapterPath);await button('Inspect',dialog).click();
     await dialog.locator('[\\:value="libDraft.type"]').selectOption('adapter');
     await input('libDraft.alias').fill('gui-local');await button('Register alias',dialog).click();await cached('gui-local');
+    await button('Fine-tuned').click();
+    await button('Attach', page.locator('.library-row').filter({hasText:'gui-local'})).click();
+    await dialog.getByText('Attach as adapter', {exact:true}).filter({visible:true}).waitFor();
+    await page.keyboard.press('Escape');
     await button('Build support').click();
     await input('libQuery').fill('qwen3');
     assert.match(await page.locator('body').innerText(), /Qwen3-TTS/);
     assert.deepEqual(errors, []);
-    checks.push('keyboard source completion, mobile file chooser, register without download, subsets, component and local adapter registration');
+    checks.push('keyboard source completion, mobile file chooser, register without download, subsets, component, local adapter registration and attachment dialog');
   } catch (error) {
     console.error(errors.slice(0,4), (await page.locator('body').innerText()).slice(-600),posts.slice(-3));
     await page.screenshot({path:path.join(root,'library-browser-failure.png')});throw error;

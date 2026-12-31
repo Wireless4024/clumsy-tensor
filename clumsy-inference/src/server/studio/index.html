@@ -135,7 +135,11 @@
         <button @click="navigate('Chat')" :aria-current="current('Chat')"><svg class="icon" aria-hidden="true"><use href="#i-MessageSquare"></use></svg><span x-text="tr('Chat')"></span></button>
         <button @click="navigate('Images')" :aria-current="current('Images')"><svg class="icon" aria-hidden="true"><use href="#i-Image"></use></svg><span x-text="tr('Images')"></span></button>
         <button @click="navigate('Speech')" :aria-current="current('Speech')"><svg class="icon" aria-hidden="true"><use href="#i-AudioLines"></use></svg><span x-text="tr('Speech')"></span></button>
-        <button @click="navigate('Fine-tune')" :aria-current="current('Fine-tune')"><svg class="icon" aria-hidden="true"><use href="#i-SlidersHorizontal"></use></svg><span x-text="tr('Fine-tune')"></span><span class="counter" x-show="trainingBusy" x-text="trainPercent"></span></button>
+        <button :disabled="!trainingAvailable" @click="navigate('Fine-tune')" :aria-current="current('Fine-tune')">
+          <svg class="icon" aria-hidden="true"><use href="#i-SlidersHorizontal"></use></svg>
+          <span class="nav-label"><span x-text="tr('Fine-tune')"></span><span class="soon" x-show="!trainingAvailable" x-text="tr('Coming soon')"></span></span>
+          <span class="counter" x-show="trainingBusy" x-text="trainPercent"></span>
+        </button>
         <div class="eyebrow" x-text="tr('Manage')"></div>
         <button @click="navigate('Model library')" :aria-current="current('Model library')"><svg class="icon" aria-hidden="true"><use href="#i-Box"></use></svg><span x-text="tr('Model library')"></span></button>
         <button @click="navigate('Downloads')" :aria-current="current('Downloads')"><svg class="icon" aria-hidden="true"><use href="#i-Download"></use></svg><span x-text="tr('Downloads')"></span><span x-show="transferCount" class="counter" x-text="downloadBadge"></span></button>
@@ -537,9 +541,11 @@
       <button class="text-btn" @click="showGroup('supported')"><span x-text="tr('Browse supported families and formats')"></span><svg class="icon" aria-hidden="true"><use href="#i-ArrowRight"></use></svg></button>
     </div>
     <div class="empty panel" x-show="!collection.length && group === 'tuned'">
-      <svg class="icon" aria-hidden="true"><use href="#i-SlidersHorizontal"></use></svg><h3 x-text="tr('No local runs yet')"></h3>
-      <p x-text="tr('Updated checkpoints, LoRA adapters and trained drafters will appear here.')"></p>
-      <button class="btn primary" @click="navigate('Fine-tune')" x-text="tr('Fine-tune a model')"></button>
+      <svg class="icon" aria-hidden="true"><use href="#i-SlidersHorizontal"></use></svg><h3 x-text="tr('No adapters yet')"></h3>
+      <p x-text="tr('Use Advanced source to add an existing LoRA adapter.')"></p>
+      <button class="btn" :disabled="!trainingAvailable" @click="navigate('Fine-tune')">
+        <span x-text="tr('Fine-tune a model')"></span><span class="soon" x-show="!trainingAvailable" x-text="tr('Coming soon')"></span>
+      </button>
     </div>
     <div x-show="collection.length" class="block">
       <label class="search"><svg class="icon" aria-hidden="true"><use href="#i-Search"></use></svg><input :placeholder="tr('Search by model or alias')" :aria-label="tr('Search models')" x-model="filter" type="search"></label>
@@ -555,7 +561,7 @@
             </div>
           </div>
           <div class="row-actions">
-            <button class="btn compact" x-show="m.saved && (m.kind === 'model' || m.kind === 'drafter')" :disabled="trainingBusy" @click="beginFineTune(m.id)" x-text="tr('Fine-tune')"></button>
+            <button class="btn compact" x-show="m.saved && (m.kind === 'model' || m.kind === 'drafter')" :disabled="!trainingAvailable || trainingBusy" :title="trainingAvailable ? null : tr('Coming soon')" @click="beginFineTune(m.id)" x-text="tr('Fine-tune')"></button>
             <button class="btn compact" @click="libQuick(m)" :disabled="!connected && !m.saved && !acquiring(m)" x-text="libQuickLabel(m)"></button>
             <button class="icon-btn" @click="inspect(m)" :aria-label="tr('Model details and settings')" :title="tr('Model details and settings')"><svg class="icon" aria-hidden="true"><use href="#i-Ellipsis"></use></svg></button>
           </div>
@@ -1229,6 +1235,7 @@
           </section>
 
 
+        <template x-if="trainingAvailable">
           <section x-show="page === 'Fine-tune'" class="ft">
             <div class="line">
               <h2 tabindex="-1" x-ref="trainingTitle" x-text="tr('Fine-tune a model')"></h2>
@@ -1433,6 +1440,7 @@
               </div>
             </template>
           </section>
+        </template>
 
         </div>
       </div>
@@ -1880,7 +1888,11 @@
     <button class="list-item" x-show="candidate.kind === 'model' || candidate.kind === 'asset'" :disabled="!candidate.saved || !connected" @click="useModel(candidate)"><svg class="icon" aria-hidden="true"><use href="#i-MessageSquare"></use></svg><span x-text="tr(modelAction(candidate))"></span><svg class="icon" aria-hidden="true"><use href="#i-ChevronRight"></use></svg></button>
     <button class="list-item" x-show="candidate.kind === 'model' || candidate.kind === 'asset'" @click="configure" :disabled="busy || !connected"><svg class="icon" aria-hidden="true"><use href="#i-Settings2"></use></svg><span x-text="tr('Load settings')"></span><svg class="icon" aria-hidden="true"><use href="#i-ChevronRight"></use></svg></button>
     <button class="list-item" x-show="isExtra(candidate)" :disabled="busy || !candidate.saved || !connected" @click="attachExtra(candidate)"><svg class="icon" aria-hidden="true"><use href="#i-Link"></use></svg><span x-text="tr('Attach')"></span><svg class="icon" aria-hidden="true"><use href="#i-ChevronRight"></use></svg></button>
-    <button class="list-item" x-show="candidate.kind === 'model' || candidate.kind === 'drafter'" :disabled="!candidate.saved || trainingBusy" @click="beginFineTune(candidate.id)"><svg class="icon" aria-hidden="true"><use href="#i-SlidersHorizontal"></use></svg><span x-text="tr('Fine-tune')"></span><svg class="icon" aria-hidden="true"><use href="#i-ChevronRight"></use></svg></button>
+    <button class="list-item" x-show="candidate.kind === 'model' || candidate.kind === 'drafter'" :disabled="!trainingAvailable || !candidate.saved || trainingBusy" @click="beginFineTune(candidate.id)">
+      <svg class="icon" aria-hidden="true"><use href="#i-SlidersHorizontal"></use></svg><span x-text="tr('Fine-tune')"></span>
+      <small class="soon" x-show="!trainingAvailable" x-text="tr('Coming soon')"></small>
+      <svg x-show="trainingAvailable" class="icon" aria-hidden="true"><use href="#i-ChevronRight"></use></svg>
+    </button>
     <button class="list-item" x-show="!isExtra(candidate)" @click="openExport(candidate)"><svg class="icon" aria-hidden="true"><use href="#i-PackageOpen"></use></svg><span x-text="tr('Export / Quantize')"></span><svg class="icon" aria-hidden="true"><use href="#i-ChevronRight"></use></svg></button>
     <button class="list-item" x-show="isActive(candidate)" :disabled="busy || !connected" @click="unload"><svg class="icon" aria-hidden="true"><use href="#i-Power"></use></svg><span x-text="tr('Unload from memory')"></span></button>
   </div>
