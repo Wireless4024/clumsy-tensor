@@ -173,9 +173,10 @@ const Placement = () => {
       };
     },
     get plJSON() {
-      return jsonText(this.placementValue());
+      return this.plCount ? jsonText(this.placementValue()) : '';
     },
     plExport() {
+      if (!this.plCount) return;
       const link = document.createElement('a');
       link.href = 'data:application/json;charset=utf-8,' + encodeURIComponent(this.plJSON);
       link.download = 'placement.json';
@@ -203,6 +204,7 @@ const Placement = () => {
       this.advPlaceMode = event.target.checked ? 'visual' : 'inherit';
     },
     advUseVisual() {
+      if (!this.plCount) return;
       this.advJson = this.plJSON;
       this.advChoosePlacement('raw');
     },

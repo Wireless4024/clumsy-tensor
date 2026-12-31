@@ -260,7 +260,17 @@ async function run({ api, inspect, add, finish, complete, base, root, cache, com
   await api("/api/library/remove", { alias: "cancelled-copy", remove_files: true });
   checks.push("HTTP cancellation retires its worker without publishing a partial file");
 
-  if (browser) await browserReview(base, root);
+  if (browser) {
+    const directory = path.join(root, 'checkpoints');
+    fs.mkdirSync(directory);
+    fs.copyFileSync(file, path.join(directory, 'tiny.gguf'));
+    await add({ alias: 'local-dir', source: directory, kind: 'directory', download: false }, 200);
+    const nested = await finish(await add({ alias: 'hub-dir', source: 'https://huggingface.co/fixture/nested-gguf',
+      kind: 'directory', files: ['weights/tiny.gguf', 'weights/README.md'], entrypoint: 'weights', download: true }));
+    assert.equal(nested.entrypoint, 'weights');
+    await browserReview(base, root);
+    checks.push('Studio exports a local member and a Hub member relative to its nested entry point');
+  }
 
   const shared = await api("/api/library/removal-plan", { alias: "bf16-copy" });
   assert.equal(shared.files.find(file => file.path.endsWith("model.safetensors")).action, "keep");
@@ -308,6 +318,19 @@ async function browserReview(base, root) {
     await source.selectOption('tiny');
     await page.getByText('GGUF weights can only be copied unchanged.', { exact: true }).filter({ visible: true }).waitFor();
     assert.deepEqual(await encoding.locator('option:enabled').allTextContents(), ['Copy unchanged']);
+    for (const id of ['local-dir', 'hub-dir']) {
+      await source.selectOption(id);
+      const member = page.locator('#export-checkpoint');
+      await member.click();
+      await page.locator('#export-checkpoint-suggestions [role="option"]').filter({ hasText: 'tiny.gguf' }).click();
+      assert.equal(await member.inputValue(), `@${id}/tiny.gguf`);
+      const output = id + '-copy';
+      await page.getByLabel('New output alias').fill(output);
+      await button('Start export').click();
+      await page.waitForFunction(alias => Alpine.$data(document.body).library.some(m => m.id === alias && m.saved), output);
+      assert.deepEqual(posts.findLast(p => p.path === '/api/library/exports').body, { alias: output, source: `@${id}/tiny.gguf` });
+      await button('Configure', page.locator('.eng-export')).click();
+    }
     await source.selectOption('bf16');
     await encoding.selectOption('iq4_xs');
     await page.getByLabel('Tensor policy').selectOption('balanced');
@@ -377,4 +400,4 @@ async function reopen({ root, workspace, env, alias, nativePath }) {
   }
 }
 
-module.exports = { checkpointFiles, archive, run, reopen };
+module.exports = { checkpointFiles, ggufCheckpoint, archive, run, reopen };

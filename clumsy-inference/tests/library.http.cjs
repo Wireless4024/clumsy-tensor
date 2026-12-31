@@ -74,6 +74,7 @@ guiRepo.versions.get(commit).get("gui-Q8_0.gguf").delay = 1200;
 const followup = process.argv.includes("--followup-only") ? require("./library-followup.http.cjs") : null;
 if (followup) {
   repository("encoding", followup.checkpointFiles());
+  repository("nested-gguf", { "weights/tiny.gguf": followup.ggufCheckpoint().file, "weights/README.md": "notes" });
   repository("custom-companions", {
     "model-Q4_K-00001-of-00002.gguf": "synthetic first part",
     "shared-ngram.gguf": "synthetic custom companion",

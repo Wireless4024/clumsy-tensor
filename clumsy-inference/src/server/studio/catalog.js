@@ -4,6 +4,9 @@
 // load leaves the acquired alias available for review and another attempt.
 const Catalog = () => {
   const drafts = new Map();
+  // The Library owns aliases, not speculative roles. Keep the user's choices
+  // for this page, keyed by the registered source so alias reuse cannot retarget them.
+  const drafterKey = (m) => JSON.stringify([m.id, m.source, m.resolvedRevision, m.subfolder, m.entrypoint]);
   let revision = 0,
     form,
     inspected,
@@ -60,7 +63,7 @@ const Catalog = () => {
     showGroup(id) {
       this.group = id;
       this.filter = '';
-      if (this.isDraftTab && !this.draftTarget) this.draftTarget = this.draftTargets[0] || '';
+      if (this.isDraftTab && !this.draftTargets.includes(this.draftTarget)) this.draftTarget = this.draftTargets[0] || '';
     },
     isActive(m) {
       return !!this.loaded && !!m?.source && modelRef(m) === modelRef(this.loaded);
@@ -431,7 +434,7 @@ const Catalog = () => {
           direct = this.directSource,
           request = load !== false && (direct || this.autoLoad) ? this.loadRequest() : null;
         const body = this.autoLoad ? request : null;
-        const acquisition = direct ? this.acquisitionFields() : null;
+        const acquisition = this.acquisitionFields();
         if (this.needsAlias && aliasIssue(alias, this.library))
           throw new Error(this.tr(aliasIssue(alias, this.library)));
         if (body) await api('/api/models/resolve', post(body));
@@ -452,6 +455,10 @@ const Catalog = () => {
         }
         if (!m.id || !m.saved) {
           const registration = { alias, source: m.source, download: !m.saved && load !== false };
+          if (!m.id && m.origin === 'local') {
+            registration.revision = acquisition.revision;
+            registration.subfolder = acquisition.subfolder;
+          }
           if (!m.id && m.origin === 'hub')
             Object.assign(registration, {
               files: m.files,
@@ -512,20 +519,24 @@ const Catalog = () => {
     draftTokens: null,
     adapterId: '',
     draftAlias: '',
+    drafterChoices: new Map(),
     get isDraftTab() {
       return this.group === 'drafters';
     },
+    drafterChoice(m) {
+      const settings = this.server.configuration?.effective?.settings;
+      if (m.local_path && m.local_path === settings?.spec_draft_model)
+        return { target: this.loaded?.id || this.loaded?.source, specType: settings.spec_type };
+      return this.drafterChoices.get(drafterKey(m));
+    },
     get drafters() {
-      return this.library
-        .filter(
-          (m) =>
-            m.id === this.draftAlias ||
-            (m.local_path === this.server.configuration?.effective?.settings?.spec_draft_model && m.local_path),
-        )
-        .map((m) => ({ ...m, kind: 'drafter' }));
+      return this.library.flatMap((m) => {
+        const choice = this.drafterChoice(m);
+        return choice ? [{ ...m, ...choice, kind: 'drafter' }] : [];
+      });
     },
     get draftTargets() {
-      return this.chatModels.map((m) => m.id);
+      return this.chatModels.filter((m) => !this.drafterChoice(m)).map((m) => m.id);
     },
     get draftTransfer() {
       return this.attempts.find((t) => t.modelId === this.draftAlias && running(t));
@@ -574,10 +585,11 @@ const Catalog = () => {
       this.draftTokens = o.spec_draft_n_max ?? '';
       this.adapterId = this.overrides.adapter?.replace(/^@/, '') || '';
     },
-    pickDrafter(id) {
+    pickDrafter(id, type) {
       const external = this.matchingDrafters.find((m) => m.id === id);
+      const spec = external && (type || this.drafterChoice(external)?.specType || this.draftType);
       this.editSettings({
-        'overrides.spec_type': external ? this.draftType : id === 'inherit' ? undefined : id,
+        'overrides.spec_type': external ? spec : id === 'inherit' ? undefined : id,
         'overrides.spec_draft_model': external ? modelRef(external) : id === 'inherit' ? undefined : null,
         'overrides.spec_draft_n_max': undefined,
       });
@@ -600,12 +612,18 @@ const Catalog = () => {
     },
     getDrafter() {
       return this.action(async () => {
+        const review = this.modal === 'review' ? this.candidate : null;
+        const choice = {
+          specType: this.draftType,
+          target: review ? review.id || review.source : this.draftTarget,
+        };
         const source = this.draftSource.trim(),
           alias = this.uniqueAlias(sourceName(source));
         const result = await api('/api/library', post({ source, alias, download: !localSource(source) }));
         this.draftAlias = result.entry.id;
+        this.drafterChoices.set(drafterKey(resource(result.entry)), choice);
         await this.refreshLibrary();
-        if (!result.job && this.modal === 'review') this.pickDrafter(this.draftAlias);
+        if (!result.job && this.modal === 'review' && this.candidate === review) this.pickDrafter(result.entry.id);
       });
     },
     isExtra(m) {
@@ -622,24 +640,32 @@ const Catalog = () => {
       this.candidate = m;
       this.libBindType = type;
       this.libBindName = m.alias;
-      this.libBindParent = this.libBindTargets[0]?.id || '';
+      const choice = type === 'drafter' && this.drafterChoice(m);
+      this.libBindSpec = choice?.specType || 'draft-dspark';
+      this.libBindParent = choice?.target || this.libBindTargets[0]?.id || '';
       this.open('bindAsset', 'info');
     },
     get libBindTargets() {
-      return this.chatModels.filter((m) => m.saved && m.id !== this.candidate.id);
+      return this.chatModels.filter((m) => m.saved && m.id !== this.candidate.id && !this.drafterChoice(m));
     },
     get libBindError() {
-      return !this.candidate.saved || !this.libBindParent ? this.tr('Download a checkpoint to start chatting.') : '';
+      return !this.candidate.saved || !this.libBindTargets.some((m) => m.id === this.libBindParent)
+        ? this.tr('Download a checkpoint to start chatting.')
+        : '';
     },
     async libBind() {
-      const { id } = this.candidate;
-      this.draftType = this.libBindSpec;
-      await this.review(this.libBindTargets.find((m) => m.id === this.libBindParent));
+      if (this.libBindError) return;
+      const asset = this.candidate, target = this.libBindTargets.find((m) => m.id === this.libBindParent);
+      const { id } = asset;
+      const specType = this.libBindSpec;
+      await this.review(target);
+      if (this.candidate.id !== target.id || this.modal !== 'review') return;
       if (this.libBindType === 'adapter') {
         this.pickAdapter(id);
         this.$refs.adapterPanel.open = true;
       } else {
-        this.pickDrafter(id);
+        this.drafterChoices.set(drafterKey(asset), { target: target.id, specType });
+        this.pickDrafter(id, specType);
         this.$refs.specPanel.open = true;
       }
     },

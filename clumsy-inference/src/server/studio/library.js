@@ -114,7 +114,7 @@ const LibraryUI = () => {
       );
     },
     libDetails(m) {
-      return [this.libKind(m), m.source, m.storage].filter(Boolean).join(' · ');
+      return [this.libKind(m), m.specType, m.target, m.source, m.storage].filter(Boolean).join(' · ');
     },
     libState(m) {
       return this.tr(

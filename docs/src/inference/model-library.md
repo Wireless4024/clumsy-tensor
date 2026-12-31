@@ -110,8 +110,10 @@ weight fields. Those folder roles do not imply encoding compatibility; see the
 
 ## Export to a new alias
 
-Choose **Export / Quantize**, select an available source and enter a new output alias. The
-result is a native safetensors bundle containing text model weights, model
+Choose **Export / Quantize**, select an available source and enter a new output alias.
+For a collection, use **Checkpoint in collection** to select a member or type
+`@alias/path`. Paths start at the alias entry point, not the repository root.
+The result is a native safetensors bundle containing text model weights, model
 configuration and chat assets. The source files remain unchanged. Library
 exports omit vision components. For supported multimodal models, use the
 [CLI with `export --images`](serving.md#export-a-portable-model) to include them.

@@ -150,6 +150,7 @@ const Operations = () => {
     connect() {
       for (const [id, scope] of [
         ['local-source', 'local'],
+        ['export-checkpoint', 'local'],
         ['hub-source', 'hub'],
         ['advanced-source', 'all'],
       ]) {

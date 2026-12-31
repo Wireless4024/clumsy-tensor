@@ -36,7 +36,7 @@ const Engineering = () => {
   return {
     exTab: 'setup',
     exSource: '',
-    exPoint: '',
+    exPoint: null,
     exAlias: '',
     exTypedAlias: false,
     exDetail: null,
@@ -64,10 +64,7 @@ const Engineering = () => {
       return this.exModel?.kind === 'collection';
     },
     get exMissing() {
-      return (
-        !!this.exModel &&
-        (!this.exModel.saved || this.exFiles.some((a) => a.path === this.exCheckpoint && a.cached === false))
-      );
+      return !!this.exModel && !this.exModel.saved;
     },
     get exTransferring() {
       return !!this.exModel && !!this.acquiring?.(this.exModel);
@@ -90,7 +87,9 @@ const Engineering = () => {
       return [p?.description, p?.differences, p?.model_types?.join(', ')].join(' · ');
     },
     get exSourceText() {
-      return this.exModel ? '@' + this.exModel.id + (this.exCheckpoint ? '/' + this.exCheckpoint : '') : '';
+      if (!this.exModel) return '';
+      const root = modelRef(this.exModel);
+      return this.exCollection ? (this.exPoint ?? root + '/') : root;
     },
     get exRangeText() {
       return this.exAll ? ranges(this.exLayerList) : this.exRanges;
@@ -125,14 +124,11 @@ const Engineering = () => {
     exLast() {
       this.exPage = this.exTable.pages - 1;
     },
-    get exFiles() {
-      const m = this.exModel;
-      if (!m || m.kind !== 'collection') return [];
-      return this.filesOf(m).filter((a) => /\.(gguf|safetensors|safetensors\.index\.json)$/i.test(a.path));
-    },
     get exCheckpoint() {
-      if (this.exModel?.kind !== 'collection') return '';
-      return this.exFiles.find((f) => f.path === this.exPoint)?.path || this.exFiles[0]?.path || '';
+      if (!this.exCollection) return '';
+      // Completion already roots both local and captured Hub paths at @alias.
+      const prefix = modelRef(this.exModel) + '/';
+      return this.exSourceText.startsWith(prefix) ? this.exSourceText.slice(prefix.length).trim() : '';
     },
     get exDepth() {
       return this.layerCount(this.exModel);
@@ -146,7 +142,9 @@ const Engineering = () => {
         : parseRanges(this.exRanges, this.exDepth || Number.MAX_SAFE_INTEGER);
     },
     get exSourceBytes() {
-      return this.exFiles.find((a) => a.path === this.exCheckpoint)?.bytes;
+      if (!this.exCheckpoint) return;
+      const path = [this.exModel.entrypoint, this.exCheckpoint].filter(Boolean).join('/');
+      return this.filesOf(this.exModel).find((a) => a.path === path)?.bytes;
     },
     get exEncodingReason() {
       const m = this.exModel;
@@ -191,7 +189,7 @@ const Engineering = () => {
     },
     exChangeSource(id) {
       this.exSource = id;
-      this.exPoint = this.exModel?.entrypoint || '';
+      this.exPoint = null;
       this.exAll = true;
       this.exRanges = '';
       this.exTypedAlias = false;

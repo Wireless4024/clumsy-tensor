@@ -338,9 +338,7 @@
         </select>
       </label>
       <label class="field" x-show="exCollection"><span x-text="tr('Checkpoint in collection')"></span>
-        <select :value="exCheckpoint" @change="exChangePoint($event.target.value)" :disabled="!exFiles.length">
-          <template x-for="entry in exFiles" :key="entry.path"><option :value="entry.path" :selected="entry.path === exCheckpoint" x-text="entry.path"></option></template>
-        </select>
+        <input type="text" id="export-checkpoint" spellcheck="false" :value="exSourceText" @input="exChangePoint($event.target.value)" :disabled="exMissing">
       </label>
       <small class="ft-meta" x-show="exModel"><svg class="icon" aria-hidden="true"><use href="#i-Layers"></use></svg><span x-text="exSourceText"></span></small>
       <button class="btn compact" type="button" x-show="exMissing" :disabled="!connected || exTransferring" @click="exAcquire" x-text="exTransferring ? tr('Downloading') : tr('Download missing files')"></button>
@@ -505,6 +503,7 @@
       <strong x-text="tr('Add a drafter')"></strong>
       <button type="button" class="text-btn"  @click="draftExample" x-text="tr('Use example')"></button>
     </div>
+    <p class="hint" x-text="tr('Architecture and target choices stay on this page until reload. The loader checks compatibility.')"></p>
     <div class="draft-grid">
       <label class="field"><span x-text="tr('Architecture')"></span>
         <select x-model="draftType"><option value="draft-dspark">DSpark</option><option value="draft-mtp" x-text="tr('MTP donor')"></option></select>
@@ -1570,7 +1569,8 @@
       </select>
     </label>
     <p class="hint" x-show="advPlaceMode === 'visual'" x-text="tr('Use the visual editor below or copy its rules into JSON.')"></p>
-    <button type="button" class="text-btn" @click="advUseVisual" x-show="advPlaceMode !== 'raw'" x-text="tr('Copy visual rules to JSON')"></button>
+    <button type="button" class="text-btn" @click="advUseVisual" x-show="advPlaceMode !== 'raw'" :disabled="!plCount" x-text="tr('Copy visual rules to JSON')"></button>
+    <p class="hint" x-show="!plCount && !advRaw" x-text="tr('Load this model to discover layer groups. You can also edit placement JSON.')"></p>
     <p class="hint" x-show="advPlaceMode === 'inherit' && !advSavedProfile" x-text="tr('No saved profile. The loader will use its default device.')"></p>
     <pre class="eng-json" x-show="advPlaceMode === 'inherit' && advSavedProfile" x-text="advSavedJSON"></pre>
     <label class="field" x-show="advPlaceMode === 'raw'">
@@ -1690,6 +1690,7 @@
       <strong x-text="tr('Add a drafter')"></strong>
       <button type="button" class="text-btn"  @click="draftExample" x-text="tr('Use example')"></button>
     </div>
+    <p class="hint" x-text="tr('Architecture and target choices stay on this page until reload. The loader checks compatibility.')"></p>
     <div class="draft-grid">
       <label class="field"><span x-text="tr('Architecture')"></span>
         <select x-model="draftType"><option value="draft-dspark">DSpark</option><option value="draft-mtp" x-text="tr('MTP donor')"></option></select>
@@ -1891,6 +1892,7 @@
   <p class="hint" x-text="tr('Use the existing alias for this load. Only the loader can verify compatibility.')"></p>
   <label class="field"><span x-text="tr('Target model')"></span>
     <select :value="libBindParent" @change="libBindParent = $event.target.value">
+      <option disabled value="" x-show="!!libBindError" :selected="!!libBindError" x-text="tr('Choose a model')"></option>
       <template x-for="m in libBindTargets" :key="m.id"><option :selected="libBindParent === m.id" :value="m.id" x-text="m.name + ' · @' + m.alias"></option></template>
     </select>
   </label>
@@ -1969,8 +1971,11 @@
   <div class="line"><button class="btn compact" @click="refreshClients" :disabled="refreshing || !connected || historyBusy"><svg class="icon" aria-hidden="true"><use href="#i-RefreshCw"></use></svg><span x-text="tr(refreshing?'Refreshing…':'Refresh conversations')"></span></button><button class="btn primary compact" @click="newChat" :disabled="historyBusy"><svg class="icon" aria-hidden="true"><use href="#i-Plus"></use></svg><span x-text="tr('New chat')"></span></button></div>
   <p class="hint" x-text="tr('Showing conversations from Studio, CLI and API clients.')"></p>
   <p class="hint" x-show="historyBusy" x-text="tr('Wait for a committed response.')"></p>
-  <p class="hint" x-show="!sessions.length" x-text="tr('No conversations yet. Send a message to start.')"></p>
+  <p class="hint" x-show="!sessions.length && !unsent.length" x-text="tr('No conversations yet. Send a message to start.')"></p>
   <div class="list">
+    <template x-for="(draft, i) in unsent" :key="i">
+      <button class="list-item" :disabled="historyBusy" @click="resumeDraft(i)"><svg class="icon" aria-hidden="true"><use href="#i-MessageSquare"></use></svg><span><span class="ell" x-text="draft.draft || draft.filename"></span><small x-text="tr('Draft')"></small></span></button>
+    </template>
     <template x-for="c in sessions" :key="c.id">
       <div class="thread-item">
         <button class="list-item" @click="selectChat(c)" :disabled="historyBusy"><svg class="icon" aria-hidden="true"><use href="#i-MessageSquare"></use></svg><span><span class="ell" x-text="chatTitle(c)"></span><small x-text="sessionLine(c)"></small></span></button>

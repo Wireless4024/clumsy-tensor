@@ -11,8 +11,9 @@ const { SchemaDraft } = require('../src/server/schema-form.js');
 
 const workspace = path.resolve(__dirname, '../..');
 const root = fs.mkdtempSync(path.join(workspace, 'target/dashboard-browser-'));
-const model = path.join(root, 'model');
-fs.mkdirSync(model);
+const parent = path.join(root, 'models');
+const model = path.join(parent, 'small');
+fs.mkdirSync(model, { recursive: true });
 for (const [file, bytes] of Object.entries(require('./studio.cjs').checkpoint()))
   fs.writeFileSync(path.join(model, file), bytes);
 
@@ -155,7 +156,7 @@ async function main() {
     await nav('Chat');
     assert.equal(await composer.inputValue(), 'draft across workspaces');
     await button('Use a local model Open a model file or folder.').click();
-    await page.locator('#local-source').fill(model);
+    await page.locator('#local-source').fill(parent);
     await button('Review model', dialog).click();
     await dialog.getByText('Advanced configuration', { exact: true }).click();
     await wait(() => !!Alpine.$data(document.body).inspection);
@@ -177,8 +178,10 @@ async function main() {
     await button('Save defaults', dialog).click();
     await dialog.getByText('Defaults saved', { exact: true }).waitFor();
     assert.equal((await status()).ready, false);
+    await setField(page, 'text-overrides-subfolder', 'small');
     await button('Load for chat', dialog).click();
     await wait(() => Alpine.$data(document.body).server.ready);
+    assert.equal(posts.find((p) => p.path === '/api/library').body.subfolder, 'small');
     assert.equal(posts.find((p) => p.path === '/api/models/load').body.offline, true);
     assert.equal((await status()).configuration.requested.offline, true);
     assert.equal(await composer.inputValue(), 'draft across workspaces');
@@ -186,7 +189,15 @@ async function main() {
     const first = (await status()).sessions[0].id;
     const snapshot = async () => (await fetch(`${base}/api/sessions/${first}`)).json();
     assert.equal((await snapshot()).messages.at(-1).content, reply);
+    assert.equal((await snapshot()).settings.max_output_tokens, 1024);
     await screenshot('chat');
+    // Register a second target so the drafter chooser can select a different model.
+    const other = path.join(root, 'target-b');
+    fs.cpSync(model, other, { recursive: true });
+    const registered = await page.request.post(base + '/api/library', {
+      data: { alias: 'target-b', source: other, download: false },
+    });
+    assert(registered.ok(), await registered.text());
     await page.reload();
     await ready();
     assert.equal(await page.evaluate(() => Alpine.$data(document.body).themeName), 'Iris');
@@ -194,6 +205,10 @@ async function main() {
     await button('Conversation settings').click();
     assert(await button('Compact now', dialog).isDisabled());
     await close();
+    await button('Reply settings').click();
+    assert.equal(await input('options.tokens').inputValue(), '1024');
+    await input('options.tokens').fill('16');
+    await button('Apply', dialog).click();
     // A lost response after server commit must not offer the submitted draft again.
     const target = `${base}/api/sessions/${first}/responses`;
     await page.route(
@@ -262,6 +277,14 @@ async function main() {
     await wait(() => Alpine.$data(document.body).active.revision === 2);
     assert.equal(await composer.inputValue(), 't5');
     assert.equal((await status()).sessions.length, 1);
+    // Deleting the active conversation left t8 in a chat without a server ID.
+    await button('Chat history').click();
+    await dialog.getByRole('button', { name: /t8.*Draft/ }).click();
+    assert.equal(await composer.inputValue(), 't8');
+    await button('Chat history').click();
+    await dialog.locator('.thread-item').filter({ hasText: first }).locator('.list-item').click();
+    await wait(() => Alpine.$data(document.body).active.revision === 2);
+    assert.equal(await composer.inputValue(), 't5');
     await nav('Runtime');
     await button('Edit placement').click();
     await input('placementEnabled').check();
@@ -278,6 +301,39 @@ async function main() {
     await button('Configure training').click();
     await button('Review run').click();
     assert(await button('Start training').isDisabled());
+    await nav('Model library');
+    await button('Drafters').click();
+    const drafterForm = page.locator('.draft-entry');
+    for (const [name, target, type] of [['donor-a', 'target-b', 'draft-mtp'], ['donor-b', 'models', 'draft-dspark']]) {
+      const dir = path.join(root, name);
+      fs.cpSync(model, dir, { recursive: true });
+      await drafterForm.getByLabel('Architecture').selectOption(type);
+      await drafterForm.getByLabel('Target model').selectOption(target);
+      await drafterForm.locator('[x-model="draftSource"]').fill(dir);
+      await button('Add', drafterForm).click();
+      await page.locator('.library-row').getByText(name, { exact: true }).waitFor();
+    }
+    const donor = page.locator('.library-row').filter({ hasText: 'donor-a' });
+    await button('Fine-tune', donor).click();
+    await page.getByText('Frozen target · target-b', { exact: true }).waitFor();
+    await nav('Model library');
+    await button('Drafters').click();
+    await button('Attach', donor).click();
+    assert.equal(await dialog.getByRole('combobox', { name: 'Target model', exact: true }).inputValue(), 'target-b');
+    assert.equal(await input('libBindSpec').inputValue(), 'draft-mtp');
+    await button('Register and review', dialog).click();
+    await wait(() => Alpine.$data(document.body).draftId === 'donor-a');
+    await dialog.getByText('Advanced configuration', { exact: true }).click();
+    await dialog.getByText('Placement profile · JSON', { exact: true }).click();
+    assert(await button('Copy visual rules to JSON', dialog).isDisabled());
+    await setField(page, 'text-overrides-cache_mode', 'resident');
+    await button('Check settings', dialog).click();
+    await wait(() => Alpine.$data(document.body).advChecked);
+    const paired = posts.findLast((p) => p.path === '/api/models/resolve').body;
+    assert.equal(paired.model, '@target-b');
+    assert.equal(paired.overrides.spec_type, 'draft-mtp');
+    assert.equal(paired.overrides.spec_draft_model, '@donor-a');
+    await close();
     await nav('Images');
     await page.locator('[x-ref=imageSetup] > summary').click();
     await wait(() => !Alpine.$data(document.body).mediaLoading.image);

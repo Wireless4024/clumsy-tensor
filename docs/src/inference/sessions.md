@@ -14,8 +14,10 @@ Start with `clumsy-inference serve`, then open the announced dashboard address.
 Clumsy Studio opens in **Chat**. [Start with a local file or download a model](index.md#2-add-a-model).
 The connection indicator describes the server, not whether a model is ready.
 Changing workspaces keeps unsent messages, editor drafts and generated previews
-in this tab. On refresh, Studio reopens the selected server conversation if it
-still exists; unsent drafts and local previews do not survive a reload.
+in this tab. If you switch conversations before sending a first message, return
+to the **Draft** in **Chat history**. On refresh, Studio reopens the selected
+server conversation if it still exists; unsent drafts and local previews do not
+survive a reload.
 
 - **Model library** registers sources and prepares files separately from loading.
   Use [Advanced source](model-library.md#add-a-source) for revisions, file groups,
@@ -23,6 +25,9 @@ still exists; unsent drafts and local previews do not survive a reload.
   executable can use. **Downloads** shows attempts and file progress. Retry
   creates a new attempt with the original options. The catalog does not scan
   the entire Hub cache.
+  In **Drafters**, the architecture and target you choose for each alias carry
+  into attachment and fine-tuning plans until the page reloads. The Library
+  stores the alias, not that pairing. Loading checks compatibility.
 - **Images** and **Speech** each have a **Configure** panel above their workspace.
   [Image recipes and local components](image-generation.md) and [speech profiles
   and voices](audio-speech.md) have separate active configurations.

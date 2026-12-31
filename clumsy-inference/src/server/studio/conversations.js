@@ -3,7 +3,8 @@
 const sessionPath = (id) => '/api/sessions/' + encodeURIComponent(id);
 const artifactPath = (id) => '/api/artifacts/' + encodeURIComponent(id);
 const blankChat = () => ({ id: null, messages: [], artifacts: [], auto: true, draft: '', image: '', filename: '' });
-const replyDefaults = (tokens) => ({ tokens: String(tokens || 1024), temp: '', topP: '', seed: '' });
+const studioReplyLimit = 1024;
+const replyDefaults = (tokens = studioReplyLimit) => ({ tokens: String(tokens), temp: '', topP: '', seed: '' });
 const toolDefaults = () => ({ artifacts: false, limit: 2, resident: true });
 function fileData(file) {
   return new Promise((resolve, reject) => {
@@ -63,6 +64,9 @@ const Conversations = () => {
   };
   return {
     active: blankChat(),
+    unsent: [],
+    reply: replyDefaults(),
+    options: replyDefaults(),
     newInstructions: '',
     newAuto: true,
     selectedThread: null,
@@ -179,7 +183,7 @@ const Conversations = () => {
       try {
         const c = await api(
           '/api/sessions',
-          post({ instructions: this.newInstructions, auto_compact: this.newAuto, max_output_tokens: 1024 }),
+          post({ instructions: this.newInstructions, auto_compact: this.newAuto, max_output_tokens: studioReplyLimit }),
         );
         this.adopt(c);
         this.navigate('Chat');
@@ -191,6 +195,20 @@ const Conversations = () => {
         this.selecting = false;
       }
     },
+    parkDraft() {
+      if (!this.hasDraft) return;
+      // A first message has no server session to return to in History yet.
+      if (this.active.id) drafts.set(this.active.id, keep(this.active));
+      else this.unsent.push(keep(this.active));
+    },
+    resumeDraft(index) {
+      if (this.historyBusy) return;
+      const [draft] = this.unsent.splice(index, 1);
+      this.parkDraft();
+      this.forgetChat(draft);
+      this.navigate('Chat');
+      this.focusChat();
+    },
     adopt(c) {
       const changed = this.active.id !== c.id;
       if (changed) {
@@ -199,8 +217,7 @@ const Conversations = () => {
         this.following = true;
         this.chatNote = '';
         this.recovery = null;
-        if (this.hasDraft) drafts.set(this.active.id, keep(this.active));
-        else drafts.delete(this.active.id);
+        this.parkDraft();
         this.active = { ...blankChat(), ...drafts.get(c.id) };
         drafts.delete(c.id);
         this.reply = replyDefaults(c.settings.max_output_tokens);
@@ -241,12 +258,14 @@ const Conversations = () => {
         this.selecting = false;
       }
     },
-    forgetChat() {
+    forgetChat(draft = keep(this.active)) {
       persist(null);
       ++selection;
       ++attachment;
       this.reading = false;
-      this.active = { ...blankChat(), ...keep(this.active) };
+      this.active = { ...blankChat(), ...draft };
+      this.reply = replyDefaults();
+      this.toolPrefs = toolDefaults();
       this.recovery = null;
       this.chatNote = '';
     },
@@ -493,7 +512,7 @@ const Conversations = () => {
       const body = {
         input,
         stream: true,
-        max_output_tokens: Number(options.tokens || this.active.settings?.max_output_tokens || 1024),
+        max_output_tokens: Number(options.tokens || this.active.settings?.max_output_tokens || studioReplyLimit),
         tools: [],
       };
       for (const [key, field] of [
@@ -521,7 +540,7 @@ const Conversations = () => {
         if (!this.active.id) {
           const session = await api(
             '/api/sessions',
-            post({ max_output_tokens: body.max_output_tokens, auto_compact: this.active.auto }, controller.signal),
+            post({ max_output_tokens: studioReplyLimit, auto_compact: this.active.auto }, controller.signal),
           );
           Object.assign(this.active, session);
           persist(session.id);

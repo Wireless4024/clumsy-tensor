@@ -1,7 +1,6 @@
 'use strict';
 
 document.addEventListener('alpine:init', () => {
-  const defaults = () => ({ temp: '', topP: '', seed: '', tokens: '1024' });
   const names = {
     connection: 'Server connection',
     createChat: 'New chat',
@@ -53,8 +52,6 @@ document.addEventListener('alpine:init', () => {
       vision: false,
       library: [],
       loaded: null,
-      reply: defaults(),
-      options: defaults(),
       imagePrompt: '',
       rendering: false,
       speaking: false,

@@ -193,6 +193,7 @@ const BaseTH = {
   "Use example": "ใช้ตัวอย่าง",
   "Architecture": "สถาปัตยกรรม",
   "Target model": "โมเดลเป้าหมาย",
+  "Architecture and target choices stay on this page until reload. The loader checks compatibility.": "หน้านี้จะจำสถาปัตยกรรมและโมเดลเป้าหมายไว้จนกว่าจะโหลดหน้าใหม่ ตัวโหลดจะตรวจสอบความเข้ากันได้",
   "MTP donor": "โมเดลต้นทาง MTP",
   "Hugging Face repository, URL or local path": "ชื่อรีโพซิทอรี Hugging Face, URL หรือพาธในเครื่อง",
   "Drafter download": "การดาวน์โหลดโมเดลร่าง",
