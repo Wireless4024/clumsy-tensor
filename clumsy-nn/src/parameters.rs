@@ -280,7 +280,7 @@ impl Parameters {
     pub fn active_len(&self) -> usize {
         self.active().count()
     }
-    /// Canonical variables in optimizer order, skipping excluded parameters.
+    /// Canonical variables in selection order, skipping excluded parameters.
     pub fn active(&self) -> impl Iterator<Item = &NamedVar> {
         self.values.iter().filter(|p| p.options.enabled).map(|p| &p.variable)
     }

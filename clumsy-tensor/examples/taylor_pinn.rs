@@ -9,7 +9,6 @@
 //! `--optimizer newton-cg --newton-damping 32` or `--output path.json`.
 
 use clumsy_nn::*;
-use clumsy_tensor::GradStore;
 use std::f64::consts::{
     PI,
     TAU,
@@ -113,12 +112,11 @@ async fn main() -> Result<()> {
     match args.optimizer {
         OptimizerChoice::AdamW => {
             let mut optimizer = AdamW::new_typed(parameters, adamw_config(), variables.pp("optimizer")).await?;
-            let mut gradients = GradStore::new();
             for _ in 0..args.steps {
-                gradients.reset();
                 let loss = objective(&model).await?;
                 let before = scalar(&loss).await?;
-                gradients.accumulate(&loss, None).await?;
+                // Each Taylor sweep creates a fresh shift leaf. Keep its gradient for one step only.
+                let gradients = backward(&loss, None, BackwardMode::Detached).await?;
                 drop(loss);
                 let updated = optimizer.step(&gradients).await?;
                 anyhow::ensure!(updated == BLOCKS.len(), "missing beam gradient");
@@ -146,8 +144,10 @@ async fn main() -> Result<()> {
 // Boilerplate: Taylor seeds, command-line options, cross-checks, timings and reports.
 
 use clumsy_tensor::autograd::{
+    BackwardMode,
     ConstantOutputs,
     TaylorRows,
+    backward,
     direction_coefficients,
     grad,
     jet_graph,
