@@ -516,7 +516,9 @@ mdbook build docs
 mdbook serve docs
 ```
 
-The HTML book is written to `target/book/`. For API documentation:
+The static book is written to `target/book/`. For editable examples, see the
+[interactive book build](../development/documentation.md#interactive-book).
+For API documentation:
 
 ```sh
 cargo doc --locked -p clumsy-tensor -p clumsy-nn --no-deps

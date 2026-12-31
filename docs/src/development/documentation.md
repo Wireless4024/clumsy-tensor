@@ -14,6 +14,50 @@ The book uses mdBook's built-in renderer, navigation, and search without require
 third-party preprocessors. `create-missing=false` makes missing chapters a build
 error instead of creating empty files.
 
+## Interactive book
+
+For [editable CPU examples](../getting-started/first-tensor.md#try-it-in-your-browser),
+use Linux x86-64 with the workspace nightly, mdBook 0.5.4, Python 3.12+, Node.js
+22, `curl`, GNU tar, `zstd`, `cc`, glibc and zlib. From the workspace root:
+
+```sh
+cargo xtask book --websandbox
+cargo xtask book --websandbox --serve
+```
+
+The first command writes `target/book-websandbox/`. The second builds and
+serves it at `http://127.0.0.1:8000/` with the isolation headers needed by
+the compiler. Plain `mdbook serve docs` is still a static preview. Serve only
+the generated book, never the host tools under `target/websandbox/`.
+
+The build verifies the [WebSandbox release](https://github.com/Wireless4024/clumsy-websandbox/releases/tag/v0.1.0)
+and uses its toolchain to compile the locked Compute, Tensor and NN libraries
+for `wasm32-unknown-unknown`. It does not rebuild Rust. Editing a chapter
+reuses the baked libraries; changing the preset, kit, lockfile, build inputs
+or local dependency sources invalidates them. The bake uses the workspace
+defaults, not the contributor's `CLUMSY_CONFIG` settings.
+
+Use a `rust,runnable` fence with a complete `fn main()` for each editable
+example. Ordinary `rust` fences stay static. The browser loads the compiler
+only after permission. Without cross-origin isolation the examples remain
+readable, with no run controls. These snippets do not use a GPU or a Rayon
+worker pool.
+
+Check cache invalidation and the locked package selection with
+`python3 -B docs/websandbox/test_build.py`. With `--serve` running, check the
+generated site from another terminal:
+
+```sh
+python3 docs/check_links.py --book target/book-websandbox
+node docs/websandbox/check.cjs
+```
+
+The browser check requires Playwright with Chromium. Set `CLUMSY_PLAYWRIGHT`
+to the Playwright package directory if Node cannot resolve `playwright`.
+The check opens a fresh page, verifies that downloading requires consent,
+then runs the printed and edited examples and compares their outputs.
+Pass a book root URL ending in `/` to check a hosted copy instead.
+
 ## Keep guidance actionable
 
 Start with the reader's task: what to run or select, what happens next, and how to

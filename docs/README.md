@@ -21,7 +21,9 @@ mdbook serve docs
 ```
 
 The HTML book is generated in `target/book/`. Chapters are under `docs/src/`.
-See [editing the guide](src/development/documentation.md) for contributor checks.
+Use `cargo xtask book --websandbox` for the separate interactive build.
+See [editing the guide](src/development/documentation.md) for prerequisites,
+local preview and contributor checks.
 
 ## Publish a release to GitHub Pages
 
