@@ -17,6 +17,33 @@ pub(super) async fn resolve_model(
     Ok(json_response(StatusCode::OK, profile.snapshot()))
 }
 
+/// Inspect local/cache-resident components, never download or retire a model.
+pub(super) async fn preview_model(
+    request: Request<Incoming>,
+    controller: &Controller,
+) -> Result<Response<ResponseBody>, ApiError> {
+    let _permit = controller.admit_transport()?;
+    let mut request: configuration::LoadRequest =
+        serde_json::from_slice(&body(request).await?).map_err(|error| ApiError::invalid("body", error.to_string()))?;
+    library::resolve_load_request(controller, &mut request).await?;
+    let mut profile = controller.resolve(&request)?;
+    profile.selection.offline = true;
+    let result = async {
+        let progress = LoadProgress::default();
+        let adapter = profile.selection.acquire_adapter(progress.clone()).await?;
+        let adapter_info = profile.adapter_info(adapter.as_ref());
+        let source = PretrainedSource::from_source(profile.selection.checkpoint(progress)).await?;
+        let policy = text_policy(&profile, source.config(), adapter)?;
+        let plan = source.model_load_plan(policy).await?;
+        let mut preview = json!(plan.preview(profile.options.device.open()?).await?);
+        preview["adapter"] = json!(adapter_info);
+        Ok::<_, anyhow::Error>(preview)
+    }
+    .await
+    .map_err(|error| ApiError::invalid("preview", format!("{error:#}")))?;
+    Ok(json_response(StatusCode::OK, result))
+}
+
 pub(super) async fn load_model(
     request: Request<Incoming>,
     controller: &Controller,

@@ -365,10 +365,9 @@ pub trait TokenModel {
         anyhow::bail!("native replay is not supported by this model")
     }
     fn disable_native_replay(&mut self) {}
-    /// Tokens a loaded drafter may propose after one lane's next token; zero
-    /// for a model without one.
-    fn draft_capacity(&self) -> usize {
-        0
+    /// Loaded head and number of tokens it may propose after one lane's next token.
+    fn draft_head(&self) -> crate::DraftHeadInfo {
+        crate::DraftHeadInfo::None
     }
     /// Propose up to `count` tokens to follow the one token of the one lane in
     /// `step`, whose page table covers the token and every proposal. `None`

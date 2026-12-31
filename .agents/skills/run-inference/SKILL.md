@@ -242,6 +242,13 @@ and is not persisted. Read
 [local checkpoints](../../../docs/src/inference/serving.md#local-checkpoints-and-options)
 for source precedence; do not substitute plain weight files or synthesize a template.
 
+In Studio, **Drafters** lists donors identified from acquired weights. Choose
+**Attach** and **Check compatibility** with a target. `POST /api/models/preview`
+takes a load request and checks local/cached components without replacing the
+active model. Use resident weights, non-FP8 KV and no host/disk KV backing to
+draft. Check `configuration.effective.draft` and `.adapter` in `/api/status`, not
+the requested settings, to see the loaded head, proposal cap and LoRA details.
+
 A saved PEFT LoRA adapter is a per-load option: `serve MODEL --adapter SOURCE`, or
 `adapter` in a management load. It is applied unmerged, registers as
 `<model>+<adapter>` unless named, and is refused by name when it cannot be applied

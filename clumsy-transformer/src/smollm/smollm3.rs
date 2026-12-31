@@ -217,6 +217,7 @@ impl DecoderGeometry {
     }
 }
 
+pub(crate) const MODEL_TYPE: &str = "smollm3";
 pub(super) static ARCHITECTURE: Architecture = Architecture {
     discovery: crate::catalog::Description {
         id: "smollm3",
@@ -238,7 +239,7 @@ pub(super) static ARCHITECTURE: Architecture = Architecture {
         extra_stops: &[],
     }),
     aliases: &[],
-    model_type: "smollm3",
+    model_type: MODEL_TYPE,
     capabilities: ModelCapabilities {
         training: true,
         activation_checkpointing: false,
@@ -254,6 +255,11 @@ pub(super) static ARCHITECTURE: Architecture = Architecture {
     parse: |json| Ok(Config::from_json(json)?.into()),
 };
 text::archive_config!(gguf::config);
+pub(crate) fn one_step_donor(source: &SourceArchive<'_>) -> bool {
+    source.tensors().len() == drafting::MTP_TENSORS.len()
+        && drafting::MTP_TENSORS.iter().all(|&n| source.tensors().contains_key(n))
+}
+
 impl ModelConfig for Config {
     fn layer_count(&self) -> usize {
         self.decoder.num_hidden_layers
@@ -265,8 +271,7 @@ impl ModelConfig for Config {
         _: Option<serde_json::Value>,
     ) -> Result<()> {
         ensure!(
-            donor.tensors().len() == drafting::MTP_TENSORS.len()
-                && drafting::MTP_TENSORS.iter().all(|&n| donor.tensors().contains_key(n)),
+            one_step_donor(&donor),
             "SmolLM3 one-step MTP needs fc.weight and norm.weight"
         );
         target.adopt(donor.into_dense_parameters()?, |name| {
@@ -656,8 +661,8 @@ impl<M: Module> TokenModel for Model<M> {
     fn eos_token(&self) -> Option<U24> {
         Some(U24::new(self.config.decoder.eos_token_id))
     }
-    fn draft_capacity(&self) -> usize {
-        self.head.limit()
+    fn draft_head(&self) -> crate::DraftHeadInfo {
+        self.head.info()
     }
     fn draft(
         &self,

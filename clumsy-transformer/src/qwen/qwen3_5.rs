@@ -397,6 +397,7 @@ fn supports(config: &Config) -> Result<()> {
     ROPE.runs(config.rope.rope_type)
 }
 
+pub(crate) const MODEL_TYPE: &str = "qwen3_5_text";
 pub(super) static ARCHITECTURE: Architecture = Architecture {
     discovery: crate::catalog::Description {
         id: "qwen3-5",
@@ -424,7 +425,7 @@ pub(super) static ARCHITECTURE: Architecture = Architecture {
         ],
     }),
     aliases: &["Qwen3_5ForConditionalGeneration"],
-    model_type: "qwen3_5_text",
+    model_type: MODEL_TYPE,
     capabilities: ModelCapabilities {
         training: true,
         activation_checkpointing: true,
@@ -993,8 +994,8 @@ impl TokenModel for Model {
     fn disable_native_replay(&mut self) {
         self.native_replay = false;
     }
-    fn draft_capacity(&self) -> usize {
-        self.speculator.limit()
+    fn draft_head(&self) -> crate::DraftHeadInfo {
+        self.speculator.info()
     }
     fn draft(
         &self,

@@ -4,8 +4,7 @@
 // load leaves the acquired alias available for review and another attempt.
 const Catalog = () => {
   const drafts = new Map();
-  // The Library owns aliases, not speculative roles. Keep the user's choices
-  // for this page, keyed by the registered source so alias reuse cannot retarget them.
+  // Scope settings drafts to the registered source, even if an alias is reused.
   const sourceKey = (m) => JSON.stringify([m.id, m.source, m.resolvedRevision || m.revision, m.subfolder, m.entrypoint]);
   let revision = 0,
     form,
@@ -16,6 +15,8 @@ const Catalog = () => {
     resolving: false,
     inspection: null,
     preview: null,
+    checkedModel: null,
+    checkFailure: '',
     overrides: {},
     checkedPlacement: null,
     advQuery: '',
@@ -63,7 +64,6 @@ const Catalog = () => {
     showGroup(id) {
       this.group = id;
       this.filter = '';
-      if (this.isDraftTab && !this.draftTargets.includes(this.draftTarget)) this.draftTarget = this.draftTargets[0] || '';
     },
     isActive(m) {
       const active = this.loaded;
@@ -227,6 +227,7 @@ const Catalog = () => {
       if (!this.connected || this.pending || this.acquiring(this.candidate) || (this.autoLoad && this.busy))
         return this.tr('Finish the current operation first.');
       if (this.autoLoad && !this.preview) return this.tr('Check settings');
+      if (this.autoLoad && this.checkFailure) return this.checkFailure;
       if (!this.candidate.saved && this.overrides.offline && !this.directSource)
         return this.tr('Offline loading cannot download missing files.');
       if (this.overrides.offline && !this.autoLoad) return this.tr('Offline loading cannot download missing files.');
@@ -333,6 +334,8 @@ const Catalog = () => {
     },
     textEdited() {
       this.checkedPlacement = null;
+      this.checkedModel = null;
+      this.checkFailure = '';
       this.advMessage = '';
       this.overrides = copyJson(form.draft.values);
       drafts.set(this.candidate.key, this.overrides);
@@ -432,6 +435,22 @@ const Catalog = () => {
     advValidate() {
       return this.resolveText(false);
     },
+    async checkModel(body) {
+      const ticket = revision, draft = this.overrides, placement = this.placementKey;
+      const current = () => ticket === revision && draft === this.overrides && placement === this.placementKey;
+      try {
+        const result = await api('/api/models/preview', post(body));
+        if (!current()) return false;
+        this.checkedModel = result;
+        this.checkFailure = '';
+        return true;
+      } catch (error) {
+        if (!current()) return false;
+        this.checkedModel = null;
+        this.checkFailure = error.message;
+        throw error;
+      }
+    },
     advSave() {
       return this.resolveText(true);
     },
@@ -463,16 +482,23 @@ const Catalog = () => {
           this.advMessage = 'Defaults saved';
           await this.refreshCatalog();
         }
-        this.checkedPlacement = placement;
         await this.inspectText();
+        if (ticket !== revision || draft !== this.overrides || placement !== this.placementKey) return;
+        if (!save && (this.inspection?.availability === 'available' || this.needsComponentCheck(body, result.form_values)) && !(await this.checkModel(body))) return;
+        this.checkedPlacement = placement;
       } catch (error) {
-        if (ticket === revision) this.report(error);
+        if (ticket === revision && draft === this.overrides && placement === this.placementKey) this.report(error);
       } finally {
         if (ticket === revision) this.resolving = false;
       }
     },
     saveOnly() {
       return this.commit(false);
+    },
+    needsComponentCheck(body, resolved) {
+      const o = resolved.overrides;
+      return this.candidate.saved && (!body.adapter || localSource(body.adapter)) &&
+        (body.adapter || o.spec_draft_model || o.spec_type?.startsWith('draft-'));
     },
     commit(load = true) {
       if (load !== false && this.reviewBlocked) return;
@@ -491,6 +517,7 @@ const Catalog = () => {
         const localFolder = this.needsAlias && m.origin === 'local' && acquisition.subfolder;
         if (body && localFolder) body.served_model_name ??= '@' + alias + (body.adapter ? '+' + body.adapter : '');
         const reviewed = body && (await api('/api/models/resolve', post(body))).form_values;
+        if (body && this.needsComponentCheck(body, reviewed) && !(await this.checkModel(body))) return;
         if (direct) {
           m = { ...m, direct: true };
           if (!m.saved && m.origin === 'hub' && !request.offline) {
@@ -570,32 +597,17 @@ const Catalog = () => {
     },
 
     draftSource: '',
-    draftTarget: '',
-    draftType: 'draft-dspark',
     draftIssue: '',
     draftChooser: false,
     draftId: 'inherit',
     draftTokens: null,
     adapterId: '',
     draftAlias: '',
-    drafterChoices: new Map(),
     get isDraftTab() {
       return this.group === 'drafters';
     },
-    drafterChoice(m) {
-      const settings = this.server.configuration?.effective?.settings;
-      if (m.local_path && m.local_path === settings?.spec_draft_model)
-        return { target: this.loaded?.id || this.loaded?.source, specType: settings.spec_type };
-      return this.drafterChoices.get(sourceKey(m));
-    },
     get drafters() {
-      return this.library.flatMap((m) => {
-        const choice = this.drafterChoice(m);
-        return choice ? [{ ...m, ...choice, kind: 'drafter' }] : [];
-      });
-    },
-    get draftTargets() {
-      return this.chatModels.filter((m) => !this.drafterChoice(m)).map((m) => m.id);
+      return this.library.filter((m) => m.drafter).map((m) => ({ ...m, kind: 'drafter' }));
     },
     get draftTransfer() {
       return this.attempts.find((t) => t.modelId === this.draftAlias && running(t));
@@ -613,15 +625,19 @@ const Catalog = () => {
       return this.tr(localSource(this.draftSource) ? 'Add' : 'Download');
     },
     get draftAttached() {
-      return !!this.server.configuration?.effective?.settings?.spec_draft_model;
+      return !!this.rtDrafter;
     },
     get matchingDrafters() {
-      return this.library.filter((m) => m.saved && !this.isActiveCandidate(m) && m.kind !== 'adapter');
+      return this.drafters.filter((m) => m.saved && !this.isActiveCandidate(m));
+    },
+    matchesFamily(m) {
+      const type = this.inspection?.capabilities?.model_type;
+      return !type || m.drafter.targets.includes(type);
     },
     get matchingAdapters() {
       return this.inspection?.capabilities?.adapters === false
         ? []
-        : this.library.filter((m) => m.saved && !this.isActiveCandidate(m));
+        : this.library.filter((m) => m.kind === 'adapter' && m.saved && !this.isActiveCandidate(m));
     },
     isActiveCandidate(m) {
       return m.id === this.candidate.id;
@@ -632,11 +648,32 @@ const Catalog = () => {
     get chosenAdapter() {
       return this.overrides.adapter;
     },
+    get customAdapter() {
+      return !!this.adapterId && !this.matchingAdapters.some((m) => '@' + m.id === this.chosenAdapter);
+    },
+    get customDraft() {
+      return !['inherit', 'none', 'auto', 'draft-mtp'].includes(this.draftId) &&
+        !this.matchingDrafters.some((m) => modelRef(m) === this.draftId);
+    },
+    get componentSummary() {
+      const checked = this.checkedModel;
+      if (!checked) return this.inspection?.error || this.tr('Download the files to check compatibility.');
+      return this.tr('Drafter') + ': ' + this.draftLabel(checked.draft) + ' · ' +
+        this.tr('LoRA adapter') + ': ' + this.adapterLabel(checked.adapter);
+    },
     get draftSummary() {
       return this.tr(this.draftId === 'inherit' ? 'Inherit' : this.draftId);
     },
     get draftLimit() {
-      return this.schemas?.text.$defs.Overrides.properties.spec_draft_n_max.maximum;
+      const donor = this.matchingDrafters.find((m) => modelRef(m) === this.draftId);
+      return donor?.drafter.ceiling || this.schemas?.text.$defs.Overrides.properties.spec_draft_n_max.maximum;
+    },
+    draftLabel(draft) {
+      if (!draft?.capacity) return this.tr('Off');
+      return (draft.kind === 'dspark' ? 'DSpark' : 'MTP') + ' · ' + this.tr('Proposals per step') + ': ' + draft.capacity;
+    },
+    adapterLabel(adapter) {
+      return adapter ? `${adapter.source} · ${this.tr('Rank')} ${adapter.rank} · α ${adapter.alpha} · ${this.tr('Modules')} ${adapter.modules}` : this.tr('Off');
     },
     syncExtras() {
       const o = this.overrides.overrides || {};
@@ -644,11 +681,10 @@ const Catalog = () => {
       this.draftTokens = o.spec_draft_n_max ?? '';
       this.adapterId = this.overrides.adapter?.replace(/^@/, '') || '';
     },
-    pickDrafter(id, type) {
+    pickDrafter(id) {
       const external = this.matchingDrafters.find((m) => modelRef(m) === id);
-      const spec = external && (type || this.drafterChoice(external)?.specType || this.draftType);
       this.editSettings({
-        'overrides.spec_type': external ? spec : id === 'inherit' ? undefined : id,
+        'overrides.spec_type': external ? external.drafter.kind : id === 'inherit' ? undefined : id,
         'overrides.spec_draft_model': external ? modelRef(external) : id === 'inherit' ? undefined : null,
         'overrides.spec_draft_n_max': undefined,
       });
@@ -664,7 +700,6 @@ const Catalog = () => {
     },
     draftExample() {
       this.draftSource = 'rasyosef/Qwen3.5-2B-DSpark-v2';
-      this.draftType = 'draft-dspark';
     },
     cancelDraft() {
       return this.cancelAttempt(this.draftTransfer);
@@ -672,17 +707,15 @@ const Catalog = () => {
     getDrafter() {
       return this.action(async () => {
         const review = this.modal === 'review' ? this.candidate : null;
-        const choice = {
-          specType: this.draftType,
-          target: review ? review.id || review.source : this.draftTarget,
-        };
         const source = this.draftSource.trim(),
           alias = this.uniqueAlias(sourceName(source));
         const result = await api('/api/library', post({ source, alias, download: !localSource(source) }));
         this.draftAlias = result.entry.id;
-        this.drafterChoices.set(sourceKey(resource(result.entry)), choice);
         await this.refreshLibrary();
-        if (!result.job && this.modal === 'review' && this.candidate === review) this.pickDrafter(modelRef(result.entry));
+        if (result.job) return;
+        const item = this.drafters.find((m) => m.id === result.entry.id);
+        if (!item) this.draftIssue = 'No supported drafter was found in these files.';
+        else if (this.modal === 'review' && this.candidate === review) this.pickDrafter(modelRef(item));
       });
     },
     isExtra(m) {
@@ -690,8 +723,8 @@ const Catalog = () => {
     },
     attached(m) {
       if (!this.server.ready) return false;
-      const c = this.server.configuration?.requested;
-      return !!m.local_path && [c?.adapter, c?.settings?.spec_draft_model].includes(m.local_path);
+      const c = this.server.configuration?.effective;
+      return !!m.local_path && (c?.adapter?.source === m.local_path || (this.draftAttached && c?.settings.spec_draft_model === m.local_path));
     },
     attachExtra(m) {
       this.attachLibrary(m, m.kind);
@@ -700,13 +733,11 @@ const Catalog = () => {
       this.candidate = m;
       this.libBindType = type;
       this.libBindName = m.alias;
-      const choice = type === 'drafter' && this.drafterChoice(m);
-      this.libBindSpec = choice?.specType || 'draft-dspark';
-      this.libBindParent = choice?.target || this.libBindTargets[0]?.id || '';
+      this.libBindParent = this.libBindTargets[0]?.id || '';
       this.open('bindAsset', 'info');
     },
     get libBindTargets() {
-      return this.chatModels.filter((m) => m.saved && m.id !== this.candidate.id && !this.drafterChoice(m));
+      return this.chatModels.filter((m) => m.saved && m.id !== this.candidate.id);
     },
     get libBindError() {
       return !this.candidate.saved || !this.libBindTargets.some((m) => m.id === this.libBindParent)
@@ -717,15 +748,13 @@ const Catalog = () => {
       if (this.libBindError) return;
       const asset = this.candidate, target = this.libBindTargets.find((m) => m.id === this.libBindParent);
       const { id } = asset;
-      const specType = this.libBindSpec;
       await this.review(target);
       if (this.candidate.id !== target.id || this.modal !== 'review') return;
       if (this.libBindType === 'adapter') {
         this.pickAdapter(id);
         this.$refs.adapterPanel.open = true;
       } else {
-        this.drafterChoices.set(sourceKey(asset), { target: target.id, specType });
-        this.pickDrafter(modelRef(asset), specType);
+        this.pickDrafter(modelRef(asset));
         this.$refs.specPanel.open = true;
       }
     },

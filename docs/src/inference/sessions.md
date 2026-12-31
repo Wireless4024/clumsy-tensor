@@ -25,9 +25,8 @@ survive a reload.
   executable can use. **Downloads** shows attempts and file progress. Retry
   creates a new attempt with the original options. The catalog does not scan
   the entire Hub cache.
-  In **Drafters**, Studio remembers the architecture and target for each alias
-  until you reload the page. The library stores the alias, not that pairing.
-  Loading checks compatibility.
+  **Drafters** identifies candidates from downloaded or local weights. Choose
+  **Attach**, select a target and use **Check compatibility** before loading.
 - **Images** and **Speech** each have a **Configure** panel above their workspace.
   [Image recipes and local components](image-generation.md) and [speech profiles
   and voices](audio-speech.md) have separate active configurations.
@@ -51,7 +50,11 @@ sliders, both here and in **Reply settings**. Use the number boxes for exact
 values, including temperatures above 2 or top p below 0.001.
 
 Use the drafter controls for built-in MTP or a separate draft checkpoint, and
-**LoRA adapter** for an acquired adapter. The loader checks compatibility.
+**LoRA adapter** for an acquired adapter. For drafting select **Resident** KV
+or Host with a zero host budget, non-FP8 KV and resident weights. **Check
+compatibility** shows the selected head's proposal capacity and adapter details
+for available files. **Runtime** reports what actually loaded; a loaded head
+does not mean every request drafts. See [drafted rounds](../models/decoding.md#drafted-rounds).
 **Edit placement** in Runtime uses the loaded model's actual groups. You can also
 supply a placement profile as JSON before loading.
 
@@ -215,6 +218,7 @@ remain on stderr. This is a local control protocol, not an HTTP proxy.
 |---|---|
 | `GET /api/status` | Lifecycle state, instance identity, loading, configuration, memory, lane/queue and recent request snapshots |
 | `POST /api/models/resolve` | Read-only [configuration preview](serving.md#inspect-model-configuration) using the CLI's profile merge |
+| `POST /api/models/preview` | Offline [model declaration](serving.md#inspect-model-configuration) with the selected drafter and adapter |
 | `POST /api/models/load` | Load/replace/retry with the same typed request; `202` identifies the attempt |
 | `POST /api/models/load/{id}/cancel` | `{}` with `load.cancel_id` in the path; `202` during cleanup, `409` for a stale attempt |
 | `POST /api/models/unload` | `{}`; `200` after retirement, or `409 model_busy` while work remains |

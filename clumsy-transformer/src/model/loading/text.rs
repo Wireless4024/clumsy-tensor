@@ -159,6 +159,35 @@ impl TextLoad<'_> {
         Ok(loaded.model)
     }
 
+    fn registered(options: &ModelLoadOptions, format: KvFormat) -> Result<TextLoad<'_>> {
+        Ok(TextLoad {
+            options,
+            profile: Some(Cow::Owned(options.resolved_placement()?)),
+            weight_budget: options.weight_streaming.map_or(u64::MAX, |s| s.budget_bytes),
+            format,
+        })
+    }
+
+    pub(crate) async fn preview<M: TextModel + TokenModel>(
+        config: M::Config,
+        source: SourceArchive<'_>,
+        device: Device,
+        options: ModelLoadOptions,
+        format: KvFormat,
+    ) -> Result<crate::ModelPreview> {
+        let request = Self::registered(&options, format)?;
+        let (declared, _) = M::declare_text(config, source, device, &request).await?;
+        if let Some(factors) = options.lora_factors.as_ref() {
+            declared.placement.set_lora_factors(factors.clone())?;
+        }
+        if options.weight_streaming.is_none() {
+            declared.placement.resolve(request.profile.as_deref())?;
+        }
+        Ok(crate::ModelPreview {
+            draft: declared.model.draft_head(),
+        })
+    }
+
     pub(crate) fn auto<'a, M: TextModel + TokenModel + TransformerModel + 'static>(
         config: M::Config,
         source: SourceArchive<'a>,
@@ -170,12 +199,7 @@ impl TextLoad<'_> {
         M::Config: 'a,
     {
         Box::pin(async move {
-            let request = TextLoad {
-                options: &options,
-                profile: Some(Cow::Owned(options.resolved_placement()?)),
-                weight_budget: options.weight_streaming.map_or(u64::MAX, |s| s.budget_bytes),
-                format,
-            };
+            let request = Self::registered(&options, format)?;
             let (loaded, training) = request.load::<M>(config, source, device, Default::default()).await?;
             LoadedModel::new(loaded.model, loaded.placement, training, loaded.image_input, &options).await
         })
@@ -224,6 +248,9 @@ macro_rules! text_config {
             }
             fn supports_image_training(&self) -> bool { self.decoder.image_model.is_some() }
         )?
+        fn preview<'a>(&'a self, source: SourceArchive<'a>, device: Device, options: ModelLoadOptions, format: KvFormat) -> $crate::model::ModelFuture<'a, $crate::ModelPreview> {
+            Box::pin($crate::model::text::TextLoad::preview::<$model>(self.clone(), source, device, options, format))
+        }
         fn load<'a>(&'a self, source: SourceArchive<'a>, device: Device, options: ModelLoadOptions, format: KvFormat) -> $crate::model::ModelLoadFuture<'a> {
             $crate::model::text::TextLoad::auto::<$model>(self.clone(), source, device, options, format)
         }

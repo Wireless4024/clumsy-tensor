@@ -477,6 +477,7 @@ fn supports(config: &Config) -> Result<()> {
     Ok(())
 }
 
+pub(crate) const MODEL_TYPE: &str = "gemma4_text";
 pub(super) static ARCHITECTURE: Architecture = Architecture {
     discovery: crate::catalog::Description {
         id: "gemma4",
@@ -498,7 +499,7 @@ pub(super) static ARCHITECTURE: Architecture = Architecture {
         extra_stops: &[],
     }),
     aliases: &["Gemma4ForConditionalGeneration"],
-    model_type: "gemma4_text",
+    model_type: MODEL_TYPE,
     capabilities: ModelCapabilities {
         training: true,
         activation_checkpointing: true,
@@ -1011,8 +1012,10 @@ impl TokenModel for Model {
             |_, _| {},
         )
     }
-    fn draft_capacity(&self) -> usize {
-        self.assistant.as_ref().map_or(0, |head| head.capacity)
+    fn draft_head(&self) -> crate::DraftHeadInfo {
+        self.assistant.as_ref().map_or(crate::DraftHeadInfo::None, |head| {
+            crate::DraftHeadInfo::Mtp(head.capacity)
+        })
     }
     async fn draft(&self, cache: &mut Cache, step: &DecoderStep<'_>, count: usize) -> Result<Option<Proposals>> {
         let Some(head) = &self.assistant else { return Ok(None) };

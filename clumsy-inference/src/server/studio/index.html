@@ -507,18 +507,7 @@
       <strong x-text="tr('Add a drafter')"></strong>
       <button type="button" class="text-btn"  @click="draftExample" x-text="tr('Use example')"></button>
     </div>
-    <p class="hint" x-text="tr('Architecture and target choices stay on this page until reload. The loader checks compatibility.')"></p>
-    <div class="draft-grid">
-      <label class="field"><span x-text="tr('Architecture')"></span>
-        <select x-model="draftType"><option value="draft-dspark">DSpark</option><option value="draft-mtp" x-text="tr('MTP donor')"></option></select>
-      </label>
-      <label class="field"><span x-text="tr('Target model')"></span>
-        <select x-show="modal !== 'review'" :value="draftTarget" @change="draftTarget = $event.target.value">
-          <template x-for="family in draftTargets" :key="family"><option :value="family" :selected="family === draftTarget" x-text="family"></option></template>
-        </select>
-        <span x-show="modal === 'review'" class="frozen-target wrap" x-text="candidate.family"></span>
-      </label>
-    </div>
+    <p class="hint" x-text="tr('Studio reads the head type and proposal limit from local files. Attach it to check a target.')"></p>
     <label class="field"><span x-text="tr('Hugging Face repository, URL or local path')"></span>
       <input type="text" spellcheck="false" x-model="draftSource" @input="draftIssue = ''" @keydown.enter.prevent="getDrafter" placeholder="org/repo">
     </label>
@@ -1621,17 +1610,19 @@
   <p class="hint caution" x-show="!connected" x-text="tr('Reconnect to continue. Your draft is here.')"></p>
   <div class="eng-actions">
     <button type="button" class="btn compact" @click="advSave" :disabled="!advCanSave"><svg class="icon" aria-hidden="true"><use href="#i-Save"></use></svg><span x-text="tr('Save defaults')"></span></button>
-    <button type="button" class="btn compact" @click="advApply" x-show="candidate.saved" :disabled="busy || !connected || !!advError() || draftBlocked"><svg class="icon" aria-hidden="true"><use href="#i-RotateCw"></use></svg><span x-text="reviewingActive ? tr('Reload with settings') : tr('Apply temporarily')"></span></button>
+    <button type="button" class="btn compact" @click="advApply" x-show="candidate.saved" :disabled="reviewBlocked || draftBlocked"><svg class="icon" aria-hidden="true"><use href="#i-RotateCw"></use></svg><span x-text="reviewingActive ? tr('Reload with settings') : tr('Apply temporarily')"></span></button>
   </div>
   <p class="hint eng-good" role="status" x-show="advMessage" x-text="tr(advMessage)"></p>
 </details>
 
 <div class="review-grid review-extras">
 <details class="extras"  x-ref="adapterPanel">
-  <summary><span x-text="tr('LoRA adapter')"></span><small x-text="chosenAdapter ? tr('Attached') : tr('Off')"></small></summary>
+  <summary><span x-text="tr('LoRA adapter')"></span><small x-text="chosenAdapter ? tr('Selected') : tr('Off')"></small></summary>
+  <p class="hint" x-text="tr('LoRA needs resident base weights. Check the selected projections and shapes before loading.')"></p>
   <label class="field"><span x-text="tr('Adapter for this model')"></span>
     <select :value="adapterId" @change="pickAdapter($event.target.value)">
       <option value="" :selected="!adapterId" x-text="tr('Off')"></option>
+      <option x-show="customAdapter" :selected="customAdapter" :value="adapterId" x-text="chosenAdapter" disabled></option>
       <template x-for="item in matchingAdapters" :key="item.id"><option :value="item.id" :selected="item.id === adapterId" x-text="item.name || tr('Assistant')"></option></template>
     </select>
   </label>
@@ -1643,7 +1634,8 @@
       <option value="inherit" x-text="tr('Inherit')"></option><option value="draft-mtp" x-text="tr('Built-in MTP')"></option>
       <option :selected="draftId === 'auto'" value="auto" x-text="tr('Auto · built-in head if available')"></option>
       <option :selected="draftId === 'none'" value="none" x-text="tr('Off')"></option>
-      <template x-for="item in matchingDrafters" :key="item.id"><option :selected="draftId === '@' + item.id" :value="'@' + item.id" x-text="'@' + item.id"></option></template>
+      <option x-show="customDraft" :selected="customDraft" :value="draftId" x-text="draftId" disabled></option>
+      <template x-for="item in matchingDrafters" :key="item.id"><option :selected="draftId === '@' + item.id" :disabled="!matchesFamily(item)" :value="'@' + item.id" x-text="'@' + item.id + ' · ' + item.drafter.kind + ' → ' + item.drafter.targets.join(', ')"></option></template>
     </select>
   </label>
   <p class="hint" x-show="!matchingDrafters.length" x-text="tr('No separate drafter for this model yet.')"></p>
@@ -1651,8 +1643,8 @@
     <label class="field"><span x-text="tr('Proposals per step') + ' · 1–' + draftLimit"></span>
       <input type="number" min="1" :max="draftLimit" :disabled="!chosenDraft" x-model.number="draftTokens" @change="setDraftTokens($event.target.value)">
     </label>
-    <p class="hint" x-text="tr('Compatibility is checked by the loader. Use a resident KV cache.')"></p>
   </div>
+  <p class="hint" x-text="tr('Use resident weights and non-FP8 KV without host or disk backing. Only a single greedy text stream drafts. MTP defaults to 2 (SmolLM3: 1); DSpark to 4, capped by its block.')"></p>
   <button type="button" class="text-btn draft-toggle" @click="toggleDraftChooser" :disabled="draftBlocked" :aria-expanded="draftChooser"><svg class="icon" aria-hidden="true"><use href="#i-Plus"></use></svg><span x-text="draftChooser ? tr('Hide sources') : tr('Get a drafter')"></span></button>
   <div class="inset" x-show="draftChooser"><div class="draft-add">
   <div x-show="!draftTransfer">
@@ -1660,18 +1652,7 @@
       <strong x-text="tr('Add a drafter')"></strong>
       <button type="button" class="text-btn"  @click="draftExample" x-text="tr('Use example')"></button>
     </div>
-    <p class="hint" x-text="tr('Architecture and target choices stay on this page until reload. The loader checks compatibility.')"></p>
-    <div class="draft-grid">
-      <label class="field"><span x-text="tr('Architecture')"></span>
-        <select x-model="draftType"><option value="draft-dspark">DSpark</option><option value="draft-mtp" x-text="tr('MTP donor')"></option></select>
-      </label>
-      <label class="field"><span x-text="tr('Target model')"></span>
-        <select x-show="modal !== 'review'" :value="draftTarget" @change="draftTarget = $event.target.value">
-          <template x-for="family in draftTargets" :key="family"><option :value="family" :selected="family === draftTarget" x-text="family"></option></template>
-        </select>
-        <span x-show="modal === 'review'" class="frozen-target wrap" x-text="candidate.family"></span>
-      </label>
-    </div>
+    <p class="hint" x-text="tr('Studio reads the head type and proposal limit from local files. Attach it to check a target.')"></p>
     <label class="field"><span x-text="tr('Hugging Face repository, URL or local path')"></span>
       <input type="text" spellcheck="false" x-model="draftSource" @input="draftIssue = ''" @keydown.enter.prevent="getDrafter" placeholder="org/repo">
     </label>
@@ -1687,6 +1668,10 @@
 </div>
 </div>
 </details>
+<div class="inset">
+  <button type="button" class="btn compact" :disabled="!connected || pending || resolving" @click="advValidate" x-text="tr('Check compatibility')"></button>
+  <p class="hint wrap" x-show="advChecked" x-text="componentSummary"></p>
+</div>
 <details class="pl-editor" x-show="!advRaw" x-ref="placementDetails">
   <summary><span x-text="tr('Device placement')"></span><span class="pl-summary" x-text="plSummary"></span></summary>
   <label class="check"><input type="checkbox" x-model="placementEnabled" @change="placementMode($event)" :disabled="!plCount && !placementEnabled"><span x-text="tr('Assign layers and groups to devices')"></span></label>
@@ -1902,7 +1887,7 @@
       <button class="list-item" @click="useMediaAsset(candidate,'image')"><svg class="icon" aria-hidden="true"><use href="#i-Image"></use></svg><span x-text="tr('Use for images')"></span></button>
       <button class="list-item" @click="useMediaAsset(candidate,'speech')"><svg class="icon" aria-hidden="true"><use href="#i-AudioLines"></use></svg><span x-text="tr('Use for speech')"></span></button>
       <button class="list-item" @click="attachLibrary(candidate,'adapter')"><svg class="icon" aria-hidden="true"><use href="#i-Cable"></use></svg><span x-text="tr('Attach as adapter')"></span></button>
-      <button class="list-item" @click="attachLibrary(candidate,'drafter')"><svg class="icon" aria-hidden="true"><use href="#i-Zap"></use></svg><span x-text="tr('Attach as drafter')"></span></button>
+      <button class="list-item" x-show="candidate.drafter" @click="attachLibrary(candidate,'drafter')"><svg class="icon" aria-hidden="true"><use href="#i-Zap"></use></svg><span x-text="tr('Attach as drafter')"></span></button>
     </div>
   </details>
   <div class="list tight">
@@ -1913,14 +1898,14 @@
 
 <section x-show="modal === 'bindAsset'">
   <div class="inset"><strong class="wrap" x-text="candidate.name"></strong><small x-text="libBindType === 'adapter' ? tr('Attach as adapter') : tr('Attach as drafter')"></small></div>
-  <p class="hint" x-text="tr('Use the existing alias for this load. Only the loader can verify compatibility.')"></p>
+  <p class="hint" x-text="tr('Select a target and check compatibility before loading.')"></p>
   <label class="field"><span x-text="tr('Target model')"></span>
     <select :value="libBindParent" @change="libBindParent = $event.target.value">
       <option disabled value="" x-show="!!libBindError" :selected="!!libBindError" x-text="tr('Choose a model')"></option>
       <template x-for="m in libBindTargets" :key="m.id"><option :selected="libBindParent === m.id" :value="m.id" x-text="m.name + ' · @' + m.alias"></option></template>
     </select>
   </label>
-  <label class="field" x-show="libBindType === 'drafter'"><span x-text="tr('Architecture')"></span><select x-model="libBindSpec"><option value="draft-dspark">DSpark</option><option value="draft-mtp" x-text="tr('MTP donor')"></option></select></label>
+  <p class="hint wrap" x-show="libBindType === 'drafter'" x-text="libDetails(candidate)"></p>
   <label class="field"><span x-text="tr('Library name')"></span><input x-model="libBindName" disabled spellcheck="false" maxlength="80"></label>
   <p class="hint caution" x-show="libBindError" x-text="libBindError"></p>
   <div class="actions">

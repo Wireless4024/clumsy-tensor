@@ -117,6 +117,13 @@ pub(crate) trait ModelConfig: Debug {
     ) -> AdapterFuture<'a> {
         Box::pin(adapter.file().read())
     }
+    fn preview<'a>(
+        &'a self,
+        source: SourceArchive<'a>,
+        device: Device,
+        options: ModelLoadOptions,
+        format: KvFormat,
+    ) -> ModelFuture<'a, crate::ModelPreview>;
     fn load<'a>(
         &'a self,
         source: SourceArchive<'a>,
@@ -366,6 +373,15 @@ impl TransformerConfig {
         adapter: &'a crate::AdapterSource,
     ) -> AdapterFuture<'a> {
         self.inner.read_adapter(weights, adapter)
+    }
+    pub(crate) fn preview<'a>(
+        &'a self,
+        source: SourceArchive<'a>,
+        device: Device,
+        options: ModelLoadOptions,
+        format: KvFormat,
+    ) -> ModelFuture<'a, crate::ModelPreview> {
+        self.inner.preview(source, device, options, format)
     }
     pub(super) fn load<'a>(
         &'a self,

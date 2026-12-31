@@ -1042,6 +1042,54 @@ async fn shutdown_signal() -> std::io::Result<()> {
     }
 }
 
+/// Keep preview and actual loading on the same model policy. Only a live
+/// instance attaches its tuning profile and allocates lanes.
+fn text_policy(
+    profile: &profiles::Profile,
+    config: &clumsy_transformer::TransformerConfig,
+    adapter: Option<clumsy_transformer::AdapterSource>,
+) -> Result<ModelLoadOptions> {
+    let options = &profile.options;
+    let kv_format = config.capabilities().resolve_kv_format(
+        options.kv_format.or(options.images.then_some(KvFormat::Bf16)),
+        clumsy_nn::LoadMode::Inference,
+    )?;
+    ensure!(
+        config.capabilities().generation,
+        "serving is not supported for {}",
+        config.architecture()
+    );
+    let context = options
+        .max_seq_len
+        .map(|context| context as usize)
+        .unwrap_or_else(|| configuration::LoadOptions::automatic_context_capacity(config.max_seq_len()));
+    ensure!(
+        context > 1 && context <= config.max_seq_len(),
+        "context capacity must be at least two and fit the model position range"
+    );
+    let lanes = DecoderConfig {
+        lane_count: options.lanes,
+        max_seq_len: context as u32,
+        max_cache_bytes: options.max_cache_bytes.unwrap_or(u64::MAX),
+        max_host_bytes: options.host_cache_budget(),
+        cache_mode: options.cache_mode,
+        host_backup_policy: options.host_backup_policy,
+        ..Default::default()
+    };
+    Ok(ModelLoadOptions {
+        images: options.images.then(Default::default),
+        lanes: Some(lanes),
+        placement_profile: Some(profile.placement.clone()),
+        kv_format: Some(kv_format),
+        weight_streaming: options.weight_streaming()?,
+        phase_memory: options.phase_memory,
+        adapter,
+        drafting: options.drafting(),
+        draft_model: options.spec_draft_model.clone(),
+        ..Default::default()
+    })
+}
+
 async fn load_text_model(
     profile: &profiles::Profile,
     prepared_source: Option<Box<PretrainedSource>>,
@@ -1062,24 +1110,12 @@ async fn load_text_model(
             };
             let config = source.config();
             service.configuration.borrow_mut()["capabilities"] = configuration::capabilities(config);
-            let kv_format = config.capabilities().resolve_kv_format(
-                options.kv_format.or(options.images.then_some(KvFormat::Bf16)),
-                clumsy_nn::LoadMode::Inference,
-            )?;
+            let mut policy = text_policy(profile, config, adapter.clone())?;
+            policy.tuning_profile = service.tuning.profile();
+            let kv_format = policy.kv_format.expect("resolved KV format");
+            let lanes = policy.lanes.expect("serving lanes");
+            let context = lanes.max_seq_len as usize;
             let resolved_revision = source.resolved_revision().map(str::to_owned);
-            ensure!(
-                config.capabilities().generation,
-                "serving is not supported for {}",
-                config.architecture()
-            );
-            let context = options
-                .max_seq_len
-                .map(|context| context as usize)
-                .unwrap_or_else(|| configuration::LoadOptions::automatic_context_capacity(config.max_seq_len()));
-            ensure!(
-                context > 1 && context <= config.max_seq_len(),
-                "context capacity must be at least two and fit the model position range"
-            );
             service.max_seq_len.set(context);
             let vocab_size = config.vocab_size();
             let model_max_seq_len = config.max_seq_len();
@@ -1090,34 +1126,9 @@ async fn load_text_model(
                     "load model chat assets; use --chat-assets DIR for a separate tokenizer/template directory",
                 )?,
             });
-            let lanes = DecoderConfig {
-                lane_count: options.lanes,
-                max_seq_len: context as u32,
-                max_cache_bytes: options.max_cache_bytes.unwrap_or(u64::MAX),
-                max_host_bytes: options.host_cache_budget(),
-                cache_mode: options.cache_mode,
-                host_backup_policy: options.host_backup_policy,
-                ..Default::default()
-            };
             let generation_defaults = profile.generation(&source).await?;
             let sampling = profile.requested_generation(generation_defaults)?;
-            let plan = source
-                .model_load_plan(
-                    ModelLoadOptions {
-                        images: options.images.then(Default::default),
-                        lanes: Some(lanes),
-                        placement_profile: Some(profile.placement.clone()),
-                        kv_format: Some(kv_format),
-                        weight_streaming: options.weight_streaming()?,
-                        phase_memory: options.phase_memory,
-                        tuning_profile: service.tuning.profile(),
-                        adapter: adapter.clone(),
-                        drafting: options.drafting(),
-                        draft_model: options.spec_draft_model.clone(),
-                        ..Default::default()
-                    },
-                )
-                .await?;
+            let plan = source.model_load_plan(policy).await?;
             if service.tuning.active() {
                 let identity = selection.request()?;
                 // Preserve the workload key, including the slot default when streaming is off.
@@ -1203,6 +1214,7 @@ async fn load_text_model(
                 resolved_revision.clone(),
                 generator.placement().report()?,
                 adapter.as_ref(),
+                generator.draft_head(),
             );
             let adapter_commit = adapter
                 .as_ref()

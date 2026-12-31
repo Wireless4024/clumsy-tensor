@@ -21,6 +21,7 @@ enum Endpoint {
     SourceCompletion,
     Status,
     ResolveModel,
+    PreviewModel,
     SaveDefaults,
     LoadModel,
     CancelLoad,
@@ -207,6 +208,7 @@ impl Routes {
             ),
             ("/api/artifacts/{id}/content", vec![(Method::GET, GetArtifactContent)]),
             ("/api/models/resolve", vec![(Method::POST, ResolveModel)]),
+            ("/api/models/preview", vec![(Method::POST, PreviewModel)]),
             ("/api/models/defaults", vec![(Method::POST, SaveDefaults)]),
             ("/api/models/load", vec![(Method::POST, LoadModel)]),
             ("/api/models/load/{id}/cancel", vec![(Method::POST, CancelLoad)]),
@@ -408,6 +410,7 @@ pub(super) async fn handle(
             source_completion::handle(request.uri().query(), &service, peer).await
         }
         ResolveModel => local_api::resolve_model(request, &service).await,
+        PreviewModel => local_api::preview_model(request, &service).await,
         SaveDefaults => local_api::save_defaults(request, &service).await,
         LoadModel => local_api::load_model(request, &service).await,
         CancelLoad => local_api::cancel_load(request, &service, id.as_deref().unwrap()).await,

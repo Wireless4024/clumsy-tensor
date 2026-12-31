@@ -1318,6 +1318,17 @@ It reads the selected server's profile root and supported environment overrides,
 then applies the supplied request overrides. It does not download assets, open
 a model device, save preferences or change the running model.
 
+`POST /api/models/preview` accepts the same body but opens the selected device
+and uses only local or cached files. It declares the target and attached heads,
+reads selected LoRA factors and checks their projection names and shapes. It
+does not materialize base weights, allocate decoder lanes or replace the active
+model. A mismatch returns a configuration error. `draft.kind` is `none`, `mtp`
+or `dspark`; a head also reports `capacity` after applying the target and block
+limits. `adapter` is null or gives the source, resolved revision, rank, alpha
+and module count. On successful load, compare `configuration.requested` with
+`configuration.effective.draft` and `.adapter` in `/api/status`. The settings
+in the profile retain selection policy, including `auto` and unset limits.
+
 ```sh
 curl --fail http://127.0.0.1:8000/api/models/resolve \
   -H 'Content-Type: application/json' \

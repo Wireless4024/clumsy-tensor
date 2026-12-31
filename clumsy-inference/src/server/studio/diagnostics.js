@@ -24,11 +24,12 @@ const Diagnostics = () => ({
     return this.server.state === 'cancelled' ? this.tr('No model loaded') : this.server.model || this.tr('No model loaded');
   },
   get rtAdapter() {
-    return this.server.state === 'cancelled' ? null : this.server.configuration?.requested?.adapter;
+    const adapter = this.server.ready && this.server.configuration?.effective?.adapter;
+    return adapter ? this.adapterLabel(adapter) : null;
   },
   get rtDrafter() {
-    const o = this.server.configuration?.effective?.settings;
-    return o?.spec_draft_model || o?.spec_type;
+    const c = this.server.ready && this.server.configuration?.effective;
+    return c?.draft?.capacity ? [this.draftLabel(c.draft), c.settings.spec_draft_model].filter(Boolean).join(' · ') : null;
   },
   get rtRate() {
     return this.tr(this.rtPaused ? 'Resume' : 'Pause');

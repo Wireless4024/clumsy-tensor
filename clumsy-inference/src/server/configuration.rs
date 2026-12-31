@@ -665,6 +665,7 @@ pub(super) fn capabilities(config: &TransformerConfig) -> Value {
     });
     json!({
         "architecture": config.architecture(),
+        "model_type": config.model_type(),
         "model_max_seq_len": config.max_seq_len(),
         "default_max_seq_len": LoadOptions::automatic_context_capacity(config.max_seq_len()),
         "generation": capabilities.generation,

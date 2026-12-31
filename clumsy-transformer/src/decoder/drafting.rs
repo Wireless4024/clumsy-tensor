@@ -142,11 +142,11 @@ impl<M> DraftHead<M> {
         !matches!(self, Self::None)
     }
 
-    pub(crate) fn limit(&self) -> usize {
+    pub(crate) fn info(&self) -> crate::DraftHeadInfo {
         match self {
-            Self::None => 0,
-            Self::Mtp(_, n) => *n,
-            Self::Dspark(head) => head.limit,
+            Self::None => crate::DraftHeadInfo::None,
+            Self::Mtp(_, n) => crate::DraftHeadInfo::Mtp(*n),
+            Self::Dspark(head) => crate::DraftHeadInfo::Dspark(head.limit),
         }
     }
 

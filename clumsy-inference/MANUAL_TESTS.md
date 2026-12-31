@@ -940,7 +940,10 @@ model-bound context and sampling controls, temporary and saved options, placemen
 workspace drafts, keyboard navigation, English and Thai desktop, tablet and phone
 layout, interrupted streams before and after commit, reconnection, stopping,
 session selection/deletion, saved-reply regeneration with an unsent draft and
-stale revision, media setup and disabled Fine-tune actions in the
+stale revision, drafter discovery after refresh, incompatible DSpark and missing
+MTP head, loading a one-step MTP donor with a LoRA adapter, and comparing the
+preview with Runtime. Include the generated `qwen3_5_dspark` fixture alongside
+`smollm3`. The runner also checks media setup and disabled Fine-tune actions in the
 sidebar and library. It does not qualify trained checkpoints or GPUs. Set
 `CLUMSY_IMAGE_MODEL` to a compatible vision checkpoint with chat assets for
 image-only input, preview, removal and retained history. Include `ggml` for

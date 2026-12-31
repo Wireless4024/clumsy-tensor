@@ -181,7 +181,7 @@ const CoreTH = {
   "Group paths come from the loaded model.": "เส้นทางกลุ่มมาจากโมเดลที่โหลด",
   "Built-in MTP": "MTP ในตัว",
   "Use a server path, a library alias or a Hugging Face source.": "ใช้เส้นทางบนเซิร์ฟเวอร์ ชื่อย่อในคลัง หรือแหล่งจาก Hugging Face",
-  "Use the existing alias for this load. Only the loader can verify compatibility.": "ใช้ชื่อย่อที่มีสำหรับการโหลดนี้ ตรวจสอบความเข้ากันได้เมื่อโหลดเท่านั้น",
+  "Select a target and check compatibility before loading.": "เลือกโมเดลเป้าหมายและตรวจสอบความเข้ากันได้ก่อนโหลด",
   "Restore the alias first to request a cleanup plan.": "กู้คืนชื่อย่อก่อนขอแผนล้างไฟล์",
   "Top p": "Top p",
   "No conversations yet. Send a message to start.": "ยังไม่มีบทสนทนา ส่งข้อความเพื่อเริ่มต้น",

@@ -17,6 +17,22 @@ fs.mkdirSync(model, { recursive: true });
 for (const [file, bytes] of Object.entries(require('./studio.cjs').checkpoint()))
   fs.writeFileSync(path.join(model, file), bytes);
 
+// Minimal dense declarations; a real loader must still accept their shapes.
+function weights(shapes, dtype) {
+  let bytes = 0;
+  const tensors = {};
+  for (const [key, shape] of Object.entries(shapes)) {
+    const start = bytes;
+    bytes += shape.reduce((a, b) => a * b, dtype === 'BF16' ? 2 : 4);
+    tensors[key] = { dtype, shape, data_offsets: [start, bytes] };
+  }
+  const json = JSON.stringify(tensors);
+  const header = Buffer.from(json.padEnd(Math.ceil(json.length / 8) * 8));
+  const length = Buffer.alloc(8);
+  length.writeBigUInt64LE(BigInt(header.length));
+  return Buffer.concat([length, header, Buffer.alloc(bytes)]);
+}
+
 async function setField(page, id, value) {
   const field = page.locator('#' + id);
   await field.evaluate((el) => {
@@ -459,41 +475,72 @@ async function main() {
     await screenshot('fine-tuned');
     await button('Drafters').click();
     const drafterForm = page.locator('.draft-entry');
-    for (const [name, target, type] of [['draft-mtp', 'target-b', 'draft-mtp'], ['donor-b', 'models', 'draft-dspark']]) {
-      const dir = path.join(root, name);
-      fs.cpSync(model, dir, { recursive: true });
-      await drafterForm.getByLabel('Architecture').selectOption(type);
-      await drafterForm.getByLabel('Target model').selectOption(target);
+    const width = JSON.parse(fs.readFileSync(path.join(model, 'config.json'))).hidden_size;
+    const mtp = path.join(root, 'draft-mtp');
+    fs.mkdirSync(mtp);
+    fs.writeFileSync(path.join(mtp, 'model.safetensors'), weights({ 'fc.weight': [width, width * 2], 'norm.weight': [width] }, 'BF16'));
+    const adapter = path.join(root, 'test-adapter');
+    fs.mkdirSync(adapter);
+    fs.writeFileSync(path.join(adapter, 'adapter_config.json'), JSON.stringify({ peft_type: 'LORA', task_type: 'CAUSAL_LM', r: 2, lora_alpha: 4, bias: 'none', target_modules: ['o_proj'] }));
+    const module = 'base_model.model.model.layers.0.self_attn.o_proj';
+    fs.writeFileSync(path.join(adapter, 'adapter_model.safetensors'), weights({ [`${module}.lora_A.weight`]: [2, width], [`${module}.lora_B.weight`]: [width, 2] }, 'F32'));
+    const added = await page.request.post(base + '/api/library', { data: { alias: 'test-adapter', source: adapter, kind: 'adapter', download: false } });
+    assert(added.ok(), await added.text());
+    for (const dir of [mtp, path.join(workspace, 'clumsy-transformer/tests/fixtures/generated/qwen3_5_dspark')]) {
       await drafterForm.locator('[x-model="draftSource"]').fill(dir);
       await button('Add', drafterForm).click();
-      await page.locator('.library-row').getByText(name, { exact: true }).waitFor();
+      await page.locator('.library-row').getByText(path.basename(dir), { exact: true }).waitFor();
     }
+    await page.reload();
+    await ready();
+    await nav('Model library');
+    await button('Drafters').click();
     const donor = page.locator('.library-row').filter({ hasText: 'draft-mtp' });
     assert(await button('Fine-tune', donor).isDisabled());
     await button('Attach', donor).click();
-    assert.equal(await dialog.getByRole('combobox', { name: 'Target model', exact: true }).inputValue(), 'target-b');
-    assert.equal(await input('libBindSpec').inputValue(), 'draft-mtp');
+    await dialog.getByRole('combobox', { name: 'Target model', exact: true }).selectOption('target-b');
     await button('Register and review', dialog).click();
     await wait(() => Alpine.$data(document.body).draftId === '@draft-mtp');
     const drafter = dialog.getByRole('combobox', { name: 'Drafter', exact: true });
     assert.equal(await drafter.inputValue(), '@draft-mtp');
+    assert.equal(await dialog.locator('[x-model\\.number="draftTokens"]').getAttribute('max'), '1');
     await dialog.getByText('Advanced configuration', { exact: true }).click();
     await jsonPanel.click();
     assert(await copyRules.isDisabled());
     await setField(page, 'text-overrides-cache_mode', 'resident');
+    await drafter.selectOption('@qwen3_5_dspark');
+    await button('Check compatibility', dialog).click();
+    await wait(() => Alpine.$data(document.body).checkFailure.includes('does not fit the target'));
+    assert(await button('Load for chat', dialog).isDisabled());
+    assert.equal((await status()).model, '@models');
+    await drafter.selectOption('@draft-mtp');
+    await dialog.locator('[x-ref=adapterPanel] > summary').click();
+    await dialog.getByRole('combobox', { name: 'Adapter for this model' }).selectOption('test-adapter');
     await button('Check settings', dialog).click();
     await wait(() => Alpine.$data(document.body).advChecked);
+    const preview = await page.evaluate(() => Alpine.$data(document.body).checkedModel);
+    assert.deepEqual(preview.draft, { kind: 'mtp', capacity: 1 });
+    assert.equal(preview.adapter.rank, 2);
     const paired = posts.findLast((p) => p.path === '/api/models/resolve').body;
     assert.equal(paired.model, '@target-b');
     assert.equal(paired.overrides.spec_type, 'draft-mtp');
     assert.equal(paired.overrides.spec_draft_model, '@draft-mtp');
     await drafter.selectOption({ label: 'Built-in MTP' });
     await button('Check settings', dialog).click();
-    await wait(() => Alpine.$data(document.body).advChecked);
+    await wait(() => !!Alpine.$data(document.body).checkFailure);
     const builtIn = posts.findLast((p) => p.path === '/api/models/resolve').body.overrides;
     assert.equal(builtIn.spec_type, 'draft-mtp');
     assert.equal(builtIn.spec_draft_model, null);
-    await close();
+    await drafter.selectOption('@draft-mtp');
+    await button('Load for chat', dialog).click();
+    await wait(() => Alpine.$data(document.body).server.ready && Alpine.$data(document.body).draftAttached);
+    const applied = (await status()).configuration;
+    assert.deepEqual(applied.effective.draft, preview.draft);
+    assert.deepEqual(applied.effective.adapter, preview.adapter);
+    assert.equal(applied.requested.settings.spec_draft_n_max, null);
+    await nav('Runtime');
+    await page.getByText(/MTP · Proposals per step: 1/).filter({ visible: true }).first().waitFor();
+    await page.getByText(/Rank 2 · α 4/).filter({ visible: true }).first().waitFor();
     await nav('Images');
     await page.locator('[x-ref=imageSetup] > summary').click();
     await wait(() => !Alpine.$data(document.body).mediaLoading.image);
