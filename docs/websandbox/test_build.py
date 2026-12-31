@@ -30,7 +30,8 @@ class BookBuild(unittest.TestCase):
         stage = self.root / 'stage'
         stage.mkdir()
         with patch.dict(os.environ, CLUMSY_CONFIG_SET='clumsy.math.policy=Approx'):
-            self.assertNotIn('CLUMSY_CONFIG_SET', build.bake_environment(stage))
+            env, _ = build.bake_environment(stage)
+            self.assertNotIn('CLUMSY_CONFIG_SET', env)
 
         # Use Cargo's real ancestor lookup, including both supported [env] forms.
         config = self.root / '.cargo/config.toml'
@@ -45,10 +46,24 @@ class BookBuild(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, key):
                     build.bake_environment(stage)
 
+    def test_inherited_release_profile_invalidates_bake(self):
+        stage = self.root / 'stage'
+        stage.mkdir()
+        config = self.root / '.cargo/config.toml'
+        config.parent.mkdir()
+        preset = tomllib.loads(build.PRESET.read_text())
+
+        def key(value):
+            config.write_text(f'[profile.release]\ndebug-assertions = {value}\n')
+            _, settings = build.bake_environment(stage)
+            return build.bake_key(preset, [], settings)
+
+        self.assertNotEqual(key('false'), key('true'))
+
     def test_bake_inputs(self):
         preset = self.root / 'docs/clumsy.toml'
         packages = [self.root / 'app', self.root / 'dep']
-        for path in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml',
+        for path in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml',
                      'NOTICE.md', 'LICENSE-MIT', 'docs/clumsy.toml', 'docs/build.py', 'app/src/lib.rs',
                      'dep/src/lib.rs', 'dep/build.rs', 'dep/llvm/code.ll', 'dep/Cargo.toml'):
             file = self.root / path
@@ -57,7 +72,7 @@ class BookBuild(unittest.TestCase):
         self.enterContext(patch.multiple(build, ROOT=self.root, PRESET=preset))
 
         def key():
-            return build.bake_key(tomllib.loads(preset.read_text()), packages)
+            return build.bake_key(tomllib.loads(preset.read_text()), packages, {})
 
         original = key()
         (self.root / 'docs/chapter.md').write_text('Revised prose')
@@ -67,7 +82,7 @@ class BookBuild(unittest.TestCase):
         with patch.dict(build.SHA256, {build.HOST: 'different'}):
             self.assertNotEqual(key(), original)
         for path in ('Cargo.lock', 'app/src/lib.rs', 'dep/src/lib.rs', 'dep/Cargo.toml',
-                     'dep/build.rs', 'dep/llvm/code.ll', '.cargo/config.toml', 'rust-toolchain.toml',
+                     'dep/build.rs', 'dep/llvm/code.ll', 'rust-toolchain.toml',
                      'LICENSE-MIT', 'docs/clumsy.toml', 'docs/build.py'):
             with self.subTest(path=path):
                 file = self.root / path

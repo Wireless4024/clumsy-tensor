@@ -33,9 +33,10 @@ the generated book, never the host tools under `target/websandbox/`.
 The build verifies the [WebSandbox release](https://github.com/Wireless4024/clumsy-websandbox/releases/tag/v0.1.0)
 and uses its toolchain to compile the locked Compute, Tensor and NN libraries
 for `wasm32-unknown-unknown`. It does not rebuild Rust. Editing a chapter
-reuses the baked libraries; changing the preset, kit, lockfile, build inputs
-or local dependency sources invalidates them. The book uses Clumsy's source
-defaults. It ignores `CLUMSY_CONFIG`, `CLUMSY_CONFIG_SET` and
+reuses the baked libraries. Changing the preset, kit, lockfile, local sources
+or effective Cargo configuration (including inherited release profiles)
+invalidates them. The book uses Clumsy's source defaults. It ignores
+`CLUMSY_CONFIG`, `CLUMSY_CONFIG_SET` and
 `CLUMSY_CONFIG_GENERATE` in the shell. If Cargo sets any of them through
 `[env]` in this checkout or a parent directory, the build stops before
 using the cache. Remove those entries or use shell variables instead.

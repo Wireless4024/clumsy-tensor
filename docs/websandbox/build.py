@@ -50,14 +50,19 @@ def bake_environment(stage):
     # build still inherit Cargo configuration from the stage's ancestors.
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("CLUMSY_", "CARGO_PROFILE_", "CARGO_TARGET_", "CARGO_BUILD_"))}
-    configured = json.loads(subprocess.check_output(
-        [env.get("CARGO", "cargo"), "-Zunstable-options", "config", "get", "env", "--format=json-value"],
-        cwd=stage, env={**env, "CARGO_HOME": str(stage / "cargo-home")}))
-    overrides = {"CLUMSY_CONFIG", "CLUMSY_CONFIG_SET", "CLUMSY_CONFIG_GENERATE"}.intersection(configured)
+    # Query the merged files, not the contributor's Cargo home or shell.
+    # `cargo config get` can print environment values on stderr. Neither
+    # diagnostics nor raw configuration belong in the log or cache stamp.
+    query_env = {k: v for k, v in env.items() if not k.startswith("CARGO_")}
+    query_env["CARGO_HOME"] = str(stage / "cargo-home")
+    config = json.loads(subprocess.check_output(
+        [env.get("CARGO", "cargo"), "-Zunstable-options", "config", "get", "--format=json-value"],
+        cwd=stage, env=query_env, stderr=subprocess.DEVNULL))
+    overrides = {"CLUMSY_CONFIG", "CLUMSY_CONFIG_SET", "CLUMSY_CONFIG_GENERATE"}.intersection(config.get("env", {}))
     if overrides:
         sys.exit(f"WebSandbox requires source defaults. Remove {', '.join(sorted(overrides))} "
                  "from Cargo [env] in the checkout or a parent directory.")
-    return env
+    return env, config
 
 
 def unit_graph(workspace, preset, env):
@@ -79,11 +84,11 @@ def package_roots(graph):
             if unit["pkg_id"].startswith("path+file:")}
 
 
-def bake_key(preset, roots):
+def bake_key(preset, roots, cargo_config):
     # A change to the bake recipe (including configuration isolation) must
     # invalidate payloads even when the packages and preset are unchanged.
     files = {PRESET, PRESET.with_name("build.py"), ROOT / "Cargo.toml", ROOT / "Cargo.lock",
-             ROOT / "rust-toolchain.toml", ROOT / ".cargo/config.toml", ROOT / "NOTICE.md"}
+             ROOT / "rust-toolchain.toml", ROOT / "NOTICE.md"}
     files.update(PRESET.parent / preset[key] for key in ("test", "notices") if key in preset)
     files.update(ROOT.glob("LICENSE*"))
     for package in roots:
@@ -95,7 +100,8 @@ def bake_key(preset, roots):
                            and not (directory == package and name in {"tests", "examples", "benches"})]
             files.update(directory / name for name in names)
     inputs = [(str(path.relative_to(ROOT)), digest(path)) for path in sorted(files)]
-    return hashlib.sha256(json.dumps([RELEASE, SHA256, inputs]).encode()).hexdigest()
+    recipe = json.dumps([RELEASE, SHA256, cargo_config, inputs], sort_keys=True)
+    return hashlib.sha256(recipe.encode()).hexdigest()
 
 
 def book_workspace(path):
@@ -128,9 +134,9 @@ def check_payload(payload, expected):
 
 
 def build(stage, serve):
-    env = bake_environment(stage)
+    env, cargo_config = bake_environment(stage)
     preset = tomllib.loads(PRESET.read_text())
-    key = bake_key(preset, package_roots(unit_graph(ROOT, preset, env)))
+    key = bake_key(preset, package_roots(unit_graph(ROOT, preset, env)), cargo_config)
     bake = CACHE / "bake"
     stamp = bake / "inputs.json"
     saved = json.loads(stamp.read_text()) if stamp.exists() else {}
