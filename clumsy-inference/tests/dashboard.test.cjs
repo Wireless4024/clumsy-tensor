@@ -9,7 +9,7 @@ const { SchemaDraft } = require('../src/server/schema-form.js');
 
 // Exercise the shipped controllers, including their private request owners.
 // Browser tests cover the DOM, schema renderer and real server separately.
-function studio(fetch) {
+function studio(fetch, { poll = false } = {}) {
   const context = vm.createContext({
     location: { origin: 'http://localhost' },
     fetch,
@@ -42,7 +42,7 @@ function studio(fetch) {
     scroll() {},
     focusChat() {},
     navigate() {},
-    reconnect() {},
+    ...(poll ? {} : { reconnect() {} }),
     grow() {},
     report(error) {
       throw error;
@@ -93,6 +93,61 @@ test('device activity, model attribution and missing measurements are independen
   assert.match(app.rtTotals, /Model weights: 60 B/);
   app.server.load.stage = 'released';
   assert.equal(app.rtDevices[0].weight, '—');
+});
+
+test('reconnection cannot put paused or late measurements on a different card at the same ordinal', async () => {
+  const late = Promise.withResolvers();
+  const sample = (n) => Response.json({ devices: { 'cuda(0)': { utilization_percent: n } } });
+  const readings = [sample(20), late.promise, sample(40)];
+  const app = studio(() => readings.shift());
+  app.page = 'Runtime';
+  app.discovery = { devices: [{ value: 'cuda(0)', name: 'Old card' }] };
+  app.server = { runtime: { cache: { kv_bytes_by_device: { 'cuda(0)': 60 } } } };
+  await app.sampleDevice();
+  const pending = app.sampleDevice();
+  app.rtToggle();
+  app.connectedState = 'lost';
+  await app.sampleDevice();
+  app.discovery = { devices: [{ value: 'cuda(0)', name: 'New card' }] };
+  app.server = {};
+  app.connectedState = 'connected';
+  await app.sampleDevice();
+  assert.equal(app.rtDevices[0].kv, '—');
+  assert.equal(app.rtDevices[0].utilization, '—');
+  await app.rtToggle();
+  late.resolve(sample(90));
+  await pending;
+  assert.equal(app.rtDevices[0].utilization, '40%');
+  assert.deepEqual([...app.history['cuda(0)']], [40]);
+});
+
+test('load controls follow status through inventory refusal and sampling yields the transport to inventory', async (t) => {
+  const status = { state: 'loading', instance_id: 3, load: { cancel_id: 'attempt3' },
+    scheduler: { active: true }, downloads: { jobs: [] }, exports: { jobs: [] } };
+  const requests = [];
+  let busy = true;
+  const app = studio((url) => {
+    if (url === '/api/status') return Response.json(status);
+    if (url === '/api/models/catalog') return Response.json({});
+    requests.push(url);
+    if (url === '/api/library') return busy ? new Response(null, { status: 429 }) : Response.json({ items: [], retained: [] });
+    return Response.json({ devices: {} });
+  }, { poll: true });
+  t.after(() => app.disconnect());
+  app.page = 'Runtime';
+  app.schemas = {};
+  app.loaded = { id: 'retired' };
+  await app.reconnect();
+  assert.equal(app.serverError, 'HTTP 429');
+  assert.equal(app.loaded, null);
+  assert.equal(app.job.cancelId, 'attempt3');
+  Object.assign(status, { state: 'cancelled', load: {} });
+  await app.reconnect();
+  assert.equal(app.jobTitle, 'Load cancelled');
+  busy = false;
+  await app.reconnect();
+  assert.equal(app.serverError, '');
+  assert.deepEqual(requests, ['/api/library', '/api/library', '/api/library', '/api/hardware']);
 });
 
 test('visual routes keep the resolved owner ID and its budget across selector spellings', () => {

@@ -45,7 +45,6 @@ const loadPolicy = ({ generation, overrides }) => {
 const Operations = () => {
   let poll,
     version = 0,
-    initialized = false,
     inventoryKey,
     catalogVersion = 0,
     pickers = [];
@@ -194,40 +193,42 @@ const Operations = () => {
         next = await api('/api/status');
         if (ticket !== version) return;
         const fresh = !this.connected;
-        if (!initialized) {
+        if (fresh) {
           const [schemas, discovery, encoding] = await Promise.all(
             ['configuration/schema', 'discovery', 'library/encoding'].map((k) => api('/api/' + k)),
           );
           if (ticket !== version) return;
           Object.assign(this, { schemas, discovery, encoding });
-          initialized = true;
         }
         this.connectedState = 'connected';
         this.serverError = '';
         const previous = this.server;
         this.server = next;
+        // Load controls follow status even when inventory is slow or refused.
+        this.observeText(next);
         this.observeMedia(next, previous);
-        this.sampleDevice();
         if (this.exInspectId && running(this.exDetail) && this.exTab === 'plan') this.fetchPlan();
         const key = JSON.stringify([
           next.instance_id,
           next.state,
           ...[...next.downloads.jobs, ...next.exports.jobs].map((j) => [j.id, j.state]),
         ]);
-        if (fresh || key !== inventoryKey) {
+        if (key !== inventoryKey) {
           await Promise.all([this.refreshLibrary(), this.refreshCatalog()]);
           await this.refreshMedia();
           if (ticket !== version) return;
           inventoryKey = key;
         }
-        this.observeText(next);
         // A slow catalog or inventory response must not evict a newer selection.
         if (selected === this.active.id) await this.observeSession(next);
         if (ticket === version) await this.observeTransfer();
+        // Inventory and sensors can share a single transport permit. Sample last.
+        if (ticket === version) this.sampleDevice();
       } catch (error) {
         if (ticket !== version) return;
-        if (!next || !initialized) {
+        if (!next || !this.connected) {
           this.connectedState = 'lost';
+          inventoryKey = undefined;
           this.sampleDevice();
         }
         this.serverError = error.message;

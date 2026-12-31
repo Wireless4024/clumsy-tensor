@@ -399,7 +399,9 @@ async function main() {
     await page.route(`${base}/api/status`, lose);
     await wait(() => !Alpine.$data(document.body).connected);
     assert.equal(await composer.inputValue(), 't5');
+    const refreshed = Promise.all(['discovery', 'library'].map((path) => page.waitForResponse(`${base}/api/${path}`)));
     await page.unroute(`${base}/api/status`, lose);
+    for (const response of await refreshed) assert(response.ok());
     await ready();
     await page.keyboard.press('Control+Shift+o');
     await input('newInstructions').fill('t7');
@@ -548,6 +550,12 @@ async function main() {
     fs.writeFileSync(path.join(adapter, 'adapter_model.safetensors'), weights({ [`${module}.lora_A.weight`]: [2, width], [`${module}.lora_B.weight`]: [width, 2] }, 'F32'));
     const added = await page.request.post(base + '/api/library', { data: { alias: 'test-adapter', source: adapter, kind: 'adapter', download: false } });
     assert(added.ok(), await added.text());
+    // Edit placement must keep temporary choices even on a fresh page
+    // without a browser draft and with different saved defaults.
+    const defaults = await page.request.post(base + '/api/models/defaults', {
+      data: { model: '@target-b', generation: { temperature: 0, top_p: 1 }, overrides: { cache_mode: 'host', spec_type: 'none' } },
+    });
+    assert(defaults.ok(), await defaults.text());
     for (const dir of [mtp, path.join(workspace, 'clumsy-transformer/tests/fixtures/generated/qwen3_5_dspark')]) {
       await drafterForm.locator('[x-model="draftSource"]').fill(dir);
       await button('Add', drafterForm).click();
@@ -604,16 +612,22 @@ async function main() {
     assert.deepEqual(applied.effective.draft, preview.draft);
     assert.deepEqual(applied.effective.adapter, preview.adapter);
     assert.equal(applied.requested.settings.spec_draft_n_max, 4);
+    await page.reload();
+    await ready();
     await nav('Runtime');
     await button('Edit placement').click();
     await wait(() => !Alpine.$data(document.body).resolving);
-    await dialog.locator('[x-ref=specPanel][open]').waitFor();
+    await dialog.locator('[x-ref=specPanel] > summary').click();
+    assert.equal(await proposals.inputValue(), '4');
     await proposals.fill('5');
     await proposals.blur();
     await dialog.getByText('Advanced configuration', { exact: true }).click();
     await button('Reload with settings', dialog).click();
     await wait(() => Alpine.$data(document.body).server.ready && Alpine.$data(document.body).server.configuration.requested.settings.spec_draft_n_max === 5);
-    assert.deepEqual((await status()).configuration.effective.draft, preview.draft);
+    const reapplied = (await status()).configuration;
+    assert.deepEqual(reapplied.requested.settings, { ...applied.requested.settings, spec_draft_n_max: 5 });
+    assert.deepEqual(reapplied.effective.draft, preview.draft);
+    assert.deepEqual(reapplied.effective.adapter, preview.adapter);
     await nav('Runtime');
     await page.getByText(/MTP · Proposals per step: 1/).filter({ visible: true }).first().waitFor();
     await page.getByText(/Rank 2 · α 4/).filter({ visible: true }).first().waitFor();

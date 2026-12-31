@@ -34,8 +34,10 @@ survive a reload.
   loading and memory admission. Under **Device activity**, compare system CPU
   and GPU utilization with RAM and VRAM in use. Expand **Model memory** to
   see resident weights and allocated KV separately. Those are not device totals.
-  A dash means unavailable, not zero. **Pause** freezes the device cards. Use
-  **Unload model** to release the chat model without deleting conversations.
+  A dash means unavailable, not zero. **Pause** freezes the device cards.
+  Disconnecting clears readings, even when paused, because the server may
+  discover different devices on reconnect. Use **Unload model** to release
+  the chat model without deleting conversations.
 - **Fine-tune** is disabled because the inference server cannot run training jobs.
   You can still load existing fine-tuned checkpoints from **Models** and attach
   registered LoRA adapters from **Model library → Fine-tuned**.
@@ -66,7 +68,8 @@ together. Check again to see routing or budget errors before loading. Single-own
 models use the selected device; streamed weights have no visual split. You can
 check a custom JSON profile first and switch to visual placement without losing
 its budgets, block layout or kind/prefix rules. **Runtime** shows the admitted
-groups after loading. **Edit placement** starts from the active routing policy.
+groups after loading. **Edit placement** starts from the running model's
+request, including temporary settings that differ from the saved defaults.
 
 - **Use inherited value** omits a field. Uncheck it to override a value. Available
   resets follow the [configuration schema](serving.md#start-idle-and-manage-models).

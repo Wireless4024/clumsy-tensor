@@ -6,6 +6,8 @@ const Catalog = () => {
   const drafts = new Map();
   // Scope settings drafts to the registered source, even if an alias is reused.
   const sourceKey = (m) => JSON.stringify([m.id, m.source, m.resolvedRevision || m.revision, m.subfolder, m.entrypoint]);
+  const differences = (before, after) =>
+    Object.entries(after).filter(([key, value]) => JSON.stringify(before[key]) !== JSON.stringify(value));
   let revision = 0,
     form,
     inspected,
@@ -264,9 +266,14 @@ const Catalog = () => {
       this.resetPlacement();
       this.open('review', back);
       const model = m.id && !m.saved && m.origin === 'hub' ? 'https://huggingface.co/' + m.source : modelRef(m);
-      const draft = drafts.get(key);
-      const values = draft?.model === model ? copyJson(draft) : { model, overrides: {} };
-      if (editPlacement) values.overrides.placement = this.server.configuration.requested.placement;
+      const draft = editPlacement ? { ...this.server.configuration.form_values, model } : drafts.get(key);
+      let values = draft?.model === model ? copyJson(draft) : { model, overrides: {} };
+      if (editPlacement) {
+        // The active snapshot is not a wire patch. Packing belongs to the
+        // exact placement profile; an unset proposal count cannot be sent.
+        delete values.overrides.weight_block_mib;
+        if (values.overrides.spec_draft_n_max === null) delete values.overrides.spec_draft_n_max;
+      }
       if (values.overrides.placement !== undefined) {
         const placement = values.overrides.placement;
         delete values.overrides.placement;
@@ -284,6 +291,16 @@ const Catalog = () => {
         const preview = await api('/api/models/resolve', post({ model }));
         if (ticket !== revision) return;
         this.preview = preview;
+        if (editPlacement) {
+          // Keep inherited settings inherited, but never replace temporary
+          // choices with a browser draft or newly saved defaults.
+          const { overrides, ...fields } = values;
+          values = {
+            ...Object.fromEntries(differences(preview.form_values, fields)),
+            model,
+            overrides: Object.fromEntries(differences(preview.form_values.overrides, overrides)),
+          };
+        }
         this.mountText(values, preview.form_values);
         await this.inspectText();
         if (editPlacement && ticket === revision && this.reviewingActive && await this.checkModel(this.loadRequest()) && this.plCount) {
@@ -417,13 +434,7 @@ const Catalog = () => {
       if (key === 'changes') {
         const before = effective?.settings || this.preview?.saved?.settings || {},
           after = this.preview?.requested?.settings || {};
-        return jsonText(
-          Object.fromEntries(
-            Object.entries(after)
-              .filter(([k, v]) => JSON.stringify(before[k]) !== JSON.stringify(v))
-              .map(([k, v]) => [k, [before[k], v]]),
-          ),
-        );
+        return jsonText(Object.fromEntries(differences(before, after).map(([k, v]) => [k, [before[k], v]])));
       }
       return jsonText(key === 'effective' ? effective : key === 'overrides' ? this.overrides : this.preview?.[key]);
     },

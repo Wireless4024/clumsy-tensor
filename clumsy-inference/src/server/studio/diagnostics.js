@@ -3,9 +3,8 @@
 const Diagnostics = () => ({
   groupSearch: '',
   groupPage: 0,
-  rtPaused: false,
   rtSnapshot: null,
-  sampling: false,
+  sampling: null,
   hardware: {},
   history: {},
   get na() {
@@ -33,17 +32,21 @@ const Diagnostics = () => ({
     const c = this.server.ready && this.server.configuration?.effective;
     return c?.draft?.capacity ? [this.draftLabel(c.draft), c.settings.spec_draft_model].filter(Boolean).join(' · ') : null;
   },
+  get rtPaused() {
+    return this.rtSnapshot !== null;
+  },
   get rtRate() {
     return this.tr(this.rtPaused ? 'Resume' : 'Pause');
   },
   rtToggle() {
-    this.rtPaused = !this.rtPaused;
-    this.rtSnapshot = this.rtPaused ? this.rtStatus : null;
+    this.rtSnapshot = this.rtPaused ? null : this.rtStatus;
     if (!this.rtPaused) return this.sampleDevice();
   },
   async sampleDevice() {
-    if (this.rtPaused) return;
+    if (this.connected && this.rtPaused) return;
     if (!this.connected || this.page !== 'Runtime') {
+      // The next server can reuse a selector for a different physical card.
+      if (this.rtPaused) this.rtSnapshot = {};
       if (Object.keys(this.history).length) {
         this.hardware = {};
         this.history = {};
@@ -52,13 +55,15 @@ const Diagnostics = () => ({
     }
     // Sensor I/O must never hold up lifecycle polling or mark a healthy
     // inference connection as lost.
-    if (this.sampling) return;
-    this.sampling = true;
+    const inventory = this.discovery;
+    if (this.sampling === inventory) return;
+    this.sampling = inventory;
     const sample = await api('/api/hardware').catch(() => null);
-    this.sampling = false;
+    if (this.discovery !== inventory) return;
+    this.sampling = null;
     if (this.rtPaused || this.page !== 'Runtime' || !this.connected) return;
     this.hardware = sample?.devices || {};
-    for (const { value } of this.discovery.devices) {
+    for (const { value } of inventory.devices) {
       const n = this.hardware[value]?.utilization_percent;
       this.history[value] = n == null ? [] : [...(this.history[value] || []).slice(-29), n];
     }
