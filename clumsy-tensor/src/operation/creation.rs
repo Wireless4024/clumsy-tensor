@@ -255,7 +255,7 @@ pub fn ones_like(input: &Tensor) -> impl Future<Output = Result<Tensor>> {
     full_like(input, 1u8)
 }
 
-/// Materialize a missing derivative as a broadcast zero, without a binary float import.
+/// Broadcast zero in the input's dtype without a binary float import.
 pub(crate) fn zeros_like(input: &Tensor) -> impl Future<Output = Result<Tensor>> {
     full_like(input, 0u8)
 }

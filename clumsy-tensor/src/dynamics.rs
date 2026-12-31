@@ -1,4 +1,5 @@
 //! Differentiable integration of separable Hamiltonian systems.
+use crate::data::scalar_like;
 use crate::operation::creation;
 use crate::{
     DType,
@@ -10,6 +11,7 @@ use anyhow::{
     Context,
     ensure,
 };
+use clumsy_compute::BigDecimal;
 
 fn domain(value: &Tensor) -> Result<()> {
     value.storage().require_dense("Hamiltonian dynamics")?;
@@ -89,8 +91,14 @@ where
     signature(p, q)?;
     owner(h, q)?;
     ensure!(h.layout().rank() == 0, "Hamiltonian timestep must be a scalar");
-    // The exact half is shared by all four scalar domains; h itself stays live.
-    let half_h = h.mul(&crate::data::scalar_like(h, 0.5).await?).await?;
+    // The decimal half widens exactly to DECIMAL512. Keep h live even at zero.
+    let half_h = {
+        let half = match h.dtype() {
+            DType::BigDecimal { .. } => scalar_like(h, BigDecimal::<3>::from_parts(5.into(), 1)).await?,
+            _ => scalar_like(h, 0.5f32).await?,
+        };
+        h.mul(&half).await?
+    };
     let force = potential_gradient(q).await?;
     signature(&force, q).context("potential gradient at the initial position")?;
     let half_p = p.sub(&half_h.mul(&force).await?).await?;
