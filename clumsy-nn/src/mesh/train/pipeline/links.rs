@@ -102,12 +102,15 @@ impl Links {
             ));
         }
         let receive = async |key, label: ValueLabel| {
+            let dims = label
+                .local_dims(plan.coord)
+                .context("missing local pipeline boundary")?;
             plan.exchange
                 .receive(
                     key,
                     Landing {
                         dtype: label.format.value_dtype(),
-                        dims: &label.dims,
+                        dims: &dims,
                         device: &plan.device,
                     },
                 )

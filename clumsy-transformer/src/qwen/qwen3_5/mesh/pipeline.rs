@@ -13,9 +13,9 @@ pub struct PipelineCuts<'a> {
     pub schedule: PipelineSchedule,
     /// Zero-based layer at which each partition after the first starts.
     pub boundaries: &'a [usize],
-    /// Total sequences per optimizer window.
+    /// Total sequences per optimizer window, split evenly between replicas.
     pub samples: usize,
-    /// Sequences per forward. The last microbatch can be shorter.
+    /// Sequences per replica per forward. The last microbatch can be shorter.
     pub microbatch: usize,
     /// Tokens per sequence, including masked positions.
     pub length: usize,
@@ -30,22 +30,22 @@ pub struct Pipeline {
 
 impl Pipeline {
     /// Declare and agree on the partitions before loading any payload. Use a
-    /// single gang with one process per rank. Neither schedule shares a tied
-    /// table across the two partition rows.
+    /// process per coordinate. 1F1B supports [`Slices`] and replica cuts of
+    /// selected matrices. DualPipeV needs one replica and one slice. Both
+    /// require an untied head and dense weights.
     pub async fn declare(
         config: Config,
         source: &SourceArchive<'_>,
         world: &World,
         device: &Device,
         cuts: PipelineCuts<'_>,
-        selection: &FullRank,
+        slices: &Slices,
+        weights: &Weights,
     ) -> Result<Self> {
         let mesh = world.mesh();
         let stages = mesh.extent(Stage) as usize;
-        ensure!(
-            stages > 1 && mesh.extent(Replica) == 1 && mesh.extent(Slice) == 1,
-            "expected one replica, multiple stages and one slice per stage"
-        );
+        let replicas = mesh.extent(Replica) as usize;
+        ensure!(!weights.q8_frozen_rows, "pipeline training requires dense weights");
         ensure!(
             !config.decoder.tie_word_embeddings,
             "pipeline partitions do not support a tied embedding and head"
@@ -58,9 +58,18 @@ impl Pipeline {
             length,
         } = cuts;
         let layers = config.decoder.num_hidden_layers;
-        let width = samples.min(microbatch);
+        ensure!(
+            samples.is_multiple_of(replicas),
+            "pipeline samples must split evenly between replicas"
+        );
+        let local_samples = samples / replicas;
+        let width = local_samples.min(microbatch);
         ensure!(width > 0, "empty pipeline window or microbatch");
-        schedule.check(stages, samples.div_ceil(width))?;
+        schedule.check(mesh, local_samples.div_ceil(width))?;
+        ensure!(
+            schedule != PipelineSchedule::DualPipeV || weights.matrices.is_none(),
+            "DualPipeV does not split matrices across replicas"
+        );
         let partitions = schedule.partitions(stages);
         ensure!(
             boundaries.len() == partitions - 1
@@ -70,40 +79,24 @@ impl Pipeline {
             "need a nonempty layer range per partition"
         );
         let [coord] = *world.coords() else {
-            anyhow::bail!("pipeline needs one process per stage")
+            anyhow::bail!("pipeline needs one process per coordinate")
         };
         let prefix = decoder_scope(source)?;
-        let (model, inventory) = inventory(config, source, length, selection).await?;
+        let (model, mut bind) = inventory(config, source, mesh, length, weights).await?;
         let c = model.config();
-        let slices = Slices {
-            vocabulary: PieceMap::whole(c.embedding.vocab_size),
-            attention: PieceMap::whole(c.attention.num_key_value_heads),
-            delta: PieceMap::whole(c.delta.linear_num_key_heads),
-            mlp: PieceMap::whole(c.mlp.intermediate_size.get()),
-        };
-        let mut bind = Bind {
-            inventory,
-            origin: MeshLayout::at(mesh, MeshCoord::ORIGIN)?,
-            matrices: None,
-            placed: Vec::new(),
-        };
         let mut rows = Vec::with_capacity(partitions);
         let mut programs = Vec::new();
         let mut local = Vec::new();
         let mut start = 0;
         let mut tracked = false;
         for (partition, end) in boundaries.iter().copied().chain([layers]).enumerate() {
-            let rank = schedule.rank(partition, stages);
-            let here = MeshCoord::new(0, rank as u32, 0);
-            bind.origin = MeshLayout::at(mesh, here)?;
-            let program = Program::bind(&mut bind, prefix, c, &slices, start..end)?;
+            let rank = schedule.rank(partition, stages) as u32;
+            bind.origin = MeshLayout::at(mesh, MeshCoord::new(0, rank, 0))?;
+            let program = Program::bind(&mut bind, prefix, c, slices, start..end)?;
             let parameters = std::mem::take(&mut bind.placed);
-            let layout = bind
-                .origin
-                .clone()
-                .across(Replica, Spread::Replica)?
-                .across(Slice, Spread::Replica)?;
             let row = async |n| {
+                let n = n * replicas;
+                let layout = PipelinePlan::layout(mesh, rank, n)?;
                 let data = ValueLabel {
                     dims: [n, length].into(),
                     format: StorageFormat::Dense(DType::U24),
@@ -116,7 +109,7 @@ impl Pipeline {
                         ValueLabel {
                             dims: [n, length, c.embedding.hidden_size].into(),
                             format: StorageFormat::Dense(DType::BF16),
-                            layout: layout.clone(),
+                            layout,
                         },
                         tracked,
                     )
@@ -129,14 +122,14 @@ impl Pipeline {
                 dry_run(mesh, inputs, |inputs| program.partition(inputs)).await
             };
             let full = row(width).await?;
-            let tail = if samples.is_multiple_of(width) {
+            let tail = if local_samples.is_multiple_of(width) {
                 None
             } else {
-                Some(row(samples % width).await?)
+                Some(row(local_samples % width).await?)
             };
             tracked = full.cotangent(full.outputs()[0]).is_some();
             rows.push((full, tail));
-            if here == coord {
+            if rank == coord.index(Stage) {
                 programs.push(program);
                 local.extend(parameters);
             }
@@ -165,13 +158,14 @@ impl Pipeline {
         self.schedule.samples()
     }
 
-    /// Only this rank's partitions are read.
+    /// Read only the parameter ranges held by this coordinate.
     pub async fn load(&self, source: &mut SourceArchive<'_>) -> Result<VarStore> {
         load(&self.parameters, self.schedule.coord(), source, self.schedule.device()).await
     }
 
     /// Run the window inside `Trainer::step`. Supply `[tokens, labels]` as
-    /// full-window U24 tensors on their owning ranks and `None` elsewhere.
+    /// U24 tensors for this replica's [`At::samples`] on every slice at the
+    /// respective endpoints and `None` elsewhere.
     /// In DualPipeV both live on rank 0. See [`PipelinePlan::run`].
     pub fn run<'a>(
         &'a self,

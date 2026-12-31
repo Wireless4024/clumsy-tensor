@@ -56,6 +56,21 @@ CLUMSY_DEVICE_LOCK=wait CLUMSY_AUTO_TRANSFER=0 RUST_TEST_THREADS=1 \
   --features cuda,hip,ggml --test qwen3_5_mesh -- --ignored --exact pipeline::cuda_and_hip --nocapture
 ```
 
+## Qwen3.5 on three axes
+
+Use the [same images](#qwen35-on-two-slices) to compare one CUDA owner
+with [1F1B and ZeRO-3](../../../docs/src/training/mesh-training.md#replicas-stages-and-slices)
+on two replicas × two stages × two slices. Eight processes share two cards,
+four per card. The launcher takes both device locks for the job. Sum **sent**
+bytes from the eight member records for total payload. The per-process
+`gang payload` counts both ends but omits transfers between replicas.
+
+```sh
+CLUMSY_DEVICE_LOCK=wait CLUMSY_AUTO_TRANSFER=0 RUST_TEST_THREADS=1 \
+  cargo test --locked --no-default-features -p clumsy-transformer \
+  --features cuda,hip,ggml --test qwen3_5_mesh -- --ignored --exact pipeline::cuda_and_hip_combined --nocapture
+```
+
 ## Qwen3.5 image training
 
 The [MNIST recipe](../../../docs/src/training/datasets.md#pull-a-labeled-image-from-the-hub)

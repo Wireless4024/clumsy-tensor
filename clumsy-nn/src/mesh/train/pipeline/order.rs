@@ -2,6 +2,10 @@
 //! [DeepSeek](https://github.com/deepseek-ai/DualPipe#dualpipev). A leg is
 //! local: 0 goes towards the turn, 1 comes back. Both count from batch 0.
 use super::PipelineSchedule;
+use clumsy_tensor::mesh::{
+    MeshAxis,
+    MeshShape,
+};
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,8 +45,13 @@ impl PipelineSchedule {
     }
 
     /// A folded request is explicit. A short window needs a 1F1B cut instead.
-    pub fn check(self, ranks: usize, batches: usize) -> crate::Result<()> {
+    pub fn check(self, mesh: MeshShape, batches: usize) -> crate::Result<()> {
+        let ranks = mesh.extent(MeshAxis::Stage) as usize;
         anyhow::ensure!(ranks >= 2 && batches > 0, "need multiple ranks and a nonempty window");
+        anyhow::ensure!(
+            self != Self::DualPipeV || (mesh.extent(MeshAxis::Replica) == 1 && mesh.extent(MeshAxis::Slice) == 1),
+            "DualPipeV split backward needs one replica and one slice; use 1F1B for a combined mesh"
+        );
         anyhow::ensure!(
             self != Self::DualPipeV || batches >= 2 * ranks,
             "DualPipeV needs at least two microbatches per rank; use 1F1B for shorter windows"

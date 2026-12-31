@@ -128,12 +128,13 @@ pub struct Training {
     program: Program,
 }
 
-async fn inventory(
+async fn inventory<'a>(
     config: Config,
     source: &SourceArchive<'_>,
+    mesh: MeshShape,
     length: usize,
-    selection: &FullRank,
-) -> Result<(Model, BTreeMap<Rc<str>, Parameter>)> {
+    weights: &'a Weights,
+) -> Result<(Model, Bind<'a>)> {
     ensure!(
         length > 0 && length <= config.decoder.max_position_embeddings && u32::try_from(length).is_ok(),
         "empty input or context limit exceeded"
@@ -158,14 +159,23 @@ async fn inventory(
     )
     .await?;
     model.placement.resolve(None)?;
-    model.placement.select_full_rank(selection)?;
+    model.placement.select_full_rank(&weights.selection)?;
     let inventory = model.placement.mesh_parameters()?;
+    ensure!(
+        weights.matrices.is_none() || inventory.iter().any(|p| p.policy.enabled && p.dims.len() == 2),
+        "a replica cut needs a selected matrix"
+    );
     // The fork has its own counters: checking the caller's reader alone
     // would miss an accidental resident load during declaration.
     debug_assert_eq!(model.placement.stats()?.source.requested_bytes, 0);
     Ok((
         model,
-        inventory.into_vec().into_iter().map(|p| (p.name.clone(), p)).collect(),
+        Bind {
+            inventory: inventory.into_vec().into_iter().map(|p| (p.name.clone(), p)).collect(),
+            origin: MeshLayout::at(mesh, MeshCoord::ORIGIN)?,
+            matrices: weights.matrices.as_ref(),
+            placed: Vec::new(),
+        },
     ))
 }
 
@@ -198,19 +208,8 @@ impl Training {
     ) -> Result<Self> {
         ensure!(mesh.extent(Stage) == 1, "use a pipeline for multiple stages");
         let prefix = decoder_scope(source)?;
-        let (model, inventory) = inventory(config, source, length, &weights.selection).await?;
-        ensure!(
-            weights.matrices.is_none() || inventory.values().any(|p| p.policy.enabled && p.dims.len() == 2),
-            "a replica cut needs a selected matrix"
-        );
+        let (model, mut bind) = inventory(config, source, mesh, length, weights).await?;
         let c = model.config();
-        let origin = MeshLayout::at(mesh, MeshCoord::ORIGIN)?;
-        let mut bind = Bind {
-            inventory,
-            origin: origin.clone(),
-            matrices: weights.matrices.as_ref(),
-            placed: Vec::new(),
-        };
         let program = Program::bind(&mut bind, prefix, c, cuts, 0..c.decoder.num_hidden_layers)?;
         ensure!(
             bind.inventory.is_empty(),
@@ -239,7 +238,8 @@ impl Training {
         let samples = ValueLabel {
             dims: [samples.extent(), length].into(),
             format: StorageFormat::Dense(DType::U24),
-            layout: origin
+            layout: bind
+                .origin
                 .across(Replica, axis(0, 1).shard(&samples)?)?
                 .across(Slice, Spread::Replica)?,
         };

@@ -454,8 +454,8 @@ value would find there, however the value is cut.
   its program chooses, and a launcher's setting
   [can name one](../runtime/gangs.md#write-a-program-for-a-gang).
 - **Between gangs only named weight transfers and sums of input cotangents
-  cross**, inside a window, and a window carries one run. Anything else that would cross
-  refuses the process. In a `World` of one gang, or of a
+  cross** inside a window. Anything else that would cross refuses the
+  process. In a `World` of one gang, or of a
   process alone, the replicas hand their shares to each other as its slices
   do. A gang that was lost joins again only when the
   program [takes it back](#replicas-in-gangs). A `World` weighs nothing:
@@ -469,8 +469,9 @@ value would find there, however the value is cut.
   one transfer moves each way at a time. Independent runs can ask for each
   other's payloads and end the attempt naming both keys. The
   [pipeline schedule](../training/mesh-training.md#qwen35-text-on-stages)
-  orders all the microbatch transfers within one pass; its local rows have
-  no exchanges with other ranks.
+  orders the microbatches within one pass. Stage peers run the same row in
+  lockstep on the replica and slice axes. Only pipeline hand-offs use the
+  routes between stages.
 - **A split sum is added in another order.** Two owners agree with one owner
   within rounding, not bit for bit. The forward pass of a World of one,
   `MeshShape::ONE`, is the plain arithmetic bit for bit.
@@ -479,7 +480,8 @@ value would find there, however the value is cut.
   must support the local formats and device and owns any decoding. There
   are no built-in mesh operations for normalization or attention. The
   [Qwen3.5 decoder](../training/mesh-training.md#qwen35-text-on-slices)
-  declares its own. Multi-axis cotangent routes are checked on CPU only.
+  declares its own. Its [three-axis window](../training/mesh-training.md#replicas-stages-and-slices)
+  checks cotangents on CPU and on two shared CUDA and HIP cards.
 - **An input is never a partial.** A region takes replicas, shards and pinned
   values, and may hand back a `MeshPartial`. A `MeshMean` and a `MeshMax` are
   reduced inside the region.

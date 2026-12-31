@@ -122,13 +122,30 @@ enum Case {
     Dense,
     Uneven,
     AllLayers,
+    Combined,
     SixLayers,
-    Zero1,
-    Zero2,
-    Zero3,
+    Sharded(Zero),
     FrozenQ8,
     Bnb8,
     Pipeline(pipeline::Mode),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum Zero {
+    One,
+    Two,
+    Three,
+}
+
+impl Zero {
+    fn matrices(self) -> Result<MatrixPlacement> {
+        let width = PieceMap::from_shares(32, &[3, 1])?.into();
+        Ok(match self {
+            Self::One => MatrixPlacement::Zero1(width),
+            Self::Two => MatrixPlacement::Zero2(width),
+            Self::Three => MatrixPlacement::Zero3(width),
+        })
+    }
 }
 
 // Include nonzero output biases, mixed delta dtypes and a tensor the text
@@ -380,42 +397,47 @@ async fn capture(
     Ok(())
 }
 
+fn slices(mesh: MeshShape, keys: usize) -> Result<Slices> {
+    let cut = |count, split| {
+        if mesh.extent(MeshAxis::Slice) == 1 {
+            Ok(PieceMap::whole(count))
+        } else {
+            PieceMap::new(count, 1, &[split], &[0, 1], 2)
+        }
+    };
+    Ok(Slices {
+        vocabulary: cut(32, 12)?,
+        attention: cut(2, 1)?,
+        delta: cut(keys, keys / 2)?,
+        mlp: cut(48, 16)?,
+    })
+}
+
 async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case, saved: Option<&[Report]>) -> Result<Report> {
     let world = World::enter(mesh, &device).await?;
     let [coord] = *world.coords() else {
         anyhow::bail!("expected one local seat")
     };
     let (config, mut file) = clumsy_transformer::open_archive::<Config>(path).await?;
-    let cut = |axis, count, split| -> Result<PieceMap> {
-        Ok(if mesh.extent(axis) == 1 {
-            PieceMap::whole(count)
-        } else {
-            PieceMap::new(count, 1, &[split], &[0, 1], 2)?
-        })
-    };
-    let keys = config.delta.linear_num_key_heads;
-    let slices = Slices {
-        vocabulary: cut(MeshAxis::Slice, 32, 12)?,
-        attention: cut(MeshAxis::Slice, 2, 1)?,
-        delta: cut(MeshAxis::Slice, keys, keys / 2)?,
-        mlp: cut(MeshAxis::Slice, 48, 16)?,
-    };
+    let slices = slices(mesh, config.delta.linear_num_key_heads)?;
     // Preserve the two-sequence resident, BNB8 and frozen comparisons. The
     // ZeRO runs and their single-owner and TP references use three for 1:2 DP.
     let count = match case {
         Case::Dense | Case::Bnb8 | Case::FrozenQ8 => 2,
-        Case::Uneven | Case::AllLayers | Case::Zero1 | Case::Zero2 | Case::Zero3 => TOKENS.len(),
+        Case::Uneven | Case::AllLayers | Case::Sharded(_) => TOKENS.len(),
+        Case::Combined => pipeline::COMBINED,
         Case::SixLayers => pipeline::WINDOW.len(),
         Case::Pipeline(_) => unreachable!(),
     };
-    let samples = cut(MeshAxis::Replica, count, 1)?;
-    let width = || PieceMap::from_shares(32, &[3, 1]).map(Into::into);
+    let samples = if mesh.extent(MeshAxis::Replica) == 1 {
+        PieceMap::whole(count)
+    } else {
+        PieceMap::new(count, 1, &[1], &[0, 1], 2)?
+    };
     let q8_frozen_rows = case == Case::FrozenQ8;
     let weights = Weights {
         matrices: match case {
-            Case::Zero1 => Some(MatrixPlacement::Zero1(width()?)),
-            Case::Zero2 => Some(MatrixPlacement::Zero2(width()?)),
-            Case::Zero3 => Some(MatrixPlacement::Zero3(width()?)),
+            Case::Sharded(zero) => Some(zero.matrices()?),
             _ => None,
         },
         selection: if case == Case::Bnb8 {
@@ -444,7 +466,7 @@ async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case, saved: 
         let p = weight.parameter();
         let local = weight.local(coord)?;
         assert_eq!(plan.cotangent(ValueId(i as u32 + 2)).is_some(), p.policy.enabled);
-        if case == Case::Zero3 && p.policy.enabled && p.dims.len() == 2 {
+        if case == Case::Sharded(Zero::Three) && p.policy.enabled && p.dims.len() == 2 {
             let uses = if p.name.as_ref() == "model.embed_tokens.weight" {
                 2
             } else {
@@ -494,8 +516,22 @@ async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case, saved: 
                         update.dims().iter().product::<usize>() * 32,
                         full.dims().iter().product::<usize>() * owned
                     );
-                    assert_eq!(&held, if case == Case::Zero3 { &update } else { &full });
-                    assert_eq!(&gradient, if case == Case::Zero1 { &full } else { &update });
+                    assert_eq!(
+                        &held,
+                        if case == Case::Sharded(Zero::Three) {
+                            &update
+                        } else {
+                            &full
+                        }
+                    );
+                    assert_eq!(
+                        &gradient,
+                        if case == Case::Sharded(Zero::One) {
+                            &full
+                        } else {
+                            &update
+                        }
+                    );
                 }
                 gradient_bytes += gradient.dims().iter().product::<usize>() * 4;
                 updates.insert(p.name.clone(), update);
@@ -540,12 +576,7 @@ async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case, saved: 
         let range = at.samples();
         // Repeat the dataset for the veto and continuation windows.
         let start = (range.start % n) as usize;
-        let rows = if case == Case::SixLayers {
-            &pipeline::WINDOW[..]
-        } else {
-            &TOKENS[..]
-        };
-        let batch = &rows[start..start + (range.end - range.start) as usize];
+        let batch = &pipeline::WINDOW[start..start + (range.end - range.start) as usize];
         let ids = async |rows: Box<[U24]>| Tensor::from_slice_on(&rows, &[batch.len(), LENGTH], &device).await;
         let tokens = ids(batch.as_flattened().iter().copied().map(U24::new).collect()).await?;
         let targets = ids(batch.iter().copied().flat_map(labels).map(U24::new).collect()).await?;
@@ -667,7 +698,7 @@ fn member() -> Result<()> {
         eprintln!("gang {} slot {}: {device:?}", b.gang.gang, b.slot);
         let case = serde_json::from_str(b.job.get("case").unwrap())?;
         if let Case::Pipeline(mode) = case {
-            return pipeline::train(path, b.gang.slots, device, mode).await;
+            return pipeline::train(path, b.gangs, b.gang.slots, device, mode).await;
         }
         train(path, MeshShape::new(b.gangs, 1, b.gang.slots)?, device, case, None).await
     })?;
@@ -709,6 +740,14 @@ fn launch_mesh<const G: usize, const S: usize>(
     };
     let mut command = Command::new(std::env::current_exe()?);
     command.args(["--exact", "member", "--nocapture"]);
+    // The combined native fixture has four processes per card. Reserve each
+    // device once for the job, not in children waiting for one another.
+    let cards: BTreeSet<_> = devices.iter().flatten().copied().filter(|&d| d != "cpu").collect();
+    let _locks = cards
+        .iter()
+        .map(|backend| clumsy_gpu_driver::DeviceReservation::from_env(backend, 0))
+        .collect::<Result<Box<[_]>, _>>()?;
+    command.env("CLUMSY_DEVICE_LOCK", "off");
     let end = launch(&job, &mut command)?;
     if case == Case::Pipeline(pipeline::Mode::Interrupt) {
         assert!(
@@ -929,10 +968,10 @@ fn decoder_across_gangs_of_slices() -> Result<()> {
         Ok::<_, anyhow::Error>(owner)
     })?;
     check(&owner, launch_mesh(&path.0, [["cpu"; 2]], Case::Uneven, None)?)?;
-    for case in [Case::Zero1, Case::Zero2, Case::Zero3] {
-        let lineage = (case == Case::Zero3).then(|| path.0.join("lineage"));
-        let reports = launch_mesh(&path.0, [["cpu"; 2]; 2], case, lineage)?;
-        if case == Case::Zero3 {
+    for zero in [Zero::One, Zero::Two, Zero::Three] {
+        let lineage = (zero == Zero::Three).then(|| path.0.join("lineage"));
+        let reports = launch_mesh(&path.0, [["cpu"; 2]; 2], Case::Sharded(zero), lineage)?;
+        if zero == Zero::Three {
             clumsy_runtime::run(train(
                 &path.0,
                 MeshShape::ONE,
@@ -986,8 +1025,7 @@ fn frozen_rows_are_encoded_once_and_replayed_through_the_middle_block() -> Resul
 #[test]
 #[ignore = "requires CUDA and HIP devices with matching kernel images"]
 fn cuda_and_hip_decoder_training() -> Result<()> {
-    // Only the members open cards and take device locks. The reference
-    // exits before the pair starts, even with a process-wide device pool.
+    // The reference exits before the pair starts, even with a process-wide device pool.
     for case in [
         Case::Dense,
         Case::Bnb8,
@@ -1008,8 +1046,11 @@ fn cuda_and_hip_decoder_replicas() -> Result<()> {
     let path = fixture(true, "replicas", Case::Uneven)?;
     let owner = launch_mesh(&path.0, [["cuda"]], Case::Uneven, None)?;
     check(&owner[0], launch_mesh(&path.0, [["cuda", "hip"]], Case::Uneven, None)?)?;
-    for case in [Case::Zero1, Case::Zero2, Case::Zero3] {
-        check(&owner[0], launch_mesh(&path.0, [["cuda"], ["hip"]], case, None)?)?;
+    for zero in [Zero::One, Zero::Two, Zero::Three] {
+        check(
+            &owner[0],
+            launch_mesh(&path.0, [["cuda"], ["hip"]], Case::Sharded(zero), None)?,
+        )?;
     }
     Ok(())
 }

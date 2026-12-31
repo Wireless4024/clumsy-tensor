@@ -300,14 +300,15 @@ pub async fn dry_run<I: RegionInputs, const O: usize>(
 /// checked against the row before it computes, and a run that leaves the row is refused. The
 /// outputs of the [`Run`] are local tensors in the same sense.
 ///
-/// For a row that exchanges data between coordinates, all coordinates follow the same
-/// region with the same `pass` and an `exchange` that reaches the others. Independent
-/// communicating runs in flight on that exchange need distinct pass numbers. Received
-/// values are decoded on `device`.
+/// All coordinates participating in a communicating row follow the same region
+/// with the same `pass` and an `exchange` that reaches the others. Independent
+/// communicating runs in flight on that exchange need distinct pass numbers.
+/// Received values are decoded on `device`.
 ///
-/// A pipeline can follow different stage-local regions under one `pass` when neither
-/// forward nor backward exchanges data between coordinates inside those regions. The
-/// schedule owns the keys and order of all hand-offs between stages.
+/// An ordered pipeline can reuse a pass across microbatches. All replicas and
+/// slices of a stage issue its forwards and backwards in the same order, one
+/// at a time. No row exchanges across stages: those routes and their keys
+/// belong to the schedule. Retained tapes alone do not occupy a route.
 ///
 /// What is tracked is the row's to say. The history of every input ends at the run, the
 /// recording mode around the call is not read, and a step records exactly when its row tracks
