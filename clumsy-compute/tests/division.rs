@@ -244,14 +244,10 @@ fn division_ignores_rounding_for_non_integer_dtypes() {
                 op.scalar(F16::from_f32(3.), F16::from_f32(2.)).to_bits(),
                 F16::from_f32(1.5).to_bits()
             );
-            assert_eq!(
-                op.scalar(Simd128::splat(3f32), Simd128::splat(2.)).into_buffer(),
-                [1.5; 4]
-            );
-            assert_eq!(
-                BinaryOp::<f32, f32>::vector128(&op, Simd128::splat(3f32), Simd128::splat(2.)),
-                [1.5; 4]
-            );
+            let a = Simd128::splat(3f32);
+            let b = Simd128::splat(2f32);
+            assert_eq!(op.scalar(a, b).into_buffer(), [1.5; 4]);
+            assert_eq!(BinaryOp::<f32>::vector128(&op, a, b), [1.5; 4]);
             assert_eq!(op.backward(3f32, 2., 1.5, 1.), (0.5, -0.75));
         }
     }

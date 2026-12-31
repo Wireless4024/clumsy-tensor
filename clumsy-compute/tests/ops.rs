@@ -163,9 +163,9 @@ fn floating_scalar_defaults_and_fused_results_match_independent_std_math() {
                         let y = $p::splat(b);
                         let z = $p::splat(c);
                         for (got, want) in [
-                            (BinaryOp::<$t, $t>::$m(&Add, x, y), a + b),
-                            (BinaryOp::<$t, $t>::$m(&Sub, x, y), a - b),
-                            (BinaryOp::<$t, $t>::$m(&Mul, x, y), a * b),
+                            (BinaryOp::<$t>::$m(&Add, x, y), a + b),
+                            (BinaryOp::<$t>::$m(&Sub, x, y), a - b),
+                            (BinaryOp::<$t>::$m(&Mul, x, y), a * b),
                         ] {
                             for g in got {
                                 if !cfg!(feature = "strict-math") && g == 0. && want == 0. {
@@ -175,7 +175,7 @@ fn floating_scalar_defaults_and_fused_results_match_independent_std_math() {
                             }
                         }
                         for (got, want) in [
-                            (BinaryOp::<$t, $t>::$m(&Div::default(), x, y), a / b),
+                            (BinaryOp::<$t>::$m(&Div::default(), x, y), a / b),
                             (Fma::default().$m(x, y, z), a.mul_add(b, c)),
                             (Neg.$m(x), -a),
                         ] {
