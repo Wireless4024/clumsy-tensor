@@ -68,7 +68,7 @@ that every operation is nonblocking.
 | Allocate constants, identity or ranges | `operation::creation::{full, eye, arange}` allocate dense values. `scalar_like(&x, value)` matches dtype and device; `full_like` and `ones_like` broadcast one independent scalar. Use [parsed decimals](../../../docs/src/tensors/composition.md#constants-and-grids) for exact inputs. |
 | Draw random values | `Rng::new(seed)` or `Rng::thread_default()`, then `uniform` or `normal`; use `into_tensor()` for read-only values |
 | Share a logical view | `clone`, `reshape`, `permute`, `transpose(-2, -1)`, `unsqueeze`/`squeeze`, `flatten(0, -1)`, `broadcast_as`, `narrow` |
-| Use [complex values](../../../docs/src/tensors/datatypes.md#complex-numbers) | Construct `Complex<f32>` or `Complex<f64>` elements. For interleaved pairs, use `view_as_complex()`; `view_as_real()`, `real()` and `imag()` share storage. |
+| Use [complex values](../../../docs/src/tensors/datatypes.md#complex-numbers) | Construct `Complex<f32>`, `Complex<f64>` or, on CPU, `Complex<BigDecimal<3>>` or `Complex<BigDecimal<15>>`. For interleaved pairs, use `view_as_complex()`; `view_as_real()`, `real()` and `imag()` share storage. |
 | Join or split along an axis | In `operation::shape`, `stack`/`cat` and `gather_rows` pack fresh storage; `split`/`chunk` return `narrow` views |
 | Keep a shape dependency for capture | `operation::shape::{reshape_like, broadcast_like, unflatten_like}` use the reference's shape, not its values |
 | Pack logical order | `contiguous().await`; may reuse storage when already contiguous |

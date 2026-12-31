@@ -23,6 +23,8 @@ pub(crate) fn alignment(dtype: DType) -> Option<usize> {
         DType::U64 | DType::I64 | DType::F64 => Some(align_of::<u64>()),
         DType::C64 | DType::FloatExpansion32 { .. } => Some(align_of::<f32>()),
         DType::C128 | DType::FloatExpansion64 { .. } => Some(align_of::<f64>()),
+        // Coefficient limbs and signed scales admit every bit pattern.
+        DType::DECIMAL128 | DType::DECIMAL512 | DType::CDECIMAL128 | DType::CDECIMAL512 => Some(align_of::<u32>()),
         _ => None,
     }
 }
@@ -73,7 +75,8 @@ impl Tensor {
     ///
     /// The byte offset must be representable in destination elements and the
     /// address aligned for that dtype. Integer/floating primitives except padded
-    /// FP4, complex pairs and nonzero FloatExpansion32/64 limb counts are admitted targets.
+    /// FP4, registered real and complex decimals, C64/C128 and nonzero
+    /// FloatExpansion32/64 limb counts are admitted targets.
     /// Encoded quantized storage is not a dense bitcast source. Bitcasts use
     /// native byte order; [`crate::bytes::to_le_bytes`] is a separate byte encoding.
     ///
@@ -161,14 +164,16 @@ impl Tensor {
         self.reinterpret_view(dtype, layout, source_width, target_width)
     }
 
-    /// Group an explicit final `[real, imaginary]` axis of F32/F64 pairs
-    /// into C64/C128 scalars without copying. Components must be adjacent;
+    /// Group a final `[real, imaginary]` axis of F32, F64, Decimal128 or
+    /// Decimal512 values without copying. Components must be adjacent;
     /// the origin and every used outer stride must be whole pairs. Like
     /// [`Self::reinterpret`], this rejects tracked inputs and forward capture.
     pub fn view_as_complex(&self) -> Result<Self> {
         let dtype = match self.dtype() {
             DType::F32 => DType::C64,
             DType::F64 => DType::C128,
+            DType::DECIMAL128 => DType::CDECIMAL128,
+            DType::DECIMAL512 => DType::CDECIMAL512,
             dtype => {
                 return Err(TensorError::UnsupportedOperation {
                     operation: "view_as_complex",
@@ -211,17 +216,13 @@ impl Tensor {
     }
 
     fn complex_components(&self, component: Option<usize>) -> Result<Self> {
-        let dtype = match self.dtype() {
-            DType::C64 => DType::F32,
-            DType::C128 => DType::F64,
-            dtype => {
-                return Err(TensorError::UnsupportedOperation {
-                    operation: "view_as_real",
-                    dtype,
-                }
-                .into());
-            }
-        };
+        let dtype = self
+            .dtype()
+            .complex_component()
+            .ok_or(TensorError::UnsupportedOperation {
+                operation: "view_as_real",
+                dtype: self.dtype(),
+            })?;
         self.reinterpret_widths(dtype)?;
         self.component_view(dtype, 2, component)
     }
@@ -234,11 +235,9 @@ impl Tensor {
             DType::C128 => (DType::U64, 2),
             DType::FloatExpansion32 { limbs } => (DType::U32, limbs.get() as usize),
             DType::FloatExpansion64 { limbs } => (DType::U64, limbs.get() as usize),
-            DType::BigDecimal { limbs } => (
+            dtype @ (DType::BigDecimal { .. } | DType::ComplexDecimal { .. }) => (
                 DType::U32,
-                (limbs.get() as usize)
-                    .checked_add(1)
-                    .ok_or(TensorError::StorageBounds)?,
+                dtype.storage_bytes(1).ok_or(TensorError::StorageBounds)? / size_of::<u32>(),
             ),
             dtype => {
                 return Err(TensorError::UnsupportedOperation {

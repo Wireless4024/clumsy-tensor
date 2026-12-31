@@ -67,21 +67,22 @@ pub(super) fn integer_bounds<const A: usize>(value: i64, d: &Directed) -> Result
 /// One guard digit plus an exact sticky bit rounds sqrt once, including exact
 /// decimal ties. floor(sqrt(floor(v))) = floor(sqrt(v)) for nonnegative v.
 /// The scaled radicand has at most 2*p+2 digits, independent of the input scale.
+/// `tail` marks a positive remainder below the retained radicand digits.
 #[inline(never)]
-fn square_root<const N: usize, const A: usize>(
-    input: BigDecimal<N>,
+pub(super) fn square_root<const N: usize, const A: usize>(
+    x: Work<A>,
+    tail: bool,
     context: &MathContext,
 ) -> Result<BigDecimal<N>, DecimalError> {
     if context.precision() > BigDecimal::<N>::max_precision() {
         return Err(DecimalError::InvalidPrecision);
     }
-    if input < BigDecimal::ZERO {
+    if x < Work::ZERO {
         return Err(DecimalError::Domain);
     }
-    if input == BigDecimal::ZERO {
+    if x == Work::ZERO {
         return Ok(BigDecimal::ZERO);
     }
-    let x = input.widen::<A>();
     let digits = super::Magnitude::from_signed(x.coefficient()).0.digits() as i64;
     let exponent = (digits - 1 - x.scale()).div_euclid(2);
     let scale = i64::from(context.precision()) - exponent;
@@ -91,7 +92,7 @@ fn square_root<const N: usize, const A: usize>(
     };
     let root = radicand.isqrt();
     // Numeric limb comparison avoids a raw array-equality libc call on devices.
-    let sticky = scaled != x || (root * root).cmp(&radicand) != core::cmp::Ordering::Equal;
+    let sticky = tail || scaled != x || (root * root).cmp(&radicand) != core::cmp::Ordering::Equal;
     let magnitude = super::Magnitude::from_signed(BigInteger { limbs: root.limbs }).0;
     let rounded = Work::<A>::finish(
         magnitude,
@@ -628,8 +629,8 @@ fn arcsine<const N: usize, const A: usize, const B: usize>(
         let d = Directed::new(precision)?;
         let result = if let Some(t) = complement {
             let z = Bounds {
-                lo: square_root::<A, B>(t, &d.down)?.widen::<A>(),
-                hi: square_root::<A, B>(t, &d.up)?.widen::<A>(),
+                lo: square_root::<A, B>(t.widen(), false, &d.down)?.widen::<A>(),
+                hi: square_root::<A, B>(t.widen(), false, &d.up)?.widen::<A>(),
             };
             let angle = odd_series(z, &d, true)?;
             Bounds {
@@ -1172,7 +1173,7 @@ macro_rules! registered {
                 cube_root::<$n, $c>(self, context)
             }
             fn sqrt_with_context(self, context: &MathContext) -> Result<Self, DecimalError> {
-                square_root::<$n, $a>(self, context)
+                square_root::<$n, $a>(self.widen(), false, context)
             }
             fn rsqrt_with_context(self, context: &MathContext) -> Result<Self, DecimalError> {
                 reciprocal_square_root::<$n, $a>(self, context)

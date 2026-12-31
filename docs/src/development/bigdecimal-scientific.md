@@ -663,6 +663,7 @@ an exported CUDA/HIP decimal kernel.
 | Reshape/permute/broadcast/narrow/cat | Dense and strided composition | Graph derivatives and Taylor; Jacobian assembly |
 | F32/F64 ↔ either decimal width | Direct checked import / rounded export | VJP, JVP and coefficientwise Taylor |
 | DECIMAL128 ↔ DECIMAL512 | Exact widening / checked half-even narrowing | VJP, JVP and coefficientwise Taylor |
+| [Complex Decimal](../tensors/datatypes.md#complex-numbers) | Component casts, pair views, arithmetic with matching real or complex values, conjugation, magnitude, squared magnitude and sums | Forward only; pair views, casts and sums reject capture |
 | 8–64-bit primitive integer ↔ either decimal width | Exact import / checked exact export | No integer derivative |
 | `creation::scalar_like`, `full_like`, `ones_like`, `eye`, `arange` | Typed constants and grids | Independent constants |
 | Explicit device transfer on CPU/CUDA/HIP | Existing stored-value transport | Terminal/graph VJP, JVP and coefficientwise automatic Taylor |

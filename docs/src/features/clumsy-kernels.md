@@ -31,7 +31,8 @@ For CUDA and HIP, [select](../kernels/build-configuration.md#selecting-device-ke
 follows the complex operand, even when the result is real or a U8 mask.
 For example, `kernel-abs-squared,dtype-c64` writes F32, and
 `kernel-mul,dtype-c64` includes C64 × C64, C64 × F32 and F32 × C64.
-Complex sums use the `reduce` family on F32 or F64 component views.
+Complex sums use the `reduce` family on F32 or F64 component views. On CPU,
+CDECIMAL128 and CDECIMAL512 use the corresponding real Decimal sum entries.
 See [Tensor operations by backend](clumsy-tensor.md#operations-by-backend)
 for the supported signatures. There are no complex backward entries.
 
@@ -473,6 +474,7 @@ describes its separate execution coverage.
 Decimal casts are **host entries only**, not shaders. The Data family's
 `bigdecimal` feature supplies the [Decimal cast pairs](clumsy-tensor.md#casts),
 with a status byte per element for float imports, narrowing and integer exports.
+For complex pairs, a single status byte covers both components.
 
 ## GGML shader entries
 

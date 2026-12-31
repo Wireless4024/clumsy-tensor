@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     CastImpl,
+    Complex,
     TryCastImpl,
     memory::Memory,
 };
@@ -243,8 +244,29 @@ macro_rules! integer_conversions {
         }
     )+};
 }
+// A pair fails as one scalar if either component fails. In the reverse
+// direction the two component conversions are both infallible.
+macro_rules! complex_pair {
+    ($source:ty, $target:ty) => {
+        impl TryCastImpl<Complex<$target>> for Complex<$source> {
+            type Error = DecimalCastError;
+            fn try_cast_into(self) -> Result<Complex<$target>, Self::Error> {
+                Ok(Complex::new(self.re.try_cast_into()?, self.im.try_cast_into()?))
+            }
+        }
+        impl CastImpl<Complex<$source>> for Complex<$target> {
+            fn cast_into(self) -> Complex<$source> {
+                Complex::new(self.re.cast_into(), self.im.cast_into())
+            }
+        }
+    };
+}
+complex_pair!(Decimal<15>, Decimal<3>);
+
 macro_rules! conversions {
     ($limbs:literal, $($_rest:tt)*) => {
+        complex_pair!(f32, Decimal<$limbs>);
+        complex_pair!(f64, Decimal<$limbs>);
         integer_conversions!($limbs; u8, i8, u16, i16, u32, i32, u64, i64);
         impl TryCastImpl<BigDecimal<$limbs>> for f32 {
             type Error = DecimalCastError;

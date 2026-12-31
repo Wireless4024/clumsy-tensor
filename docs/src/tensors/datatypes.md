@@ -11,7 +11,7 @@ every kernel supports it.
 | Fixed-width big integers | `UBigInteger { limbs }` / `BigInteger { limbs }`, least-significant-first U32 limbs |
 | Fixed-capacity decimals | `BigDecimal { limbs }`; DECIMAL128 and DECIMAL512 include coefficient limbs and an I32 decimal scale |
 | Ordinary floating point | F32 and F64 |
-| [Complex numbers](#complex-numbers) | C64 and C128, each storing a real component followed by an imaginary component |
+| [Complex numbers](#complex-numbers) | C64, C128 and `ComplexDecimal { limbs }`, real component first |
 | Float expansions | `FloatExpansion32 { limbs }` / `FloatExpansion64 { limbs }`: one real value stored as that many F32 or F64 components |
 | Narrow floating point | F16, BF16, F8E4M3FN, F8E5M2 |
 | Scale representation | F8E8M0FNU, with explicit scale/bit operations |
@@ -33,7 +33,10 @@ as `BigDecimal<3>` remain compile-time `usize` counts.
 ## Complex numbers
 
 `Complex<f32>` is one C64 element (8 bytes), and `Complex<f64>` is one C128
-element (16 bytes). The alignment is that of one component. Use an ordinary
+element (16 bytes). On CPU, use `Complex<BigDecimal<3>>` for CDECIMAL128
+(32 bytes) or `Complex<BigDecimal<15>>` for CDECIMAL512 (128 bytes). The
+decimal suffix names **one component**. Each component has its own scale.
+All four types have the alignment of one component. Use an ordinary
 `Tensor`; a two-element axis on its own is never a dtype.
 
 ```rust
@@ -58,9 +61,10 @@ async fn main() -> Result<()> {
 
 `real()` and `imag()` share storage and preserve the complex shape.
 `view_as_real()` exposes both components on a new final axis. The reverse
-`view_as_complex()` requires a final axis of two adjacent F32 or F64 values,
-an even starting offset and even strides for the other axes that advance
-through storage. These views reject tracked inputs and forward capture.
+`view_as_complex()` requires two adjacent F32, F64, DECIMAL128 or DECIMAL512
+values on the final axis, an even starting offset and even strides on the
+other axes that advance through storage. These views reject tracked inputs
+and forward capture.
 
 The example runs on CPU by default. For CUDA or HIP, enable the backend and
 load matching [unary and binary images](../features/clumsy-kernels.md#native-complex-kernels).
@@ -69,6 +73,23 @@ To scale a complex tensor, use a real tensor of matching component precision.
 See [spectral power](spectral.md) for why the rounding difference matters
 and [quantum dynamics](../getting-started/scientific-examples.md#gravity-and-a-two-state-quantum-system)
 for a runnable example.
+
+On CPU, `z.to_dtype(DType::CDECIMAL512).await?` converts both components
+of C64, C128 or CDECIMAL128 without changing the shape. The reverse casts
+use the [same rounding rules as real decimals](#bigdecimal). An invalid
+component fails the whole cast with the first logical **complex** index.
+To start from exact decimals, parse the real and imaginary parts separately
+and use `Complex::new(re, im)`. To extract one part, use `real()` or `imag()`;
+no numerical cast drops a component.
+
+Complex Decimal multiplication and squared magnitude round each result
+once, half-even. Magnitude takes the square root before rounding. Division
+forms the numerator and norm with exact products, 86/317-digit sums and I64
+scales before dividing at 28/144 digits. Even when the squared norm is out
+of storage range, the magnitude and quotient can fit. Division by zero or
+an unrepresentable result follows the real decimal arithmetic failure policy.
+`sum` uses the real widened accumulator per component; empty sums give zero.
+Complex sums and Decimal conversions reject capture. There is no complex autodiff.
 
 ## BigInteger and UBigInteger
 

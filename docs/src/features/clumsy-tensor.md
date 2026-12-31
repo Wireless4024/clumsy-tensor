@@ -144,6 +144,7 @@ operation still needs an implementation for the requested types and backend.
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | F32 | Yes | Yes | Yes | Yes | Every operation | The widest set | The widest shader set |
 | [C64, C128](../tensors/datatypes.md#complex-numbers) | Yes | Yes | Yes | No | [Complex scalar operations](clumsy-compute.md) and `sum` | Arithmetic, `neg`, `conj`, `abs`, `abs_squared`, equality and `sum` | No complex shaders |
+| [CDECIMAL128, CDECIMAL512](../tensors/datatypes.md#complex-numbers) | Yes | Yes | Yes | No | Complex scalar operations, `sum` and [casts](#casts) | No | No |
 | F64 | Yes | Yes | Yes | Yes | Every operation | As F32, without `log1p` and `log10` | Unary operations without `log1p` and `log10`, arithmetic, comparisons, `max`, `min`, `where` values, `Fma`, casts, [indexing and cross-entropy](#sorting-indexing-and-loss), [reductions and normalization](#reductions-and-normalization), [convolution, pooling, columns and resize](#convolution-family), [random fills and dropout](#random-numbers). An entry that computes in F64 needs a device that grants 64-bit floats |
 | BF16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic, comparisons, and `Add` with an F32 operand | 30 unary operations, arithmetic, comparisons, `max`, `min`, `Add` with an F32 operand, casts, `where` values, sorting, indexing, `argmin`, `argmax`, matmul, [softmax and normalization](#reductions-and-normalization), [convolution, pooling, columns and resize](#convolution-family), [random fills and dropout](#random-numbers), and as a decode target |
 | F16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations with F32 gradients; forward arithmetic and comparisons | 30 unary operations, arithmetic, comparisons, `max`, `min`, casts, `where` values, sorting, indexing, [convolution, pooling, columns and resize](#convolution-family), [dropout](#random-numbers) and [matmul with F32 accumulation](#matmul-routes) |
@@ -171,9 +172,9 @@ a 64-bit fill value. A nonempty complex, `FloatExpansion` or decimal tensor
 is not copied there.
 
 For complex values use `Tensor::from_slice_on` or a checked pair view, not a
-scalar `Literal` or `full`. Both precisions support dense and strided inputs
-on CPU, CUDA and HIP. `abs` and `abs_squared` return F32 for C64 and F64 for
-C128. See [native kernel selection](clumsy-kernels.md#native-complex-kernels)
+scalar `Literal` or `full`. All four types support dense and strided inputs
+on CPU. `abs` and `abs_squared` return the real component type. Only C64
+and C128 compute on CUDA and HIP; see [native kernel selection](clumsy-kernels.md#native-complex-kernels)
 for the required images. There is no complex matrix product, gradient or
 optimizer support.
 
@@ -207,11 +208,11 @@ hold: its column says what runs on the device, not what the last resort adds.
 | Operation | CPU | CUDA and HIP | WGPU |
 | --- | --- | --- | --- |
 | Unary | Any compute unary operation on a registered type | F32: 36 operations. F64: those without `log1p` and `log10`. F16 and BF16: 30, without `sin`, `cos`, `log1p`, `log10` and the two derivative helpers. F8E4M3FN and F8E5M2: `sqr`, `cube`, `powf`, `powi`. Integers: the subset above. C64 and C128: `neg`, `conj`, `abs`, `abs_squared` | As CUDA and HIP except for complex types. An entry that computes in F64, including F16 `affine`, needs a device that grants 64-bit floats |
-| `Add`, `Sub`, `Mul`, `Div` | Same-type pairs with arithmetic, including C64 and C128 | F16, BF16, F32, F64, C64, C128 | F16, BF16, F32, F64 |
+| `Add`, `Sub`, `Mul`, `Div` | Same-type pairs with arithmetic, including all registered complex types | F16, BF16, F32, F64, C64, C128 | F16, BF16, F32, F64 |
 | `map_binary` with `Powf` | Same-width F32, F64, DECIMAL128 and DECIMAL512; BF16 with F32 exponents | No | No |
-| `Max`, `Min`, the six comparisons | Same-type pairs implementing the operation. For C64 and C128 only `eq` and `ne` | F16, BF16, F32, F64, U8, U16, U32, I64. For C64 and C128 only `eq` and `ne` | F16, BF16, F32, F64, U8, U16, U32, I64 |
+| `Max`, `Min`, the six comparisons | Same-type pairs implementing the operation. For complex types only `eq` and `ne` | F16, BF16, F32, F64, U8, U16, U32, I64. For C64 and C128 only `eq` and `ne` | F16, BF16, F32, F64, U8, U16, U32, I64 |
 | `BitAnd`, `BitOr` | Same-type integer pairs | U8 | U8 |
-| Mixed operands | `Add` of BF16 and F32, giving BF16. `Add`, `Sub`, `Mul`, `Div` of C64 with F32 or C128 with F64 in either order, giving the complex type | Same as CPU | `Add` of BF16 and F32, giving BF16 |
+| Mixed operands | `Add` of BF16 and F32, giving BF16. `Add`, `Sub`, `Mul`, `Div` of a registered complex type with its real component type in either order, giving the complex type | Same as CPU except Decimal | `Add` of BF16 and F32, giving BF16 |
 | `where_cond` | Masks U8, U16, U32, I64. Values F32, F64, DECIMAL128, DECIMAL512, F16, BF16, U8, U16, U32, I64 | The same without the decimals | The same without the decimals |
 | `Fma` | F32, F64, DECIMAL128, DECIMAL512, F8E4M3FN, F8E5M2 | F32, F64 | F32, F64, F8E4M3FN, F8E5M2 |
 | `clamp` with tensor bounds | BF16, F16, F32, F64, DECIMAL128, DECIMAL512 | The same without the decimals | The same without the decimals |
@@ -228,7 +229,7 @@ Target-shape reductions, sums of squares, weighted sums, `extreme_index`,
 | Operation | Element types on CPU, CUDA and HIP | WGPU |
 | --- | --- | --- |
 | `sum`, `mean`, `sum_to_shape`, `mean_to_shape` | F32, F64. DECIMAL128 and DECIMAL512 on CPU | F32 and F64 full and axis reductions, including backward and reduction of broadcast gradients. F64 requires Float64 and the record's float controls |
-| Complex `sum`, `sum_to_shape` | C64 and C128 reduce a view of both real components, preserving the complex dtype without a separate complex kernel | Untested |
+| Complex `sum`, `sum_to_shape` | C64, C128; CDECIMAL128 and CDECIMAL512 on CPU. Reduce both components through a real view, preserving the complex dtype | Untested |
 | `sum_squares_f64` | Scalar F64 from a supported cast to F64, square and full sum. CUDA/HIP fuse contiguous, nonempty, untracked F32/BF16 inputs outside capture; other cases use the composition | Cast, square and full sum, including first-order gradients for F32 and BF16 inputs |
 | `sum_squares_to_shape` | Those of `sqr` followed by `sum_to_shape`, in the input's type | F32 and F64, including backward |
 | `weighted_sum_to_shape`, `weighted_mean_to_shape` | Those of `mul`, `sum_to_shape` and `div`. The weights have the input's shape | As the composition |
@@ -285,7 +286,7 @@ generated [convolution entries](https://github.com/Wireless4024/clumsy-tensor/bl
 | Operation | Element types | WGPU |
 | --- | --- | --- |
 | Copy | Every storable type except `BigInteger` and `UBigInteger` | Every dense scalar of 8, 16, 24, 32 or 64 bits. [External axes and pointwise packing](../backends/wgpu.md#supported-execution) for wide views |
-| Fill | The registered types. Decimals on CPU only | Every dense scalar of 8, 16, 24, 32 or 64 bits |
+| Fill | Registered non-complex types. Decimals on CPU only | Every dense scalar of 8, 16, 24, 32 or 64 bits |
 | `Rng::uniform`, `Rng::normal` | F32, F64, BF16 | [Random numbers](#random-numbers) |
 | Dropout | F32, F64, F16, BF16 | [Forward, replay and first-order gradients](#random-numbers) |
 
@@ -302,6 +303,7 @@ width for F32, F64 and Decimal inputs. See [constant construction](../tensors/co
 | `FloatExpansion` to and from F32 and F64, and between expansions | Yes | Yes | No |
 | F32 and F64 to and from DECIMAL128 and DECIMAL512 | Yes | No | No |
 | DECIMAL128 to and from DECIMAL512 | Yes | No | No |
+| C64 and C128 to and from CDECIMAL128 and CDECIMAL512; CDECIMAL128 to and from CDECIMAL512 | Yes | No | No |
 | U8, I8, U16, I16, U32, I32, U64, I64 to and from DECIMAL128 and DECIMAL512 | Yes | No | No |
 | U24, `BigInteger`, `UBigInteger`, other decimal widths | No | No | No |
 

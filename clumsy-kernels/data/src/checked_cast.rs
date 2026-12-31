@@ -114,8 +114,11 @@ crate::checked_cast_pairs!(entries);
 
 #[cfg(all(feature = "bigdecimal", clumsy_host))]
 macro_rules! decimal_entries {
+    (@zero cdecimal128, $ty:ty) => { <$ty as clumsy_compute::ArithmeticIdentity>::ZERO };
+    (@zero cdecimal512, $ty:ty) => { <$ty as clumsy_compute::ArithmeticIdentity>::ZERO };
+    (@zero $name:ident, $ty:ty) => { 0u8.conv::<$ty>() };
     (direct { $($direct:tt)* } checked { $($s:ident : $S:ty => [$($d:ident : $D:ty),+];)+ }) => {
-        $($(entry!($s, $S, $d, $D, 0u8.conv::<$D>());)+)+
+        $($(entry!($s, $S, $d, $D, decimal_entries!(@zero $d, $D));)+)+
     };
 }
 #[cfg(all(feature = "bigdecimal", clumsy_host))]

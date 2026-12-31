@@ -23,6 +23,7 @@ use core::{
 };
 mod arithmetic;
 mod certify;
+mod complex;
 mod cooperative;
 mod scale;
 pub use arithmetic::DecimalScratch;

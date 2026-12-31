@@ -421,6 +421,7 @@ fn component_copy(dtype: DType) -> bool {
             | DType::FloatExpansion32 { .. }
             | DType::FloatExpansion64 { .. }
             | DType::BigDecimal { .. }
+            | DType::ComplexDecimal { .. }
     )
 }
 

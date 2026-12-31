@@ -35,7 +35,7 @@ pub fn expand_ue8m0_scales(bytes: &mut [u8]) -> Result<()> {
 /// Decode exact row-major little-endian scalar bytes into owned storage.
 /// No conversion, padding, graph, or borrowed file owner is implied. FP4 uses
 /// this runtime's one-byte scalar representation, NOT packed checkpoint FP4.
-/// C64/C128 encode each component separately, real first, then imaginary.
+/// Complex values encode each component separately, real first, then imaginary.
 /// Expansions encode their raw F32/F64 limbs in order, without normalization.
 /// Decimals encode signed coefficient U32 words followed by the I32 scale.
 pub async fn from_le_bytes(bytes: &[u8], dtype: DType, dims: &[usize], device: &Device) -> Result<Tensor> {
@@ -188,7 +188,7 @@ pub(crate) fn validate_dense(bytes: &[u8], dtype: DType, dims: &[usize]) -> Resu
 }
 pub(crate) fn component_width(dtype: DType) -> usize {
     match dtype {
-        DType::C64 | DType::FloatExpansion32 { .. } | DType::BigDecimal { .. } => 4,
+        DType::C64 | DType::FloatExpansion32 { .. } | DType::BigDecimal { .. } | DType::ComplexDecimal { .. } => 4,
         DType::C128 | DType::FloatExpansion64 { .. } => 8,
         _ => dtype.size_in_bytes(),
     }

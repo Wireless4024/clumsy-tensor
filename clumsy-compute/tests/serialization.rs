@@ -93,14 +93,12 @@ fn composite_dtype_objects_preserve_parameters_and_respect_allocation_mode() {
             ),
         ]
     });
-    let decimals = [1, 3, 8, u32::MAX].into_iter().map(|limbs| {
-        (
-            DType::BigDecimal {
-                limbs: NonZeroU32::new(limbs).unwrap(),
-            },
-            "big_decimal",
-            limbs,
-        )
+    let decimals = [1, 3, 8, 15, u32::MAX].into_iter().flat_map(|limbs| {
+        let count = NonZeroU32::new(limbs).unwrap();
+        [
+            (DType::BigDecimal { limbs: count }, "big_decimal", limbs),
+            (DType::ComplexDecimal { limbs: count }, "complex_decimal", limbs),
+        ]
     });
     for (dtype, kind, limbs) in expansions.chain(integers).chain(decimals) {
         let text = format!(r#"{{"kind":"{kind}","meta":{{"limbs":{limbs}}}}}"#);
@@ -127,6 +125,7 @@ fn composite_dtype_rejects_zero_limb_metadata() {
         "big_integer",
         "u_big_integer",
         "big_decimal",
+        "complex_decimal",
     ] {
         let text = format!(r#"{{"kind":"{kind}","meta":{{"limbs":0}}}}"#);
         assert!(serde_json::from_str::<DType>(&text).is_err(), "{text}");
@@ -234,6 +233,8 @@ fn literals_preserve_native_encodings_and_reject_composite_descriptors() {
             limbs: NonZeroU32::new(2).unwrap(),
         },
         DType::BigDecimal { limbs: NonZeroU32::MIN },
+        DType::CDECIMAL128,
+        DType::CDECIMAL512,
         DType::BigDecimal {
             limbs: NonZeroU32::new(2).unwrap(),
         },
@@ -383,6 +384,7 @@ fn scalar_families_validate_before_visiting_and_preserve_exact_configuration() {
                 | DType::BigInteger { .. }
                 | DType::UBigInteger { .. }
                 | DType::BigDecimal { .. }
+                | DType::ComplexDecimal { .. }
         ) {
             Err(LiteralError::DType)
         } else {

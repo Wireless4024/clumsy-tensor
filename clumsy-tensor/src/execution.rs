@@ -144,13 +144,16 @@ async fn binary_on_owner<Op: 'static>(op: &Op, operation: &'static str, values: 
             };
             macro_rules! dispatch {
                 ($($dtype:pat => $ty:ty),+ $(,)?) => {
+                    dispatch!(@pairs [f32, f64, clumsy_compute::BigDecimal<3>, clumsy_compute::BigDecimal<15>]; $($dtype => $ty),+)
+                };
+                (@pairs [$($real:ty),+]; $($dtype:pat => $ty:ty),+) => {
                     match (lhs.dtype(), rhs.dtype()) {
                         $(($dtype, $dtype) => <Op as Binary<$ty, $ty>>::apply(op, operation, lhs, rhs, inputs),)+
                         (crate::DType::BF16, crate::DType::F32) => <Op as Binary<crate::BF16, f32>>::apply(op, operation, lhs, rhs, inputs),
-                        (crate::DType::C64, crate::DType::F32) => <Op as Binary<crate::Complex<f32>, f32>>::apply(op, operation, lhs, rhs, inputs),
-                        (crate::DType::F32, crate::DType::C64) => <Op as Binary<f32, crate::Complex<f32>>>::apply(op, operation, lhs, rhs, inputs),
-                        (crate::DType::C128, crate::DType::F64) => <Op as Binary<crate::Complex<f64>, f64>>::apply(op, operation, lhs, rhs, inputs),
-                        (crate::DType::F64, crate::DType::C128) => <Op as Binary<f64, crate::Complex<f64>>>::apply(op, operation, lhs, rhs, inputs),
+                        $((<crate::Complex<$real> as crate::Scalar>::DTYPE, <$real as crate::Scalar>::DTYPE) =>
+                            <Op as Binary<crate::Complex<$real>, $real>>::apply(op, operation, lhs, rhs, inputs),
+                        (<$real as crate::Scalar>::DTYPE, <crate::Complex<$real> as crate::Scalar>::DTYPE) =>
+                            <Op as Binary<$real, crate::Complex<$real>>>::apply(op, operation, lhs, rhs, inputs),)+
                         (expected, actual) if expected != actual => Err(TensorError::DType {expected,actual}.into()),
                         (dtype, _) => Err(TensorError::UnsupportedOperation { operation, dtype }.into()),
                     }

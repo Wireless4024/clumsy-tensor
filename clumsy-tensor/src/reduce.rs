@@ -139,7 +139,7 @@ async fn reduce<D: crate::Dims>(
 }
 
 /// Sum to a right-aligned broadcast-compatible shape. `&[]` gives a scalar.
-/// Returns F32/F64, C64/C128 or registered decimal values on the source device.
+/// Returns F32/F64, registered Decimal or their complex pairs on the source device.
 /// Complex sums reduce both components independently, without autograd or capture.
 /// Floating outputs sum in the input dtype using a backend reduction tree. Native
 /// full sums, batched F32/F64 columns and F32 rows use specialized schedules.
@@ -158,7 +158,7 @@ async fn sum_to_shape_on_owner(input: &Tensor, dims: impl crate::Axes) -> Result
     if !dims.valid() {
         return Err(TensorError::Layout(LayoutError::RankMismatch).into());
     }
-    if matches!(input.dtype(), DType::C64 | DType::C128) {
+    if input.dtype().complex_component().is_some() {
         // Keep the pair axis intact so one ordinary strided reduction handles
         // both components. Neither view allocates a second data buffer.
         let mut target = (0..dims.len()).map(|i| dims.get(i)).collect::<crate::ShapeVec>();

@@ -50,6 +50,9 @@ impl Tensor {
     /// 28 significant digits. Integer imports (8–64 bits) are exact. Conversion
     /// back to an integer requires an integral value in range. Decimal casts are
     /// CPU-only outside capture; failures return the first logical index.
+    /// C64/C128 and complex Decimal convert componentwise under the same rules,
+    /// as do the two complex Decimal widths. Either failing component reports
+    /// the index of the complex element. No cast discards an imaginary part.
     pub fn to_dtype(&self, dtype: DType) -> impl Future<Output = Result<Self>> {
         crate::execution::on_owner([self], move |[input]: [Tensor; 1]| cast_on_owner(input, dtype))
     }
@@ -336,7 +339,10 @@ async fn cast_dynamic<S: TensorElement + CastKernel<D>, D: TensorElement>(
 }
 
 fn decimal_dtype(dtype: DType) -> bool {
-    matches!(dtype, DType::DECIMAL128 | DType::DECIMAL512)
+    matches!(
+        dtype.complex_component().unwrap_or(dtype),
+        DType::DECIMAL128 | DType::DECIMAL512
+    )
 }
 async fn dispatch_decimal(source: &Tensor, target: DType) -> Result<Allocation> {
     macro_rules! pairs {

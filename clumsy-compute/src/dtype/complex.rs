@@ -1,5 +1,6 @@
 use super::{
     ArithmeticIdentity,
+    BigDecimal,
     DType,
     OptionalDType,
     Scalar,
@@ -17,8 +18,8 @@ use core::ops::{
 };
 
 /// One interleaved complex scalar. The real component precedes the imaginary
-/// component, with the alignment of a single component. Only `f32` and `f64`
-/// pairs are registered as storage elements.
+/// component, with the alignment of a single component. Registered pairs use
+/// `f32`, `f64`, `BigDecimal<3>` or `BigDecimal<15>`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Complex<T> {
@@ -135,7 +136,7 @@ fn scaled_dot(a: f64, b: f64, c: f64, d: f64) -> ScaledDot {
 }
 
 macro_rules! component {
-    ($real:ty, $dtype:ident, $hypot:path) => {
+    ($real:ty, $dtype:ident) => {
         impl sealed::Scalar for Complex<$real> {}
         impl Scalar for Complex<$real> {
             const DTYPE: DType = DType::$dtype;
@@ -145,15 +146,25 @@ macro_rules! component {
                 Some(Self::DTYPE)
             }
         }
-        // SAFETY: two identical IEEE floats in repr(C) have no padding or pointers.
+        // SAFETY: the two identical padding-free components have no pointers,
+        // and repr(C) adds no padding between or after them.
         unsafe impl MemoryValue for Complex<$real> {
             // A view of adjacent components can start one component into an allocation.
             const ALIGN_AS_PACKET: bool = false;
         }
         impl ArithmeticIdentity for Complex<$real> {
-            const ZERO: Self = Self::new(0., 0.);
-            const ONE: Self = Self::new(1., 0.);
+            const ZERO: Self = Self::new(<$real>::ZERO, <$real>::ZERO);
+            const ONE: Self = Self::new(<$real>::ONE, <$real>::ZERO);
         }
+    };
+}
+component!(f32, C64);
+component!(f64, C128);
+component!(BigDecimal<3>, CDECIMAL128);
+component!(BigDecimal<15>, CDECIMAL512);
+
+macro_rules! float_component {
+    ($real:ty, $hypot:path) => {
         impl Mul for Complex<$real> {
             fn mul(self, rhs: Self) -> Self {
                 fn dot(a: $real, b: $real, c: $real, d: $real) -> $real {
@@ -198,8 +209,8 @@ macro_rules! component {
         }
     };
 }
-component!(f32, C64, crate::math::hypot_f32);
-component!(f64, C128, libm::hypot);
+float_component!(f32, crate::math::hypot_f32);
+float_component!(f64, libm::hypot);
 
 impl Div for Complex<f32> {
     type Output = Self;
