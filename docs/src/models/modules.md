@@ -50,14 +50,17 @@ boilerplate; that borrowed slice already requires no allocation or Tensor clone.
 For a config-selected element-wise operation, deserialize `clumsy_nn::Activation`
 and call `activation.forward_single(&input).await?`. For example, `"swish"` selects
 SiLU, while `"gelu"` and `"gelu_pytorch_tanh"` select different GELU formulas.
+`"tanh"` uses the build default. `"clumsy.tanh.accurate"` selects
+`Activation::TanhAccurate` independently of that default.
 The activation does not multiply by a second projection; that part of a gated
 MLP stays with the layer.
 
 ## Sequential models
 
-Use `seq()` when each layer consumes one Tensor and produces one Tensor. The
-model definition reads in execution order, while scoped builders give every
-parameter a stable name for the optimizer and checkpoint.
+Use `SequentialConfig` to describe a chain of one-input, one-output layers
+before you have weights. Each name scopes the layer's `VarBuilder`. Load the
+same recipe against a training store, a checkpoint or a
+[Newton–CG trial](../training/optimizers.md#named-module-steps).
 
 ```rust
 # clumsy_runtime::block_on(async {
@@ -66,9 +69,10 @@ use clumsy_nn::*;
 let store = VarStore::for_training()?;
 let vb = VarBuilder::from_store(store.clone(), DType::F32, Device::Cpu)
     .with_rng(Rng::new(42));
-let model = seq()
-    .add(linear(4, 32, vb.pp("hidden")).await?.with_activation(Activation::Gelu))
-    .add(linear(32, 2, vb.pp("output")).await?);
+let network = SequentialConfig::new()
+    .add("hidden", LinearConfig::new(4, 32).with_activation(Activation::Gelu))
+    .add("output", LinearConfig::new(32, 2));
+let model = network.clone().load(vb).await?;
 
 let observations = Tensor::from_slice(&[0f32; 8], &[2, 4])?;
 let predictions = model.forward_single_t(&observations, true).await?;
@@ -79,22 +83,37 @@ assert_eq!(store.parameters().len(), 4);
 # }).unwrap();
 ```
 
+`add` takes a `ModuleConfiguration`, including another `SequentialConfig`.
+Use `add_fn` for a custom constructor: it receives the scoped builder once
+per load. If you already have layers, `seq().add(hidden).add(output)` builds
+the same `Sequential` directly, without a recipe.
+
 `with_activation` applies GELU after bias and any LoRA update. The default is
 identity. An untracked dense F32/F64 CPU projection can compute the activation
 before storing its output. Other paths use the ordinary operations, including
 when recording gradients or capturing a graph. `Sequential` runs the layers you
 give it; a separately added activation stays a separate layer.
 
+`linear` and `LinearConfig` look up `[out, in]` weights by default. For a
+named `[in, out]` right operand, use `config.builder().in_matmul_order()`
+with optional [weight and bias initializers](initialization.md#per-layer-linear-initialization).
+If you already have the tensors, `Linear::from_matmul(weight, Some(bias))`
+keeps their handles. Both forms use the same projection and activation.
+The `[in, out]` layout is for dense resident layers, not placement, encoded
+projections or LoRA. Reuse the builder to reload these weights; they cannot
+be saved as a standard `[out, in]` `Linear` module recipe.
+
 `Sequential` has a stable type, so it can be a field in a larger model or be
-constructed with a loop. `add` accepts typed `ModuleImpl` layers with one input
-and one Tensor output; a sequence can itself be a layer. An empty sequence
+constructed with a loop. `Sequential::add` accepts `ModuleImpl` layers with
+one input and one Tensor output, including another sequence. An empty sequence
 returns the original Tensor handle. Training mode reaches every child, and
 gradients continue through the ordinary Tensor operations.
 
 Keep the store separately for `store.parameters()` and the shared
 [checkpoint APIs](saving.md). A sequence does not rename or
-copy its layers' state. Rebuild it with the same constructor and a
-`VarBuilder::from_existing` when loading a saved store. Forward capture also
+copy its layers' state. `SequentialConfig` is a Rust constructor, not part of
+the saved store. To reload the weights, pass a `VarBuilder::from_existing`
+for the restored store to `network.load`. Forward capture also
 works through the normal `Module::capture` path and retains named state.
 
 This heterogeneous container uses the existing `DynModule` dispatch, which
@@ -121,7 +140,7 @@ use clumsy_nn::*;
 
 let registry = ModuleRegistry::with_builtins()?;
 let model = Model::for_training::<Linear>(
-    LinearConfig { in_features: 4, out_features: 2, bias: true, activation: Activation::Linear },
+    LinearConfig::new(4, 2),
     DType::F32,
     Device::Cpu,
     &registry,
@@ -139,11 +158,11 @@ assert_eq!(loaded.spec(), model.spec());
 ```
 
 The [runnable MLP training example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/examples/train_mlp.rs)
-shows a custom `#[module]` model with a sequential body, a serialized architecture
-configuration, AdamW training, and a model checkpoint round trip. Its training
-loop uses `model.parameters()`; saving and loading use `Model`'s shared APIs.
-Only the model constructor names layers through a builder. Optimizer state has
-its own owner and is saved separately when training continuation is needed.
+registers a custom `#[module]` model. The checkpoint records the hidden width,
+and the registered constructor builds a `SequentialConfig` from that width
+for both training and reload. The AdamW loop uses `model.parameters()`.
+Optimizer state has its own owner and is saved separately when training
+continuation is needed.
 
 The example calls `Device::from_env()` once and keeps its data, model, and AdamW
 state on that execution owner. CPU is the default. GPU inputs use

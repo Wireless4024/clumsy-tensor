@@ -57,15 +57,34 @@ async fn chain_preserves_order_and_mode_for_local_and_nested_modules() -> Result
     Ok(())
 }
 
-async fn network(vb: VarBuilder) -> Result<Sequential> {
-    Ok(seq()
-        .add(linear(1, 2, vb.pp("hidden")).await?)
-        .add(builtin::Relu::default())
-        .add(linear(2, 1, vb.pp("output")).await?))
+#[clumsy_compute_macros::test]
+async fn nested_config_scopes_constructors_and_rebinds_weights() -> Result<()> {
+    let hidden = SequentialConfig::new().add("proj", LinearConfig::new(1, 1).with_activation(Activation::Relu));
+    let network = SequentialConfig::new()
+        .add("block", hidden)
+        .add_fn("shift", |vb| async move {
+            assert_eq!(vb.prefix(), "model.shift");
+            Ok(builtin::Unary::new(UAdd(1f32)))
+        });
+    let builder = |bias: f32| -> Result<VarBuilder> {
+        let store = VarStore::new();
+        store.insert_parameter("model.block.proj.weight", TensorMut::from_slice(&[2f32], &[1, 1])?)?;
+        store.insert_parameter("model.block.proj.bias", TensorMut::from_slice(&[bias], &[1])?)?;
+        Ok(VarBuilder::from_existing(store, DType::F32, Device::Cpu).pp("model"))
+    };
+    let first = network.clone().load(builder(-3.)?).await?;
+    let second = network.load(builder(4.)?).await?;
+    let x = Tensor::from_slice(&[1f32], &[1, 1])?;
+    assert_eq!(first.forward_single(&x).await?.as_slice::<f32>()?, [1.]);
+    assert_eq!(second.forward_single(&x).await?.as_slice::<f32>()?, [7.]);
+    Ok(())
 }
 
 #[clumsy_compute_macros::test]
 async fn named_layers_keep_gradients_live_restore_and_capture() -> Result<()> {
+    let network = SequentialConfig::new()
+        .add("hidden", LinearConfig::new(1, 2).with_activation(Activation::Relu))
+        .add("output", LinearConfig::new(2, 1));
     let store = VarStore::for_training()?;
     for (name, values, shape) in [
         ("hidden.weight", &[2f32, 3.][..], &[2, 1][..]),
@@ -75,7 +94,10 @@ async fn named_layers_keep_gradients_live_restore_and_capture() -> Result<()> {
     ] {
         store.insert_parameter(name, TensorMut::from_slice(values, shape)?)?;
     }
-    let model = network(VarBuilder::from_existing(store.clone(), DType::F32, Device::Cpu)).await?;
+    let model = network
+        .clone()
+        .load(VarBuilder::from_existing(store.clone(), DType::F32, Device::Cpu))
+        .await?;
     let input = Tensor::from_slice(&[2f32], &[1, 1])?.with_grad()?;
     let prediction = model.forward_single_t(&input, true).await?;
     assert_eq!(prediction.as_slice::<f32>()?, [10.5]);
@@ -101,7 +123,9 @@ async fn named_layers_keep_gradients_live_restore_and_capture() -> Result<()> {
     store.restore_safetensors(&bytes).await?;
     assert_eq!(model.forward_single(&input).await?.as_slice::<f32>()?, [10.5]);
     let restored = VarStore::from_safetensors(&bytes, Device::Cpu, LoadMode::Inference).await?;
-    let loaded = network(VarBuilder::from_existing(restored, DType::F32, Device::Cpu)).await?;
+    let loaded = network
+        .load(VarBuilder::from_existing(restored, DType::F32, Device::Cpu))
+        .await?;
     assert_eq!(loaded.forward_single(&input).await?.as_slice::<f32>()?, [10.5]);
 
     let captured = model.capture(std::slice::from_ref(&input)).await?;

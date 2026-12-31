@@ -130,6 +130,27 @@ weight decay by default. Existing checkpoint values are unchanged.
 `WeightOptions::Parameter { init, policy: Some(policy) }` supplies both the
 initializer and the optimizer policy in one lookup.
 
+### Per-layer Linear initialization
+
+Use `LinearConfig::builder()` when a layer needs its own recipes. For example,
+initialize the weight with Xavier normal and the bias with zeros:
+
+```rust
+use clumsy_nn::*;
+let hidden = LinearConfig::new(3, 8)
+    .with_activation(Activation::TanhAccurate)
+    .builder()
+    .with_weight_init(Init::XavierNormal { gain: 1. })
+    .with_bias_init(Init::Zeros);
+let network = SequentialConfig::new().add("hidden", hidden);
+```
+
+Omit either initializer to keep that parameter's usual behavior. The builder
+does not turn on a disabled bias or change its weight-decay policy. For a
+dense resident `[in, out]` weight, call `in_matmul_order()` on the builder.
+Fan-in still means the input width. See [weight order](modules.md#sequential-models)
+for the checkpoint and placement limits.
+
 ### Scoped Linear weight initialization
 
 Use the existing `Init` recipe to scope a construction future:
@@ -163,10 +184,10 @@ borrow from its caller. Directly awaited work sees the scope; independently
 scheduled tasks and new threads need explicit scopes rather than automatic
 inheritance.
 
-Precedence for weights is explicit `vb.with_init(recipe)` > innermost active
-`with_linear_init` > the default. The builder override still targets all parameters,
-including bias; prefer `with_linear_init` for fan-based matrix recipes so a
-one-dimensional bias does not receive them. Neither override changes optimizer
+Precedence for weights is `vb.with_init(recipe)` > `with_weight_init` >
+innermost active `with_linear_init` > the default. `vb.with_init` also overrides
+`with_bias_init`. Use a weight-only recipe for fan-based initialization so a
+one-dimensional bias does not receive it. None of these settings change optimizer
 buffer recipes or the source's permission to create missing state. The scoped
 override does not affect other parameter types, LoRA A/B initialization, RNG state,
 or already constructed layers. No initializer lookup occurs during forward.

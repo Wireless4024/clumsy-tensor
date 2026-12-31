@@ -278,7 +278,11 @@ impl Parameters {
         self.values.is_empty()
     }
     pub fn active_len(&self) -> usize {
-        self.values.iter().filter(|p| p.options.enabled).count()
+        self.active().count()
+    }
+    /// Canonical variables in selection order, skipping excluded parameters.
+    pub fn active(&self) -> impl Iterator<Item = &NamedVar> {
+        self.values.iter().filter(|p| p.options.enabled).map(|p| &p.variable)
     }
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &SelectedParameter> {
         self.values.iter()

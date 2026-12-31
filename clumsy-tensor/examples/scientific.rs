@@ -14,6 +14,12 @@ use clumsy_compute::ops::{
     Tanh,
     TanhVariant,
 };
+use clumsy_nn::{
+    Activation,
+    Linear,
+    Module,
+    seq,
+};
 use clumsy_tensor::autograd::{
     ConstantOutputs,
     grad,
@@ -378,38 +384,34 @@ async fn gradient_l2(gradient: &[Tensor]) -> Result<f64> {
     Ok(norm)
 }
 async fn parameters(ctx: &Execution, input: usize, width: usize, output: usize, seed: u64) -> Result<Parameters> {
+    // Reference runs draw from one continuous stream, even for zero biases.
+    // The trainer makes fresh gradient leaves from these untracked initial values.
     let mut rng = Random(seed);
-    let mut result = Vec::new();
-    for (shape, fan) in [
-        (vec![input, width], input),
-        (vec![width], 0),
-        (vec![width, output], width),
-        (vec![output], 0),
-    ] {
-        let scale = if fan == 0 { 0. } else { (3. / fan as f64).sqrt() };
-        result.push(
-            ctx.tensor(
-                &(0..shape.iter().product())
-                    .map(|_| (2. * rng.unit() - 1.) * scale)
-                    .collect::<Vec<_>>(),
-                &shape,
-            )
-            .await?,
-        );
-    }
-    Ok(result)
+    let mut block = async |shape: &[usize]| {
+        let scale = match shape {
+            [fan_in, _] => (3. / *fan_in as f64).sqrt(),
+            _ => 0.,
+        };
+        let values = (0..shape.iter().product())
+            .map(|_| (2. * rng.unit() - 1.) * scale)
+            .collect::<Vec<_>>();
+        ctx.tensor(&values, shape).await
+    };
+    Ok(vec![
+        block(&[input, width]).await?,
+        block(&[width]).await?,
+        block(&[width, output]).await?,
+        block(&[output]).await?,
+    ])
 }
 async fn mlp(p: &[Tensor], x: &Tensor) -> Result<Tensor> {
-    ensure!(p.len() == 4, "MLP parameter blocks");
-    x.matmul(&p[0], None)
-        .await?
-        .add(&p[1])
-        .await?
-        .apply(Tanh::new(TanhVariant::Accurate))
-        .await?
-        .matmul(&p[2], None)
-        .await?
-        .add(&p[3])
+    let [w1, b1, w2, b2] = p else {
+        anyhow::bail!("MLP parameter blocks");
+    };
+    seq()
+        .add(Linear::from_matmul(w1.clone(), Some(b1.clone()))?.with_activation(Activation::TanhAccurate))
+        .add(Linear::from_matmul(w2.clone(), Some(b2.clone()))?)
+        .forward_single(x)
         .await
 }
 async fn report_parameters(p: &[Tensor]) -> Result<Value> {

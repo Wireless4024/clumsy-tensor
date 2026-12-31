@@ -624,6 +624,15 @@ optimizers with schedules and parameter groups live in `clumsy-nn`. The kernel
 entries are in the generated
 [optimizer entries](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/optim/CAPABILITIES.md).
 
+The Newton–CG and Gauss–Newton solvers take Tensor blocks and return detached
+values. [`clumsy_nn::NewtonCg`](../training/optimizers.md#named-module-steps)
+uses the same CPU solvers with whole, named module parameters and writes back
+only accepted steps. A [`SequentialConfig`](../models/modules.md#sequential-models)
+can bind the same chain to a training store or the solver's trial tensors.
+[`LinearConfig::builder`](../models/initialization.md#per-layer-linear-initialization)
+selects per-layer weight and bias initializers and supports `[in, out]`
+weights for dense resident projections.
+
 The fused [AdamW steps on Vulkan](../backends/wgpu.md#first-order-training)
 accept disjoint contiguous buffers on one owner. Only the gradient may start
 at a nonzero offset. BNB8 accepts F32 or BF16 gradients and an optional F32

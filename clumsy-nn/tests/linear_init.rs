@@ -76,6 +76,88 @@ async fn unscoped_default_is_kaiming_normal_in_both_working_types() -> Result<()
 }
 
 #[clumsy_compute_macros::test]
+async fn layer_recipes_bind_named_parameters_without_changing_the_checkpoint_config() -> Result<()> {
+    let config = LinearConfig::new(2, 3).with_activation(Activation::Relu);
+    let layer = config
+        .clone()
+        .builder()
+        .with_weight_init(Init::Const(2f32.into()))
+        .with_bias_init(Init::Const((-1f32).into()));
+    let store = VarStore::for_training()?;
+    let vb = VarBuilder::from_store(store.clone(), DType::F32, Device::Cpu);
+    let model = with_linear_init(Init::Zeros, layer.clone().load(vb.clone())).await?;
+    assert_eq!(model.config(), &config);
+    assert!(model.spec().is_ok());
+    assert!(store.get("weight")?.layout().dims().eq([3, 2]));
+    let x = Tensor::from_slice(&[1f32, 1., -1., 0.], &[2, 2])?;
+    assert_eq!(
+        model.forward_single(&x).await?.as_slice::<f32>()?,
+        [3., 3., 3., 0., 0., 0.]
+    );
+    let bias = store
+        .parameters()
+        .active()
+        .find(|p| p.name() == "bias")
+        .unwrap()
+        .policy();
+    assert_eq!(bias.decay, ParameterDecay::Disabled);
+    assert_eq!(vb.rng().position(), 0);
+
+    let overridden = layer.load(vb.pp("other").with_init(Init::Zeros)).await?;
+    assert_eq!(overridden.weight().as_tensor()?.as_slice::<f32>()?, [0.; 6]);
+    assert_eq!(overridden.bias().unwrap().as_tensor()?.as_slice::<f32>()?, [0.; 3]);
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn matmul_order_uses_logical_fans_and_respects_strict_lookup() -> Result<()> {
+    let mut config = LinearConfig::new(4, 8);
+    config.bias = false;
+    let layer = config.builder().in_matmul_order().with_bias_init(UNIFORM);
+    let store = VarStore::new();
+    let vb = VarBuilder::from_store(store.clone(), DType::F32, Device::Cpu).with_rng(Rng::new(71));
+    let input = layer.clone().load(vb.pp("input")).await?;
+    let output = layer
+        .clone()
+        .load(vb.pp("output").with_init(Init::KaimingUniform {
+            fan: Fan::Out,
+            gain: 1.,
+        }))
+        .await?;
+    let rng = Rng::new(71);
+    let expected_input = DEFAULT.tensor(&[8, 4], DType::F32, &Device::Cpu, &rng).await?;
+    let expected_output = Init::KaimingUniform {
+        fan: Fan::Out,
+        gain: 1.,
+    }
+    .tensor(&[8, 4], DType::F32, &Device::Cpu, &rng)
+    .await?;
+    for (model, expected) in [(&input, expected_input), (&output, expected_output)] {
+        assert!(model.weight().layout().dims().eq([4, 8]));
+        assert_eq!(
+            to_le_bytes(model.weight().as_tensor()?).await?,
+            to_le_bytes(&expected).await?
+        );
+        assert!(model.bias().is_none());
+        assert!(model.spec().is_err());
+    }
+    assert_eq!(vb.rng().position(), 2);
+    let encoded = vb.pp("encoded").with_fp8_block_training()?;
+    assert!(layer.clone().load(encoded).await.is_err());
+    let strict = VarBuilder::from_existing(store.clone(), DType::F32, Device::Cpu);
+    let reloaded = layer.clone().load(strict.pp("input")).await?;
+    assert!(
+        reloaded
+            .weight()
+            .as_tensor()?
+            .shares_storage(input.weight().as_tensor()?)
+    );
+    assert!(layer.load(strict.pp("missing")).await.is_err());
+    assert_eq!(store.len(), 2);
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn nested_scopes_restore_enclosing_recipe_then_default() -> Result<()> {
     check(DEFAULT).await?;
     with_linear_init(UNIFORM, async {

@@ -8,10 +8,7 @@
 //! It does not contain optimizer state for training continuation.
 
 use anyhow::ensure;
-use clumsy_nn::{
-    builtin::Tanh,
-    *,
-};
+use clumsy_nn::*;
 use clumsy_tensor::GradStore;
 use serde::{
     Deserialize,
@@ -52,15 +49,13 @@ impl SerializableModule for Mlp {
 
     async fn load(config: Self::Config, _: &ModuleRegistry, variables: VarBuilder) -> Result<Self> {
         ensure!((1..=256).contains(&config.hidden), "hidden width must be in 1..=256");
-        let layers = with_linear_init(Init::XavierUniform { gain: 1.0 }, async {
-            Ok::<_, Error>(
-                seq()
-                    .add(linear(1, config.hidden, variables.pp("hidden")).await?)
-                    .add(Tanh::default())
-                    .add(linear(config.hidden, 1, variables.pp("output")).await?),
+        let network = SequentialConfig::new()
+            .add(
+                "hidden",
+                LinearConfig::new(1, config.hidden).with_activation(Activation::Tanh),
             )
-        })
-        .await?;
+            .add("output", LinearConfig::new(config.hidden, 1));
+        let layers = with_linear_init(Init::XavierUniform { gain: 1.0 }, network.load(variables)).await?;
         Ok(Self { config, layers })
     }
 }

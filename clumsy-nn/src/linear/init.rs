@@ -1,4 +1,4 @@
-//! Construction-only Linear weight policy. No initializer lookup belongs in forward.
+//! Construction-only Linear parameter policy. No initializer lookup belongs in forward.
 use crate::{
     Fan,
     Init,
@@ -15,7 +15,8 @@ clumsy_runtime::task_local! { static INITIALIZER: Init; }
 /// Bias, other parameters, optimizer buffers and LoRA factors are unaffected.
 /// Existing weights are reused; a scope cannot relax checkpoint completeness.
 ///
-/// Precedence: explicit [`crate::VarBuilder::with_init`] > innermost active scope >
+/// Precedence: [`crate::VarBuilder::with_init`] > [`crate::LinearBuilder::with_weight_init`] >
+/// innermost active scope >
 /// Kaiming normal with fan-in and ReLU gain `sqrt(2)`. The explicit builder
 /// override still applies to all requested parameters, including bias; use this
 /// scope for matrix-only recipes. [`Init`] documents when to choose each recipe.
@@ -48,6 +49,28 @@ pub(super) fn weight_init() -> Init {
         fan: Fan::In,
         gain: std::f64::consts::SQRT_2,
     })
+}
+
+pub(super) fn bias_init(in_features: usize) -> Init {
+    if in_features == 0 {
+        return Init::Zeros;
+    }
+    let bound = 1. / (in_features as f64).sqrt();
+    Init::Uniform {
+        min: -bound,
+        max: bound,
+    }
+}
+
+// Init reads [out, in]. Only Kaiming distinguishes the two axes.
+pub(super) fn transpose_fans(mut recipe: Init) -> Init {
+    if let Init::KaimingNormal { fan, .. } | Init::KaimingUniform { fan, .. } = &mut recipe {
+        *fan = match fan {
+            Fan::In => Fan::Out,
+            Fan::Out => Fan::In,
+        };
+    }
+    recipe
 }
 
 #[cfg(test)]

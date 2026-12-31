@@ -100,10 +100,18 @@ single-output producers.
 ### Beam equation and operator cost
 
 [taylor_pinn.rs](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/taylor_pinn.rs) computes a tanh network's Taylor coefficients along the input
-direction at every collocation point with one `taylor_graph_with` call. The
-fourth derivative is `24 * c_4`. It checks coefficients against the closed form
-of `sin(2 pi x)`, the repeated-JVP engine and finite differences, then trains
-the beam equation `u'''' = (2 pi)^4 sin(2 pi x)` with F64 AdamW.
+direction at every collocation point with one `taylor_graph_with` call.
+`beam_objective` uses `24 * c_4` for the interior equation
+`u'''' = (2 pi)^4 sin(2 pi x)` and `c_0` and `2 * c_2` for the two end
+conditions. The default optimizer is F64 AdamW.
+
+To adapt the example, start with `beam_network`, `beam_field`, `beam_objective`
+and `main` above `// Boilerplate`. In the same file, `verify_derivatives`
+checks the coefficients of `sin(2 pi x)` against their closed form and the
+network's fourth derivative against repeated JVP and finite differences.
+`benchmark_operators` times Taylor and repeated JVP before training.
+`TAYLOR_PINN_JET_BUDGET_GIB` (default 4) limits the repeated-JVP timings.
+Set it to `0` to skip those timings without skipping the derivative checks.
 
 From the checkout, run on CPU or, after [native setup](../getting-started/scientific-examples.md#native-build-prerequisites),
 CUDA:

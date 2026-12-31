@@ -17,6 +17,7 @@ async fn checkpoint_name_selects_the_forward_formula() -> Result<()> {
         ("relu", [0., 2.]),
         ("sigmoid", [0.1192029, 0.8807971]),
         ("tanh", [-0.9640276, 0.9640276]),
+        ("clumsy.tanh.accurate", [-0.9640276, 0.9640276]),
         ("linear", [-2., 2.]),
     ] {
         let activation: Activation = serde_json::from_value(name.into())?;
