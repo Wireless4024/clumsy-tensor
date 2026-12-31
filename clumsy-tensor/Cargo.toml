@@ -35,6 +35,7 @@ zerocopy = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]
 clumsy-kernels-data.workspace = true
+clumsy-nn.workspace = true
 clumsy-simd = { workspace = true, features = ["std"] }
 clap.workspace = true
 safetensors.workspace = true

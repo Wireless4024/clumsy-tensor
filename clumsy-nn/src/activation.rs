@@ -12,6 +12,7 @@ use clumsy_compute::ops::{
     Silu,
     SiluVariant,
     Tanh,
+    TanhVariant,
 };
 use clumsy_tensor::operation::Projection;
 use serde::{
@@ -41,6 +42,9 @@ pub enum Activation {
     Relu,
     Sigmoid,
     Tanh,
+    /// Accurate tanh independently of the build's default variant.
+    #[serde(rename = "clumsy.tanh.accurate")]
+    TanhAccurate,
     /// Identity.
     #[default]
     Linear,
@@ -66,6 +70,7 @@ impl Activation {
             Self::Relu => apply!(Relu),
             Self::Sigmoid => apply!(Sigmoid::default()),
             Self::Tanh => apply!(Tanh::default()),
+            Self::TanhAccurate => apply!(Tanh::new(TanhVariant::Accurate)),
             Self::Linear => match projection {
                 Some(projection) => projection.apply(input, None::<Identity>).await,
                 None => Ok(input.clone()),

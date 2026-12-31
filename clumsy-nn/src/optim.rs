@@ -268,6 +268,13 @@ pub use adamw::{
 };
 mod sgd;
 pub use sgd::Sgd;
+mod newton;
+pub use clumsy_tensor::optim::newton_cg::{
+    NewtonCgConfig,
+    NewtonCgReport,
+    NewtonCgStatus,
+};
+pub use newton::NewtonCg;
 mod schedule;
 pub use schedule::{
     Schedule,

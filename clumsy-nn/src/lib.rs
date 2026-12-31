@@ -271,6 +271,7 @@ pub use graph::{
 };
 pub use linear::{
     Linear,
+    LinearBuilder,
     LinearConfig,
     linear,
     linear_b,
@@ -342,6 +343,10 @@ pub use optim::{
     MomentPolicy,
     Muon,
     MuonConfig,
+    NewtonCg,
+    NewtonCgConfig,
+    NewtonCgReport,
+    NewtonCgStatus,
     Schedule,
     SchedulePoint,
     Sgd,
@@ -351,6 +356,7 @@ pub use optim::{
 };
 pub use sequential::{
     Sequential,
+    SequentialConfig,
     seq,
 };
 pub use signature::{

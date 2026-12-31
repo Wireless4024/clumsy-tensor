@@ -1,9 +1,10 @@
 # Optimizers and parameter selection
 
-`clumsy_nn` provides AdamW, fixed-momentum NAdamW, SGD and Muon over named
-parameter selections. Build a fresh forward graph, finish backward, then update
-the existing parameter owners. Keep the optimizer across minibatches so its
-history and schedule clock survive.
+`clumsy_nn` optimizers update named parameters. For AdamW, fixed-momentum
+NAdamW, SGD and Muon, build a fresh forward graph, finish backward, then step
+the optimizer. Keep it across minibatches so its history and schedule clock
+survive. For [Newton–CG and Gauss–Newton](#named-module-steps), supply the
+objective instead: a single step may evaluate it at several trial points.
 
 ## Start with ordinary training
 
@@ -84,9 +85,9 @@ declaration. `parameter.dtype()` alone does not distinguish encoded weights.
 A supported dtype does not guarantee every operation or native image exists;
 decimal Tensor execution is CPU-only.
 
-`new` uses F32 configuration. `new_typed` supports F64 and registered decimal
-working types; its state builder must match that dtype and the parameter's
-execution owner. Construct decimal coefficients from exact integer
+For AdamW and SGD, `new` uses F32 configuration. `new_typed` supports F64 and
+registered decimal working types. The state builder must match that dtype
+and the parameter's execution owner. Construct decimal coefficients from exact integer
 coefficients/scales. Operations round individually in the working type.
 
 An explicit BF16 gradient does not select BF16 optimizer arithmetic. Encoded
@@ -189,7 +190,8 @@ disable decay by default; an explicit `Inherit` override can use global decay.
 
 ## Update and failure contracts
 
-A missing gradient skips that parameter. A present zero still performs an update.
+For gradient-based updates from a `GradStore`, a missing gradient skips that
+parameter. A present zero still performs an update.
 An all-missing call does not advance the schedule clock. [AdamW][adamw],
 [SGD][sgd] and [Muon][muon] share [preflight checks and per-parameter counters][optimizer-state].
 
@@ -301,6 +303,42 @@ optimizer updates are not promised.
 
 ## Matrix-free Newton–CG on CPU
 
+### Named module steps
+
+Use [`clumsy_nn::NewtonCg`][named-newton] with the same `ModuleConfiguration`
+that built your live model. Its `load` method must get every parameter from the
+supplied `VarBuilder`. Here `network` is a
+[`SequentialConfig`](../models/modules.md#sequential-models), and `trial`
+is an ordinary `Sequential` with the same forward method as `model`:
+
+```rust,ignore
+let network = SequentialConfig::new()
+    .add("hidden", LinearConfig::new(1, 16).with_activation(Activation::TanhAccurate))
+    .add("output", LinearConfig::new(16, 1));
+let model = network.clone().load(variables).await?;
+let mut optimizer = NewtonCg::new(store.parameters(), NewtonCgConfig::<f64>::default())?;
+let report = optimizer.step(&network, async |trial| {
+    let prediction = trial.forward_single(&x).await?;
+    prediction.sub(&target).await?.sqr().await?.mean(.., false).await
+}).await?;
+// The live model sees the accepted weights without being rebuilt.
+let prediction = model.forward_single(&x).await?;
+```
+
+`step` differentiates a scalar objective. For [least squares](#residual-based-gaussnewton),
+use `step_residuals` and return the **unsquared** residual tensors instead.
+Neither call needs a `GradStore`. Use the supplied `trial`, not a captured
+live model, and keep the data fixed. Only `NewtonCgStatus::Accepted` writes
+the new values. Inspect `report.status` before counting an update.
+
+Include all the module's whole, resident CPU parameters in one working dtype.
+Exclude fixed parameters rather than omitting them: `VarBuilder::from_parameters`
+binds them as constants and maps the remaining trial tensors in `Parameters::active`
+order. It resolves aliases but never initializes a missing parameter. This path
+does not supply mutable buffers, sharded weights or optimizer moments.
+
+### Tensor blocks
+
 `clumsy_tensor::optim::newton_cg` provides functional CPU solvers
 for F32, F64, DECIMAL128 and DECIMAL512. `newton_cg_step` uses JVPs of the recorded
 gradient to approximately solve `(H + lambda*I)p = -g`. Parameter values remain
@@ -354,14 +392,27 @@ CLUMSY_DEVICE=cpu cargo run --release --locked -j 2 -p clumsy-tensor \
   --step-size 0.1 --seed 73
 ```
 
-`graph-jvp` selects the alternative coefficient engine. Newton–CG uses
+`graph-jvp` differentiates the `Sequential` forward. The recurrence engine
+propagates the Taylor coefficients explicitly. Both use the same ordered
+`[in, out]` weights and `[out]` biases in reports and checkpoints. Newton–CG uses
 backtracking rather than SGD's `--learning-rate`; `--cg-iterations`,
 `--cg-tolerance`, `--newton-damping` and `--newton-backtracks` configure it.
 Only accepted updates advance the training checkpoint boundary.
 
 ### Beam PINN application
 
-The [Taylor PINN](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/taylor_pinn.rs) uses one beam objective for AdamW and CPU Newton–CG:
+The [Taylor PINN](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/taylor_pinn.rs)
+and neural ODE use [`Sequential`](../models/modules.md#sequential-models)
+with `Activation::TanhAccurate` on hidden layers. The ODE binds existing
+parameter blocks with `seq()` and `Linear::from_matmul`. The beam adds three
+[configured Linear layers](../models/initialization.md#per-layer-linear-initialization)
+to a `SequentialConfig`. Each requests `[in, out]` weights with seeded
+Xavier normal initialization and zero biases.
+The beam scales the coordinates before calling [`model.forward_single(&z)`](../models/modules.md#single-input-calls),
+so Taylor differentiation includes the change of coordinates.
+
+AdamW and [named Newton–CG](#named-module-steps) use the same F64 parameter
+selection, forward method and fourth-derivative objective.
 
 ```sh
 CLUMSY_DEVICE=cpu cargo run --release --locked -j 2 -p clumsy-tensor \
@@ -370,11 +421,12 @@ CLUMSY_DEVICE=cpu cargo run --release --locked -j 2 -p clumsy-tensor \
 ```
 
 The positional arguments select training steps, interior points, network width
-and coefficient-cost batch size. Damping is part of this example configuration.
+and coefficient-cost batch size. Omit both optimizer flags to use AdamW.
 `--output PATH` saves parameter blocks and grid predictions. A few updates show
 optimizer composition; final PDE solution accuracy requires its own assessment.
 
 [train-linear]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/examples/train_linear.rs
+[named-newton]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/src/optim/newton.rs
 [optimizer-state]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/src/optim/state.rs
 [adamw]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/src/optim/adamw.rs
 [adamw-config]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/optim/src/scalar.rs

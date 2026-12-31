@@ -321,6 +321,51 @@ impl VarBuilder {
     pub fn from_existing(store: VarStore, dtype: DType, device: Device) -> Self {
         Self::new(store.into_existing(), dtype, device)
     }
+    /// Bind alternative values for a functional evaluation of a resident module.
+    ///
+    /// Supply one tensor per [`crate::Parameters::active`] variable, in that order.
+    /// The strict builder retains those handles (including their autograd history)
+    /// and the selection's aliases. Excluded parameters are fixed at their detached
+    /// values. No missing weights are initialized and no live parameters are set.
+    /// All selected parameters must have one dtype and device.
+    pub fn from_parameters(parameters: &crate::Parameters, values: &[Tensor]) -> Result<Self> {
+        let first = parameters
+            .iter()
+            .next()
+            .context("empty parameter selection")?
+            .variable()
+            .tensor();
+        let mut weights = BTreeMap::new();
+        let mut values = values.iter();
+        for parameter in parameters {
+            let variable = parameter.variable();
+            let original = variable.tensor();
+            ensure!(
+                original.dtype() == first.dtype() && original.device().same_device(&first.device()),
+                "functional parameters must share dtype and device"
+            );
+            let value = if parameter.options().enabled {
+                let value = values
+                    .next()
+                    .with_context(|| format!("missing value for {}", variable.name()))?;
+                ensure!(
+                    value.format() == original.format()
+                        && value.device().same_device(&original.device())
+                        && value.layout().dims().eq(original.layout().dims()),
+                    "functional parameter mismatch for {}",
+                    variable.name()
+                );
+                value.clone()
+            } else {
+                original.detach()
+            };
+            weights.insert(variable.shared_name(), value);
+        }
+        ensure!(values.next().is_none(), "too many functional parameter values");
+        let mut builder = Self::new(weights, first.dtype(), first.device().to_owned());
+        builder.fallbacks = Rc::new(parameters.aliases());
+        Ok(builder)
+    }
     pub(crate) fn with_adaptation(mut self, context: Rc<crate::adaptation::BuildContext>) -> Self {
         self.adaptation = Some(context);
         self
@@ -402,6 +447,10 @@ impl VarBuilder {
     pub fn with_init(mut self, init: Init) -> Self {
         self.init = Some(init);
         self
+    }
+    /// Resolve an override at the layer when its storage axes differ from `Init`'s.
+    pub(crate) fn take_init(&mut self) -> Option<Init> {
+        self.init.take()
     }
     /// A fresh builder starts at seed zero. Supply a shared handle for seeded
     /// construction; all derived builders retain it, including prefix changes.

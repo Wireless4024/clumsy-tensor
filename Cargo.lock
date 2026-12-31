@@ -983,6 +983,7 @@ dependencies = [
  "clumsy-gpu-driver",
  "clumsy-kernels",
  "clumsy-kernels-data",
+ "clumsy-nn",
  "clumsy-runtime",
  "clumsy-simd",
  "clumsy-wgpu-backend",

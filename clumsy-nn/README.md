@@ -30,6 +30,11 @@ from a direct `clumsy-runtime` dependency.
 
 See the [model construction and round-trip example](src/lib.rs) for building,
 saving and running a model on the CPU.
+Use [`SequentialConfig`](../docs/src/models/modules.md#sequential-models) to
+build named layers or `seq()` to chain layers you already have. The
+[beam PINN](../clumsy-tensor/examples/taylor_pinn.rs) trains one `Sequential`
+with AdamW or [CPU Newton–CG](../docs/src/training/optimizers.md#named-module-steps).
+The same configuration binds the live weights and the solver's trial values.
 For [selected full-rank training](../docs/src/training/resident-models.md#select-full-rank-weights),
 choose layers or matrices before loading. To distribute training,
 [place each parameter](../docs/src/training/optimizers.md#values-held-in-parts)

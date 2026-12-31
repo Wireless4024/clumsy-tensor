@@ -6,6 +6,21 @@ use clumsy_tensor::autograd::{
 use clumsy_tensor::bytes::to_le_bytes;
 
 #[clumsy_compute_macros::test]
+async fn matmul_order_binds_the_supplied_right_operand() -> Result<()> {
+    let weight = Tensor::from_slice(&[1f64, 2., 3., 4., 5., 6.], &[2, 3])?.with_grad()?;
+    let bias = Tensor::from_slice(&[1f64, -1., 0.], &[3])?;
+    let layer = Linear::from_matmul(weight.clone(), Some(bias))?;
+    let x = Tensor::from_slice(&[2f64, 3.], &[2])?;
+    let y = layer.forward_single(&x).await?;
+    assert_eq!(y.as_slice::<f64>()?, [15., 18., 24.]);
+    let gradients = clumsy_tensor::autograd::grad(&y.sum(.., false).await?, &[&weight]).await?;
+    assert_eq!(gradients[0].as_slice::<f64>()?, [2., 2., 2., 3., 3., 3.]);
+    assert!(Linear::from_matmul(weight, Some(x)).is_err());
+    assert!(layer.spec().is_err());
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn dense_bf16_bias_rounding_order() -> Result<()> {
     let store = VarStore::new();
     let x = BF16::from_f32(1.0078125);

@@ -3,6 +3,8 @@ use crate::{
     Activation,
     DType,
     ExecutionGroup,
+    Init,
+    ModuleConfiguration,
     ModuleImpl,
     ModuleRegistry,
     Result,
@@ -122,8 +124,8 @@ impl ProjectionPolicy {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-/// Serialized projection for native model recipes and adapter bindings.
-/// Ordinary construction uses [`linear`] or [`linear_b`] and [`Linear::with_activation`].
+/// Projection geometry and activation for [`crate::SequentialConfig`], native
+/// model recipes and adapter bindings. Use [`linear`] to load a layer directly.
 pub struct LinearConfig {
     pub in_features: usize,
     pub out_features: usize,
@@ -133,8 +135,90 @@ pub struct LinearConfig {
     pub activation: Activation,
 }
 
+impl LinearConfig {
+    /// Match [`linear`]: include a bias and leave the output unactivated.
+    pub fn new(in_features: usize, out_features: usize) -> Self {
+        Self {
+            in_features,
+            out_features,
+            bias: true,
+            activation: Activation::Linear,
+        }
+    }
+
+    /// Select the output activation before loading the layer.
+    pub fn with_activation(mut self, activation: Activation) -> Self {
+        self.activation = activation;
+        self
+    }
+
+    /// Customize how the named parameters are bound, without changing the
+    /// serialized geometry or the defaults for other layers.
+    pub fn builder(self) -> LinearBuilder {
+        LinearBuilder {
+            config: self,
+            weight_init: None,
+            bias_init: None,
+            matmul_order: false,
+        }
+    }
+}
+
+/// Construction settings for one [`LinearConfig`]. Pass the builder to
+/// [`crate::SequentialConfig::add`] or call [`ModuleConfiguration::load`].
+/// Recipes only apply to missing parameters in a fresh store. An explicit
+/// [`VarBuilder::with_init`] overrides both recipes.
+///
+/// ```
+/// use clumsy_nn::*;
+/// # clumsy_runtime::block_on(async {
+/// let hidden = LinearConfig::new(3, 8)
+///     .with_activation(Activation::TanhAccurate)
+///     .builder()
+///     .in_matmul_order()
+///     .with_weight_init(Init::XavierNormal { gain: 1. })
+///     .with_bias_init(Init::Zeros);
+/// let vb = VarBuilder::from_store(VarStore::new(), DType::F64, Device::Cpu);
+/// let layer = hidden.load(vb).await?;
+/// assert!(layer.weight().layout().dims().eq([3, 8]));
+/// # Ok::<(), clumsy_nn::Error>(())
+/// # })?;
+/// # Ok::<(), clumsy_nn::Error>(())
+/// ```
+#[derive(Clone, Debug)]
+pub struct LinearBuilder {
+    config: LinearConfig,
+    weight_init: Option<Init>,
+    bias_init: Option<Init>,
+    matmul_order: bool,
+}
+
+impl LinearBuilder {
+    /// Override the scoped [`with_linear_init`] or default weight recipe.
+    pub fn with_weight_init(mut self, init: Init) -> Self {
+        self.weight_init = Some(init);
+        self
+    }
+
+    /// Replace the uniform bias initializer. A bias-free layer stays bias-free.
+    pub fn with_bias_init(mut self, init: Init) -> Self {
+        self.bias_init = Some(init);
+        self
+    }
+
+    /// Request the dense `[in, out]` right operand used by [`Linear::from_matmul`].
+    /// Fan-in still means the input width. This resident layout is not a native
+    /// `[out, in]` module recipe and does not support placement, encoding or LoRA.
+    pub fn in_matmul_order(mut self) -> Self {
+        self.matmul_order = true;
+        self
+    }
+}
+
 /// `[..., in_features] -> [..., out_features]`, including a single input vector.
-/// Weight is `[out_features, in_features]`; optional bias is `[out_features]`.
+/// Named weights default to `[out_features, in_features]`; optional bias is `[out_features]`.
+/// Use [`LinearConfig::builder`] to select the weight order and initializers.
+/// [`Linear::from_matmul`] binds an existing right operand in `[in_features, out_features]` order.
 /// Fresh weights default to Kaiming normal (fan-in, ReLU gain); biases use
 /// uniform [-1/sqrt(in), 1/sqrt(in)]. A zero input fan initializes zeros.
 /// Use with_linear_init for a scoped weight recipe; explicit builder overrides win.
@@ -171,6 +255,7 @@ pub struct LinearConfig {
 #[derive(Clone, Debug)]
 pub struct Linear {
     weight: Weight,
+    matmul_order: bool,
     bias: Option<Weight>,
     adapter: Option<std::rc::Rc<std::cell::OnceCell<crate::LoraState>>>,
     frozen: bool,
@@ -183,6 +268,53 @@ pub struct Linear {
     packed_decode: bool,
 }
 impl Linear {
+    /// Bind a dense `[in, out]` right operand and optional `[out]` bias directly.
+    /// The layer owns the handles, not copies. Reusing the original operand
+    /// avoids introducing transpose nodes that regroup gradient contributions
+    /// when a field is evaluated repeatedly. No initialization or transfer occurs.
+    ///
+    /// Use [`linear`] for the standard `[out, in]` checkpoint recipe and placement.
+    pub fn from_matmul(weight: Tensor, bias: Option<Tensor>) -> Result<Self> {
+        ensure!(
+            weight.layout().rank() == 2 && weight.quantization().is_none(),
+            "Linear requires a dense [in, out] right operand"
+        );
+        let out_features = weight.dim(1)?;
+        if let Some(bias) = &bias {
+            ensure!(
+                bias.layout().dims().eq([out_features])
+                    && bias.dtype() == weight.dtype()
+                    && bias.quantization().is_none()
+                    && bias.device().same_device(&weight.device()),
+                "Linear requires a matching dense [out] bias"
+            );
+        }
+        let config = LinearConfig {
+            bias: bias.is_some(),
+            ..LinearConfig::new(weight.dim(0)?, out_features)
+        };
+        let mut layer = Self::new(config, weight.into(), bias.map(Weight::from));
+        layer.matmul_order = true;
+        Ok(layer)
+    }
+
+    fn new(config: LinearConfig, weight: Weight, bias: Option<Weight>) -> Self {
+        Self {
+            weight,
+            matmul_order: false,
+            bias,
+            adapter: None,
+            frozen: false,
+            group: None,
+            tuning: None,
+            config,
+            projection_policy: None,
+            bf16_bias_before_rounding: false,
+            #[cfg(feature = "ggml")]
+            packed_decode: false,
+        }
+    }
+
     /// Apply `activation` to the complete projection, including bias and any
     /// LoRA update. The default is [`Activation::Linear`] (identity). Execution
     /// may combine the activation with the matrix product when equivalent.
@@ -215,13 +347,16 @@ impl Linear {
     fn input_rank(&self, input: &Tensor) -> Result<usize> {
         let rank = input.layout().rank();
         ensure!(
-            rank >= 1 && input.dim(-1)? == self.weight.layout().dim(1),
+            rank >= 1 && input.dim(-1)? == self.config.in_features,
             "Linear input feature dimension mismatch"
         );
         Ok(rank)
     }
-    /// Metadata is available without loading; as_tensor borrows direct state,
-    /// acquire returns a logical group's temporary Tensor and completion lease.
+    /// The weight in its supplied order, `[out, in]` for [`linear`] and
+    /// `[in, out]` for [`Self::from_matmul`] or [`LinearBuilder::in_matmul_order`].
+    /// Metadata is available without loading;
+    /// `as_tensor` borrows direct state, `acquire` returns a logical group's
+    /// temporary Tensor and completion lease.
     pub fn weight(&self) -> &Weight {
         &self.weight
     }
@@ -282,17 +417,26 @@ pub fn linear_b(
     variables: VarBuilder,
 ) -> impl Future<Output = Result<Linear>> {
     let config = LinearConfig {
-        in_features,
-        out_features,
         bias,
-        activation: Activation::Linear,
+        ..LinearConfig::new(in_features, out_features)
     };
-    build_linear(config, variables)
+    config.load(variables)
 }
-fn build_linear(config: LinearConfig, variables: VarBuilder) -> impl Future<Output = Result<Linear>> {
-    variables.with_group("linear", move |variables| bind_linear(config, variables))
+
+impl ModuleConfiguration for LinearBuilder {
+    type Module = Linear;
+
+    fn load(self, variables: VarBuilder) -> impl Future<Output = Result<Linear>> {
+        variables.with_group("linear", move |variables| bind_linear(self, variables))
+    }
 }
-async fn bind_linear(config: LinearConfig, variables: VarBuilder) -> Result<Linear> {
+async fn bind_linear(builder: LinearBuilder, mut variables: VarBuilder) -> Result<Linear> {
+    let LinearBuilder {
+        config,
+        weight_init,
+        mut bias_init,
+        matmul_order,
+    } = builder;
     let LinearConfig {
         in_features,
         out_features,
@@ -303,9 +447,30 @@ async fn bind_linear(config: LinearConfig, variables: VarBuilder) -> Result<Line
         matches!(variables.dtype(), DType::F32 | DType::F64 | DType::F16 | DType::BF16),
         "unsupported Linear value dtype"
     );
-    let weight = variables
-        .get_weight(&[out_features, in_features], "weight", init::weight_init().into())
-        .await?;
+    let mut weight_init = weight_init.unwrap_or_else(init::weight_init);
+    let mut shape = [out_features, in_features];
+    if matmul_order {
+        ensure!(
+            !variables.is_placement()
+                && variables.execution_group()?.is_none()
+                && variables.projection_policy().is_none()
+                && variables.adaptation().is_none()
+                && variables.rebound_lora.is_none(),
+            "matmul-order Linear requires resident dense weights without encoding or adapters"
+        );
+        // Resolve the builder override before mapping logical fans to storage axes.
+        if let Some(recipe) = variables.take_init() {
+            weight_init = recipe;
+            bias_init = Some(recipe);
+        }
+        weight_init = init::transpose_fans(weight_init);
+        shape.swap(0, 1);
+    }
+    let weight = variables.get_weight(&shape, "weight", weight_init.into()).await?;
+    ensure!(
+        !matmul_order || (!weight.is_logical() && !weight.is_quantized()),
+        "matmul-order Linear requires a dense resident weight"
+    );
     if let Some(QuantizedFormat::BlockScaledF8E4M3FN(layout)) = weight.quantization() {
         grid_weight_scale(layout.grid)?;
     }
@@ -319,56 +484,37 @@ async fn bind_linear(config: LinearConfig, variables: VarBuilder) -> Result<Line
         weight.quantization().is_some() || matches!(variables.dtype(), DType::BF16 | DType::F32 | DType::F64),
         "dense Linear requires BF16, F32 or F64 weights"
     );
-    let bias_init = if in_features == 0 {
-        crate::Init::Zeros
-    } else {
-        let bound = 1. / (in_features as f64).sqrt();
-        crate::Init::Uniform {
-            min: -bound,
-            max: bound,
-        }
-    };
     let bias = if bias {
-        Some(
-            variables
-                .get_weight(
-                    &[out_features],
-                    "bias",
-                    crate::WeightOptions::Parameter {
-                        init: bias_init,
-                        policy: Some(crate::ParameterPolicy::bias()),
-                    },
-                )
-                .await?,
-        )
+        let options = crate::WeightOptions::Parameter {
+            init: bias_init.unwrap_or_else(|| init::bias_init(in_features)),
+            policy: Some(crate::ParameterPolicy::bias()),
+        };
+        let bias = variables.get_weight(&[out_features], "bias", options).await?;
+        ensure!(!bias.is_quantized(), "Linear bias must remain dense");
+        ensure!(
+            !matmul_order || !bias.is_logical(),
+            "matmul-order Linear requires a resident bias"
+        );
+        Some(bias)
     } else {
         None
     };
-    ensure!(
-        !bias.as_ref().is_some_and(Weight::is_quantized),
-        "Linear bias must remain dense"
-    );
     #[cfg(feature = "ggml")]
     let variables = match source_qat {
         Some((format, true)) => variables.with_weight_qat(format)?,
         _ => variables,
     };
-    let mut layer = Linear {
-        projection_policy: match variables.projection_policy() {
-            Some(policy) => policy.bind(&weight)?,
-            None => None,
-        },
-        #[cfg(feature = "ggml")]
-        packed_decode: variables.packed_decode && weight.quantization().is_some() && source_qat.is_none(),
-        weight,
-        bias,
-        adapter: None,
-        frozen: false,
-        group: variables.execution_group()?,
-        tuning: variables.tuning_context().cloned(),
-        config,
-        bf16_bias_before_rounding: false,
-    };
+    let mut layer = Linear::new(config, weight, bias);
+    layer.matmul_order = matmul_order;
+    if let Some(policy) = variables.projection_policy() {
+        layer.projection_policy = policy.bind(&layer.weight)?;
+    }
+    #[cfg(feature = "ggml")]
+    {
+        layer.packed_decode = variables.packed_decode && layer.weight.quantization().is_some() && source_qat.is_none();
+    }
+    layer.group = variables.execution_group()?;
+    layer.tuning = variables.tuning_context().cloned();
     if let Some(context) = variables.adaptation() {
         layer.frozen = true;
         layer.adapter = context
@@ -452,7 +598,11 @@ impl ModuleImpl for Linear {
         } else {
             (weight, bias.as_deref())
         };
-        let (weight, fp8_scale) = projection_weight(input, weight, self.projection_policy).await?;
+        let (weight, fp8_scale) = if self.matmul_order {
+            (weight.clone(), None)
+        } else {
+            projection_weight(input, weight, self.projection_policy).await?
+        };
         let projection = Projection {
             weight: &weight,
             bias,
@@ -541,13 +691,24 @@ async fn projection_weight(
     };
     Ok((weight, activation_scale))
 }
+impl ModuleConfiguration for LinearConfig {
+    type Module = Linear;
+
+    fn load(self, variables: VarBuilder) -> impl Future<Output = Result<Linear>> {
+        self.builder().load(variables)
+    }
+}
 impl SerializableModule for Linear {
     type Config = LinearConfig;
     const KEY: &'static str = "clumsy.nn.linear";
     fn config(&self) -> &Self::Config {
         &self.config
     }
+    fn spec(&self) -> Result<crate::ModuleSpec> {
+        ensure!(!self.matmul_order, "the Linear recipe requires an [out, in] weight");
+        crate::ModuleSpec::new(Self::KEY, Self::VERSION, self.config())
+    }
     fn load(config: Self::Config, _: &ModuleRegistry, variables: VarBuilder) -> impl Future<Output = Result<Self>> {
-        build_linear(config, variables)
+        config.load(variables)
     }
 }
