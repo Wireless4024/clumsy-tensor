@@ -212,15 +212,13 @@ const BACKENDS: wgpu::Backends = if cfg!(target_vendor = "apple") {
 };
 
 // Bound both the bindings retained by the encoder and the delay to first work.
-fn passes_per_submission(adapter: &wgpu::Adapter) -> usize {
+fn dispatches_per_submission(adapter: &wgpu::Adapter) -> usize {
     use ash::vk;
     let mut driver = vk::PhysicalDeviceDriverProperties::default();
     properties(adapter, VULKAN_1_2, &mut driver);
     match driver.driver_id {
-        // Even short batches slowed compute-heavy passes more than they saved on the host.
-        vk::DriverId::MESA_RADV => 1,
-        // Amortize queue submission on long chains of small decode kernels.
-        vk::DriverId::NVIDIA_PROPRIETARY => 16,
+        // Amortize pass and submission overhead on long chains of small kernels.
+        vk::DriverId::NVIDIA_PROPRIETARY | vk::DriverId::MESA_RADV => 16,
         // Includes non-Vulkan adapters, for which the driver ID stays unset.
         _ => 4,
     }
@@ -332,7 +330,7 @@ impl Device {
         Ok(Some(Self::new(
             native,
             grants,
-            passes_per_submission(&adapter),
+            dispatches_per_submission(&adapter),
             ordinal,
         )))
     }
@@ -367,9 +365,9 @@ impl Completion {
         let result = self.native.as_ref().unwrap().raw.poll(wgpu::PollType::Poll);
         match result {
             Ok(status) => {
-                // A waiter for an older submission may poll while newer passes
-                // have been encoded but haven't reached the native queue yet.
-                let clean = status.is_queue_empty() && self.pending.borrow().is_none();
+                // A waiter for an older submission can poll before newer
+                // passes or fresh uploads have reached the native queue.
+                let clean = status.is_queue_empty() && !self.has_pending();
                 self.clean.set(clean);
                 Ok(clean)
             }

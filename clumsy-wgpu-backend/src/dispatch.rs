@@ -35,7 +35,7 @@ use wgpu::util::DeviceExt as _;
 /// donor's `isize` limit (see `clumsy_compute::shader_arg`).
 const MAX_EXTENT: usize = i32::MAX as usize;
 /// Packets are small `repr(C)` structs; this bounds a kernel launch's upload.
-const MAX_PACKET: usize = 4096;
+pub(crate) const MAX_PACKET: usize = 4096;
 
 pub(crate) struct Dispatch {
     pipeline: Rc<Pipeline>,
@@ -235,6 +235,10 @@ impl Dispatch {
             label: Some(self.pipeline.entry),
             timestamp_writes,
         });
+        self.record(&mut pass, repetitions);
+    }
+
+    fn record(&self, pass: &mut wgpu::ComputePass<'_>, repetitions: usize) {
         pass.set_pipeline(&self.pipeline.raw);
         pass.set_bind_group(0, &self.group, &[]);
         for _ in 0..repetitions {
@@ -242,7 +246,7 @@ impl Dispatch {
         }
     }
 
-    /// Untimed warmups and staged uploads submit immediately.
+    /// Untimed warmups and byte copies for unaligned writes submit immediately.
     pub(crate) fn enqueue(&self, device: &Device) -> Result<()> {
         device.check_error()?;
         ensure!(self.workgroups != 0, "empty WGPU dispatch");
@@ -255,13 +259,13 @@ impl Dispatch {
     }
 
     /// Replay reuses the pipeline, bindings and packet. Only ordinary runs
-    /// participate in sampled device timing, never tuning or staged uploads.
+    /// participate in sampled device timing, never tuning or unaligned writes.
     pub(crate) fn run(&self, device: &Device) -> Result<()> {
         device.check_error()?;
         if self.workgroups == 0 {
             return Ok(());
         }
-        device.encode(self.pipeline.entry, |encoder, writes| self.encode(encoder, 1, writes));
+        device.encode(self.pipeline.entry, |pass| self.record(pass, 1));
         device.check_error()
     }
 

@@ -652,16 +652,23 @@ on the execution thread, and shared GPU
 admission in `wait` mode uses a blocking file lock. An async signature does not
 preempt these cold operations.
 
-Ordinary kernels each get a compute pass. Native devices preserve order across
-prepared dispatches and normally submit up to four passes together. On Vulkan
-1.2+, NVIDIA's proprietary driver batches up to 16 passes to reduce decode
-overhead, while RADV submits each pass to avoid slower prefill. A transfer, explicit
-timing, synchronization or teardown submits earlier work first. Use
+Native devices preserve order across prepared dispatches and normally submit
+up to four together. On Vulkan 1.2+, NVIDIA's proprietary driver and RADV batch
+up to 16. On SPIR-V devices, ordinary dispatches in a batch share a compute
+pass. Each dispatch sampled by the tracer gets its own pass so its timestamps
+measure only that kernel. A readback, overwrite, explicit timing, synchronization
+or teardown submits earlier work first. Use
 `device.synchronize().await` to finish an otherwise short chain; `run()` alone
 does not imply that the GPU has started. Submission errors can surface at that
 later boundary. If teardown first reports the error, normal Clumsy runtime
 exit panics rather than returning a successful result. Cancellation and
 final release outside the runtime log an unreported failure instead.
+
+On SPIR-V devices, small word-aligned uploads to fresh buffers can share the
+next submission. The queue copies the bytes before its encoded commands; none
+of the earlier commands can reference a new buffer. This avoids waiting for
+unrelated work when supplying shape and stride tables. A batch stages at most
+4 KiB of fresh uploads in total. Other uploads still submit and wait.
 
 Readback and synchronization return owned local futures. Native futures poll WGPU without
 blocking on the execution thread and cooperatively reschedule while pending. Tensor

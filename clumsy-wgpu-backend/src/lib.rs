@@ -168,6 +168,13 @@ unsafe impl Backend for Wgpu {
     fn buffer_spec(buffer: &Self::Buffer) -> BufferSpec {
         buffer.spec
     }
+    async unsafe fn write_fresh(device: Rc<Self::Device>, buffer: Rc<Self::Buffer>, bytes: Vec<u8>) -> Result<()> {
+        if device.stage_fresh(&buffer, &bytes)? {
+            return Ok(());
+        }
+        // SAFETY: the adapter has exclusive access to the entire fresh buffer.
+        unsafe { Self::write(device, buffer, 0, bytes).await }
+    }
     async unsafe fn write(
         device: Rc<Self::Device>,
         buffer: Rc<Self::Buffer>,

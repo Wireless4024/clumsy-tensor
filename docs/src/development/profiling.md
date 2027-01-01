@@ -799,19 +799,21 @@ transfer analysis. The example validates reporting, not kernel performance.
 
 ### WGPU passes
 
-`wgpu.prepare`, `wgpu.allocate`, `wgpu.encode`, `wgpu.submit`, `wgpu.write`,
-`wgpu.read` and `wgpu.synchronize` are host spans. On a sampled trace, a device
-with [pass timestamps](../backends/wgpu.md#prepared-kernel-timing) also emits
-`gpu.completion` for ordinary kernel passes, keyed by shader entry, adapter
-ordinal, owner and queue. Without timestamps (including `features=none`) only
-host spans are recorded. Transfers, tuning trials and explicit `time(n)` calls
-do not generate additional pass samples.
+`wgpu.prepare`, `wgpu.allocate`, `wgpu.encode`, `wgpu.submit`, `wgpu.stage`,
+`wgpu.write`, `wgpu.read` and `wgpu.synchronize` are host spans. On a sampled
+trace, a device with [pass timestamps](../backends/wgpu.md#prepared-kernel-timing)
+also emits `gpu.completion` for ordinary kernel dispatches, keyed by shader
+entry, adapter ordinal, owner and queue. Each sampled dispatch needs its own
+pass, so measure the benefit of shared passes with tracing off. Without
+timestamps (including `features=none`) only host spans are recorded. Transfers,
+tuning trials and explicit `time(n)` calls do not generate additional pass samples.
 
 Await a device synchronization or readback before flushing a live trace. WGPU
 resolves up to 1,024 sampled passes per queue between completion boundaries;
-additional passes run untimed until the next boundary. `wgpu.trace.resolve` is
-the host work to schedule this readback, not a wait per kernel. Uploads and
-runtime teardown also drain earlier passes. `probe_gpu()`, `drain_gpu()` and
+additional dispatches run untimed until the next boundary. `wgpu.trace.resolve` is
+the host work to schedule this readback, not a wait per kernel. `wgpu.write` and
+runtime teardown drain earlier passes. `wgpu.stage` records fresh uploads that
+share the next submission instead. `probe_gpu()`, `drain_gpu()` and
 their event counters cover CUDA/HIP streams, not WGPU callbacks. Use the same
 `TraceProbe` summaries and JSONL records for all three.
 

@@ -197,7 +197,8 @@ WGPU checks binding types and access against the layout, nothing more.
 Consumer resources remain local `Rc` owners. Prepare performs resource recovery,
 codec checks, module loading, and binding once. Repeated dispatch enqueues the
 retained pipeline/bind group/grid without provider or catalogue lookup, resource
-downcasting or metadata encoding/upload. [Ordinary passes can share a submission](../docs/src/backends/wgpu.md#addressing-access-and-completion).
+downcasting or metadata encoding/upload. [Ordinary dispatches and small fresh
+uploads can share a submission](../docs/src/backends/wgpu.md#addressing-access-and-completion).
 Enable [`fastrace`](../docs/src/development/profiling.md#wgpu-passes) to separate
 host encoding and submission time from GPU pass durations.
 Runtime registration is coalesced once per device per invocation, including the
@@ -213,7 +214,7 @@ In a browser, WebGPU callbacks wake the waiting worker for queue completion
 and readback. Normal `nested(...).await` exit waits for the queue; cancellation
 leaves submitted resources with WebGPU instead of blocking the event loop.
 
-Native transfer futures drive nonblocking `Device::poll(Poll)` on their execution thread.
+Native transfer waits drive nonblocking `Device::poll(Poll)` on their execution thread.
 A queue callback records the boundary captured when a completion future is
 created; later submissions do not extend that wait. `CompletionWake` schedules
 another cooperative poll while pending. This active waiting can consume a CPU
