@@ -41,8 +41,9 @@ executor integration.
 loaded CUDA or HIP event API as ordinary execution, with no profiling SDK.
 On Linux x86-64 set `CLUMSY_TRACE_GPU=activity` to also collect
 [kernel and copy intervals](../docs/src/development/profiling.md#record-gpu-activity)
-from a compatible CUPTI or ROCprofiler-SDK runtime. The application enables
-collection and installs its own reporter.
+from a compatible CUPTI or ROCprofiler-SDK runtime, or `counters` to request
+device-wide cycle samples alongside them. Check `gpu.coverage` per device.
+The application enables collection and installs its own reporter.
 
 `DeviceReservation` provides optional coordination for development jobs sharing
 GPUs on one machine. It defaults to off; normal workloads leave it off. See

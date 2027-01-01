@@ -23,11 +23,13 @@ use std::{
 static API: OnceLock<sys::Api> = OnceLock::new();
 static CONTEXT: OnceLock<Result<u64>> = OnceLock::new();
 
-fn check(code: u32) -> Result<()> {
+pub(super) mod grbm;
+
+pub(super) fn check(code: u32) -> Result<()> {
     let reason = match code {
         0 => return Ok(()),
-        12 | 14 | 16 => "busy",
-        17 | 37 => "unsupported",
+        12 | 14 | 16 | 31 => "busy",
+        8 | 17 | 20 | 23 | 24 | 28 | 34 | 35 | 37..=39 => "unsupported",
         18 => "incompatible",
         40 => "denied",
         _ => "error",
@@ -96,6 +98,9 @@ unsafe extern "C" fn initialize(_: sys::Finalize, _: *mut c_void) -> i32 {
                 ))?;
             }
             check(api.rocprofiler_start_context(context))?;
+        }
+        if super::counters_requested() {
+            grbm::configure(api);
         }
         Ok(context)
     });

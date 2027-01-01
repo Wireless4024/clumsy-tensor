@@ -25,10 +25,12 @@ existing GEMM precision, dispatch and runtime call paths.
 
 CUDA and HIP event timing uses the selected driver ABI without additional
 headers. On Linux x86-64, `profiling` also enables the
-[activity ABI](../clumsy-gpu-driver/src/sys/profiler.rs):
+[activity and counter ABIs](../clumsy-gpu-driver/src/sys/profiler.rs):
 `cuda` selects CUPTI and `hip` selects ROCprofiler-SDK. These declarations
-stay selected even with `vendor-header`. Only `CLUMSY_TRACE_GPU=activity`
-requests a profiler when loading the corresponding driver. Check the returned
+stay selected even with `vendor-header`. `CLUMSY_TRACE_GPU=activity` and
+`counters` request a profiler when loading the corresponding driver. The
+counter entry points are resolved separately so that their absence does not
+disable activity. Check the returned
 version before registering a subscriber or using any record layout.
 
 GPU artifact generation retains its separate assembler/LLVM requirements. Other
@@ -90,8 +92,9 @@ CLUMSY_DEVICE_LOCK=wait CLUMSY_CUDA_PORTABLE=1 \
 ```
 
 When updating the [selected profiler ABI](../clumsy-gpu-driver/THIRD_PARTY_NOTICES.md#profiler-abi),
-use separate C++17 probes against `cupti.h` and
-`rocprofiler-sdk/{registration,rocprofiler}.h` (define `__HIP_PLATFORM_AMD__`).
+use separate C++17 probes against `cupti.h`, `cupti_target.h`, `cupti_profiler_{host,target}.h`,
+`cupti_pmsampling.h` and `rocprofiler-sdk/{registration,rocprofiler,device_counting_service}.h`
+(define `__HIP_PLATFORM_AMD__` for HIP).
 Compare `decltype` of the selected functions and callback pointers, enum
 values, integer widths, `sizeof`, `alignof` and `offsetof` against the Rust
 declarations and the [layout tests](../clumsy-gpu-driver/tests/profiler_abi.rs).
@@ -100,12 +103,16 @@ prefixes describe `CUpti_ActivityKernel11`, `CUpti_ActivityMemcpy6` and
 `CUpti_ActivityExternalCorrelation`; iterate with `cuptiActivityGetNextRecord`,
 not a prefix-size stride. The version/timestamp probes alone do not exercise
 any callback. With [completion test images](../clumsy-gpu-driver/tests/completion_kernel.cpp)
-for the installed devices, run both modes of the same native test:
+for the installed devices, run all three modes of the same native test. The
+counter test expects working counters by default. For a known restriction
+set `CLUMSY_EXPECT_COUNTERS=denied` or `busy` for that test process: it must
+see that exact coverage status, no samples and the ordinary GPU activities.
+Do not change machine policy to run these checks.
 
 ```sh
 # Set CLUMSY_COMPLETION_CUDA_IMAGE and CLUMSY_COMPLETION_HIP_IMAGE to the
 # matching cubin and HSACO; omit the backend you don't have.
-for mode in off activity; do
+for mode in off activity counters; do
   CLUMSY_TRACE_GPU=$mode CLUMSY_DEVICE_LOCK=wait CLUMSY_CUDA_PORTABLE=1 \
     cargo test --locked -p clumsy-gpu-driver --no-default-features \
     --features cuda,hip,profiling,fastrace/enable --test completion \

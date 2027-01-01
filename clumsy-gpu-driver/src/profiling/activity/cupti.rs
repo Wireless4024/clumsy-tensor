@@ -42,13 +42,15 @@ static LINKS: LazyLock<Mutex<Links>> = LazyLock::new(Mutex::default);
 static BUFFERS: AtomicUsize = AtomicUsize::new(0);
 const BUFFER: Layout = Layout::new::<[u64; 65_536]>();
 
-fn check(code: u32) -> Result<()> {
+pub(super) mod pm;
+
+pub(super) fn check(code: u32) -> Result<()> {
     let reason = match code {
         0 => return Ok(()),
         14 => "incompatible",
-        23 | 35 => "denied",
+        23 | 35 | 40 => "denied",
         26 | 39 => "busy",
-        27 => "unsupported",
+        11 | 16 | 17 | 27 | 33 | 41..=46 => "unsupported",
         _ => "error",
     };
     Err(Failure(reason, code))

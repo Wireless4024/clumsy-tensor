@@ -133,6 +133,8 @@ impl<B: GpuBackend> Device<B> {
         {
             let _ = unsafe { B::retain_mempool_memory(&native) };
         }
+        #[cfg(clumsy_gpu_activity)]
+        crate::profiling::activity::counters::open::<B>(&native, ordinal);
         Ok(Rc::new(Self {
             native,
             ordinal,
@@ -294,6 +296,8 @@ impl<B: GpuBackend> Drop for Device<B> {
             // A stream destructor need not wait for already-submitted work.
             self.record_err(self.synchronize_raw());
         }
+        #[cfg(clumsy_gpu_activity)]
+        crate::profiling::activity::counters::close(B::BACKEND, self.ordinal);
         match self.destroy_idle_events() {
             Ok(()) => self.record_err(unsafe { B::close(&self.native) }),
             Err(error) => {

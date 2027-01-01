@@ -30,6 +30,26 @@ fn cupti_130301_prefixes() {
     assert_eq!(offset_of!(Memcpy6, correlation), 44);
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+fn cupti_130301_pm_sampling() {
+    use clumsy_gpu_driver::sys::profiler::pm::{
+        DataSize,
+        Decode,
+        Host,
+    };
+    assert_eq!(offset_of!(Host, chip), 24);
+    assert_eq!(offset_of!(Host, host), 40);
+    assert_eq!(offset_of!(Host, set), 48);
+    assert_eq!(offset_of!(DataSize, samples), 40);
+    assert_eq!(offset_of!(DataSize, len), 48);
+    assert_eq!(size_of::<Decode>(), 48);
+    assert_eq!(offset_of!(Decode, data), 24);
+    assert_eq!(offset_of!(Decode, len), 32);
+    assert_eq!(offset_of!(Decode, reason), 40);
+    assert_eq!(offset_of!(Decode, overflow), 44);
+}
+
 #[cfg(feature = "hip")]
 #[test]
 fn rocprofiler_1_1_0_callbacks() {
@@ -57,6 +77,28 @@ fn rocprofiler_1_1_0_callbacks() {
     assert_eq!(offset_of!(CopyRecord, destination), 24);
     assert_eq!(offset_of!(CopyRecord, source), 32);
     assert_eq!(offset_of!(CopyRecord, bytes), 40);
+}
+
+#[cfg(feature = "hip")]
+#[test]
+fn rocprofiler_1_1_0_device_counting() {
+    use clumsy_gpu_driver::sys::profiler::device_count::{
+        Agent,
+        CounterInfo,
+        Record,
+    };
+    assert_eq!(size_of::<Agent>(), 312);
+    assert_eq!(offset_of!(Agent, id), 8);
+    assert_eq!(offset_of!(Agent, kind), 16);
+    assert_eq!(offset_of!(Agent, location), 108);
+    assert_eq!(offset_of!(Agent, domain), 112);
+    assert_eq!(size_of::<CounterInfo>(), 88);
+    assert_eq!(offset_of!(CounterInfo, name), 16);
+    assert_eq!(offset_of!(CounterInfo, instances), 72);
+    assert_eq!(size_of::<Record>(), 40);
+    assert_eq!(offset_of!(Record, value), 8);
+    assert_eq!(offset_of!(Record, dispatch), 16);
+    assert_eq!(offset_of!(Record, agent), 32);
 }
 
 #[cfg(feature = "cuda")]

@@ -48,14 +48,16 @@ the HIP header notices above do not cover that library.
 
 ## Profiler ABI
 
-The Linux x86-64 declarations in [sys/profiler.rs](src/sys/profiler.rs) and
+The Linux x86-64 declarations in [sys/profiler.rs](src/sys/profiler.rs),
+[PM sampling](src/sys/profiler/pm.rs), [device counting](src/sys/profiler/device_count.rs) and
 the [collectors](src/profiling/activity.rs) are independently written Rust.
 The ABI facts (signatures, callbacks, field offsets and constants) come from
-NVIDIA CUPTI 13.3.1 [version](https://docs.nvidia.com/cupti/13.3.1/api/group__CUPTI__VERSION__API.html)
-and [activity](https://docs.nvidia.com/cupti/13.3.1/api/group__CUPTI__ACTIVITY__API.html)
+NVIDIA CUPTI 13.3.1 [version](https://docs.nvidia.com/cupti/13.3.1/api/group__CUPTI__VERSION__API.html),
+[activity](https://docs.nvidia.com/cupti/13.3.1/api/group__CUPTI__ACTIVITY__API.html), profiler host and PM sampling
 APIs and AMD [ROCprofiler-SDK](https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/docs-7.14.1/)
-registration and tracing APIs. The selected layouts were measured with
-`cupti.h` (API 130301) and `rocprofiler-sdk/{registration,rocprofiler}.h`
+registration, tracing and device counting APIs. The selected layouts were
+measured with `cupti.h`, `cupti_target.h`, `cupti_profiler_{host,target}.h`,
+`cupti_pmsampling.h` (API 130301) and `rocprofiler-sdk/{registration,rocprofiler,device_counting_service}.h`
 (SDK 1.1.0). See the [ABI checks](../tools/native-abi.md#checking-bindings-and-loaders).
 No profiler headers, generated bindings, implementation code or binaries are
 included. Separately installed libraries retain their vendor terms.

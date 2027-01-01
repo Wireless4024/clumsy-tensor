@@ -147,9 +147,10 @@ fn enabled() -> bool {
 /// child records retain their original trace and parent IDs. Keeping the root
 /// open until draining can make grouping easier for external reporters. Merely
 /// flushing fastrace does not poll GPU events. With `profiling` and
-/// `CLUMSY_TRACE_GPU=activity`, guards also bracket an external correlation
+/// `CLUMSY_TRACE_GPU=activity` or `counters`, guards also bracket an external correlation
 /// ID. Drop nested guards in reverse order. The provider reports actual
 /// execution intervals separately as `gpu.activity` under the same parent.
+/// Counter samples are independent device intervals, not children of this span.
 #[must_use = "retain the guard until the GPU operation has been enqueued"]
 pub fn gpu_span<'a, B: GpuBackend>(
     stream: &'a Stream<B>,
@@ -307,6 +308,9 @@ pub(crate) fn register<B: GpuBackend>(stream: &Rc<Stream<B>>) {
 /// Stream-ordered events stop the pass at the first pending pair. Empty streams
 /// need no native calls; streams currently capturing are left untouched. The
 /// registry holds weak references and cannot keep devices or streams alive.
+/// With `CLUMSY_TRACE_GPU=counters`, a probe can also service process-wide
+/// samplers even if this thread has no streams. HIP waits for the SDK's
+/// counter read, not for application stream completion.
 pub fn probe_gpu() -> GpuTraceStats {
     #[cfg(clumsy_gpu_activity)]
     super::activity::report_ready();

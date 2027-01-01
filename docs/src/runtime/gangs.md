@@ -828,6 +828,10 @@ and so do the jobs that come after. Each process looks for a directory that
 is not absolute from where it runs. A line is one span, a JSON object with
 the fields of a [raw record](../development/profiling.md#stream-raw-records-to-json-lines).
 The file holds every span its process collects, those below among them.
+When [native GPU recording](../development/profiling.md#record-gpu-activity)
+is on, keep each `.jsonl.gpu` attachment next to its `.jsonl`. Read only
+`*.jsonl` as text. Join submissions by trace and parent; device counters
+are independent intervals in the same process file, not children of a pass.
 
 | Span | Written by | Under | What it holds |
 | --- | --- | --- | --- |

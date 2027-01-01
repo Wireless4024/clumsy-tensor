@@ -312,9 +312,10 @@ records lost to sampling, the fastrace collector or native event limits.
 
 For [kernel and copy timelines](../../../docs/src/development/profiling.md#record-gpu-activity)
 the driver must also be built with `profiling`. Set `CLUMSY_TRACE_GPU=activity`
-before device discovery and inspect `gpu.coverage` and `gpu.loss` in the raw
-records. Use `gpu.activity`'s mapped endpoints, not its host duration. Leave
-the switch off when timing inference or using an external profiler.
+or `counters` before device discovery. Check `gpu.coverage` and `gpu.loss`;
+use `gpu.activity`'s mapped endpoints, not its host duration. `gpu.counter`
+is device context, not a kernel measurement. Keep any `.jsonl.gpu` attachment
+beside the JSONL file. Leave the switch off for timing or external profiling.
 
 Check native pending/dropped/error/capture-skip counters and reporter group-drop
 accounting before treating a summary as complete. The CLI retains at most 1024

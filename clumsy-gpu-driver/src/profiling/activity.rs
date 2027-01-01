@@ -34,6 +34,7 @@ use std::{
     },
 };
 
+pub(crate) mod counters;
 #[cfg(feature = "cuda")]
 mod cupti;
 #[cfg(feature = "hip")]
@@ -52,7 +53,7 @@ pub(super) fn collector(backend: Backend) -> &'static Collector {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Failure(&'static str, u32);
 type Result<T> = std::result::Result<T, Failure>;
 
@@ -74,10 +75,23 @@ struct Provider {
     flush: Option<fn() -> Result<()>>,
 }
 
+enum Mode {
+    Off,
+    Activity,
+    Counters,
+}
+static MODE: LazyLock<Mode> = LazyLock::new(|| match std::env::var("CLUMSY_TRACE_GPU").as_deref() {
+    Ok("activity") => Mode::Activity,
+    Ok("counters") => Mode::Counters,
+    _ => Mode::Off,
+});
+
+fn counters_requested() -> bool {
+    matches!(*MODE, Mode::Counters)
+}
+
 pub(crate) fn initialize(backend: Backend) {
-    static REQUESTED: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("CLUMSY_TRACE_GPU").as_deref() == Some("activity".as_ref()));
-    if *REQUESTED {
+    if !matches!(*MODE, Mode::Off) {
         collector(backend).provider.get_or_init(|| match backend {
             #[cfg(feature = "cuda")]
             Backend::Cuda => cupti::start(),
@@ -143,6 +157,7 @@ pub(super) struct Collector {
     name: &'static str,
     provider: OnceLock<Result<Provider>>,
     inbox: LazyLock<Mutex<Inbox>>,
+    counters: Mutex<counters::Devices>,
     flushing: Mutex<()>,
 }
 
@@ -152,6 +167,7 @@ impl Collector {
             name,
             provider: OnceLock::new(),
             inbox: LazyLock::new(Mutex::default),
+            counters: Mutex::new(counters::Devices::new()),
             flushing: Mutex::new(()),
         }
     }
@@ -215,7 +231,8 @@ impl Collector {
         }
         // Drains wait only for the caller's streams. Even with no new
         // submissions, another thread's last probe may predate our execution.
-        self.sample(provider, parent);
+        let clock = self.sample(provider, parent);
+        counters::poll(self, true, clock);
         self.report();
     }
 
@@ -249,6 +266,7 @@ impl Collector {
 pub(super) fn report_ready() {
     for collector in [&CUDA, &HIP] {
         if let Some(Ok(_)) = collector.provider.get() {
+            counters::poll(collector, false, None);
             collector.report();
         }
     }
@@ -264,6 +282,17 @@ struct Clock {
     id: u64,
     offset: i128,
     at: Instant,
+}
+
+impl Clock {
+    fn align(self, start: u64, end: u64, props: &mut Vec<(&'static str, Cow<'static, str>)>) {
+        props.push((record::CLOCK_ID, self.id.to_string().into()));
+        props.push((
+            record::START_UNIX_NS,
+            (i128::from(start) + self.offset).to_string().into(),
+        ));
+        props.push((record::END_UNIX_NS, (i128::from(end) + self.offset).to_string().into()));
+    }
 }
 
 struct Pair {
@@ -326,6 +355,9 @@ pub(super) fn prepare(backend: Backend, queue: GpuTraceQueue, operation: &'stati
                 Ok(_) => props.push(("gpu.activity", "enabled".to_owned())),
                 Err(Failure(reason, code)) => {
                     props.push(("gpu.activity", reason.to_string()));
+                    if counters_requested() {
+                        props.push((record::COUNTERS, reason.to_string()));
+                    }
                     if *code != 0 {
                         props.push(("gpu.provider_error", code.to_string()));
                     }
@@ -341,6 +373,9 @@ pub(super) fn prepare(backend: Backend, queue: GpuTraceQueue, operation: &'stati
     let clock = previous
         .filter(|clock| clock.at.elapsed() < Duration::from_secs(1))
         .or_else(|| collector.sample(provider, parent));
+    if counters_requested() {
+        counters::prepare(collector, queue.device, parent, clock);
+    }
     let id = collector.inbox().remember(Submission {
         id: 0,
         parent,
@@ -426,15 +461,7 @@ impl Activity {
                 (record::END_NS, self.end.to_string().into()),
             ];
             if let Some(clock) = submission.clock {
-                props.push((record::CLOCK_ID, clock.id.to_string().into()));
-                props.push((
-                    record::START_UNIX_NS,
-                    (i128::from(self.start) + clock.offset).to_string().into(),
-                ));
-                props.push((
-                    record::END_UNIX_NS,
-                    (i128::from(self.end) + clock.offset).to_string().into(),
-                ));
+                clock.align(self.start, self.end, &mut props);
             }
             match self.location {
                 #[cfg(feature = "cuda")]

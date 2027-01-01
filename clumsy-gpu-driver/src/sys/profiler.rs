@@ -4,6 +4,12 @@
 //! may include padding or fields the provider hasn't initialized.
 //! See THIRD_PARTY_NOTICES.md for the public API references.
 
+// A missing counter symbol must not cost the job its activity records.
+#[cfg(feature = "hip")]
+pub mod device_count;
+#[cfg(feature = "cuda")]
+pub mod pm;
+
 /// CUPTI 13.3.1. `cuptiGetVersion` reports the CUPTI API version, not the CUDA driver version.
 #[cfg(feature = "cuda")]
 #[allow(non_snake_case)] // Preserve the exported C names for symbol lookup.

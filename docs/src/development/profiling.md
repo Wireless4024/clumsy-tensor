@@ -19,7 +19,8 @@ enable Tensor or model spans upstream. The driver uses its dynamically loaded
 [CUDA and HIP event ABI](https://github.com/Wireless4024/clumsy-tensor/tree/main/clumsy-gpu-driver/src/sys/abi),
 including in portable CUDA builds. No profiler is needed for event timing.
 On Linux x86-64, add [an activity timeline](#record-gpu-activity) with
-`CLUMSY_TRACE_GPU=activity`. Neither path needs profiling SDK headers to build.
+`CLUMSY_TRACE_GPU=activity` or also request [device counters](#read-device-counters)
+with `CLUMSY_TRACE_GPU=counters`. Neither needs profiling SDK headers to build.
 
 The application enables `fastrace/enable`, installs a reporter and creates a
 sampled parent span to collect traces. Library features add instrumentation
@@ -593,7 +594,8 @@ python3 tools/inspect-trace.py ./trace.jsonl
 python3 tools/inspect-trace.py --phase placement.acquire_group ./trace.jsonl ./control.jsonl
 ```
 
-The default phase is the sole recorded root. If a name is ambiguous, select
+The default phase is the sole application root, ignoring independent device
+samples and their diagnostics. If a name is ambiguous, select
 `--phase TRACE_ID/SPAN_ID` from the reported choices. The reader holds one file
 in memory and follows parent IDs, even when a child's host span ends after the
 phase. The timeline shows recorded group acquisition or preparation, the first
@@ -654,7 +656,7 @@ CUDA/HIP copy submissions also produce event durations, as described below.
 
 Nested host rows overlap, and independent GPU streams may overlap. Do not add
 host totals to GPU totals or treat summed GPU intervals as end-to-end wall time.
-Use native tools above for hardware counters and detailed memory analysis.
+Use native tools above for per-kernel hardware counters and detailed memory analysis.
 
 ### Record GPU activity
 
@@ -723,6 +725,96 @@ Read `gpu.activity` beside `gpu.completion`, not as another elapsed sample:
   counts once, even across drains. These can include unsampled work or
   records that match later, not just lost executions. Event-pool and reporter
   drops are separate. [Drain before flushing](#poll-drain-flush-then-inspect).
+
+### Read device counters
+
+Run the [same traced program](#record-gpu-activity) with `CLUMSY_TRACE_GPU=counters`.
+This requests activity **and** samples, without replaying work or fencing the
+application stream. Check `gpu.counters` on `gpu.coverage` for each device.
+`enabled` means collection started, not that the workload was long enough to
+yield a sample. Check for subsequent failures, including `overflow` and
+`incomplete`. When available, `gpu.provider_error` is the provider's numeric
+status. Missing symbols, unsupported metrics, another sampler or insufficient
+permission can leave activity intact. No change of privileges is needed to
+use the fallback.
+
+Look for `gpu.counter` with `gpu.scope=device` in the same process file. Use
+backend, ordinal and the mapped time interval to find overlapping work. Samples
+have **no submission or kernel parent**: they include other streams and can
+include other processes. Coverage gives `gpu.card`, the hex bytes of the CUDA
+device UUID or HIP PCI address (NUL padded). On one host, processes sharing a
+Linux network namespace elect a single sampler per backend and card using an
+abstract socket. A second process reports `busy`, even if its ordinal differs.
+Look in the owner's file; don't add the samples once for every member.
+
+`gpu.active_cycles_pct` is `100 × active cycles / elapsed cycles`. Aggregate
+whole, non-overlapping samples of **one device and metric pair** by summing each
+cycle count first, not by averaging percentages. The fraction has common units,
+but the hardware activity tests are **proxies**, not identical utilization or
+occupancy metrics:
+
+| Provider | Native values on each sample | Interval |
+| --- | --- | --- |
+| CUPTI | `gr__cycles_active.avg`, `gr__cycles_elapsed.avg`: GR active and elapsed system cycles | One-pass PM sampling with a 1 ms hardware trigger. Native interval timestamps use the CUPTI clock. |
+| ROCprofiler-SDK | `GRBM_GUI_ACTIVE`, `GRBM_COUNT`: GUI active and total GRBM clocks, one instance each | Differences of consecutive device reads. Endpoints estimate each read by its midpoint on the SDK clock, not a hardware trigger time. |
+
+Sampling starts at the first sampled submission and ends with the last local
+device owner. Enqueues and `probe_gpu` service the samplers cooperatively at
+roughly 10 ms or longer intervals; drains also request a read. Keep probing
+during long waits. A pause can coarsen HIP samples or overflow CUPTI's 4 MiB
+hardware buffer. A read returns at most 8,192 intervals. Invalid deltas,
+including observed resets and zero elapsed cycles, increment `gpu.counter_gaps`
+on `gpu.loss`; zero active cycles with a positive denominator really is 0%.
+Neither scheduling nor the counters establish exclusive ownership of a device.
+
+### Read GPU attachments
+
+The gang and `TraceProbe` JSONL reporters create a dense binary index beside
+each process file on the first native interval. Append `.gpu` to the complete
+filename. No index is needed for event timing or for reading the inline JSON.
+Each `gpu.activity` and `gpu.counter` has a `gpu.detail` property of the form
+`v1:offset:112` (decimal bytes), or `unavailable` on failure. A pre-existing
+attachment is never replaced. Rows follow delivery order, not execution order.
+Ignore a missing, truncated, mismatched or unknown-version attachment.
+
+All integers are unsigned little-endian. The 16-byte header is `CLMSYGPU`,
+then two 32-bit words: version 1 and row size 112. Each row starts with
+32-bit kind (1 kernel, 2 transfer, 3 sample), 32-bit provider (1 CUPTI,
+2 ROCprofiler-SDK), 64-bit device ordinal, 128-bit trace ID and four 64-bit
+values: span ID, clock ID (0 if absent), raw start and end ns. The remaining
+48 bytes are:
+
+- Activity: six 64-bit words. Submission, correlation, then CUDA device,
+  context and stream, or HIP agent, queue, kernel and dispatch. HIP transfers
+  instead use source agent, destination agent and a reserved zero. The final
+  word for either transfer is bytes; unused words are zero.
+- Sample: two IEEE 754 binary64 values, native active then elapsed cycles,
+  followed by 32 reserved zero bytes.
+
+For example, given a parsed JSON span and its file path, check a sample
+without either SDK:
+
+```python
+import struct
+
+def cycles(path, span):
+    try:
+        version, at, size = dict(span["properties"])["gpu.detail"].split(":")
+        at = int(at)
+        if (version, size) != ("v1", "112") or at < 16 or (at - 16) % 112:
+            return None
+        with open(str(path) + ".gpu", "rb") as f:
+            if f.read(16) != struct.pack("<8sII", b"CLMSYGPU", 1, 112):
+                return None
+            f.seek(at)
+            row = f.read(112)
+        if (len(row) == 112 and struct.unpack_from("<I", row)[0] == 3
+                and int.from_bytes(row[16:32], "little") == int(span["trace_id"], 16)
+                and int.from_bytes(row[32:40], "little") == int(span["span_id"], 16)):
+            return struct.unpack_from("<dd", row, 64)
+    except (KeyError, OSError, ValueError, OverflowError):
+        return None
+```
 
 ### WGPU passes
 

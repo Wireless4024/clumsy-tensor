@@ -16,6 +16,7 @@ use std::{
     writeln,
 };
 
+use clumsy_gpu_driver::profiling::Attachment;
 use fastrace::collector::{
     EventRecord,
     SpanContext,
@@ -53,6 +54,7 @@ pub struct TraceFileStatus {
 
 pub(super) struct JsonFile {
     writer: Option<BufWriter<Box<dyn Write + Send>>>,
+    detail: Attachment,
     status: TraceFileStatus,
 }
 
@@ -69,6 +71,7 @@ impl JsonFile {
     pub(super) fn new(path: PathBuf, writer: impl Write + Send + 'static) -> Self {
         Self {
             writer: Some(BufWriter::with_capacity(BUFFER_BYTES, Box::new(writer))),
+            detail: Attachment::default(),
             status: TraceFileStatus {
                 path,
                 records_written: 0,
@@ -87,13 +90,13 @@ impl JsonFile {
         self.status.clone()
     }
 
-    pub(super) fn report(&mut self, spans: &[SpanRecord]) {
+    pub(super) fn report(&mut self, spans: &mut [SpanRecord]) {
         let count = u64::try_from(spans.len()).unwrap_or(u64::MAX);
         let Some(writer) = self.writer.as_mut() else {
             self.status.records_skipped = self.status.records_skipped.saturating_add(count);
             return;
         };
-        match write_batch(writer, spans) {
+        match write_batch(writer, spans, &mut self.detail, &self.status.path) {
             Ok(()) => {
                 self.status.records_written = self.status.records_written.saturating_add(count);
             }
@@ -117,9 +120,15 @@ impl JsonFile {
     }
 }
 
-fn write_batch(writer: &mut impl Write, spans: &[SpanRecord]) -> io::Result<()> {
+fn write_batch(
+    writer: &mut impl Write,
+    spans: &mut [SpanRecord],
+    detail: &mut Attachment,
+    path: &std::path::Path,
+) -> io::Result<()> {
     for span in spans {
-        serde_json::to_writer(&mut *writer, &RawSpan(span))
+        detail
+            .with_detail(path, span, |span| serde_json::to_writer(&mut *writer, &RawSpan(span)))
             .map_err(|error| io::Error::new(error.io_error_kind().unwrap_or(io::ErrorKind::Other), error))?;
         writer.write_all(b"\n")?;
     }

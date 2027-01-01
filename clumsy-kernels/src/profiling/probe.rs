@@ -98,6 +98,9 @@ impl TraceProbe {
     /// A bounded buffer is flushed after each batch, without fsync. File I/O
     /// runs on the reporter thread after releasing the aggregate-state lock.
     /// The first write error disables this sink and is available in file_status.
+    /// Native intervals also link to a new `.gpu` file beside the JSONL. A
+    /// failure of that optional index sets `gpu.detail=unavailable` on the
+    /// line without disabling JSON or affecting downstream reporters.
     pub fn with_json_file(self, path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
         if path.as_os_str().is_empty() {
@@ -194,14 +197,14 @@ impl TraceProbe {
         }
     }
 
-    fn record_batch(&self, spans: &[SpanRecord]) {
+    fn record_batch(&self, spans: &mut [SpanRecord]) {
         {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             increment(&mut state.stats.batches);
             if spans.is_empty() {
                 increment(&mut state.stats.empty_batches);
             }
-            for span in spans {
+            for span in spans.iter() {
                 increment(&mut state.stats.records);
                 state.record_host(span.name.as_ref(), span.duration_ns);
                 state.record_gpu(span);
@@ -214,8 +217,8 @@ impl TraceProbe {
 }
 
 impl Reporter for TraceProbe {
-    fn report(&mut self, spans: Vec<SpanRecord>) {
-        self.record_batch(&spans);
+    fn report(&mut self, mut spans: Vec<SpanRecord>) {
+        self.record_batch(&mut spans);
     }
 }
 
@@ -227,8 +230,8 @@ pub struct TraceProbeReporter<R> {
 }
 
 impl<R: Reporter> Reporter for TraceProbeReporter<R> {
-    fn report(&mut self, spans: Vec<SpanRecord>) {
-        self.probe.record_batch(&spans);
+    fn report(&mut self, mut spans: Vec<SpanRecord>) {
+        self.probe.record_batch(&mut spans);
         self.inner.report(spans);
     }
 }

@@ -48,6 +48,7 @@ class InspectTrace(unittest.TestCase):
             upload(5, 2, 108, 20, [("gpu.status", "completed"), ("gpu.bytes", "256"), ("gpu.elapsed_ns", "2000000")]),
             record("storage.metadata", 4, 3, 2, 103, [("io.backend", "worker")]),
             record("load", 1, 0, 0, 120, polls=[0, 3, 103, 119]),
+            record("gpu.counter", 6, 0, 100, 1, [("gpu.scope", "device"), ("gpu.detail", "v1:16:112")], trace=2),
             record("storage.read_exact", 3, 2, 2, 104,
                    [("io.backend", "io_uring"), ("io.status", "completed"), ("io.completed_bytes", "256")]),
             record("placement.acquire_group", 2, 1, 1, 110, polls=[3, 70, 103]),
