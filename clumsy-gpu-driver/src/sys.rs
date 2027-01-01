@@ -1,14 +1,27 @@
 //! Selected ABI subsets, or installed SDK bindings with `vendor-header`.
-//! cuBLASLt is the exception: its bindings always come from the installed SDK header.
+//! cuBLASLt always uses its installed SDK header. Profiler queries always use selected declarations.
 //! Core HIP loads libamdhip64; optional math libraries load lazily. No compiler library is required.
 //! Both symbol-table implementations resolve every selected function before use. The
 //! selected CUDA table marks the two an older driver may lack; `sys/abi.rs` gives the rules.
 
-#[cfg(all(any(feature = "cuda", feature = "hip"), not(feature = "vendor-header")))]
+#[cfg(all(
+    any(feature = "cuda", feature = "hip"),
+    any(
+        not(feature = "vendor-header"),
+        all(feature = "profiling", target_os = "linux", target_arch = "x86_64")
+    )
+))]
 #[macro_use]
 #[path = "sys/abi.rs"]
 mod selected_abi;
 
+#[cfg(all(
+    feature = "profiling",
+    any(feature = "cuda", feature = "hip"),
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+pub mod profiler;
 #[cfg(all(feature = "hip", target_os = "linux"))]
 pub(crate) mod rocr;
 #[cfg(any(feature = "cuda", feature = "hip"))]

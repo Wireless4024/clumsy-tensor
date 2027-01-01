@@ -45,16 +45,5 @@
       "size": "817981368"
     }
   },
-  "cuda_nvtx": {
-    "name": "CUDA NVTX",
-    "version": "13.3.29",
-    "license": "CUDA Toolkit",
-    "linux-x86_64": {
-      "relative_path": "cuda_nvtx/linux-x86_64/cuda_nvtx-linux-x86_64-13.3.29-archive.tar.xz",
-      "sha256": "7c7c2567e35de98b5bf92bef06b97ccc90cd472ca44b9b1558b25812a54df64e",
-      "md5": "79c48db5a2faec2d676832651a0262b2",
-      "size": "97672"
-    }
-  },
   "_source_sha256": "a93703b6d7b8e4847c6640918904c5e7b96726d3eab8fbf8c9a9fce527a65bd0"
 }

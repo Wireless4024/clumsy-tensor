@@ -333,11 +333,10 @@ pub fn resolve(request: &Request, options: &Options) -> Result<Resolved> {
                 sdk.backend, sdk.release
             )
         })?;
-        let (backend, header, library) = match component.as_str() {
-            "cuda" | "nvtx" => ("cuda", true, false),
-            "cublaslt" => ("cuda", true, true),
-            "hip" | "hipblaslt" => ("rocm", true, true),
-            "roctx" => ("rocm", false, true),
+        let (backend, library) = match component.as_str() {
+            "cuda" => ("cuda", false),
+            "cublaslt" => ("cuda", true),
+            "hip" | "hipblaslt" => ("rocm", true),
             _ => bail!("unknown managed component {component}"),
         };
         ensure!(
@@ -346,7 +345,7 @@ pub fn resolve(request: &Request, options: &Options) -> Result<Resolved> {
             request.backend
         );
         ensure!(
-            !header || c.header.is_some(),
+            c.header.is_some(),
             "managed {component} requires a header location; local SDK fallback is not allowed"
         );
         ensure!(
@@ -354,7 +353,7 @@ pub fn resolve(request: &Request, options: &Options) -> Result<Resolved> {
             "managed {component} requires a library location; system fallback is not allowed"
         );
         ensure!(
-            !header || !sdk.include_dirs.is_empty(),
+            !sdk.include_dirs.is_empty(),
             "managed {component} requires nonempty include_dirs"
         );
         ensure!(

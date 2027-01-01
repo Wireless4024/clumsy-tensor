@@ -23,7 +23,6 @@ pub fn prepare() {
         for name in crate::environment::CUDA_ROOTS
             .iter()
             .chain(crate::environment::HIP_ROOTS)
-            .chain([&"NVTX_INCLUDE_DIR"])
         {
             println!("cargo:rerun-if-env-changed={name}");
         }
@@ -56,24 +55,14 @@ pub fn prepare() {
             if backend == "cuda" && !cfg!(feature = "cuda") || backend == "rocm" && !cfg!(feature = "hip") {
                 continue;
             }
-            let mut components = vec![if backend == "cuda" { "cuda" } else { "hip" }.to_string()];
-            for (name, enabled) in if backend == "cuda" {
-                [
-                    ("cublaslt", cfg!(feature = "cublaslt")),
-                    (
-                        "nvtx",
-                        cfg!(feature = "profiling") && env::var_os("NVTX_INCLUDE_DIR").is_none(),
-                    ),
-                ]
+            let (base, blas, enabled) = if backend == "cuda" {
+                ("cuda", "cublaslt", cfg!(feature = "cublaslt"))
             } else {
-                [
-                    ("hipblaslt", cfg!(feature = "hipblaslt")),
-                    ("roctx", cfg!(feature = "profiling")),
-                ]
-            } {
-                if enabled {
-                    components.push(name.into());
-                }
+                ("hip", "hipblaslt", cfg!(feature = "hipblaslt"))
+            };
+            let mut components = vec![base.to_string()];
+            if enabled {
+                components.push(blas.into());
             }
             let roots = if managed_only {
                 &[][..]
@@ -144,7 +133,6 @@ pub fn prepare() {
                     "hip" => "CLUMSY_HIP_LIBRARY",
                     "cublaslt" => "CLUMSY_CUBLASLT_LIBRARY",
                     "hipblaslt" => "CLUMSY_HIPBLASLT_LIBRARY",
-                    "roctx" => "CLUMSY_ROCTX_LIBRARY",
                     _ => continue,
                 };
                 code.push_str(&format!(
@@ -187,20 +175,9 @@ fn external(
                 &["libcublasLt.so", "libcublasLt.so.13", "libcublasLt.so.12"],
             ),
             "hipblaslt" => ("hipblaslt/hipblaslt.h", &["libhipblaslt.so.1", "libhipblaslt.so"]),
-            "nvtx" => ("nvtx3/nvToolsExt.h", &[]),
-            "roctx" => (
-                "",
-                &[
-                    "librocprofiler-sdk-roctx.so",
-                    "librocprofiler-sdk-roctx.so.1",
-                    "librocprofiler-sdk-roctx.so.0",
-                ],
-            ),
             _ => return Err(format!("unknown component {component}").into()),
         };
-        if !header.is_empty() {
-            headers.insert(component.clone(), root.join("include").join(header));
-        }
+        headers.insert(component.clone(), root.join("include").join(header));
         if !names.is_empty() {
             let path=["lib","lib64",""].iter().flat_map(|d|names.iter().map(move |n|Path::new(d).join(n)))
                 .find(|p|root.join(p).is_file()).ok_or_else(||format!("explicit SDK {} has no {} runtime; install its matching libraries or unset the SDK root to use managed acquisition",root.display(),component))?;
@@ -218,11 +195,7 @@ fn external(
         receipt: PathBuf::new(),
     })
 }
-#[cfg(any(
-    feature = "vendor-header",
-    feature = "cublaslt",
-    all(feature = "profiling", feature = "cuda")
-))]
+#[cfg(any(feature = "vendor-header", feature = "cublaslt"))]
 pub fn header(component: &str) -> Option<(PathBuf, Vec<PathBuf>)> {
     SDKS.get()?
         .iter()

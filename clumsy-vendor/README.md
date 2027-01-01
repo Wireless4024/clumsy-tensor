@@ -9,8 +9,7 @@ by Tensor, kernels, NN and Transformer. It does not select a
 backend. `vendor-header` independently chooses generated bindings; using both
 features generates bindings from the acquired headers. The selected ABI remains
 the default for CUDA, HIP and hipBLASLt. cuBLASLt bindings are always generated,
-from the acquired `cublasLt.h` when this feature supplies it. CUDA profiling
-uses NVTX3.
+from the acquired `cublasLt.h` when this feature supplies it.
 
 ## Normal use
 
@@ -41,11 +40,10 @@ Initial built-in profiles:
 
 | Backend | Release | Payload |
 |---|---|---|
-| NVIDIA Linux x86-64 | CUDA 13.3.1 | Runtime/type headers, CRT and CCCL; cuBLAS and NVTX archives follow enabled components. |
+| NVIDIA Linux x86-64 | CUDA 13.3.1 | Runtime/type headers, CRT and CCCL; cuBLAS only with `cublaslt`. |
 | AMD Linux x86-64 | ROCm 7.14.1, `gfx120X-all` | Complete official SDK tarball, including dependencies and RX 9070/XT GPU resources. |
 
-The NVIDIA cuBLASLt profile is about 821 MB compressed. The complete selected
-CUDA/cuBLAS/NVTX set is 821,014,488 bytes; the AMD tarball is 2,335,973,100
+The NVIDIA cuBLASLt profile is 820,916,816 bytes compressed; the AMD tarball is 2,335,973,100
 bytes. Archives are shared by SHA256 across feature combinations. The initial
 AMD path keeps the monolithic SDK intact instead of reconstructing its dependency
 and resource layout. Bundled compilers are not executed or configured.
@@ -87,10 +85,10 @@ The small acquisition crate also exposes a standalone prefetch command:
 
 ```sh
 CLUMSY_VENDOR_ACCEPT_LICENSES=1 \
-  cargo run --release -p clumsy-vendor -- cuda cublaslt nvtx
+  cargo run --release -p clumsy-vendor -- cuda cublaslt
 
 CLUMSY_VENDOR_ACCEPT_LICENSES=1 CLUMSY_ROCM_ARCH=gfx120X-all \
-  cargo run --release -p clumsy-vendor -- rocm hipblaslt roctx
+  cargo run --release -p clumsy-vendor -- rocm hipblaslt
 ```
 
 It prints the bundle root, identity and receipt. Each bundle also contains a

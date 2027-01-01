@@ -14,6 +14,7 @@ use std::{
     vec::Vec,
 };
 
+use clumsy_gpu_driver::profiling::record;
 use fastrace::collector::{
     Reporter,
     SpanRecord,
@@ -334,7 +335,7 @@ impl ProbeState {
 
     fn record_gpu(&mut self, span: &SpanRecord) {
         let properties = GpuProperties::read(span);
-        if span.name.as_ref() != "gpu.completion" && properties.elapsed.is_none() && properties.status.is_none() {
+        if span.name.as_ref() != record::COMPLETION && properties.elapsed.is_none() && properties.status.is_none() {
             return;
         }
         if properties.status == Some("error") {
@@ -426,14 +427,14 @@ impl<'a> GpuProperties<'a> {
         for (key, value) in &span.properties {
             let value = value.as_ref();
             match key.as_ref() {
-                "gpu.backend" => properties.backend = Some(value),
-                "gpu.device" => properties.device = Some(value),
-                "gpu.owner" => properties.owner = Some(value),
-                "gpu.stream" => properties.stream = Some(value),
-                "gpu.operation" => properties.operation = Some(value),
-                "gpu.kind" => properties.kind = Some(value),
-                "gpu.status" => properties.status = Some(value),
-                "gpu.elapsed_ns" => {
+                record::BACKEND => properties.backend = Some(value),
+                record::DEVICE => properties.device = Some(value),
+                record::OWNER => properties.owner = Some(value),
+                record::STREAM => properties.stream = Some(value),
+                record::OPERATION => properties.operation = Some(value),
+                record::KIND => properties.kind = Some(value),
+                record::STATUS => properties.status = Some(value),
+                record::ELAPSED_NS => {
                     properties.duplicate_elapsed |= properties.elapsed.replace(value).is_some();
                 }
                 _ => {}

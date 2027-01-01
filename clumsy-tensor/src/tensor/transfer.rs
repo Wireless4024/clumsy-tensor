@@ -23,8 +23,12 @@ impl Tensor {
     /// logical gradients to the original owner; capture/shader gradients are separate.
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "clumsy_tensor::tensor::to_device"))]
     pub async fn to_device(&self, device: &Device) -> Result<Self> {
-        let bytes = self.0.storage.read_encoded()?.num_bytes() as u64;
-        let _span = clumsy_gpu_driver::profiling::Span::start(c"clumsy.tensor.to_device", bytes);
+        // Check read access even when the same-owner path only clones the handle.
+        {
+            let _backing = self.0.storage.read_encoded()?;
+            #[cfg(feature = "fastrace")]
+            fastrace::local::LocalSpan::add_property(|| ("backing_bytes", _backing.num_bytes().to_string()));
+        }
         // Preserve the selected view's minimum, not incidental source allocation
         // over-alignment. Encoded reconstruction does not reinterpret its bytes.
         #[cfg(feature = "dynamic")]

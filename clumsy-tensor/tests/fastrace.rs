@@ -36,7 +36,10 @@ fn report(device: Device, backend: &str) {
     let context = SpanContext::random();
     clumsy_runtime::block_on(
         async {
-            let a = Tensor::from_slice(&[1f32, 2., 3.], &[3])
+            // One unused element distinguishes backing storage from the visible view.
+            let a = Tensor::from_slice(&[0f32, 1., 2., 3.], &[4])
+                .unwrap()
+                .narrow(0, 1, 3)
                 .unwrap()
                 .to_device(&device)
                 .await
@@ -53,8 +56,8 @@ fn report(device: Device, backend: &str) {
                 .await
                 .unwrap();
             assert!(a.add(&wrong).await.is_err());
-            let result = a
-                .add(&b)
+            let result = b
+                .add(&a)
                 .await
                 .unwrap()
                 .neg()
@@ -64,6 +67,25 @@ fn report(device: Device, backend: &str) {
                 .await
                 .unwrap();
             assert_eq!(result.as_slice::<f32>().unwrap(), &[-11., -12., -13.]);
+            if backend == "cpu" {
+                use clumsy_tensor::{
+                    TensorMut,
+                    optim::AdamWUpdate,
+                };
+                a.div_custom(&b, clumsy_compute::ops::Policy::Full).await.unwrap();
+                b.map_binary(&a, &clumsy_compute::ops::Sub).await.unwrap();
+                let lhs = Tensor::from_slice(&[1f32, 2.], &[1, 2]).unwrap();
+                let rhs = Tensor::from_slice(&[3f32, 4.], &[2, 1]).unwrap();
+                lhs.matmul(&rhs, None).await.unwrap();
+                let mut p = TensorMut::full(1f32, &[3], &device).await.unwrap();
+                let mut m = TensorMut::full(0f32, &[3], &device).await.unwrap();
+                let mut v = TensorMut::full(0f32, &[3], &device).await.unwrap();
+                AdamWUpdate::new(&Default::default(), 1)
+                    .unwrap()
+                    .apply(&mut p, &mut m, &mut v, &a)
+                    .await
+                    .unwrap();
+            }
             assert_eq!(profiling::drain_gpu().await.pending, 0);
         }
         .in_span(Span::root("clumsy.test.tensor", context)),
@@ -75,10 +97,29 @@ fn report(device: Device, backend: &str) {
         .filter(|span| span.trace_id == context.trace_id)
         .collect();
     let root = spans.iter().find(|span| span.name == "clumsy.test.tensor").unwrap();
-    let calls = |name: &str| spans.iter().filter(|span| span.name == name).count();
-    assert_eq!(calls("clumsy_tensor::tensor::add"), 2);
-    assert_eq!(calls("clumsy_tensor::tensor::apply"), 1);
-    assert_eq!(calls("clumsy_tensor::tensor::to_device"), 4);
+    let values = |name: &str, key: &str| {
+        let mut values = Vec::new();
+        for span in spans.iter().filter(|span| span.name == name) {
+            let mut properties = span.properties.iter().filter(|(k, _)| k == key);
+            let (_, value) = properties.next().unwrap_or_else(|| panic!("missing {key}: {span:?}"));
+            assert!(properties.next().is_none(), "duplicate {key}: {span:?}");
+            values.push(value.as_ref());
+        }
+        values.sort_unstable();
+        values
+    };
+    assert_eq!(values("clumsy_tensor::tensor::add", "elements"), ["1", "3"]);
+    assert_eq!(values("clumsy_tensor::tensor::apply", "elements"), ["3"]);
+    assert_eq!(
+        values("clumsy_tensor::tensor::to_device", "backing_bytes"),
+        ["1", "12", "16", "4"]
+    );
+    if backend == "cpu" {
+        assert_eq!(values("clumsy_tensor::tensor::div_custom", "elements"), ["3"]);
+        assert_eq!(values("clumsy_tensor::tensor::map_binary", "elements"), ["1"]);
+        assert_eq!(values("clumsy_tensor::nn::matmul", "elements"), ["2"]);
+        assert_eq!(values("clumsy_tensor::optim::apply", "elements"), ["3"]);
+    }
     for span in spans
         .iter()
         .filter(|span| span.name.starts_with("clumsy_tensor::tensor::"))
@@ -89,9 +130,13 @@ fn report(device: Device, backend: &str) {
         );
     }
     if backend != "cpu" {
-        assert_eq!(calls(&format!("clumsy_kernels::{backend}::launch")), 2);
-    }
-    if matches!(backend, "cuda" | "hip") {
+        let launches = spans.iter().filter(|span| {
+            matches!(
+                span.name.as_ref(),
+                "clumsy_kernels::Modules::launch" | "clumsy_kernels::Modules::launch_resolved"
+            )
+        });
+        assert_eq!(launches.count(), 2, "expected two host launches");
         let kernels: Vec<_> = spans
             .iter()
             .filter(|span| {
@@ -102,6 +147,21 @@ fn report(device: Device, backend: &str) {
             .collect();
         assert_eq!(kernels.len(), 2, "each submitted kernel needs one completion record");
         for kernel in kernels {
+            assert_eq!(kernel.name, "gpu.completion");
+            let submission = spans.iter().find(|s| s.span_id == kernel.parent_id).unwrap();
+            assert!(
+                kernel
+                    .properties
+                    .iter()
+                    .any(|(key, value)| key == "gpu.operation" && value == &submission.name),
+                "completion {kernel:?} did not match its submitting entry {submission:?}"
+            );
+            assert!(
+                kernel
+                    .properties
+                    .iter()
+                    .any(|(key, value)| key == "gpu.backend" && value == backend)
+            );
             assert!(
                 kernel
                     .properties
@@ -118,7 +178,6 @@ fn report(device: Device, backend: &str) {
                 .1
                 .parse::<u64>()
                 .expect("device duration must be numeric nanoseconds");
-            assert!(spans.iter().any(|parent| parent.span_id == kernel.parent_id));
         }
     }
 }
@@ -224,7 +283,7 @@ fn cpu_fp8_report_preserves_values_errors_and_nested_parentage() {
 #[ignore = "requires a CUDA device"]
 fn cuda_report_covers_async_dispatches() {
     let device = Device::cuda_with_images(0, native_images()).unwrap();
-    report(device.clone(), "cuda");
+    report(device.clone(), "CUDA");
     prepared_timing_suppresses_gpu_events(device);
 }
 
@@ -233,7 +292,7 @@ fn cuda_report_covers_async_dispatches() {
 #[ignore = "requires a HIP device and the pointwise artifacts"]
 fn hip_report_covers_async_dispatches() {
     let device = Device::hip_with_images(0, native_images()).unwrap();
-    report(device.clone(), "hip");
+    report(device.clone(), "HIP");
     prepared_timing_suppresses_gpu_events(device);
 }
 

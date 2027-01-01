@@ -103,6 +103,8 @@ impl Tensor {
 
 #[cfg_attr(feature = "fastrace", fastrace::trace(name = "clumsy_tensor::nn::matmul"))]
 async fn product(lhs: &Tensor, rhs: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
+    #[cfg(feature = "fastrace")]
+    fastrace::local::LocalSpan::add_property(|| ("elements", lhs.numel().to_string()));
     let work = multiply(lhs, rhs, bias);
     if let Some(bias) = bias
         && let Some(description) = crate::capture::if_capture(|| {
@@ -147,7 +149,6 @@ async fn multiply(lhs: &Tensor, rhs: &Tensor, bias: Option<&Tensor>) -> Result<T
 
 fn default_matmul(lhs: &Tensor, rhs: &Tensor) -> impl Future<Output = Result<Tensor>> {
     crate::tuning::observe(crate::tuning::ProfileFamily::Matmul, move || async move {
-        let _span = clumsy_gpu_driver::profiling::Span::start(c"clumsy.tensor.matmul", lhs.numel() as u64);
         if lhs.quantization().is_none()
             && rhs.quantization().is_none()
             && matches!(lhs.dtype(), DType::F16 | DType::BF16 | DType::F8E4M3FN | DType::F8E5M2)

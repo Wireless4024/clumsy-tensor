@@ -23,8 +23,14 @@ cannot supply a missing library, missing symbol or unsupported hardware mode.
 The selected path reduces host-wrapper build dependencies and preserves the
 existing GEMM precision, dispatch and runtime call paths.
 
-CUDA profiling independently compiles its NVTX3 bridge. GPU
-artifact generation retains its separate assembler/LLVM requirements. Other
+CUDA and HIP event timing uses the selected driver ABI without additional
+headers. On Linux x86-64, `profiling` also provides separate, explicitly loaded
+version and timestamp queries in [`sys::profiler`](../clumsy-gpu-driver/src/sys/profiler.rs):
+`cuda` selects CUPTI and `hip` selects ROCprofiler-SDK. These declarations
+stay selected even with `vendor-header`; neither opening a device nor timing
+events loads these tables.
+
+GPU artifact generation retains its separate assembler/LLVM requirements. Other
 SDK/runtime versions and architectures require their own ABI and runtime checks.
 
 ## Setup and error behavior
@@ -73,7 +79,25 @@ cargo test --locked -p clumsy-gpu-driver \
   --test loading --test discovery --test resources --test vendor_abi \
   -- --include-ignored --test-threads=1 --nocapture
 
+# The explicit profiler probes require the corresponding runtime libraries
+# on the loader search path (libcupti.so.13 and librocprofiler-sdk.so.1).
+# Omit the backend you don't have. No SDK headers or vendor compiler needed.
+CLUMSY_DEVICE_LOCK=wait CLUMSY_CUDA_PORTABLE=1 \
+  cargo test --locked -p clumsy-gpu-driver --no-default-features \
+  --features cuda,hip,profiling --test profiler_abi \
+  -- --ignored --test-threads=1 --nocapture
 ```
+
+When updating the profiler declarations, check `cuptiGetVersion` and
+`cuptiGetTimestamp` against `cupti.h`, and `rocprofiler_get_version` and
+`rocprofiler_get_timestamp` against `rocprofiler-sdk/rocprofiler.h` from the
+[reference SDKs](../clumsy-gpu-driver/THIRD_PARTY_NOTICES.md#profiler-queries).
+Use a separate C++17 syntax-only check for each SDK, defining
+`__HIP_PLATFORM_AMD__` for AMD. Check that both result types are 32 bits,
+success is zero, and the C function pointers accept one `uint32_t*` per
+version component (one for CUPTI, three for ROCprofiler) or one `uint64_t*`
+for nanoseconds. The runtime probes exercise those calls; they do not validate
+activity layouts or align the clocks.
 
 ## Attribution and acquisition
 

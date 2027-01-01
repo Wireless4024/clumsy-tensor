@@ -98,9 +98,13 @@ measure tokenization, language quality or HTTP serving.
 source tools/cuda-env.sh --gpu 0
 CLUMSY_DEVICE_LOCK=wait CLUMSY_DEVICE='cuda(0)' CLUMSY_KV_CACHE_TYPE=bf16 \
 cargo run --locked --release -p clumsy-transformer \
-  --features cuda,hip,cublaslt,fastrace,clumsy-tensor/dynamic,clumsy-gpu-driver/profiling \
+  --features cuda,hip,cublaslt,fastrace,clumsy-tensor/dynamic \
   --example smollm3_decode -- /path/to/SmolLM3-3B replay 1 32 4 2048
 ```
+
+For a separate diagnostic run, set `CLUMSY_TRACE_FILE=./decode.jsonl` to a
+fresh path. Each `decode.step` span carries `repetition` and `step` and covers
+append through token readback. Leave file tracing off for timing comparisons.
 
 Repeat with `fp8`, `q8_0` and `turboquant:6:4`, keeping the other arguments fixed.
 Use the same trained checkpoint and current native images, and reverse the format
@@ -195,7 +199,7 @@ cold-SSD throughput.
 
 For a CUDA/I/O timeline, build the focused test first and obtain its executable
 from Cargo's `--message-format=json` artifact record. Run that executable under
-`nsys profile --trace=cuda,nvtx,osrt --osrt-file-access=true --sample=none
+`nsys profile --trace=cuda,osrt --osrt-file-access=true --sample=none
 --cpuctxsw=none`, selecting the native fallback test with `--ignored --exact`.
 CUDA activity and worker pread/pwrite intervals share the profiler's timeline.
 Caller-wait fastrace spans alone do not establish GPU/I/O overlap. Native

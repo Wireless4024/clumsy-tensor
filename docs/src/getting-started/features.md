@@ -40,10 +40,10 @@ See [CUDA](../backends/cuda.md) for image sources.
 NN forwards its supported Tensor features, including `fastrace`. Do not assume a feature on one
 package is automatically a feature of another.
 
-Native NVTX/ROCTx annotations are the driver's `profiling` feature: the application
-enables `clumsy-gpu-driver/profiling` itself (see [profiling](../development/profiling.md)).
-Tensor and NN do not forward it, so a CUDA build needs NVTX3 headers only when it
-asks for them. Device panic messages are a build option of the device images
+For [profiling](../development/profiling.md), select `fastrace` on the crate
+whose operations you want to trace. `clumsy-gpu-driver/profiling` enables
+the driver's `fastrace`, not the higher-level spans or a reporter.
+Device panic messages are a build option of the device images
 (`cargo xtask cuda --panic-messages`, `cargo xtask amdgpu --features panic-messages`;
 see [build configuration](../kernels/build-configuration.md#selecting-device-kernels-for-iteration)).
 No host facade exposes them, so an ordinary Tensor build cannot spend device
@@ -107,8 +107,9 @@ spans; automatic native event durations cover CUDA/HIP compute and copies.
 and final ready-only probe/flush when `fastrace` is selected. It leaves reporter
 installation and any active GPU drain to the application; without tracing it
 delegates to the same runtime.
-The trace client and inference use `TraceProbe::from_env` to honor
-`CLUMSY_TRACE_FILE`; ordinary library instrumentation does not read it.
+The trace client, inference, `smollm3_decode` and `pytorch_parity --bench`
+use `TraceProbe::from_env` to honor `CLUMSY_TRACE_FILE` when built with
+`fastrace`; ordinary library instrumentation does not read it.
 The file records delivered spans independently of bounded summary groups. See
 [profiling](../development/profiling.md#fastrace-host-spans-and-gpu-durations)
 for duration semantics, JSON Lines export, bounded probes and completion handling.
@@ -142,7 +143,7 @@ feature disabled throughout the graph for normal CPU performance benchmarks.
 | `cuda`, `hip` | Selected x86-64 native ABI bindings for Linux and Windows, resource owners and registered transfer slots; no SDK headers needed. |
 | `cublaslt`, `hipblaslt` | Optional native GEMM bindings and stream-bound handles; include `cuda` / `hip` respectively. `cublaslt` has no checked-in declarations: every build generates them with bindgen/libclang from the `cublasLt.h` of the installed or managed CUDA SDK. |
 | `fastrace` | Local, bounded CUDA/HIP event collection and probe/drain APIs; no native backend is required for the empty CPU-side API. |
-| `profiling` | NVTX3 (`cuda`) or ROCTx (`hip`) host range annotations; no-ops without a backend. Enabled directly by the application, never forwarded by Tensor or NN; with `cuda` it needs NVTX3 headers. |
+| `profiling` | Enables the driver's `fastrace` and, on Linux x86-64, explicit CUPTI (`cuda`) and ROCprofiler-SDK (`hip`) version and timestamp queries. Compatible with portable CUDA. Event timing needs no profiler library or SDK headers. |
 | `vendor-library` | Managed acquisition of vendor-owned headers and runtimes through `clumsy-vendor`. The built-in profiles are x86-64 Linux; other targets supply their own manifest. |
 | `vendor-header` | Generate bindings from installed SDK headers with bindgen/libclang, replacing the selected CUDA, HIP and hipBLASLt declarations. Does not enable a backend. |
 

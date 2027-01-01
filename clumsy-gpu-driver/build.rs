@@ -4,7 +4,6 @@
 #[cfg(any(feature = "hip", feature = "cuda"))]
 use std::env;
 #[cfg(any(
-    all(feature = "cuda", feature = "profiling"),
     all(any(feature = "cuda", feature = "hip"), feature = "vendor-header"),
     feature = "cublaslt"
 ))]
@@ -17,7 +16,6 @@ mod environment;
 mod vendor_build;
 
 #[cfg(any(
-    all(feature = "cuda", feature = "profiling"),
     all(any(feature = "cuda", feature = "hip"), feature = "vendor-header"),
     feature = "cublaslt"
 ))]
@@ -32,7 +30,6 @@ fn paths(paths: &[PathBuf]) -> String {
 /// on its own is reported, because a different installation than the one the
 /// user had in mind may have been found.
 #[cfg(any(
-    all(feature = "cuda", feature = "profiling"),
     all(any(feature = "cuda", feature = "hip"), feature = "vendor-header"),
     feature = "cublaslt"
 ))]
@@ -162,7 +159,6 @@ fn main() {
             (cfg!(feature = "cublaslt"), "cublaslt"),
             (cfg!(feature = "vendor-library"), "vendor-library"),
             (cfg!(feature = "vendor-header"), "vendor-header"),
-            (cfg!(feature = "profiling"), "profiling (NVTX headers)"),
         ] {
             assert!(
                 !enabled,
@@ -183,8 +179,6 @@ fn main() {
     );
     #[cfg(all(feature = "vendor-library", any(feature = "cuda", feature = "hip")))]
     vendor_build::prepare();
-    #[cfg(all(feature = "profiling", feature = "cuda"))]
-    build_profiling();
     #[cfg(feature = "cublaslt")]
     generate(
         "cublaslt",
@@ -360,44 +354,4 @@ fn main() {
         "^(CUDA_VERSION|CU_STREAM_NON_BLOCKING|CU_EVENT_DISABLE_TIMING|CU_EVENT_BLOCKING_SYNC)$",
         &["-x", "c"],
     );
-}
-
-#[cfg(all(feature = "profiling", feature = "cuda"))]
-fn build_profiling() {
-    for name in ["NVTX_INCLUDE_DIR"]
-        .into_iter()
-        .chain(environment::CUDA_ROOTS.iter().copied())
-    {
-        println!("cargo::rerun-if-env-changed={name}");
-    }
-    let include = env::var_os("NVTX_INCLUDE_DIR").map(PathBuf::from);
-    #[cfg(feature = "vendor-library")]
-    let include = include.or_else(|| {
-        let (header, _) = vendor_build::header("nvtx")?;
-        header.parent()?.parent().map(PathBuf::from)
-    });
-    let include = include.unwrap_or_else(|| {
-        sdk_include(&environment::CUDA, "nvtx3/nvToolsExt.h").unwrap_or_else(|missing| {
-            panic!(
-                "profiling with cuda requires NVTX3 headers even without vendor-header. Tried: {}. Set NVTX_INCLUDE_DIR to the directory containing nvtx3/. Install: https://github.com/NVIDIA/NVTX#how-do-i-use-nvtx-in-my-code . See clumsy-gpu-driver/README.md#native-setup",
-                paths(&missing.tried)
-            )
-        })
-    });
-    assert!(
-        include.join("nvtx3/nvToolsExt.h").is_file(),
-        "profiling with cuda requires NVTX3 headers even without vendor-header; {} holds no nvtx3/nvToolsExt.h. Set NVTX_INCLUDE_DIR to the directory containing nvtx3/. Install: https://github.com/NVIDIA/NVTX#how-do-i-use-nvtx-in-my-code . See clumsy-gpu-driver/README.md#native-setup",
-        include.display()
-    );
-    println!("cargo::rerun-if-changed={}", include.join("nvtx3").display());
-    println!("cargo::rerun-if-changed=src/profiling/nvtx.c");
-    cc::Build::new()
-        .file("src/profiling/nvtx.c")
-        .include(include)
-        .opt_level(3)
-        .debug(false)
-        .compile("clumsy_nvtx3");
-    if env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux" || os == "android") {
-        println!("cargo::rustc-link-lib=dl");
-    }
 }

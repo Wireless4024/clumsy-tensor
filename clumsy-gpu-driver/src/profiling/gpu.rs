@@ -1,4 +1,5 @@
 //! Local, bounded event timing. Native handles remain inside their stream owner.
+use super::record;
 use crate::{
     Device,
     Error,
@@ -368,7 +369,7 @@ impl GpuSample {
 
     fn new(kind: &'static str, operation: &'static str, transfer: Option<Transfer>) -> Self {
         Self {
-            span: TraceSpan::enter_with_local_parent("gpu.completion"),
+            span: TraceSpan::enter_with_local_parent(record::COMPLETION),
             kind,
             operation,
             failed: false,
@@ -389,24 +390,24 @@ impl GpuSample {
         // property-only record that late reporters could see without its span.
         drop(span.with_properties(|| {
             let mut properties: Vec<(&'static str, Cow<'static, str>)> = Vec::with_capacity(11);
-            properties.push(("gpu.backend", metadata.backend.into()));
-            properties.push(("gpu.device", metadata.device.to_string().into()));
-            properties.push(("gpu.owner", metadata.owner.to_string().into()));
-            properties.push(("gpu.stream", metadata.stream.to_string().into()));
-            properties.push(("gpu.operation", operation.into()));
-            properties.push(("gpu.kind", kind.into()));
+            properties.push((record::BACKEND, metadata.backend.into()));
+            properties.push((record::DEVICE, metadata.device.to_string().into()));
+            properties.push((record::OWNER, metadata.owner.to_string().into()));
+            properties.push((record::STREAM, metadata.stream.to_string().into()));
+            properties.push((record::OPERATION, operation.into()));
+            properties.push((record::KIND, kind.into()));
             if let Some(transfer) = transfer {
-                properties.push(("gpu.direction", transfer.direction.into()));
-                properties.push(("gpu.bytes", transfer.bytes.to_string().into()));
+                properties.push((record::DIRECTION, transfer.direction.into()));
+                properties.push((record::BYTES, transfer.bytes.to_string().into()));
             }
             match elapsed {
                 Ok(ns) => {
-                    properties.push(("gpu.status", "completed".into()));
-                    properties.push(("gpu.elapsed_ns", ns.to_string().into()));
+                    properties.push((record::STATUS, "completed".into()));
+                    properties.push((record::ELAPSED_NS, ns.to_string().into()));
                 }
                 Err(error) => {
-                    properties.push(("gpu.status", "error".into()));
-                    properties.push(("gpu.error", error.to_string().into()));
+                    properties.push((record::STATUS, "error".into()));
+                    properties.push((record::ERROR, error.to_string().into()));
                 }
             }
             properties
