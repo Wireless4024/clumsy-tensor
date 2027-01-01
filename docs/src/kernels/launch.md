@@ -108,21 +108,32 @@ invalid argument/work packets and planning arithmetic overflow reach the caller.
 Validate packet-specific conditions separately from backend, wave and resource
 constraints so a malformed packet cannot be treated as an unsuitable candidate.
 
-Use `max_threads` and an optional `min_blocks` to bound one GPU entry at compile
-time. Use the launch plan's existing constant rather than repeating the workgroup size:
+Use `max_threads` to bound one native entry at compile time. Use the same
+constant as its launch plan. Add `target_registers_per_thread` to guide the
+compiler's register allocation, in 32-bit registers per CUDA thread or VGPRs
+per AMD lane (not scalar registers):
 
 ```rust,ignore
-// The MMQ planner combines the 128×32 output tile with the packet's K partition count.
-#[clumsy_compute::kernel(launch = plan_tiled::<128, 32, false>, max_threads = ggml::MMQ_WORKGROUP_SIZE, min_blocks = 2)]
-pub unsafe fn clumsy_ggml_mmq128_q4_k(a: ProductArgs) { /* tiled product */ }
+#[clumsy_compute::kernel(max_threads = 128, target_registers_per_thread = 128)]
+pub unsafe fn my_tile(a: TileArgs) { /* ... */ }
 ```
 
-`min_blocks` requests that the compiler budget for that many resident blocks
-per SM on CUDA, or workgroups per scheduling unit (WGP or CU) on AMD. The AMD
-pass converts whole waves per workgroup into LLVM's waves-per-EU hint using the
-entry's target and wave mode. For 256 work-items per workgroup on RDNA wave32
-in WGP mode, two workgroups mean 16 waves across four EUs, or four waves/EU. This is not a
-fixed register cap or a residency guarantee, and it does not change the launch plan.
+Both values are positive integer constant expressions. The thread limit is at
+most 1024 and is required for a register target. Neither chooses a tile or a
+launch shape. The compiler hint is not a register cap or a residency guarantee.
+For the example above:
+
+- On SM89, four 128-thread blocks at 128 registers per thread share the SM's
+  65,536 registers. The PTX header requests `.minnctapersm 4`.
+- On gfx1201 wave32, the budget fits five 24-VGPR allocation units. The LLVM
+  hint is 12 waves per SIMD. In WGP mode the four waves of a 128-thread group
+  run across four SIMDs, so this corresponds to 12 groups per WGP, not four.
+  The calculation uses the entry's target, wave width and CU or WGP mode.
+
+Relax or omit the target if local or private memory traffic increases. For
+example, a 128×256 tile across 256 threads needs 128 F32 accumulators per
+thread before any operands. It can keep `max_threads = 256` alone.
+
 The macro emits an assembly comment only in the target's GPU entry; bounded
 kernel crates need `feature(asm_experimental_arch)` on their device targets.
 `xtask cuda`, CUDA packaging and runtime PTX compilation translate the comment to

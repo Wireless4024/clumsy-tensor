@@ -815,7 +815,14 @@ matrix_pack!(clumsy_ggml_pack_d2s6, D2s6);
 #[cfg(any(not(clumsy_hip), clumsy_amdgpu_wave = "32"))]
 macro_rules! tiled_product {
     ($entry:ident, $weight:ty, $rows:literal, $tokens:literal, $pack:ident, $split:literal, $stream_k:literal, $plan:path) => {
-        #[clumsy_compute::kernel(launch = $plan, max_threads = ggml::MMQ_WORKGROUP_SIZE, min_blocks = 2,
+        // D2s6 needs two extra sum fragments per panel. Unrolling two blocks
+        // in Stream512 spills at 128 on gfx1201; relaxing Q6_K as well slows it down.
+        #[clumsy_compute::kernel(launch = $plan, max_threads = ggml::MMQ_WORKGROUP_SIZE,
+            target_registers_per_thread = if cfg!(clumsy_hip) && $stream_k == 512 && matches!(Scales::$pack, Scales::D2s6) {
+                256
+            } else {
+                128
+            },
             shader_workgroup = [ggml::MMQ_WORKGROUP_SIZE as u32, 1, 1])]
         #[doc = concat!("Uses the `", stringify!($pack), "` activation pack.")]
         /// # Safety

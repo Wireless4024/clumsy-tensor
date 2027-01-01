@@ -708,7 +708,7 @@ puts this at the top of the device entry:
 ```rust
 unsafe {
     ::core::arch::asm!(
-        "// LAUNCH_BOUNDS: maxntid={threads},1,1",
+        "// LAUNCH_BOUNDS: max_threads={threads}",
         threads = const { let n = 256; assert!(n > 0 && (n as u128) <= 1024); n },
         options(nomem, nostack, preserves_flags)
     );
@@ -721,7 +721,7 @@ the compiler, so `max_threads` can be any constant expression, a const generic
 included. rustc does the arithmetic, checks the range and writes the number
 into the comment. The comment then survives all the way into the PTX. This is
 rustc's raw output for a neighbouring entry, one that also asks for
-`min_blocks = 2`, trimmed:
+`target_registers_per_thread = 128` on CUDA, trimmed:
 
 ```text
 .visible .entry clumsy_ggml_mmq128_iq4_xs(
@@ -730,13 +730,14 @@ rustc's raw output for a neighbouring entry, one that also asks for
 {
     ...
     // begin inline asm
-    // LAUNCH_BOUNDS: maxntid=256,1,1 minnctapersm=2
+    // LAUNCH_BOUNDS: max_threads=256 target_registers_per_thread=128
     // end inline asm
 ```
 
 From there a [small scanner](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/artifact/src/launch_bounds.rs)
-in the artifact builder finds the comment inside the entry body and moves it
-up into the header as real directives:
+in the artifact builder finds the comment inside the entry body. On SM89,
+65,536 registers divided by 256 threads and 128 registers per thread gives
+two blocks. The scanner writes that request into the header as real directives:
 
 ```text
 )
@@ -750,9 +751,9 @@ strings, block comments and nested braces, and it refuses an entry that already
 carries bounds. Everything that hands PTX to NVIDIA runs it first: the image
 builder, the Cargo packaging step and the load-time path.
 
-AMD gets the same comment with different words (`max_threads=256
-min_blocks=2`). There it never reaches assembly. The LLVM pass plugin from
-above finds the inline-assembly call in the IR, turns it into the
+AMD gets the same marker, but the budget counts vector registers per lane.
+It never reaches assembly. The LLVM pass plugin from above reads the target
+and wave mode, translates the budget to waves per SIMD, sets the
 `amdgpu-flat-work-group-size` and `amdgpu-waves-per-eu` function attributes,
 and deletes the evidence.
 

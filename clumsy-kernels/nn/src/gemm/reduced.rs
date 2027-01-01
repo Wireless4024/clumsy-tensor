@@ -59,10 +59,10 @@ fn plan<T: MemoryValue, const M: usize, const N: usize, const WIDTH: usize>(
 }
 
 macro_rules! entry {
-    ($name:ident, $ty:ty, $m:ident, $n:ident, $r:literal, $c:literal, $width:literal, $blocks:literal) => {
+    ($name:ident, $ty:ty, $m:ident, $n:ident, $r:literal, $c:literal, $width:literal, $registers:literal) => {
         /// # Safety
         /// As [`product`] with packed panels. Use the launch plan's exact views even on CPU.
-        #[clumsy_compute::kernel(launch = plan::<$ty, $m, $n, $width>, max_threads = $width, min_blocks = $blocks)]
+        #[clumsy_compute::kernel(launch = plan::<$ty, $m, $n, $width>, max_threads = $width, target_registers_per_thread = $registers)]
         pub unsafe fn $name(args: GemmArgs<$ty>) {
             const PANELS: Panels = panels::<$ty>($m, $n);
             const SIZE: usize = PANELS.elements();
@@ -137,9 +137,9 @@ fn preferred<T>(args: &GemmArgs<T>, gpu: Option<&Gpu>, p: Panels) -> bool {
 }
 
 macro_rules! tiles {
-    ($name:ident, $ty:ty; $($suffix:ident: $m:ident, $n:ident, $r:literal, $c:literal, $width:literal, $blocks:literal);+ $(;)?) => {
+    ($name:ident, $ty:ty; $($suffix:ident: $m:ident, $n:ident, $r:literal, $c:literal, $width:literal, $registers:literal);+ $(;)?) => {
         paste::paste! {
-            $(entry!([<clumsy_gemm_ $name $suffix>], $ty, $m, $n, $r, $c, $width, $blocks);)+
+            $(entry!([<clumsy_gemm_ $name $suffix>], $ty, $m, $n, $r, $c, $width, $registers);)+
 
             /// All packet variants of this mode share one image capability.
             #[cfg(clumsy_host)]
@@ -180,14 +180,16 @@ macro_rules! tiles {
 
 macro_rules! family {
     ($name:ident, $ty:ty $(, $edge:ident)?) => {
-        // In preference order: output dimensions, register reuse (M,N), threads, blocks.
+        // Output dimensions, register reuse (M,N), threads, register budget.
+        // The single-warp edge has a whole SM partition's share (512 per
+        // lane), not 512 addressable registers.
         tiles!($name, $ty;
-            _bt_128x128: TALL, TALL, 4, 4, 128, 2;
-            _128x64: TALL, LARGE, 4, 2, 128, 2;
-            _64x64: LARGE, LARGE, 2, 2, 128, 4;
-            _packed_32x32: SMALL, SMALL, 1, 1, 128, 4;
-            _32x16: SMALL, NARROW, 1, 1, 64, 4;
-            $($edge: NARROW, NARROW, 1, 1, 32, 4;)?
+            _bt_128x128: TALL, TALL, 4, 4, 128, 256;
+            _128x64: TALL, LARGE, 4, 2, 128, 256;
+            _64x64: LARGE, LARGE, 2, 2, 128, 128;
+            _packed_32x32: SMALL, SMALL, 1, 1, 128, 128;
+            _32x16: SMALL, NARROW, 1, 1, 64, 256;
+            $($edge: NARROW, NARROW, 1, 1, 32, 512;)?
         );
     };
 }

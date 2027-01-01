@@ -412,7 +412,7 @@ struct KernelOptions {
     selection: Option<syn::Ident>,
     cuda_requires: Option<syn::Meta>,
     max_threads: Option<syn::Expr>,
-    min_blocks: Option<syn::Expr>,
+    target_registers_per_thread: Option<syn::Expr>,
     shader_workgroup: Option<syn::Expr>,
     shader_exclude: Option<syn::LitStr>,
 }
@@ -475,11 +475,11 @@ impl Parse for KernelOptions {
                 if result.shader_exclude.replace(reason).is_some() {
                     return Err(syn::Error::new_spanned(key, "duplicate shader exclusion"));
                 }
-            } else if key == "max_threads" || key == "min_blocks" {
+            } else if key == "max_threads" || key == "target_registers_per_thread" {
                 let slot = if key == "max_threads" {
                     &mut result.max_threads
                 } else {
-                    &mut result.min_blocks
+                    &mut result.target_registers_per_thread
                 };
                 if slot.replace(input.parse()?).is_some() {
                     return Err(syn::Error::new_spanned(key, "duplicate launch bound"));
@@ -487,7 +487,7 @@ impl Parse for KernelOptions {
             } else {
                 return Err(syn::Error::new_spanned(
                     key,
-                    "expected entry, launch, admit, work, selection, cuda_requires, max_threads, min_blocks, shader_workgroup or shader_exclude",
+                    "expected entry, launch, admit, work, selection, cuda_requires, max_threads, target_registers_per_thread, shader_workgroup or shader_exclude",
                 ));
             }
             if !input.is_empty() {
@@ -497,8 +497,8 @@ impl Parse for KernelOptions {
         if result.work.is_some() && result.launch.is_none() {
             return Err(input.error("work requires a launch policy"));
         }
-        if result.min_blocks.is_some() && result.max_threads.is_none() {
-            return Err(input.error("min_blocks requires max_threads"));
+        if result.target_registers_per_thread.is_some() && result.max_threads.is_none() {
+            return Err(input.error("target_registers_per_thread requires max_threads"));
         }
         if result.shader_workgroup.is_some() && result.shader_exclude.is_some() {
             return Err(input.error("an excluded shader has no workgroup"));
@@ -540,9 +540,10 @@ impl Parse for KernelOptions {
 /// the launch policy, and the packet's shader argument form when it has one.
 /// Admission paths resolve in the annotated function's enclosing module.
 /// `max_threads = N` sets the entry's compile-time thread limit.
-/// Optional `min_blocks = M` requests resident blocks per SM (CUDA) or workgroups
-/// per scheduling unit (AMD). It is a compiler resource hint, not a residency guarantee.
-/// Both accept integer constant expressions and do not choose the launch geometry.
+/// With it, `target_registers_per_thread = R` targets R 32-bit registers per CUDA
+/// thread or vector registers per AMD lane (not scalar registers). This compiler
+/// hint guarantees neither residency nor spill-free code. Omit it for high-pressure
+/// entries. Both take positive integer constant expressions, not launch geometry.
 /// Bounded GPU entries require `asm_experimental_arch`; on AMD use the amdgpu plugin.
 /// `selection = clumsy_operation_dtype` gates device bodies with `kernel-operation`
 /// and `dtype-dtype` Cargo features (underscores become hyphens). Each selector
@@ -778,38 +779,31 @@ fn expand(function: ItemFn, options: KernelOptions) -> syn::Result<Tokens> {
     };
     gpu.sig.abi = Some(parse_quote!(extern "ptx-kernel"));
     gpu.attrs.push(parse_quote!(#[unsafe(no_mangle)]));
+    if let Some(max) = &options.max_threads {
+        // Both native backends consume the same intent. Only the lowering knows
+        // the target's register file and allocation granularity.
+        let mut marker = "// LAUNCH_BOUNDS: max_threads={threads}".to_owned();
+        let registers = options.target_registers_per_thread.as_ref().map(|target| {
+            marker.push_str(" target_registers_per_thread={registers}");
+            quote!(registers = const {
+                let n = #target;
+                assert!(n > 0 && (n as u128) <= u32::MAX as u128, "target_registers_per_thread must be a positive u32");
+                n
+            },)
+        });
+        gpu.block.stmts.insert(
+            0,
+            parse_quote!(unsafe {
+                ::core::arch::asm!(#marker,
+                    threads = const { let n = #max; assert!(n > 0 && (n as u128) <= 1024); n },
+                    #registers options(nomem, nostack, preserves_flags));
+            }),
+        );
+    }
     let mut amd = gpu.clone();
     amd.sig.abi = Some(parse_quote!(extern "gpu-kernel"));
     if let Some(predicate) = &options.cuda_requires {
         gpu.attrs.push(parse_quote!(#[#predicate]));
-    }
-    if let Some(max) = &options.max_threads {
-        for (entry, prefix, suffix) in [
-            (
-                &mut gpu,
-                "// LAUNCH_BOUNDS: maxntid={threads},1,1",
-                " minnctapersm={minimum}",
-            ),
-            (
-                &mut amd,
-                "// LAUNCH_BOUNDS: max_threads={threads}",
-                " min_blocks={minimum}",
-            ),
-        ] {
-            let mut marker = prefix.to_owned();
-            let minimum = options.min_blocks.as_ref().map(|min| {
-                marker.push_str(suffix);
-                quote!(minimum = const { let n = #min; assert!(n > 0 && (n as u128) <= u32::MAX as u128); n },)
-            });
-            entry.block.stmts.insert(
-                0,
-                parse_quote!(unsafe {
-                    ::core::arch::asm!(#marker,
-                    threads = const { let n = #max; assert!(n > 0 && (n as u128) <= 1024); n },
-                    #minimum options(nomem, nostack, preserves_flags));
-                }),
-            );
-        }
     }
     Ok(quote! {
         #entry
@@ -942,9 +936,10 @@ mod tests {
             "admit=a,admit=b",
             "entry=(),entry=Role",
             "work=T,work=T",
-            "min_blocks=2",
+            "max_threads=128,min_blocks=2",
+            "target_registers_per_thread=128",
             "max_threads=1,max_threads=2",
-            "max_threads=128,min_blocks=2,min_blocks=1",
+            "max_threads=128,target_registers_per_thread=128,target_registers_per_thread=64",
         ] {
             assert!(syn::parse_str::<KernelOptions>(attributes).is_err(), "{attributes}");
         }
@@ -976,9 +971,12 @@ mod tests {
 
     #[test]
     fn launch_bounds_are_emitted_only_in_device_entries() {
-        for (args, has_minimum) in [
+        for (args, has_target) in [
             ("max_threads=128", false),
-            ("launch=plan,max_threads=cfg::THREADS,min_blocks=2", true),
+            (
+                "launch=plan,max_threads=cfg::THREADS,target_registers_per_thread=cfg::REGS",
+                true,
+            ),
         ] {
             let text = expand(
                 parse_quote! {unsafe fn k(x: Args) { run(x); }},
@@ -988,10 +986,10 @@ mod tests {
             .to_string();
             let (cuda, rest) = text.split_once("extern \"gpu-kernel\"").unwrap();
             let (amd, cpu) = rest.split_once("extern \"C\"").unwrap();
-            assert!(cuda.contains("LAUNCH_BOUNDS: maxntid={threads},1,1"));
-            assert!(amd.contains("LAUNCH_BOUNDS: max_threads={threads}"));
-            assert_eq!(cuda.contains("minnctapersm={minimum}"), has_minimum);
-            assert_eq!(amd.contains("min_blocks={minimum}"), has_minimum);
+            for entry in [cuda, amd] {
+                assert!(entry.contains("LAUNCH_BOUNDS: max_threads={threads}"));
+                assert_eq!(entry.contains("target_registers_per_thread={registers}"), has_target);
+            }
             assert!(!cpu.contains("LAUNCH_BOUNDS"));
         }
     }
@@ -1111,7 +1109,7 @@ mod tests {
     #[test]
     fn spirv_keeps_original_arguments_without_host_policy_or_native_launch_assembly() {
         let options = syn::parse_str(
-            "launch=crate::host_plan,work=crate::HostWork,max_threads=128,min_blocks=2,selection=clumsy_copy_u32",
+            "launch=crate::host_plan,work=crate::HostWork,max_threads=128,target_registers_per_thread=128,selection=clumsy_copy_u32",
         )
         .unwrap();
         let text = expand(

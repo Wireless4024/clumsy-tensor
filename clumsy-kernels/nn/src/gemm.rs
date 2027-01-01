@@ -89,13 +89,16 @@ const B_PACK: usize = if cfg!(clumsy_hip) { 2 } else { 4 };
 type Alu = Registers<Fma<f32, 2, 16, B_PACK>, 8, { 4 / B_PACK }>;
 type SmallAlu = Registers<Fma<f32, 2, 16, 2>, 4, 1>;
 const WORKGROUP_SIZE: usize = 128;
-// Four 128-thread blocks share 65,536 registers on CUDA: 128 per lane.
-#[cfg(any(clumsy_cuda, clumsy_hip))]
-const MIN_BLOCKS: usize = 4;
-// On gfx12 wave32 each block contributes one wave per SIMD in WGP mode.
-// Ask for 12 to budget at most 128 VGPRs. LDS can limit actual residency.
-#[cfg(any(clumsy_cuda, clumsy_hip))]
-const BOUNDED_BLOCKS: usize = if cfg!(clumsy_gfx12_wave32_wmma) { 12 } else { MIN_BLOCKS };
+// Wide tiles keep 128 FP32 accumulators live before operands. These
+// register shares leave room for 256 lanes on SM89 and gfx1201 wave32.
+#[cfg(any(
+    clumsy_cuda_cap = "mma_m16n8k16_bf16_f32",
+    clumsy_cuda_cap = "mma_m16n8k16_f16_f32",
+    clumsy_cuda_cap = "mma_m16n8k32_fp8_f32",
+    clumsy_cuda_cap = "mma_m16n8k32_fp8_f16",
+    clumsy_gfx12_wave32_wmma
+))]
+const WIDE_REGISTERS: usize = if cfg!(clumsy_hip) { 768 } else { 256 };
 #[cfg(clumsy_host)]
 const MIN_TILES: u64 = 64;
 
@@ -1112,14 +1115,15 @@ fn b_panel_start<const ROWS: usize, const STEP: usize, const DEPTH: usize>() -> 
 // Bind the launch geometry, panel storage and worker to the same constants.
 macro_rules! tile_kernel {
     ($name:ident, $packet:ty, $tile:ty, $sum:ty; $rows:ident, $cols:ident, $width:expr, full = $full:literal
-        $(, launch = $plan:ident, blocks = $blocks:expr)? $(, shader = $items:expr)?) => {
+        $(, launch = $plan:ident, registers = $registers:expr)? $(, shader = $items:expr)?) => {
         /// Fixed output tile with a single final store.
         /// # Safety
         /// As [`product`], including the packet's bias, if present. Use the selected entry
         /// and, on devices, its launch plan or shader admission. Unmasked
         /// entries require complete tiles and aligned packets even on CPU.
         #[clumsy_compute::kernel(
-            $(launch = $plan::<$packet, $rows, $cols, { $width }>, max_threads = $width, min_blocks = $blocks,)?
+            $(launch = $plan::<$packet, $rows, $cols, { $width }>, max_threads = $width,
+              target_registers_per_thread = $registers,)?
             $(admit = admit_tile::<<$packet as Packet>::Input, <$packet as Packet>::Output, $rows, $cols, { $items }>, shader_workgroup = [$items as u32, 1, 1],)?
         )]
         pub unsafe fn $name(packet: $packet) {
@@ -1147,23 +1151,23 @@ macro_rules! tile_kernel {
 }
 
 tile_kernel!(clumsy_gemm_f32_32x32, GemmArgs<f32>, SmallAlu, f32;
-    SMALL, SMALL, WORKGROUP_SIZE, full = false, launch = plan_square, blocks = BOUNDED_BLOCKS, shader = WORKGROUP_SIZE);
+    SMALL, SMALL, WORKGROUP_SIZE, full = false, launch = plan_square, registers = 128, shader = WORKGROUP_SIZE);
 tile_kernel!(clumsy_gemm_f32_64x64, GemmArgs<f32>, Alu, f32;
-    LARGE, LARGE, WORKGROUP_SIZE, full = false, launch = plan_square, blocks = BOUNDED_BLOCKS, shader = WORKGROUP_SIZE);
+    LARGE, LARGE, WORKGROUP_SIZE, full = false, launch = plan_square, registers = 128, shader = WORKGROUP_SIZE);
 
 #[cfg(not(clumsy_spirv))]
 const NARROW: usize = 16;
 #[cfg(not(clumsy_spirv))]
 tile_kernel!(clumsy_gemm_f64_16x16, GemmArgs<f64>, Registers<Fma<f64, 2, 8, 2>, 1, 1>, f64;
-    NARROW, NARROW, WORKGROUP_SIZE, full = false, launch = plan_square, blocks = BOUNDED_BLOCKS);
+    NARROW, NARROW, WORKGROUP_SIZE, full = false, launch = plan_square, registers = 128);
 
 #[cfg(not(clumsy_spirv))]
 tile_kernel!(clumsy_gemm_f64_32x32, GemmArgs<f64>, Registers<Fma<f64, 2, 16, 2>, 4, 1>, f64;
-    SMALL, SMALL, WORKGROUP_SIZE, full = false, launch = plan_square, blocks = BOUNDED_BLOCKS);
+    SMALL, SMALL, WORKGROUP_SIZE, full = false, launch = plan_square, registers = 128);
 
 #[cfg(any(clumsy_host, clumsy_cuda_cap = "mma_m16n8k8_tf32"))]
 tile_kernel!(clumsy_gemm_tf32_32x32, GemmArgs<f32>, Registers<clumsy_compute::nn::tile::mma::Mma<f32>, 1, 1>, f32;
-    SMALL, SMALL, WORKGROUP_SIZE, full = false, launch = plan_matrix, blocks = BOUNDED_BLOCKS);
+    SMALL, SMALL, WORKGROUP_SIZE, full = false, launch = plan_matrix, registers = 128);
 
 #[cfg(not(clumsy_spirv))]
 cfg_if::cfg_if! {
@@ -1175,7 +1179,7 @@ cfg_if::cfg_if! {
 }
 #[cfg(not(clumsy_spirv))]
 tile_kernel!(clumsy_gemm_f16_acc16_32x32, GemmArgs<F16>, Registers<F16AccStep, 1, 1>, F16;
-    SMALL, SMALL, WORKGROUP_SIZE, full = false, launch = plan_matrix, blocks = BOUNDED_BLOCKS);
+    SMALL, SMALL, WORKGROUP_SIZE, full = false, launch = plan_matrix, registers = 128);
 
 // The same capability selects the register step and admits the wide export.
 #[cfg(not(clumsy_spirv))]
@@ -1185,22 +1189,22 @@ macro_rules! half_kernels {
             cfg_if::cfg_if! {
                 if #[cfg(any(clumsy_host, clumsy_cuda_cap = $cuda, clumsy_gfx12_wave32_wmma))] {
                     pub(crate) type [<$ty Step>] = clumsy_compute::nn::tile::mma::Mma<$ty>;
-                    // Eight 64×64 units keep 128 accumulators per lane before operands.
-                    // Allow a single resident block and omit this tile on widening images.
                     $(tile_kernel!([<clumsy_gemm_ $name _128x256>], $packet, Registers<[<$ty Step>], 4, 4>, f32;
-                        TALL, WIDE, 256, full = true, launch = plan_matrix, blocks = 1);)+
+                        TALL, WIDE, 256, full = true, launch = plan_matrix, registers = WIDE_REGISTERS);)+
                 } else {
                     // Same 16×16 output and 32 lanes, advancing K by one.
                     pub(crate) type [<$ty Step>] = Fma<f32, 16, 2, 8, $ty>;
                 }
             }
             $(tile_kernel!([<clumsy_gemm_ $name _32x32>], $packet, Registers<[<$ty Step>], 1, 1>, f32;
-                SMALL, SMALL, WORKGROUP_SIZE, full = false, launch = plan_matrix, blocks = BOUNDED_BLOCKS);
-            // The masked 64×64 half tiles spill to scratch under the tighter gfx12 bound.
+                SMALL, SMALL, WORKGROUP_SIZE, full = false, launch = plan_matrix, registers = 128);
+            // Masked 64×64 tiles use up to 135 VGPRs on gfx1201. Allow a full
+            // 144-register allocation there; a 128 target spills to scratch.
             tile_kernel!([<clumsy_gemm_ $name _64x64>], $packet, Registers<[<$ty Step>], 2, 2>, f32;
-                LARGE, LARGE, WORKGROUP_SIZE, full = false, launch = plan_matrix, blocks = MIN_BLOCKS);
+                LARGE, LARGE, WORKGROUP_SIZE, full = false, launch = plan_matrix,
+                registers = if cfg!(clumsy_hip) { 144 } else { 128 });
             tile_kernel!([<clumsy_gemm_ $name _128x64>], $packet, Registers<[<$ty Step>], 4, 2>, f32;
-                TALL, LARGE, WORKGROUP_SIZE, full = true, launch = plan_matrix, blocks = BOUNDED_BLOCKS);
+                TALL, LARGE, WORKGROUP_SIZE, full = true, launch = plan_matrix, registers = 128);
 
             #[cfg(clumsy_host)]
             impl HalfTile {

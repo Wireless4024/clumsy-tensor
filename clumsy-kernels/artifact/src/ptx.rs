@@ -21,8 +21,8 @@ impl<'a> PtxModule<'a> {
         if text.strip_suffix('\0').unwrap_or(text).contains('\0') {
             return Err("PTX contains an interior NUL".into());
         }
-        let text = prepare_launch_bounds(text)?;
-        let header = PtxHeader::parse(text.strip_suffix('\0').unwrap_or(&text))?;
+        let header = PtxHeader::parse(text.strip_suffix('\0').unwrap_or(text))?;
+        let text = prepare_launch_bounds(text, header.target())?;
         Ok(Self { text, header })
     }
 
@@ -191,8 +191,9 @@ mod tests {
 
     #[test]
     fn construction_prepares_bounds_and_preserves_the_driver_terminator() {
-        let source =
-            format!("{HEADER}.entry k(.param .u32 x) {{\n// LAUNCH_BOUNDS: maxntid=256,1,1 minnctapersm=2\nret; }}\0");
+        let source = format!(
+            "{HEADER}.entry k(.param .u32 x) {{\n// LAUNCH_BOUNDS: max_threads=256 target_registers_per_thread=128\nret; }}\0"
+        );
         let module = PtxModule::parse(&source).unwrap();
         assert!(module.source().contains(".maxntid 256, 1, 1\n.minnctapersm 2\n{"));
         assert!(!module.source().contains("LAUNCH_BOUNDS:"));
@@ -205,7 +206,7 @@ mod tests {
         ));
         assert!(PtxModule::parse(&format!("{HEADER}\0\0")).is_err());
         assert!(PtxModule::parse(&format!("{HEADER}\0ret;")).is_err());
-        assert!(PtxModule::parse(&format!("{HEADER}// LAUNCH_BOUNDS: maxntid=1,1,1")).is_err());
+        assert!(PtxModule::parse(&format!("{HEADER}// LAUNCH_BOUNDS: max_threads=1")).is_err());
     }
 
     #[test]

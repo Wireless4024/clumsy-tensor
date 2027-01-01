@@ -890,7 +890,7 @@ impl Packet for PartialArgs {
 }
 
 tile_kernel!(clumsy_gemm_bf16_f32_parts, PartialArgs, Registers<BF16Step, 1, 1>, f32;
-    SMALL, SMALL, WORKGROUP_SIZE, full = false, launch = plan_matrix, blocks = BOUNDED_BLOCKS);
+    SMALL, SMALL, WORKGROUP_SIZE, full = false, launch = plan_matrix, registers = 128);
 
 #[cfg(any(clumsy_host, clumsy_gfx12_wave32_wmma))]
 const WAVE: Panels = Panels {
@@ -1037,7 +1037,7 @@ fn plan_edges(
 /// Use the plan for these exact views. Even on CPU, meet [`product`]'s
 /// `PACKED` contract with 16-byte aligned origins and A rows, and a
 /// 4-byte aligned B pitch along either contiguous axis.
-#[clumsy_compute::kernel(launch = plan_edges, max_threads = WORKGROUP_SIZE, min_blocks = BOUNDED_BLOCKS)]
+#[clumsy_compute::kernel(launch = plan_edges, max_threads = WORKGROUP_SIZE, target_registers_per_thread = 128)]
 pub unsafe fn clumsy_gemm_bf16_f32_edge_parts(a: PartialArgs) {
     // SAFETY: only the order of the staged panel changes, not the K steps.
     unsafe {
@@ -1090,7 +1090,7 @@ fn plan_packed_parts<const BT_ONLY: bool>(
 /// Meet [`product`]'s `PACKED` contract and use the launch plan for these
 /// exact addresses. Even on CPU, each partition must cover complete K panels.
 /// For row-major B, use an even N and pitch; other inputs need 16-byte rows.
-#[clumsy_compute::kernel(launch = plan_packed_parts::<false>, max_threads = WORKGROUP_SIZE, min_blocks = BOUNDED_BLOCKS)]
+#[clumsy_compute::kernel(launch = plan_packed_parts::<false>, max_threads = WORKGROUP_SIZE, target_registers_per_thread = 128)]
 pub unsafe fn clumsy_gemm_bf16_f32_packed_parts(a: PartialArgs) {
     // SAFETY: the plan checks the contiguous axis and packet alignment.
     // All A slots precede all B slots in the aligned allocation.
@@ -1116,7 +1116,7 @@ macro_rules! bt_parts {
         /// Use the plan for these exact views with 16-byte aligned origins and A
         /// rows. Even pitches require whole K panels per partition. Odd pitches
         /// require [`ODD_BT`] and 32×32 tiles and allow a short final panel.
-        #[clumsy_compute::kernel(launch = plan_packed_parts::<true>, max_threads = WORKGROUP_SIZE, min_blocks = BOUNDED_BLOCKS)]
+        #[clumsy_compute::kernel(launch = plan_packed_parts::<true>, max_threads = WORKGROUP_SIZE, target_registers_per_thread = 128)]
         pub unsafe fn $name(a: PartialArgs) {
             // SAFETY: only a whole, word-aligned partition can pair column tiles.
             unsafe {

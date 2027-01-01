@@ -342,7 +342,7 @@ macro_rules! arithmetic {
 }
 
 macro_rules! entry {
-    ($name:ident, $ty:ty, $acc:ident, $packed:meta; $m:expr, $n:expr, bt_only = $bt:literal, $blocks:expr) => {
+    ($name:ident, $ty:ty, $acc:ident, $packed:meta; $m:expr, $n:expr, bt_only = $bt:literal, $registers:expr) => {
         /// Round and saturate only the final result to FP8.
         /// # Safety
         /// As for [`product`]. Use the selected entry and its plan with the
@@ -350,7 +350,7 @@ macro_rules! entry {
         /// single product with aligned packet views and complete K and N
         /// panels, even on CPU. BT-only entries require unit K stride in B.
         /// The 32×64 entry masks one tile row; larger tiles require full rows.
-        #[clumsy_compute::kernel(launch = plan::<$ty, $acc, $m, $n, $bt>, max_threads = layout::<$acc>($m, $n, !cfg!(clumsy_hip), $bt).width, min_blocks = $blocks)]
+        #[clumsy_compute::kernel(launch = plan::<$ty, $acc, $m, $n, $bt>, max_threads = layout::<$acc>($m, $n, !cfg!(clumsy_hip), $bt).width, target_registers_per_thread = $registers)]
         pub unsafe fn $name(args: GemmArgs<$ty>) {
             // Keep the register transpose out of the whole reduction, not
             // just out of the hot arm of a branch in each panel copy.
@@ -401,7 +401,15 @@ macro_rules! scaled_entry {
         #[clumsy_compute::kernel($(entry = $entry,)? admit = scaled::admit::<$ty, $out, $side, $bt>,
             launch = scaled::plan::<$ty, $out, $side, $bt>,
             max_threads = scaled::layout($side, $bt, cfg!(clumsy_hip)).width,
-            min_blocks = super::MIN_BLOCKS,
+            // A 128 target slows 64×64 BT on gfx1201 even without spills.
+            // Keep it on CUDA to avoid a second pass over the grid.
+            target_registers_per_thread = if $side == TALL {
+                192
+            } else if cfg!(clumsy_hip) && $side == super::LARGE {
+                256
+            } else {
+                128
+            },
             shader_exclude = "Scaled FP8 requires the native or CPU matrix adapter")]
         pub unsafe fn $name(args: ScaledFp8Args<$ty, $out>) {
             let mut gemm = args.gemm;
@@ -450,7 +458,7 @@ macro_rules! scaled_entries {
             /// or native plan: one product, at most 64 rows, full packed K32 and N16.
             #[clumsy_compute::kernel(admit = scaled::admit::<$ty, $out, { direct::SIDE }, true>,
                 launch = scaled::plan::<$ty, $out, { direct::SIDE }, true>,
-                max_threads = direct::WIDTH, min_blocks = super::BOUNDED_BLOCKS)]
+                max_threads = direct::WIDTH, target_registers_per_thread = 512)]
             pub unsafe fn [<$name _bt_16x16>](args: ScaledFp8Args<$ty, $out>) {
                 type Step = clumsy_compute::nn::tile::mma::Mma<$ty, f32>;
                 unsafe {
@@ -494,14 +502,13 @@ macro_rules! entries {
                 scaled_entries!([<clumsy_gemm_scaled_ $format _f16>], $ty, F16, $packed);
                 scaled_entries!([<clumsy_gemm_scaled_ $format _bf16>], $ty, clumsy_compute::BF16, $packed);
             )?
-            entry!([<$base _32x32>], $ty, $acc, $packed; SMALL, SMALL, bt_only = false,
-                if cfg!($packed) { super::BOUNDED_BLOCKS } else { super::MIN_BLOCKS });
+            entry!([<$base _32x32>], $ty, $acc, $packed; SMALL, SMALL, bt_only = false, 128);
             #[cfg(any(clumsy_host, all(clumsy_hip, $packed)))]
             /// One row tile with packed row-major A and B.
             /// # Safety
             /// The unbatched inputs and dense output must satisfy [`product`]'s
             /// storage contract and the short-row plan, including complete K and N panels.
-            #[clumsy_compute::kernel(launch = short::plan::<$ty>, max_threads = WORKGROUP_SIZE, min_blocks = super::BOUNDED_BLOCKS)]
+            #[clumsy_compute::kernel(launch = short::plan::<$ty>, max_threads = WORKGROUP_SIZE, target_registers_per_thread = 128)]
             pub unsafe fn [<$base _nn_32x32>](args: GemmArgs<$ty>) {
                 type Step = clumsy_compute::nn::tile::mma::Mma<$ty, $acc>;
                 unsafe { short::run::<$ty, $acc, Registers<Step, 1, 1>>(args) };
@@ -511,7 +518,7 @@ macro_rules! entries {
             /// # Safety
             /// Follow [`product`]'s storage contract and the direct plan: at most
             /// 32 rows, one unbatched product, full aligned K32 and N16 panels.
-            #[clumsy_compute::kernel(launch = direct::plan::<$ty>, max_threads = direct::WIDTH, min_blocks = super::BOUNDED_BLOCKS)]
+            #[clumsy_compute::kernel(launch = direct::plan::<$ty>, max_threads = direct::WIDTH, target_registers_per_thread = 512)]
             pub unsafe fn [<$base _bt_16x16>](args: GemmArgs<$ty>) {
                 type Step = clumsy_compute::nn::tile::mma::Mma<$ty, $acc>;
                 unsafe {
@@ -521,25 +528,25 @@ macro_rules! entries {
                 }
             }
             #[cfg(any(clumsy_host, all(clumsy_cuda, $packed)))]
-            entry!([<$base _bt_32x64>], $ty, $acc, all(); SMALL, LARGE, bt_only = true, super::BOUNDED_BLOCKS);
+            entry!([<$base _bt_32x64>], $ty, $acc, all(); SMALL, LARGE, bt_only = true, 128);
             #[cfg(any(clumsy_host, $packed))]
-            entry!([<$base _bt_64x64>], $ty, $acc, all(); LARGE, LARGE, bt_only = true, super::BOUNDED_BLOCKS);
+            entry!([<$base _bt_64x64>], $ty, $acc, all(); LARGE, LARGE, bt_only = true, 128);
             #[cfg(any(clumsy_host, all(clumsy_cuda, $packed)))]
             // Three 12 KiB slots already limit SM89 to two groups. A
-            // four-group register bound spills the panel addresses instead.
-            entry!([<$base _bt_128x64>], $ty, $acc, all(); TALL, LARGE, bt_only = true, 2);
+            // 128-register target spills the panel addresses instead.
+            entry!([<$base _bt_128x64>], $ty, $acc, all(); TALL, LARGE, bt_only = true, 256);
             #[cfg(any(clumsy_host, $packed))]
-            entry!([<$base _64x64>], $ty, $acc, all(); LARGE, LARGE, bt_only = false, super::BOUNDED_BLOCKS);
+            entry!([<$base _64x64>], $ty, $acc, all(); LARGE, LARGE, bt_only = false, 128);
             #[cfg(any(clumsy_host, $packed))]
-            entry!([<$base _128x64>], $ty, $acc, all(); TALL, LARGE, bt_only = false, super::BOUNDED_BLOCKS);
+            entry!([<$base _128x64>], $ty, $acc, all(); TALL, LARGE, bt_only = false, 128);
             // With CUDA half sums the existing 128×64 and 64×64 tiles
             // cover both B layouts without a separate wide square.
             #[cfg(any(clumsy_host, all($packed, $square)))]
             entry!([<$base _bt_128x128>], $ty, $acc, all(); TALL, TALL, bt_only = false,
-                if cfg!(clumsy_hip) { super::BOUNDED_BLOCKS / 2 } else { 2 });
+                if cfg!(clumsy_hip) { 128 } else { 256 });
             #[cfg(any(clumsy_host, $packed))]
             entry!([<$base _256x128>], $ty, $acc, all(); WIDE, TALL, bt_only = false,
-                if size_of::<$acc>() == 2 { 2 } else { 1 });
+                if size_of::<$acc>() == 2 { 128 } else { super::WIDE_REGISTERS });
 
             #[cfg(clumsy_host)]
             fn [<$base _tiles>](args: &GemmArgs<$ty>, gpu: &super::Gpu, t: Fp8Tiles)

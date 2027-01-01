@@ -152,7 +152,8 @@ macro_rules! direct {
         paste::paste! {
             /// # Safety
             /// As [`product`] with packed panels and the exact views admitted by the plan.
-            #[clumsy_compute::kernel(launch = square::<$packet, SMALL, $bt_only>, max_threads = WORKGROUP_SIZE, min_blocks = BOUNDED_BLOCKS)]
+            #[clumsy_compute::kernel(launch = square::<$packet, SMALL, $bt_only>, max_threads = WORKGROUP_SIZE,
+                target_registers_per_thread = 128)]
             pub unsafe fn [<clumsy_gemm_ $name _packed_32x32>](a: $packet) {
                 // SAFETY: the plan checks alignment and the unit stride in copy order.
                 unsafe { run!(a, $ty, SMALL, bt_only = $bt_only); }
@@ -160,7 +161,8 @@ macro_rules! direct {
 
             /// # Safety
             /// As [`product`] with packed panels and the exact views admitted by the plan.
-            #[clumsy_compute::kernel(launch = square::<$packet, LARGE, $bt_only>, max_threads = WORKGROUP_SIZE, min_blocks = 3)]
+            #[clumsy_compute::kernel(launch = square::<$packet, LARGE, $bt_only>, max_threads = WORKGROUP_SIZE,
+                target_registers_per_thread = if cfg!(clumsy_hip) { 512 } else { 168 })]
             pub unsafe fn [<clumsy_gemm_ $name _packed_64x64>](a: $packet) {
                 // SAFETY: the plan checks alignment and the unit stride in copy order.
                 unsafe { run!(a, $ty, LARGE, bt_only = $bt_only); }
@@ -168,7 +170,10 @@ macro_rules! direct {
 
             /// # Safety
             /// As [`product`] with complete 128×128 tiles and packed K-major B.
-            #[clumsy_compute::kernel(launch = square::<$packet, TALL, $bt_only>, max_threads = WORKGROUP_SIZE, min_blocks = 2)]
+            // Like 128×256 on 256 threads, this tile needs 128 accumulators
+            // per thread before operands.
+            #[clumsy_compute::kernel(launch = square::<$packet, TALL, $bt_only>, max_threads = WORKGROUP_SIZE,
+                target_registers_per_thread = WIDE_REGISTERS)]
             pub unsafe fn [<clumsy_gemm_ $name _bt_128x128>](a: $packet) {
                 // SAFETY: the plan admits only whole, packet-aligned inputs.
                 unsafe { run!(a, $ty, TALL, TALL, true, Identity::default()); }
