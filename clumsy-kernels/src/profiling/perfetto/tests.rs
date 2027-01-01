@@ -79,6 +79,14 @@ fn final_batch_reaches_memory_file_and_json_even_without_summary_capacity() {
     }
     drop(reporter);
     drop(probe);
+
+    // A gang member can stop mid-character after writing complete spans.
+    let mut interrupted = fs::read(&json).unwrap();
+    interrupted.extend_from_slice(b"{\"name\":\"\xc3");
+    fs::write(dir.join("member.jsonl"), interrupted).unwrap();
+    let err = Recording::read(&dir).err().unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("member.jsonl:3:"), "{err}");
     fs::remove_dir_all(dir).unwrap();
 }
 

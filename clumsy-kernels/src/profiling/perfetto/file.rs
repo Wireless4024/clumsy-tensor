@@ -68,10 +68,12 @@ impl Recording {
 fn read_process(path: &Path) -> io::Result<Process> {
     let mut spans = Vec::new();
     for (i, line) in BufReader::new(File::open(path)?).lines().enumerate() {
-        let line = line?;
+        let at_line =
+            |kind, e: &dyn std::fmt::Display| io::Error::new(kind, format!("{}:{}: {e}", path.display(), i + 1));
+        let line = line.map_err(|e| at_line(e.kind(), &e))?;
         let span = serde_json::from_str::<Span>(&line)
             .and_then(Span::into_record)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}:{}: {e}", path.display(), i + 1)))?;
+            .map_err(|e| at_line(io::ErrorKind::InvalidData, &e))?;
         spans.push(span);
     }
     Ok(Process::new(
