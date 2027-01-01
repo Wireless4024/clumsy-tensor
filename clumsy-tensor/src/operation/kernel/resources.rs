@@ -50,19 +50,35 @@ impl Extent {
             bytes: view.bytes(),
         })
     }
+    fn fits(self, bits: u32) -> bool {
+        self.origin.checked_add(self.bytes).is_some_and(|end| end < 1 << bits)
+    }
     fn stand_in(self, resource: usize, bits: u32) -> Result<usize> {
-        let limit = 1u64 << bits;
-        let end = self.origin.checked_add(self.bytes).map(|end| end as u64);
         ensure!(
-            end.is_some_and(|end| end < limit),
+            self.fits(bits),
             "dynamic kernel resource ends at or past 2^{bits} bytes"
         );
+        let limit = 1u64 << bits;
         let base = (resource as u64 + 1)
             .checked_mul(limit)
             .and_then(|slot| slot.checked_add(self.origin as u64))
             .and_then(|base| usize::try_from(base).ok());
         base.context("dynamic kernel binds too many resources")
     }
+}
+
+/// A planned family needs room for the physical input ranges, not just the
+/// logical views. Return the largest fresh binding its stand-ins can encode.
+#[cfg(feature = "ggml")]
+pub(crate) fn binding_limit(inputs: &[&Tensor], fresh: usize) -> Result<Option<usize>> {
+    let bits = slot_bits(inputs.len() + fresh);
+    for input in inputs {
+        let allocation = input.storage().read_encoded()?;
+        if !Extent::of(&allocation)?.fits(bits) {
+            return Ok(None);
+        }
+    }
+    Ok(Some((1 << bits) - 1))
 }
 
 /// The resource a stand-in address names and the byte offset inside it.

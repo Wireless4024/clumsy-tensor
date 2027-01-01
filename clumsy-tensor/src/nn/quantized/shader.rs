@@ -17,6 +17,7 @@ use crate::operation::kernel::{
     Input,
     Output,
     Scratch,
+    binding_limit,
 };
 use crate::{
     BF16,
@@ -69,7 +70,6 @@ pub(super) fn prepare(
     if lhs.storage().try_num_bytes()? > i32::MAX as usize
         || weight_bytes > i32::MAX as usize
         || format.values_for_bytes(weight_bytes)? > u32::MAX as usize
-        || prepared.output_layout().numel() > i32::MAX as usize / lhs.dtype().size_in_bytes()
         || lhs
             .layout()
             .strides()
@@ -103,10 +103,20 @@ fn plan<T: TensorElement>(
         .with_metadata(null());
     let axes = prepared.metadata();
     let format = rhs.quantization().expect("encoded RHS");
-    let Some(product) = PackedProduct::prepare_shader(format, rhs.dtype(), &args, axes)? else {
+    let (table, out) = if axes.is_empty() { (0, 2) } else { (2, 3) };
+    // The optional axis table, output and pack are fresh. Both passes bind
+    // all resources, including the destination the pack does not yet use.
+    let fresh = 2 + usize::from(!axes.is_empty());
+    let Some(limit) = binding_limit(&[lhs, rhs], fresh)? else {
         return Ok(None);
     };
-    let (table, out) = if axes.is_empty() { (0, 2) } else { (2, 3) };
+    let limit = limit.min(i32::MAX as usize);
+    if size_of_val(axes) > limit || prepared.output_layout().numel() > limit / size_of::<T>() {
+        return Ok(None);
+    }
+    let Some(product) = PackedProduct::prepare_shader(format, rhs.dtype(), &args, axes, limit)? else {
+        return Ok(None);
+    };
     // Only the provider knows which archive it will load and how much
     // workgroup storage the device granted for the selected records.
     for (stage, (entry, packet)) in product.stages(&args, null_mut()).enumerate() {

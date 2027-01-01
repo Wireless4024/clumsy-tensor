@@ -45,6 +45,8 @@ pub use prepared::{
     DeviceTiming,
     Prepared,
 };
+#[cfg(all(feature = "dynamic", feature = "ggml"))]
+pub(crate) use resources::binding_limit;
 #[cfg(feature = "dynamic")]
 pub(crate) use resources::{
     launch_family,
