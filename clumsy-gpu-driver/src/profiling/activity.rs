@@ -231,7 +231,7 @@ impl Collector {
         }
         // Drains wait only for the caller's streams. Even with no new
         // submissions, another thread's last probe may predate our execution.
-        let clock = self.sample(provider, parent);
+        let clock = self.sample(provider, parent, None);
         self.report();
         drop(_flush);
         if counters_requested() {
@@ -239,7 +239,7 @@ impl Collector {
         }
     }
 
-    fn sample(&self, provider: &Provider, parent: SpanContext) -> Option<Clock> {
+    fn sample(&self, provider: &Provider, parent: SpanContext, device: Option<counters::Target>) -> Option<Clock> {
         let Some(pair) = (0..3)
             .filter_map(|_| Pair::read(provider.timestamp))
             .min_by_key(|p| p.after - p.before)
@@ -252,9 +252,13 @@ impl Collector {
             offset: pair.offset(),
             at: Instant::now(),
         };
-        drop(Span::root(record::CLOCK, parent).with_properties(|| {
+        let span = Span::root(record::CLOCK, parent);
+        let span = match device {
+            Some(target) => span.with_properties(|| target.properties()),
+            None => span.with_property(|| (record::PROVIDER, self.name)),
+        };
+        drop(span.with_properties(|| {
             [
-                (record::PROVIDER, self.name.to_owned()),
                 (record::CLOCK_ID, clock.id.to_string()),
                 ("gpu.before_unix_ns", pair.before.to_string()),
                 ("gpu.timestamp_ns", pair.timestamp.to_string()),
@@ -374,7 +378,7 @@ pub(super) fn prepare(backend: Backend, queue: GpuTraceQueue, operation: &'stati
     }
     let clock = previous
         .filter(|clock| clock.at.elapsed() < Duration::from_secs(1))
-        .or_else(|| collector.sample(provider, parent));
+        .or_else(|| collector.sample(provider, parent, None));
     if counters_requested() {
         counters::prepare(collector, queue.device, parent, clock);
     }

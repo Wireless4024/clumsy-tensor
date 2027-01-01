@@ -58,7 +58,7 @@ pub(super) struct Device {
 }
 
 #[derive(Clone, Copy)]
-struct Target {
+pub(super) struct Target {
     backend: Backend,
     ordinal: usize,
     card: Option<[u8; 16]>,
@@ -298,10 +298,7 @@ impl Target {
             if let Some(request) = &request {
                 session.clock = request.clock.or(session.clock);
             } else if session.clock.is_none_or(|c| c.at.elapsed() >= Duration::from_secs(1)) {
-                let collector = collector(self.backend);
-                if let Some(Ok(provider)) = collector.provider.get() {
-                    session.clock = collector.sample(provider, session.context);
-                }
+                session.clock = self.calibrate(collector(self.backend), session.context);
             }
             if !self.read(sampler, session.context, session.clock) {
                 return;
@@ -310,7 +307,12 @@ impl Target {
         }
     }
 
-    fn properties(&self) -> Properties {
+    fn calibrate(self, collector: &Collector, context: SpanContext) -> Option<Clock> {
+        let provider = collector.provider.get()?.as_ref().ok()?;
+        collector.sample(provider, context, Some(self))
+    }
+
+    pub(super) fn properties(&self) -> Properties {
         vec![
             (record::PROVIDER, collector(self.backend).name.into()),
             (record::BACKEND, self.backend.name().into()),
@@ -478,6 +480,54 @@ fn stalled_read_leaves_submissions_free_and_failed_retirement_keeps_the_lease() 
                 .iter()
                 .any(|(k, v)| k == "gpu.provider_error" && v == "2")
         );
+    }
+}
+
+#[test]
+fn worker_clock_belongs_to_the_device_series() {
+    use fastrace::collector::{
+        Config,
+        TestReporter,
+    };
+
+    unsafe extern "C" fn timestamp(out: *mut u64) -> u32 {
+        // SAFETY: Pair::read provides a live timestamp output.
+        unsafe { out.write(100) };
+        0
+    }
+    let _reporter = crate::profiling::TEST_REPORTER.lock().unwrap();
+    let (reporter, records) = TestReporter::new();
+    fastrace::set_reporter(reporter, Config::default());
+    let context = SpanContext::random();
+    if SpanContext::from_span(&Span::root("enabled", context)).is_none() {
+        return;
+    }
+    let collector = Collector::new("cupti");
+    collector.provider.get_or_init(|| {
+        Ok(super::Provider {
+            timestamp,
+            push: Ok,
+            pop: Ok,
+            flush: None,
+        })
+    });
+    let target = Target {
+        backend: Backend::Cuda,
+        ordinal: 3,
+        card: None,
+    };
+    let clock = target.calibrate(&collector, context).unwrap();
+    fastrace::flush();
+    let records = records.lock();
+    let probe = records.iter().find(|s| s.name == record::CLOCK).unwrap();
+    assert_eq!(probe.trace_id, context.trace_id);
+    assert_eq!(probe.parent_id.0, 0);
+    for (key, value) in [
+        ("gpu.scope", "device"),
+        (record::DEVICE, "3"),
+        (record::CLOCK_ID, &clock.id.to_string()),
+    ] {
+        assert!(probe.properties.iter().any(|(k, v)| k == key && v == value));
     }
 }
 
