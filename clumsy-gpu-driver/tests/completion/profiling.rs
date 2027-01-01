@@ -27,10 +27,14 @@ fn property<'a>(span: &'a SpanRecord, key: &str) -> Option<&'a str> {
         .map(|(_, value)| value.as_ref())
 }
 
+fn activity_enabled() -> bool {
+    cfg!(clumsy_gpu_activity) && std::env::var("CLUMSY_TRACE_GPU").as_deref() == Ok("activity")
+}
+
 fn timeline(records: &[SpanRecord], before: std::time::SystemTime) {
     let after = std::time::SystemTime::now();
     let activity: Vec<_> = records.iter().filter(|s| s.name == "gpu.activity").collect();
-    if !cfg!(clumsy_gpu_activity) || std::env::var("CLUMSY_TRACE_GPU").as_deref() != Ok("activity") {
+    if !activity_enabled() {
         assert!(activity.is_empty());
         assert!(
             !records
@@ -144,6 +148,13 @@ fn contract<B: GpuBackend>(image: &str, launch: Launch<B>) -> Result<()> {
     drop(parent);
     drop(root);
     fastrace::flush();
+    if activity_enabled() {
+        // A process-wide flush by a thread with no streams cannot close our
+        // calibration window. No submissions intervene before our own drain.
+        std::thread::spawn(|| clumsy_runtime::block_on(drain_gpu()))
+            .join()
+            .unwrap();
+    }
     let drained = clumsy_runtime::block_on(drain_gpu());
     assert_eq!(drained.pending, 0);
     assert_eq!(drained.completed, pending.completed + 1);
@@ -154,6 +165,13 @@ fn contract<B: GpuBackend>(image: &str, launch: Launch<B>) -> Result<()> {
     assert_eq!(stream.clone_dtoh(&output)?, [expected(13, 2_000_000)]);
     {
         let records = records.lock();
+        if activity_enabled() {
+            let clocks = records
+                .iter()
+                .filter(|s| s.trace_id == root_context.trace_id && s.name == "gpu.clock")
+                .count();
+            assert_eq!(clocks, 3, "initial probe and both drain boundaries");
+        }
         let spans: Vec<_> = records
             .iter()
             .filter(|span| span.name == "gpu.completion" && span.trace_id == root_context.trace_id)

@@ -106,7 +106,6 @@ struct Inbox {
     dropped: u64,
     unmatched: u64,
     errors: u64,
-    dirty: bool,
 }
 
 impl Inbox {
@@ -116,7 +115,6 @@ impl Inbox {
             self.recent.pop_front();
         }
         self.recent.push_back(submission);
-        self.dirty = true;
         submission.id
     }
 
@@ -207,28 +205,17 @@ impl Collector {
             return;
         };
         let _flush = self.flushing.lock().unwrap_or_else(|e| e.into_inner());
-        let boundary = {
-            let mut inbox = self.inbox();
-            if inbox.recent.is_empty() {
-                return;
-            }
-            if std::mem::take(&mut inbox.dirty) {
-                inbox.recent.back().copied()
-            } else {
-                None
-            }
+        let Some(parent) = self.inbox().recent.back().map(|s| s.parent) else {
+            return;
         };
-        // A previous process-wide flush (another stream or another thread)
-        // may have run while this caller's GPU work was still pending. Never
-        // use the clock-sampling flag to skip draining the native buffers.
         if let Some(flush) = provider.flush
             && flush().is_err()
         {
             self.error();
         }
-        if let Some(last) = boundary {
-            self.sample(provider, last.parent);
-        }
+        // Drains wait only for the caller's streams. Even with no new
+        // submissions, another thread's last probe may predate our execution.
+        self.sample(provider, parent);
         self.report();
     }
 

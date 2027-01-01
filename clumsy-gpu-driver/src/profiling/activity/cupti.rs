@@ -5,6 +5,7 @@ use super::{
     Activity,
     CUDA,
     Failure,
+    Inbox,
     LIMIT,
     Location,
     Provider,
@@ -135,7 +136,10 @@ fn pop(_: u64) -> Result<u64> {
 
 fn flush() -> Result<()> {
     // SAFETY: zero requests only complete records; do not force unfinished work.
-    check(unsafe { API.get().unwrap().cuptiActivityFlushAll(0) })
+    check(unsafe { API.get().unwrap().cuptiActivityFlushAll(0) })?;
+    let mut links = LINKS.lock().unwrap_or_else(|e| e.into_inner());
+    links.resolve(&mut CUDA.inbox(), true);
+    Ok(())
 }
 
 unsafe extern "C" fn request(buffer: *mut *mut u8, size: *mut usize, max: *mut usize) {
@@ -183,7 +187,7 @@ unsafe extern "C" fn complete(context: *mut c_void, stream: u32, buffer: *mut u8
                     }
                 }
                 let mut links = LINKS.lock().unwrap_or_else(|e| e.into_inner());
-                links.resolve(&mut CUDA.inbox());
+                links.resolve(&mut CUDA.inbox(), false);
             }
             let mut dropped = 0;
             if api.cuptiActivityGetNumDroppedRecords(context, stream, &mut dropped) == 0 {
@@ -201,7 +205,22 @@ unsafe extern "C" fn complete(context: *mut c_void, stream: u32, buffer: *mut u8
 struct Links {
     external: HashMap<u32, u64>,
     order: VecDeque<u32>,
-    pending: VecDeque<Activity>,
+    history_truncated: bool,
+    pending: VecDeque<Unlinked>,
+}
+
+struct Unlinked {
+    activity: Activity,
+    reported: bool,
+}
+
+impl Unlinked {
+    fn count_once(&mut self, inbox: &mut Inbox) {
+        if !self.reported {
+            inbox.unmatched = inbox.unmatched.saturating_add(1);
+            self.reported = true;
+        }
+    }
 }
 
 impl Links {
@@ -215,6 +234,7 @@ impl Links {
                         && let Some(old) = self.order.pop_front()
                     {
                         self.external.remove(&old);
+                        self.history_truncated = true;
                     }
                 }
             }
@@ -266,24 +286,31 @@ impl Links {
             CUDA.inbox().accept(id, activity);
             return;
         }
-        if self.pending.len() == LIMIT {
-            // Also includes submissions outside sampled spans. Count these
-            // separately, not as known losses of attributed work.
-            self.pending.pop_front();
-            let mut inbox = CUDA.inbox();
-            inbox.unmatched = inbox.unmatched.saturating_add(1);
+        if self.pending.len() == LIMIT
+            && let Some(mut old) = self.pending.pop_front()
+        {
+            old.count_once(&mut CUDA.inbox());
         }
-        self.pending.push_back(activity);
+        self.pending.push_back(Unlinked {
+            activity,
+            reported: false,
+        });
     }
 
-    fn resolve(&mut self, inbox: &mut super::Inbox) {
+    fn resolve(&mut self, inbox: &mut Inbox, at_flush: bool) {
         for _ in 0..self.pending.len() {
-            let Some(record) = self.pending.pop_front() else {
+            let Some(mut record) = self.pending.pop_front() else {
                 break;
             };
-            if let Some(&id) = self.external.get(&(record.correlation as u32)) {
-                inbox.accept(id, record);
+            if let Some(&id) = self.external.get(&(record.activity.correlation as u32)) {
+                inbox.accept(id, record.activity);
             } else {
+                // Once tags have rolled out, an execution with a lost tag is
+                // indistinguishable from unsampled work. Report the ambiguity
+                // at drain, but keep the record for a possible late match.
+                if at_flush && self.history_truncated {
+                    record.count_once(inbox);
+                }
                 self.pending.push_back(record);
             }
         }
@@ -292,10 +319,9 @@ impl Links {
 
 #[cfg(test)]
 #[test]
-fn late_external_id_joins_all_activities_but_not_an_evicted_submission() {
+fn late_external_ids_and_evictions_are_accounted_for() {
     use super::{
         GpuTraceQueue,
-        Inbox,
         SpanContext,
         Submission,
     };
@@ -309,8 +335,8 @@ fn late_external_id_joins_all_activities_but_not_an_evicted_submission() {
     };
     let external = inbox.remember(submission);
     let mut links = Links::default();
-    let kernel = |start| Activity {
-        correlation: 7,
+    let kernel = |correlation, start| Activity {
+        correlation,
         start,
         end: start + 1,
         location: Location::Cuda {
@@ -323,24 +349,46 @@ fn late_external_id_joins_all_activities_but_not_an_evicted_submission() {
             block: [1; 3],
         },
     };
-    links.queue(kernel(1));
-    links.queue(kernel(4));
-    links.resolve(&mut inbox);
-    assert!(inbox.ready.is_empty());
-    let tag = sys::External {
-        kind: sys::EXTERNAL,
-        domain: sys::CUSTOM0,
-        external,
-        correlation: 7,
+    let tag = |links: &mut Links, correlation| {
+        let record = sys::External {
+            kind: sys::EXTERNAL,
+            domain: sys::CUSTOM0,
+            external,
+            correlation,
+        };
+        // SAFETY: the record begins with its CUPTI activity kind.
+        unsafe { links.read((&raw const record).cast()) };
     };
-    // SAFETY: the record begins with its CUPTI activity kind.
-    unsafe { links.read((&raw const tag).cast()) };
-    links.resolve(&mut inbox);
+    links.queue(kernel(7, 1));
+    links.queue(kernel(7, 4));
+    links.resolve(&mut inbox, true);
+    assert_eq!(inbox.unmatched, 0);
+    assert!(inbox.ready.is_empty());
+    tag(&mut links, 7);
+    links.resolve(&mut inbox, false);
     assert_eq!(inbox.ready.len(), 2);
+
+    // Many native API calls can share one retained submission. One execution
+    // arrives after its tag was evicted, another ahead of its tag.
+    for correlation in 8..8 + LIMIT as u32 {
+        tag(&mut links, correlation);
+    }
+    links.queue(kernel(7, 7));
+    links.queue(kernel(8 + LIMIT as u64, 8));
+    links.resolve(&mut inbox, false);
+    assert_eq!(inbox.unmatched, 0);
+    links.resolve(&mut inbox, true);
+    assert_eq!(inbox.unmatched, 2);
+    tag(&mut links, 8 + LIMIT as u32);
+    links.resolve(&mut inbox, true);
+    assert_eq!(inbox.unmatched, 2);
+    assert_eq!(inbox.dropped, 0);
+    assert_eq!(inbox.ready.len(), 3);
+
     for _ in 0..LIMIT {
         inbox.remember(submission);
     }
-    inbox.accept(external, kernel(9));
+    inbox.accept(external, kernel(8, 9));
     assert_eq!(inbox.dropped, 1);
-    assert_eq!(inbox.ready.len(), 2);
+    assert_eq!(inbox.ready.len(), 3);
 }

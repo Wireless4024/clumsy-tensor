@@ -709,16 +709,20 @@ Read `gpu.activity` beside `gpu.completion`, not as another elapsed sample:
   (normally CUPTI), otherwise the signed host midpoint minus the reading.
   Add that offset to either endpoint to reproduce the inline Unix estimate.
   Failed calibration leaves only the raw interval. Half the bracket width
-  measures probe uncertainty, **not** clock accuracy. Compare samples at
-  capture boundaries and at one-second intervals during active submissions
-  for drift and clock steps. IDs link hosts; this does not synchronize them.
+  measures probe uncertainty, **not** clock accuracy. Compare samples from
+  the first submission, each drain and periodic probes during submission
+  (once per second) to check for drift and clock steps. IDs link hosts;
+  this does not synchronize them.
 - The driver retains the last 8,192 submissions and up to 8,192 ready records
   per provider. CUPTI also has eight 512 KiB callback buffers and bounded
   queues for out-of-order correlations. `gpu.loss` reports process-wide
   deltas per provider: `gpu.dropped` for lost or invalid records, `gpu.errors`
-  for failed collection operations and `gpu.unmatched` for evicted CUDA
-  activities without an external ID (including unsampled work). These are
-  independent of event-pool and reporter drops. [Drain before flushing](#poll-drain-flush-then-inspect).
+  for failed collection operations and `gpu.unmatched` for CUDA activities
+  evicted without a matching external ID. Once the 8,192-entry correlation
+  table has evicted IDs, drains also count still-unmatched activities. Each
+  counts once, even across drains. These can include unsampled work or
+  records that match later, not just lost executions. Event-pool and reporter
+  drops are separate. [Drain before flushing](#poll-drain-flush-then-inspect).
 
 ### WGPU passes
 
