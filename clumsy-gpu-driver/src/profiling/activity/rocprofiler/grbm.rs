@@ -1,6 +1,9 @@
 //! Device counting, not dispatch profiling: the latter serializes the work
 //! whose overlap we are trying to measure.
-use super::super::counters::Interval;
+use super::super::counters::{
+    self,
+    Interval,
+};
 use super::{
     API,
     Failure,
@@ -64,8 +67,8 @@ unsafe extern "C" fn select(context: u64, agent: u64, set: sys::SetConfig, _: *m
     if let Some(Ok((_, agents))) = SERVICE.get()
         && let Some(a) = agents.iter().find(|a| a.id == agent && a.context.ok() == Some(context))
     {
-        // SAFETY: set may only be called from this start callback. Do not
-        // reenter the sampler registry; start holds its lock.
+        // SAFETY: set may only be called from this start callback. The
+        // device worker holds the card lease across configuration and stop.
         let status = unsafe { set(context, a.config.load(Ordering::Acquire)) };
         a.selected.store(status, Ordering::Release);
     }
@@ -128,7 +131,7 @@ unsafe extern "C" fn metrics(_: u64, counters: *mut u64, count: usize, data: *mu
 
 pub(in crate::profiling::activity) struct Sampler {
     service: &'static sys::Api,
-    agent: u64,
+    agent: &'static Agent,
     context: u64,
     config: u64,
     ids: [u64; 2],
@@ -137,7 +140,7 @@ pub(in crate::profiling::activity) struct Sampler {
 }
 
 impl Sampler {
-    pub(in crate::profiling::activity) fn start(card: &[u8; 16]) -> Result<Self> {
+    pub(in crate::profiling::activity) fn new(card: &[u8; 16]) -> Result<Self> {
         let (service, agents) = SERVICE.get().unwrap().as_ref().map_err(|e| *e)?;
         // Match PCI identity rather than assuming HIP ordinals == HSA order.
         let pci = CStr::from_bytes_until_nul(card).map_err(|_| Failure("unsupported", 0))?;
@@ -151,7 +154,7 @@ impl Sampler {
         let context = a.context?;
         let mut ids = [0u64; 2];
         let mut config = 0;
-        // SAFETY: both IDs belong to the selected device. The registry owns
+        // SAFETY: both IDs belong to the selected device. The worker owns
         // this context exclusively until stop, including partial-start cleanup.
         unsafe {
             check(service.rocprofiler_iterate_agent_supported_counters(a.id, metrics, (&raw mut ids).cast()))?;
@@ -159,26 +162,15 @@ impl Sampler {
                 return Err(Failure("unsupported", 0));
             }
             check(service.rocprofiler_create_counter_config(a.id, ids.as_mut_ptr(), ids.len(), &mut config))?;
-            let mut this = Self {
+            Ok(Self {
                 service,
-                agent: a.id,
+                agent: a,
                 context,
                 config,
                 ids,
                 started: false,
                 previous: (0, [0.; 2]),
-            };
-            a.selected.store(u32::MAX, Ordering::Release);
-            a.config.store(config, Ordering::Release);
-            check(API.get().unwrap().rocprofiler_start_context(context))?;
-            this.started = true;
-            let selected = a.selected.load(Ordering::Acquire);
-            if selected == u32::MAX {
-                return Err(Failure("error", 0)); // No selection callback.
-            }
-            check(selected)?;
-            this.previous = this.sample()?;
-            Ok(this)
+            })
         }
     }
 
@@ -204,7 +196,7 @@ impl Sampler {
                 return Err(Failure("error", 0));
             }
             for record in records {
-                if record.agent != self.agent || record.dispatch != 0 {
+                if record.agent != self.agent.id || record.dispatch != 0 {
                     return Err(Failure("error", 0));
                 }
                 let mut id = 0;
@@ -222,8 +214,28 @@ impl Sampler {
         }
         Ok((before.midpoint(after), values))
     }
+}
 
-    pub(in crate::profiling::activity) fn read(&mut self, out: &mut Vec<Interval>) -> Result<()> {
+impl counters::Sampler for Sampler {
+    const METRICS: [&'static CStr; 2] = METRICS;
+
+    fn start(&mut self, _: usize) -> Result<()> {
+        self.agent.selected.store(u32::MAX, Ordering::Release);
+        self.agent.config.store(self.config, Ordering::Release);
+        // SAFETY: start synchronously selects the configuration we just
+        // published for this agent's dedicated context.
+        check(unsafe { API.get().unwrap().rocprofiler_start_context(self.context) })?;
+        self.started = true;
+        let selected = self.agent.selected.load(Ordering::Acquire);
+        if selected == u32::MAX {
+            return Err(Failure("error", 0)); // No selection callback.
+        }
+        check(selected)?;
+        self.previous = self.sample()?;
+        Ok(())
+    }
+
+    fn read(&mut self, out: &mut Vec<Interval>) -> Result<()> {
         let (end, values) = self.sample()?;
         // These are cumulative. A reset is a gap, but still a new baseline.
         let (start, previous) = std::mem::replace(&mut self.previous, (end, values));
@@ -234,16 +246,14 @@ impl Sampler {
         });
         Ok(())
     }
-}
 
-impl Drop for Sampler {
-    fn drop(&mut self) {
+    fn retire(&mut self) -> Result<()> {
         // SAFETY: stop the sole user before retiring the configuration.
         unsafe {
-            if self.started && API.get().unwrap().rocprofiler_stop_context(self.context) != 0 {
-                return;
+            if self.started {
+                check(API.get().unwrap().rocprofiler_stop_context(self.context))?;
             }
-            self.service.rocprofiler_destroy_counter_config(self.config);
+            check(self.service.rocprofiler_destroy_counter_config(self.config))
         }
     }
 }

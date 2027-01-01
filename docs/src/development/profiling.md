@@ -758,14 +758,21 @@ occupancy metrics:
 | CUPTI | `gr__cycles_active.avg`, `gr__cycles_elapsed.avg`: GR active and elapsed system cycles | One-pass PM sampling with a 1 ms hardware trigger. Native interval timestamps use the CUPTI clock. |
 | ROCprofiler-SDK | `GRBM_GUI_ACTIVE`, `GRBM_COUNT`: GUI active and total GRBM clocks, one instance each | Differences of consecutive device reads. Endpoints estimate each read by its midpoint on the SDK clock, not a hardware trigger time. |
 
-Sampling starts at the first sampled submission and ends with the last local
-device owner. Enqueues and `probe_gpu` service the samplers cooperatively at
-roughly 10 ms or longer intervals; drains also request a read. Keep probing
-during long waits. A pause can coarsen HIP samples or overflow CUPTI's 4 MiB
+The first sampled submission requests a worker for that card. Setup runs
+asynchronously, so samples can miss the start of the workload. Neither
+submissions nor `probe_gpu` wait for reads. The worker reads roughly every
+10 ms; a delay can coarsen HIP samples or overflow CUPTI's 4 MiB
 hardware buffer. A read returns at most 8,192 intervals. Invalid deltas,
 including observed resets and zero elapsed cycles, increment `gpu.counter_gaps`
 on `gpu.loss`; zero active cycles with a positive denominator really is 0%.
 Neither scheduling nor the counters establish exclusive ownership of a device.
+
+Drains request an extra read, with one queued request per worker. A drain
+waits up to one second per backend; the last local owner allows up to one
+second for final collection and teardown. A full queue or timeout reports
+`gpu.counters=incomplete`; late samples might miss the reporter flush. If
+the SDK fails to retire a session, `cleanup_failed` reports the failure and
+the process keeps its lease until exit rather than risk a second sampler.
 
 ### Read GPU attachments
 
@@ -942,7 +949,7 @@ change its numerical contract. See [scaled FP8](../tensors/scaled-fp8.md).
 
 ### Poll, drain, flush, then inspect
 
-CUDA/HIP event pairs belong to their local stream. The collector's background thread
+CUDA/HIP event pairs belong to their local stream. The fastrace reporter thread
 receives only completed, owned fastrace records; it never reads native handles,
 Tensor owners or `Rc` state. Each stream retains at most **256 event pairs**.
 Ready pairs are reused, and a full pool drops a timing sample and proceeds with

@@ -232,8 +232,11 @@ impl Collector {
         // Drains wait only for the caller's streams. Even with no new
         // submissions, another thread's last probe may predate our execution.
         let clock = self.sample(provider, parent);
-        counters::poll(self, true, clock);
         self.report();
+        drop(_flush);
+        if counters_requested() {
+            counters::drain(self, clock);
+        }
     }
 
     fn sample(&self, provider: &Provider, parent: SpanContext) -> Option<Clock> {
@@ -266,7 +269,6 @@ impl Collector {
 pub(super) fn report_ready() {
     for collector in [&CUDA, &HIP] {
         if let Some(Ok(_)) = collector.provider.get() {
-            counters::poll(collector, false, None);
             collector.report();
         }
     }

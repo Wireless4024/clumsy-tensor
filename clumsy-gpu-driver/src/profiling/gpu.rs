@@ -308,9 +308,7 @@ pub(crate) fn register<B: GpuBackend>(stream: &Rc<Stream<B>>) {
 /// Stream-ordered events stop the pass at the first pending pair. Empty streams
 /// need no native calls; streams currently capturing are left untouched. The
 /// registry holds weak references and cannot keep devices or streams alive.
-/// With `CLUMSY_TRACE_GPU=counters`, a probe can also service process-wide
-/// samplers even if this thread has no streams. HIP waits for the SDK's
-/// counter read, not for application stream completion.
+/// Device counter reads run separately, never on the probing thread.
 pub fn probe_gpu() -> GpuTraceStats {
     #[cfg(clumsy_gpu_activity)]
     super::activity::report_ready();
@@ -345,6 +343,7 @@ pub fn probe_gpu() -> GpuTraceStats {
 /// The future is local: native event handles never cross a host thread. In
 /// activity mode a final provider buffer flush collects completed records
 /// process-wide, not a device fence or a drain of other threads' queues.
+/// Counter drains allow up to one second per backend for a fresh sample.
 pub async fn drain_gpu() -> GpuTraceStats {
     let local = PhantomData::<Rc<()>>;
     loop {
