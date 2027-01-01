@@ -32,7 +32,7 @@ SDK headers. The cuBLASLt bindings are not: `cublaslt` generates them from the
 says why.
 
 With `CLUMSY_CUDA_PORTABLE=1`, enabling `cuda` together with `cublaslt`,
-`vendor-header`, `vendor-library` or `profiling` is a build error. The CUDA
+`vendor-header` or `vendor-library` is a build error. The CUDA
 driver path still loads the host's `libcuda` at run time.
 
 ## CUDA and HIP
@@ -65,7 +65,7 @@ driver path still loads the host's `libcuda` at run time.
 | Device facts | `Device::gpu()` fills the [launch facts](../kernels/launch.md#hardware-facts-versus-compiled-function-resources) from device attributes | The same fields. `compute_unit_count` counts physical CUs, from ROCr on Linux |
 | Several devices | Each `Device` owns one ordinal. Opening the same ordinal twice gives two independent owners | The same |
 | Device lock | Optional [single-machine development coordination](../getting-started/environment.md#queue-gpu-jobs-across-checkouts), off by default | The same |
-| Profiling ranges | NVTX3 through a compiled bridge | ROCTx loaded at run time. A missing library prints a warning and the ranges do nothing |
+| [Profiling](../development/profiling.md#record-gpu-activity) | `profiling` enables `fastrace` host spans and GPU event durations without SDK headers; opt-in CUPTI kernel and copy timelines and device GR cycle samples on Linux x86-64 | The same, with ROCprofiler-SDK and device GRBM cycle samples |
 | Vendor GEMM | cuBLASLt | hipBLASLt |
 
 The [environment variables](../getting-started/environment.md) chapter owns

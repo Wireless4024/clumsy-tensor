@@ -16,8 +16,6 @@ fn main() -> clumsy_tensor::Result<()> {
         fastrace::collector::Config::default(),
     );
     let work = async {
-        #[cfg(any(feature = "cuda", feature = "hip"))]
-        let _span = clumsy_tensor::profiling::Span::start(c"clumsy.example.tensor_api", 4);
         let value = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], &[2, 2])?
             .to_device(&device)
             .await?;
@@ -28,6 +26,11 @@ fn main() -> clumsy_tensor::Result<()> {
         Ok(())
     };
     clumsy_tensor::block_on(async {
+        #[cfg(feature = "fastrace")]
+        let work = fastrace::future::FutureExt::in_span(
+            work,
+            fastrace::Span::enter_with_local_parent("clumsy.example.tensor_api").with_property(|| ("elements", "4")),
+        );
         let result = work.await;
         #[cfg(feature = "fastrace")]
         clumsy_tensor::profiling::drain_gpu().await;

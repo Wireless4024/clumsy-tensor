@@ -106,6 +106,12 @@ matrix uses zero batch stride. No plan means a skipped comparison, not a
 loop of single-matrix calls. This requires the matching `cublaslt` or
 `hipblaslt` feature and is not Tensor API timing.
 
+For a host trace of the Rust timer, build with `fastrace` and set
+`CLUMSY_TRACE_FILE=./parity.jsonl` to a fresh path when running `--bench`.
+Each timed batch, excluding warmup, produces one `parity.sample` root with
+`case`, `device` and zero-based `sample`. It does not enable per-operation
+tracing inside the batch. Use the timer's own event results for GPU time.
+
 ## Cases and interpretation
 
 `cases()` in `generate-pytorch-parity.py` is the case list. It covers F32/F64 RMSNorm and LayerNorm,

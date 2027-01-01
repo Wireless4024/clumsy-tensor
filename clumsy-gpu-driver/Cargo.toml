@@ -14,7 +14,7 @@ default = []
 # Optional sampled host spans and ready-only GPU event durations. Applications
 # choose fastrace/enable; a library must not activate the global collector.
 fastrace = ["dep:fastrace", "clumsy-runtime/fastrace"]
-profiling = ["dep:cc"]
+profiling = ["fastrace"]
 hip = ["dep:libloading"]
 cuda = ["dep:libloading"]
 # Regenerate the checked-in native ABI from installed SDK headers. No downloads.
@@ -43,7 +43,6 @@ tokio = { workspace = true, features = ["rt", "time"] }
 
 [build-dependencies]
 clumsy-vendor = { workspace = true, optional = true }
-cc = { workspace = true, optional = true }
 bindgen = { workspace = true, features = ["runtime"], optional = true }
 
 [lints]

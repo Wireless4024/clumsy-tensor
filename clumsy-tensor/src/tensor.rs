@@ -174,11 +174,6 @@ macro_rules! binary_methods {
         /// behavior is unchanged. Autograd records supported tracked inputs only.
         pub async fn $method(&self, rhs: &Self) -> Result<Self> {
             let work = async {
-                const LABEL: &core::ffi::CStr = match core::ffi::CStr::from_bytes_with_nul(
-                    concat!("clumsy.tensor.", stringify!($method), "\0").as_bytes()) {
-                    Ok(label) => label, Err(_) => panic!("invalid static profiling label"),
-                };
-                let _span=clumsy_gpu_driver::profiling::Span::start(LABEL, self.numel() as u64);
                 crate::execution::map_binary(&clumsy_compute::ops::$op::default(), stringify!($method), self, rhs).await
             };
             #[cfg(feature = "fastrace")]
@@ -258,7 +253,6 @@ impl Tensor {
     /// under [Division](clumsy_compute::Division)'s contract and is Full elsewhere.
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "clumsy_tensor::tensor::div_custom"))]
     pub async fn div_custom(&self, rhs: &Self, policy: clumsy_compute::ops::Policy) -> Result<Self> {
-        let _span = clumsy_gpu_driver::profiling::Span::start(c"clumsy.tensor.div_custom", self.numel() as u64);
         crate::execution::map_binary(
             &clumsy_compute::ops::Div(policy, clumsy_compute::ops::Rounding::Default),
             "div_custom",
@@ -300,7 +294,6 @@ impl Tensor {
     /// ```
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "clumsy_tensor::tensor::map_binary"))]
     pub async fn map_binary<Op: 'static>(&self, rhs: &Self, op: &Op) -> Result<Self> {
-        let _span = clumsy_gpu_driver::profiling::Span::start(c"clumsy.tensor.map_binary", self.numel() as u64);
         crate::execution::map_binary(op, core::any::type_name::<Op>(), self, rhs).await
     }
 
@@ -329,6 +322,8 @@ impl Tensor {
     /// ```
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "clumsy_tensor::tensor::apply"))]
     pub async fn apply<Op: 'static>(&self, op: Op) -> Result<Self> {
+        #[cfg(feature = "fastrace")]
+        fastrace::local::LocalSpan::add_property(|| ("elements", self.numel().to_string()));
         self.device().cooperate().await;
         crate::execution::map_unary(op, self).await
     }

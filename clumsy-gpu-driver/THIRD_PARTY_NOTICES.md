@@ -2,7 +2,7 @@
 
 Clumsy's independently written Rust loader and resource-management code is
 licensed under `MIT OR Apache-2.0`. Vendor material retains its original terms.
-This record covers the selected ABI declarations and the optional NVTX build.
+This record covers the selected ABI declarations.
 
 The source-package expression is `(MIT OR Apache-2.0) AND MIT`, preserving the
 MIT notices for the AMD-derived declarations independently of the license chosen
@@ -40,18 +40,27 @@ and `src/sys/abi/hipblaslt_functions.rs` were additionally checked against
 [`library/include/hipblaslt/hipblaslt.h` at `rocm-7.2.4`](https://github.com/ROCm/hipBLASLt/blob/rocm-7.2.4/library/include/hipblaslt/hipblaslt.h).
 The retained hipBLASLt MIT notice above covers these curated declarations.
 
-Two dynamically loaded interfaces sit outside `src/sys/abi/`:
+Outside `src/sys/abi/`, [ROCr topology](src/sys/rocr.rs) uses HSA agent handles,
+attribute values and query signatures from `hsa/hsa.h` and `hsa/hsa_ext_amd.h`.
+[DMA-BUF export](src/hip/dma_buf.rs) uses the latter header's export and close
+signatures. The HSA runtime is a separate [distribution input](../tools/vendor-dependencies.md);
+the HIP header notices above do not cover that library.
 
-- [ROCr topology](src/sys/rocr.rs) uses HSA agent handles, attribute values
-  and query signatures from `hsa/hsa.h` and `hsa/hsa_ext_amd.h`.
-  [DMA-BUF export](src/hip/dma_buf.rs) uses the latter header's export and
-  close signatures.
-- [Profiling](src/profiling.rs) uses the mark and range signatures from the
-  ROCprofiler SDK's `roctx.h`, not the legacy ROCtracer implementation.
+## Profiler ABI
 
-These Rust declarations describe the interfaces used by the loader. The HSA
-runtime and ROCprofiler SDK are separate [distribution inputs](../tools/vendor-dependencies.md);
-the HIP header notices above do not cover those libraries.
+The Linux x86-64 declarations in [sys/profiler.rs](src/sys/profiler.rs),
+[PM sampling](src/sys/profiler/pm.rs), [device counting](src/sys/profiler/device_count.rs) and
+the [collectors](src/profiling/activity.rs) are independently written Rust.
+The ABI facts (signatures, callbacks, field offsets and constants) come from
+NVIDIA CUPTI 13.3.1 [version](https://docs.nvidia.com/cupti/13.3.1/api/group__CUPTI__VERSION__API.html),
+[activity](https://docs.nvidia.com/cupti/13.3.1/api/group__CUPTI__ACTIVITY__API.html), profiler host and PM sampling
+APIs and AMD [ROCprofiler-SDK](https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/docs-7.14.1/)
+registration, tracing and device counting APIs. The selected layouts were
+measured with `cupti.h`, `cupti_target.h`, `cupti_profiler_{host,target}.h`,
+`cupti_pmsampling.h` (API 130301) and `rocprofiler-sdk/{registration,rocprofiler,device_counting_service}.h`
+(SDK 1.1.0). See the [ABI checks](../tools/native-abi.md#checking-bindings-and-loaders).
+No profiler headers, generated bindings, implementation code or binaries are
+included. Separately installed libraries retain their vendor terms.
 
 ## NVIDIA
 
@@ -82,27 +91,6 @@ addresses using the SDK to develop applications for systems with NVIDIA GPUs;
 also targets AMD-only hosts, so its portable CUDA build avoids using the SDK
 in the builder, not just copying it into the final image. See the
 [SDK input checklist](../deploy/inference/README.md#nvidia-sdk-input-checklist).
-
-## NVTX profiling implementation
-
-With both `profiling` and `cuda`, `build.rs` compiles
-[src/profiling/nvtx.c](src/profiling/nvtx.c) with `NVTX_EXPORT_API`. The included
-NVTX3 headers supply implementation code to the resulting static library; this
-is separate from the curated ABI declarations and does not require `vendor-header`.
-
-The inspected reference is the `nvtx3` C-header tree supplied by NVIDIA's
-`cuda-nvtx-13-3` package, version `13.3.29-1`. Its core headers identify
-Copyright (c) 2009-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved,
-and `Apache-2.0 WITH LLVM-exception`. Their notice and the full license from
-the header's public license URL are retained in
-[licenses/nvidia-nvtx3-notice.txt](licenses/nvidia-nvtx3-notice.txt).
-
-Header selection is `NVTX_INCLUDE_DIR`, then the managed vendor bundle when
-enabled, then the selected CUDA installation. An override can therefore change
-the implementation and notices in a particular build. Account for the actual
-headers when distributing that build, including the license's object-code
-exceptions. The source package ships Clumsy's C bridge, not the NVTX header tree;
-this dependency record does not change the bridge's original-source license.
 
 ## Installed headers and managed downloads
 

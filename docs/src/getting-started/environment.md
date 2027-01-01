@@ -133,7 +133,8 @@ job's owner before running. Repeat the check when the mapping changes.
 | `CLUMSY_KV_CACHE_TYPE` | `bf16`, `fp8`, `q8_0`, `turboquant:K:V`; widths 1–8 | Explicit environment-aware examples/helpers; `KvFormat::from_env()` defaults to Q8_0 with `ggml`, BF16 otherwise; checkpoint PPL defaults to BF16 |
 | `CLUMSY_GRAPH_CAPTURE` | `0/false` or `1/true`; absent permits replay | See [native replay eligibility](../models/decoding.md#native-decode-replay). `0` or `false` disables replay even when explicitly requested. |
 | `RUST_LOG` | Log directives | CLI `--log-filter` wins; default `warn,clumsy_inference=info,clumsy_transformer=info,clumsy_kernels::cuda=info` |
-| `CLUMSY_TRACE_FILE` | Fresh JSON Lines file path; absent disables file output | `TraceProbe::from_env`, used by the Tensor trace client and inference; empty paths, existing destinations and missing parent directories fail. Inference requires its `fastrace` build feature; the variable alone enables tracing |
+| `CLUMSY_TRACE_FILE` | Fresh JSON Lines file path; absent disables file output | `TraceProbe::from_env`, used by the Tensor trace client, inference, `smollm3_decode` and `pytorch_parity --bench` with `fastrace`; empty paths, existing destinations and missing parent directories fail. Inference requires its `fastrace` build feature; the variable alone enables tracing |
+| `CLUMSY_TRACE_GPU` | `off` (default), `activity` or `counters` | With `clumsy-gpu-driver/profiling` on Linux x86-64, request [CUPTI or ROCprofiler-SDK timelines](../development/profiling.md#record-gpu-activity) before device discovery. `counters` also requests device-wide cycle samples. The application supplies its fastrace reporter. |
 | `CLUMSY_GANG_SPANS` | Directory, made when absent; unset or empty writes nothing | `clumsy_runtime::gang::report_spans_from_env`, which `clumsy-gang` and the examples `gang_paces` and `mesh_mlp` call when built with `fastrace`: each process writes [its spans](../runtime/gangs.md#follow-a-job-across-its-processes) to a new file there. The file of a program of `clumsy-runtime` stays empty unless the build also has `fastrace-enable`; an example of `clumsy-tensor` collects with `fastrace` alone |
 | `HF_TOKEN` | Optional Hub credential | Ordinary Hub-client authentication; the loader also allows its token-file configuration |
 | `CLUMSY_INFERENCE_API_KEY` | Unset by default; nonempty ASCII token without whitespace | `clumsy-inference serve` checks the [bearer key](../inference/serving.md#optional-http-bearer-key) on every HTTP request |
@@ -188,7 +189,6 @@ Hub SDK variable is a separately implemented Clumsy setting.
 | --- | --- |
 | `CLUMSY_CUDA_LIBRARY`, `CLUMSY_HIP_LIBRARY` | Exact CUDA/HIP runtime library file |
 | `CLUMSY_CUBLASLT_LIBRARY`, `CLUMSY_HIPBLASLT_LIBRARY` | Exact optional vendor GEMM library |
-| `CLUMSY_ROCTX_LIBRARY` | Exact optional ROCTx profiling library |
 | `CLUMSY_VENDOR_ROOT` | Nonempty absolute relocation root for a managed vendor bundle |
 | `CLUMSY_MEMPOOL_RETAIN` | Exact `0` opts out; absent/other values request default native pool retention |
 | `CLUMSY_HIP_FORCE_STREAM_ORDERED` | Unset/`0`: synchronous HIP allocation; `1`: experimental stream-ordered allocation; other values fail |
@@ -196,8 +196,7 @@ Hub SDK variable is a separately implemented Clumsy setting.
 An exact library override takes precedence and does not fall back when invalid.
 Otherwise a selected managed/external vendor record precedes SDK-root and system
 candidates. Library APIs are cached on first use; configure them before creating
-owners. ROCTx is optional: its loading failure disables annotations with a
-diagnostic rather than failing numerical work.
+owners.
 
 Managed relocation validates bundle identity and selected files. It cannot
 relocate an explicit external SDK record without a managed identity.
@@ -219,7 +218,6 @@ issues; see [HIP allocation policy](../development/troubleshooting.md#hip-alloca
 | `ROCR_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES` | AMD visibility/ordinal interpretation |
 | `CUDA_HOME`, `CUDA_PATH`, `CUDA_ROOT`, `CUDA_TOOLKIT_ROOT_DIR` | CUDA SDK roots, in header/tool/bitcode precedence order |
 | `ROCM_HOME`, `ROCM_PATH`, `HIP_PATH` | ROCm SDK roots, in header/tool/bitcode precedence order |
-| `NVTX_INCLUDE_DIR` | Explicit NVTX header directory |
 
 Returned device ordinals already reflect native visibility. Clumsy does not apply
 a second visibility mask. Some HIP configurations use CUDA visibility as a fallback;
@@ -249,8 +247,7 @@ search lists every path it tried. A detected root is kept until the header it
 supplied changes or a root variable is set: set the variable, or run
 `cargo clean -p clumsy-gpu-driver` (with `--release` for a release build), to search again. An SDK installed anywhere else, inside a
 Python environment for example, is not found: set its root variable. The
-search covers the headers of `cublaslt`, `vendor-header` and NVTX3, and nothing
-else. It is implemented in
+search covers only the headers of `cublaslt` and `vendor-header`. It is implemented in
 [environment.rs](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-gpu-driver/src/environment.rs).
 
 CUDA, HIP and hipBLASLt bindings on Linux and Windows x86-64 use checked-in ABI

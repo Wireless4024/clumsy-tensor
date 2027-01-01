@@ -625,6 +625,8 @@ pub fn report_spans_from_env() -> io::Result<Option<Box<Path>>> {
 /// texts, `events` and `links`. A span is written once the span it is collected under has
 /// ended: call [`flush_spans`] before the process leaves. Once a line could not be written
 /// the file is left as it is, and one line on standard error says so.
+/// Native GPU intervals link to an optional [binary index](crate::gpu_trace::Attachment)
+/// beside the JSONL. Its failure leaves inline values and `gpu.detail=unavailable`.
 ///
 /// The file is made on a thread of its own and waited for a second at most. A directory
 /// that has not answered by then is an error, the process reports no spans, and a file that
@@ -658,6 +660,7 @@ pub fn report_spans_into(directory: &Path) -> io::Result<Box<Path>> {
     let (path, file) = opened.recv_timeout(OPENED).map_err(slow).flatten().map_err(at)?;
     let lines = Lines {
         file: Some(BufWriter::new(file)),
+        detail: crate::gpu_trace::Attachment::default(),
         path: path.clone(),
     };
     fastrace::set_reporter(lines, Config::default().report_interval(REPORTED));
@@ -724,6 +727,7 @@ fn flush_within(longest: Duration) {
 struct Lines {
     /// Until a line could not be written: the lines after it are left out.
     file: Option<BufWriter<File>>,
+    detail: crate::gpu_trace::Attachment,
     path: Box<Path>,
 }
 
@@ -733,8 +737,9 @@ impl Reporter for Lines {
             return;
         };
         let mut lines = String::new();
-        for span in &spans {
-            line(&mut lines, span);
+        for mut span in spans {
+            self.detail
+                .with_detail(&self.path, &mut span, |span| line(&mut lines, span));
         }
         let written = file.write_all(lines.as_bytes()).and_then(|()| file.flush());
         let Err(error) = written else {
@@ -869,6 +874,99 @@ mod tests {
         }
         assert!(PASSES.lock().unwrap().len() <= PASSES_KEPT);
         assert_eq!((above(first), above(last)), (None, Some(span)));
+    }
+
+    #[test]
+    fn device_intervals_link_to_the_process_file() {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target");
+        let (path, file) = open(&directory).unwrap();
+        let mut lines = Lines {
+            path: path.clone(),
+            file: Some(BufWriter::new(file)),
+            detail: Default::default(),
+        };
+        let attachment = path.with_extension("jsonl.gpu");
+        lines.report(vec![SpanRecord {
+            name: "gang.join".into(),
+            ..Default::default()
+        }]);
+        assert!(!attachment.exists());
+        let interval = |name: &'static str, id, extra: &[(&'static str, &'static str)]| SpanRecord {
+            trace_id: TraceId(0xfeed),
+            span_id: SpanId(id),
+            name: name.into(),
+            properties: [
+                ("gpu.provider", "rocprofiler-sdk"),
+                ("gpu.device", "2"),
+                ("gpu.clock_id", "5"),
+                ("gpu.start_ns", "70"),
+                ("gpu.end_ns", "80"),
+            ]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect(),
+            ..Default::default()
+        };
+        lines.report(vec![interval(
+            "gpu.activity",
+            11,
+            &[
+                ("gpu.kind", "kernel"),
+                ("gpu.submission", "123"),
+                ("gpu.correlation", "456"),
+                ("rocprofiler.agent", "1"),
+                ("rocprofiler.queue", "2"),
+                ("rocprofiler.kernel", "3"),
+                ("rocprofiler.dispatch", "4"),
+            ],
+        )]);
+        lines.report(vec![interval(
+            "gpu.counter",
+            12,
+            &[
+                ("GRBM_GUI_ACTIVE", "3"),
+                ("GRBM_COUNT", "8"),
+                ("gpu.active_cycles_pct", "37.5"),
+            ],
+        )]);
+        drop(lines);
+        let json = fs::read_to_string(&path).unwrap();
+        let bytes = fs::read(&attachment).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(attachment).unwrap();
+        assert!(json.contains(r#"["gpu.detail","v1:16:112"]"#));
+        assert!(json.contains(r#"["gpu.detail","v1:128:112"]"#));
+        assert!(json.contains(r#"["gpu.active_cycles_pct","37.5"]"#));
+        assert_eq!(bytes.len(), 240);
+        assert_eq!(&bytes[..16], b"CLMSYGPU\x01\0\0\0\x70\0\0\0");
+        let words = |start| {
+            let (words, _) = bytes[start..start + 112].as_chunks::<8>();
+            words.iter().copied().map(u64::from_le_bytes).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            words(16),
+            [2 << 32 | 1, 2, 0xfeed, 0, 11, 5, 70, 80, 123, 456, 1, 2, 3, 4]
+        );
+        assert_eq!(
+            words(128),
+            [
+                2 << 32 | 3,
+                2,
+                0xfeed,
+                0,
+                12,
+                5,
+                70,
+                80,
+                3f64.to_bits(),
+                8f64.to_bits(),
+                0,
+                0,
+                0,
+                0
+            ]
+        );
     }
 
     #[test]

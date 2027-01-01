@@ -1,9 +1,7 @@
 //! Host tracing, native GPU durations, and application-owned trace summaries.
 //!
 //! Fastrace spans measure host lifetimes. Native GPU completion spans carry their
-//! independently measured duration in the gpu.elapsed_ns property. NVTX/ROCTx
-//! annotations are emitted only when the driver's `profiling` feature is enabled
-//! with a backend; the same calls are otherwise no-ops.
+//! independently measured duration in the `gpu.elapsed_ns` property.
 
 /// One device-timed batch, not individual-dispatch latency or host API time.
 #[derive(Clone, Copy, Debug)]
@@ -64,19 +62,6 @@ discovery_counter!(tuning_timer_created, tuning_timers);
 #[cfg(feature = "autotune")]
 discovery_counter!(tuning_measured, tuning_measurements);
 
-#[cfg(any(feature = "cuda", feature = "hip"))]
-pub use clumsy_gpu_driver::profiling::{
-    Span,
-    mark,
-    range,
-};
-// Native ranges require a CUDA or HIP backend.
-#[cfg(not(any(feature = "cuda", feature = "hip")))]
-#[inline(always)]
-pub fn range<R>(message: &core::ffi::CStr, payload: u64, work: impl FnOnce() -> R) -> R {
-    let _ = (message, payload);
-    work()
-}
 #[cfg(feature = "fastrace")]
 pub use clumsy_gpu_driver::profiling::{
     GpuTraceStats,

@@ -108,6 +108,8 @@ pub(crate) fn map_binary<'a, Op: 'static>(
     lhs: &'a Tensor,
     rhs: &'a Tensor,
 ) -> impl Future<Output = Result<Tensor>> + 'a {
+    #[cfg(feature = "fastrace")]
+    fastrace::local::LocalSpan::add_property(|| ("elements", lhs.numel().to_string()));
     on_owner([lhs, rhs], move |inputs| binary_on_owner(op, operation, inputs))
 }
 

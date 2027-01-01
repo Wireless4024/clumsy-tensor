@@ -1,42 +1,38 @@
 # Profiling
 
 Profile the layer responsible for the cost: native device tools for GPU work,
-software timers for host overhead, and I/O tools for file service. Host annotation
-intervals do not by themselves prove GPU completion.
+software timers for host overhead, and I/O tools for file service. A host span
+does not by itself prove GPU completion.
 
 For where to optimize and how to interpret a comparison, start with
 [CUDA kernel optimization](cuda-optimization.md) or
 [AMDGPU kernel optimization](amdgpu-optimization.md). This chapter owns the
 profiling setup and capture recipes.
 
-`profiling` and `fastrace` are independent, opt-in host features. Native
-CUDA/HIP annotations and asynchronous device-event timing live in
-`clumsy-gpu-driver::profiling`; Tensor and Kernels re-export that facade.
-`profiling` is the driver's own feature, which the application enables as
-`clumsy-gpu-driver/profiling`; `fastrace` is forwarded by Tensor and NN. Neither
-feature reaches device compilation.
+Start with the [bounded trace client](#try-the-bounded-trace-client). Select
+`fastrace` on Tensor, NN or Transformer to trace operations and the layers they
+call. Add `cuda` or `hip` for sampled GPU event durations. These are host
+features; they do not instrument device code.
 
-| Driver features | Native annotations | Fastrace measurements |
-| --- | --- | --- |
-| `profiling` | None without a GPU backend feature | None |
-| `cuda,profiling` | NVTX3 host ranges with labels and u64 payloads | None |
-| `hip,profiling` | Modern ROCprofiler SDK ROCTx host ranges | None |
-| `fastrace` | None | Host operation spans |
-| `cuda,fastrace` or `hip,fastrace` | None | Host spans plus native GPU event durations |
-| `profiling,fastrace`, with selected backends | Selected native providers | The same host spans and supported GPU durations |
+`clumsy-gpu-driver/profiling` enables the driver's `fastrace`. It does not
+enable Tensor or model spans upstream. The driver uses its dynamically loaded
+[CUDA and HIP event ABI](https://github.com/Wireless4024/clumsy-tensor/tree/main/clumsy-gpu-driver/src/sys/abi),
+including in portable CUDA builds. No profiler is needed for event timing.
+On Linux x86-64, add [an activity timeline](#record-gpu-activity) with
+`CLUMSY_TRACE_GPU=activity` or also request [device counters](#read-device-counters)
+with `CLUMSY_TRACE_GPU=counters`. Neither needs profiling SDK headers to build.
+See [what recording costs](#measure-recording-overhead) before using it for timings.
 
 The application enables `fastrace/enable`, installs a reporter and creates a
 sampled parent span to collect traces. Library features add instrumentation
 without installing a global reporter or forcing collection. Without an active
-sampled parent, GPU tracing makes no native calls and allocates no events.
+sampled parent, the driver inserts no timing events or correlation IDs.
 Enabling tracing does not add a completion wait to ordinary launches or uploads;
 their existing ownership and completion contracts still apply.
 
-A Tensor or NN build selects native annotations with
-`--features cuda,clumsy-gpu-driver/profiling`; Cargo feature unification then
-enables them for every consumer of the driver in that graph. Fastrace forwarding
-activates the driver's common host tracing API even in a CPU-only build; that API
-needs no GPU SDK or backend.
+Application regions are defined only in fastrace. Clumsy emits no NVTX or
+ROCTx ranges, so native range filters such as `ncu --nvtx-include` cannot
+select those regions. Use kernel names or launch indices in external tools.
 
 ## Separate discovery from submission
 
@@ -87,86 +83,33 @@ creates a non-timing event for completion and ordering.
 ## CUDA / Nsight
 
 ```sh
-cargo build -p clumsy-tensor --bin tensor_api --release --features cuda,clumsy-gpu-driver/profiling
-nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none \
+cargo build --locked -p clumsy-tensor --bin tensor_api --release --features cuda
+nsys profile --trace=cuda --sample=none --cpuctxsw=none \
     --output=target/tensor-profile target/release/tensor_api cuda
 ```
 
 The example accepts `cpu`, `cuda:N` or `hip:N` (also `cuda(N)` or `hip(N)`); bare GPU names mean
 ordinal zero. It checks a Tensor add and reads the result back. Profile the built
-executable, not the compilation. A CPU workload can still emit NVTX when built
-with `cuda,clumsy-gpu-driver/profiling`, without opening a CUDA context.
-
-Run the focused native range integration tests with:
-
-```sh
-cargo test --locked -p clumsy-tensor --features cuda,clumsy-gpu-driver/profiling \
-    --test profiling_cpu --test profiling -- --include-ignored
-```
-
-`profiling_cpu` runs in a separate process so the CUDA tests cannot affect its
-process-wide allocation count. The CPU target can also run without CUDA:
-
-```sh
-cargo test --locked -p clumsy-tensor --no-default-features --test profiling_cpu
-```
+executable, not the compilation.
 
 ## Nsight Compute kernel selection
 
 Use Nsight Systems for the host/GPU timeline and copies; use Nsight Compute (`ncu`)
-for selected kernels' hardware counters. NVTX supplies application context and
-filters, not a kernel speedup. The ignored `cuda_nvtx_filters_select_application_phase`
-test launches the same production Tensor add kernel three times, over 1,048,576
-f32 elements, inside `ncu.warmup`, `ncu.measured`, and `ncu.other` ranges.
-
-From the repository root, build first and use Cargo's
-[executable artifact field](https://doc.rust-lang.org/cargo/reference/external-tools.html#artifact-messages)
-instead of guessing a hashed test path (Bash and Python 3):
+for selected kernels' hardware counters. For the `tensor_api` build above,
+capture the first matching add launch:
 
 ```sh
-set -euo pipefail
 mkdir -p target/profiling/ncu
-cargo test -p clumsy-tensor --release --locked --features cuda,clumsy-gpu-driver/profiling \
-    --test profiling --no-run --message-format=json \
-    > target/profiling/ncu/build.jsonl
-profile_test=$(python3 -c '
-import json, sys
-messages = [json.loads(line) for line in sys.stdin if line.startswith("{")]
-paths = [m["executable"] for m in messages
-         if m.get("reason") == "compiler-artifact"
-         and m.get("target", {}).get("name") == "profiling"
-         and "test" in m["target"]["kind"] and m.get("executable")]
-assert len(paths) == 1, paths
-print(paths[0])
-' < target/profiling/ncu/build.jsonl)
-ncu --config-file off --set basic --nvtx --nvtx-include 'ncu.measured/' \
-    --export target/profiling/ncu/measured "$profile_test" \
-    --exact cuda_nvtx_filters_select_application_phase \
-    --ignored --nocapture
-```
-
-Use a new report name when repeating a capture, or explicitly add `--force-overwrite`.
-The trailing `/` matters: the adapter uses push/pop ranges. Without it, a single
-range name selects start/end ranges and does not match this instrumentation.
-See NVIDIA's [NVTX filtering syntax](https://docs.nvidia.com/nsight-compute/NsightComputeCli/index.html#nvtx-filtering).
-
-For this test, no NVTX filter captures all three launches; `clumsy.tensor.add/`
-also captures all three. `ncu.measured/` captures only the measured launch, and
-`ncu.measured/clumsy.tensor.add` selects its nested Tensor operation. A nonexistent
-range captures none. With `profiling` disabled, NVTX filters capture none even
-though an unfiltered capture still sees all three kernels. The enabled report
-retains both nested labels and their unsigned element-count payloads.
-
-```sh
+ncu --config-file off --set basic --kernel-name 'regex:clumsy_add_f32' \
+    --launch-count 1 --export target/profiling/ncu/measured target/release/tensor_api cuda
 ncu --import target/profiling/ncu/measured.ncu-rep --page details
 ncu-ui target/profiling/ncu/measured.ncu-rep
 ```
 
-For an unfiltered report, `--print-summary per-nvtx` separates identical kernels
-by their application ranges. Add `--section MemoryWorkloadAnalysis` to a capture
+Use a new report name when repeating a capture. Add `--section MemoryWorkloadAnalysis`
 for memory details. NCU normally replays kernels, serializes launches, and flushes
-caches between replay passes; its timings are not ordinary application latency
-or a measurement of NVTX overhead. See NVIDIA's
+caches between replay passes; its timings are not ordinary application latency.
+See NVIDIA's
 [profiling guide](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html#reproducibility).
 
 ### Comparing optimized Rust kernels with ATen
@@ -321,87 +264,22 @@ Compare the actual compiler/toolkit versions and PTX targets on both sides.
 A locally rebuilt ATen fixture explains compiler stages; it does not reproduce
 all build settings of an installed PyTorch binary or qualify its runtime.
 
-## NVTX linkage
-
-[NVTX3 is header-only](https://github.com/NVIDIA/NVTX#other-languages). A small
-C translation unit (`clumsy-gpu-driver/src/profiling/nvtx.c`) defines
-`NVTX_EXPORT_API` and includes `nvtx3/nvToolsExt.h`. The optional build compiles it
-into a static archive with an ordinary C compiler, not a CUDA kernel compiler.
-Rust's [`#[link(..., kind = "static")]`](https://doc.rust-lang.org/reference/items/external-blocks.html#the-link-attribute)
-binds to the small `clumsy_nvtx_*` bridge. The bridge calls the official
-NVTX3 API and builds event attributes in C; no versioned unions or raw NVTX
-structs are duplicated in Rust, and cudarc is not used.
-There is no `libnvToolsExt.so` deployment or `LD_LIBRARY_PATH` requirement for NVTX.
-The CUDA driver's existing dynamic-loading policy is unchanged.
-
-Headers are selected by `NVTX_INCLUDE_DIR`; otherwise, with `vendor-library`, from the managed vendor bundle; otherwise by the [SDK header search](../getting-started/environment.md#visibility-and-sdk-roots). There the first nonempty of `CUDA_HOME`, `CUDA_PATH`, `CUDA_ROOT` or `CUDA_TOOLKIT_ROOT_DIR` is used alone; with none set, the search starts at `/usr/local/cuda` and continues through the other usual CUDA roots. `NVTX_INCLUDE_DIR` must contain the `nvtx3` directory:
+## HIP / rocprofv3
 
 ```sh
-export NVTX_INCLUDE_DIR=/usr/local/cuda/include
-```
-
-Only `cuda,profiling` compiles this C source, in the driver crate. Missing
-headers are a build error only with both features enabled; CPU, HIP and
-fastrace-only configurations require no NVTX headers.
-
-## Independent driver spans and markers
-
-`clumsy_gpu_driver::profiling::range` preserves the existing nested host scope.
-`mark` adds an instant; `Span::start` returns a local RAII process-range ID pair.
-Spans can overlap and end in a different order, so they do not corrupt a thread's
-push/pop stack when later async tasks interleave. Do not carry nested push/pop
-scopes across an await. A span measures host elapsed time including suspension,
-not GPU kernel time or completion; dropping it closes an annotation only.
-
-```rust
-use clumsy_gpu_driver::profiling::{self,Span};
-profiling::range(c"submit",42,|| {
-    let first=Span::start(c"request.first",1);
-    let second=Span::start(c"request.second",2);
-    profiling::mark(c"submitted",0);
-    drop(first);
-    drop(second);
-});
-```
-
-The compiled example is [profiling.rs](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-gpu-driver/examples/profiling.rs). Without the
-profiling/backend feature pair these calls are no-ops (range still runs its
-closure). Labels and payloads are not formatted or allocated by the annotation
-API after provider initialization. CUDA and HIP providers coexist when both
-features are enabled. The driver does not embed CUPTI/ROCprofiler collectors;
-GPU metrics still come from the external tools and their hardware support.
-
-## HIP / ROCTx
-
-```sh
-cargo build -p clumsy-tensor --bin tensor_api --release --features hip,clumsy-gpu-driver/profiling
+cargo build --locked -p clumsy-tensor --bin tensor_api --release --features hip
 rocprofv3 --runtime-trace --output-format csv -- target/release/tensor_api hip
 ```
 
-The provider dynamically loads **`librocprofiler-sdk-roctx.so`**, including common
-versioned sonames, from ROCM_HOME/ROCM_PATH/HIP_PATH, `/opt/rocm/lib`, or the ordinary
-library search path. `CLUMSY_ROCTX_LIBRARY` selects an exact path without fallback.
-It resolves `roctxRangePushA`, `roctxRangePop`, `roctxRangeStartA`, `roctxRangeStop`
-and `roctxMarkA` once and retains the library for the process lifetime. This needs no AMD header build,
-C shim, or startup link dependency. CUDA and ROCTx guards coexist in a combined
-binary. ROCTx labels have no numeric payload.
-
-If the library or a required symbol is unavailable, the first range prints one clear
-diagnostic and subsequent ROCTx ranges are inactive; Tensor operations continue.
-Install the matching `rocprofiler-sdk-roctx` runtime package or make its library
-visible to the dynamic loader. There is no fallback to legacy `libroctx64`.
-`rocprofv3` is needed for native collection; ordinary execution and fastrace event
-timing do not require it.
-See AMD's [ROCTx integration](https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/latest/how-to/using-rocprofiler-sdk-roctx.html)
-and [runtime tracing](https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/latest/how-to/using-rocprofv3.html).
-`--runtime-trace` includes host markers, HIP calls, memory operations and kernel
+Use AMD's [runtime tracing](https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/latest/how-to/using-rocprofv3.html)
+for a device timeline. `--runtime-trace` includes HIP calls, memory operations and kernel
 activity; `--hip-trace` alone does not establish a GPU execution timeline.
 
 ### Enable AMD hardware counters
 
 On RDNA3/RDNA4, `auto` power mode can gate performance-monitoring clocks, so
 `rocprofv3` can trace executing kernels while returning zero hardware counters.
-ROCTx annotations and the `profiling` feature do not enable those clocks.
+Clumsy's `profiling` feature does not enable those clocks.
 AMD documents `profile_standard` (`STABLE_STD`) as the
 [PMC profiling prerequisite](https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/latest/how-to/using-rocprofv3.html#setting-gpu-performance-level-for-pmc-profiling).
 For a short capture at the highest clock levels, use `profile_peak`; the Linux
@@ -470,52 +348,6 @@ Measure baseline and candidate in the same mode, and use warmed timings outside
 the profiler for performance claims. Restore the saved mode after the capture
 rather than assuming the original setting was `auto`.
 
-## API and annotations
-
-The same function is available through both `clumsy_tensor::profiling` and
-`clumsy_kernels::profiling`:
-
-```rust
-use clumsy_tensor::{profiling, Result, Tensor};
-use std::future::Future;
-
-async fn annotated_add(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
-    let mut work = std::pin::pin!(lhs.add(rhs));
-    std::future::poll_fn(|cx| profiling::range(c"model.block", lhs.numel() as u64,
-        || work.as_mut().poll(cx))).await
-}
-```
-
-The label is a NUL-terminated `CStr`; a `c"literal"` avoids string allocation and
-formatting. NVTX records the unsigned 64-bit payload; ROCTx's push/pop API accepts only the
-message. The label may be borrowed and need not be static. Without an enabled
-native host provider, `range` simply invokes the closure. Fastrace uses separate
-static function/entry labels and async-aware spans.
-
-Built-in annotations cover the generated binary methods (`clumsy.tensor.add`,
-`clumsy.tensor.sub`, and the other existing binary methods), generic
-`clumsy.tensor.map_binary`, unary `clumsy.tensor.apply`, `clumsy.tensor.matmul`,
-`clumsy.optim.adamw`, and `clumsy.tensor.to_device`. Binary payloads are the left
-input's element count, not the broadcast output count. Transfer payloads are the
-backing byte extent; a same-device call can reuse storage without copying. These
-annotations do not expand any backend's supported operations: matmul and AdamW
-still have their existing CPU/CUDA implementation limits.
-
-The private guard keeps push/pop on the calling thread and closes on ordinary
-return, `Result` errors, or Rust unwinding. It cannot escape the synchronous
-closure. Returning a future does not annotate its subsequent polling; the example
-above instead opens and closes a range around each poll, never across suspension.
-
-Native ranges cover host execution/preparation/enqueue time. The annotation
-itself never waits for GPU completion. With `profiling` alone, use the GPU activity
-track for actual kernel/copy durations. Fastrace can also record CUDA/HIP device
-event intervals without adding a launch wait. Existing allocation access guards
-remain necessary and unchanged.
-
-NVTX initializes on first use and becomes inactive without a collecting tool.
-Enabled instrumentation is not a zero-overhead promise; warmed static-label ranges
-avoid Rust allocator calls, while the collector can still incur work and allocation.
-
 ## Fastrace host spans and GPU durations
 
 The optional `fastrace` feature connects Tensor operations, kernel submission,
@@ -526,6 +358,27 @@ restores the local parent on every poll, so local, non-`Send` model futures
 remain supported. Do not retain a `set_local_parent` or thread-stack span guard
 across an `.await`; use the Tensor entrypoint or wrap a future with
 `fastrace::future::FutureExt::in_span`.
+
+The operation span carries its own input size as a decimal property:
+
+| Span | Property | Meaning |
+| --- | --- | --- |
+| `clumsy_tensor::tensor::add` and the other generated binary methods, `div_custom`, `map_binary` | `elements` | Left operand, before broadcasting |
+| `clumsy_tensor::tensor::apply` | `elements` | Unary input |
+| `clumsy_tensor::nn::matmul` and `clumsy_tensor::nn::gemm` | `elements` | Left operand |
+| `clumsy_tensor::optim::apply` | `elements` | AdamW parameter |
+| `clumsy_tensor::tensor::to_device` | `backing_bytes` | Full backing allocation, including for a view. A same-owner call copies no bytes. |
+
+These properties describe the host request, not completed GPU work. For
+actual copy sizes, use the separate [GPU records](#storage-io-and-gpu-copies).
+
+The `tensor_api` binary groups its four-element example under
+`clumsy.example.tensor_api` (`elements=4`). With `fastrace` and a fresh
+`CLUMSY_TRACE_FILE`, the `smollm3_decode` example records `decode.step`
+with zero-based `repetition` and `step`, and `pytorch_parity --bench`
+records one `parity.sample` per timed batch with `case`, `device` and
+zero-based `sample`. A parity sample is a separate root, not a local parent:
+its operations must not inject per-dispatch timing events into the batch.
 
 ### Try the bounded trace client
 
@@ -639,7 +492,8 @@ not replace that cooperative embedding path. See the
 
 ### Stream raw records to JSON Lines
 
-The trace client and tracing-enabled inference binary read `CLUMSY_TRACE_FILE`.
+The trace client, tracing-enabled inference binary, and the two tracing-enabled
+examples `smollm3_decode` and `pytorch_parity --bench` read `CLUMSY_TRACE_FILE`.
 Set it to a fresh file in an existing directory to stream one JSON object per
 reported span. For a small, model-free recording:
 
@@ -686,6 +540,11 @@ whose summary groups are full or whose GPU duration is missing. It stores all
 | `properties` | Ordered `[key, value]` pairs, preserving duplicate keys |
 | `events` | Objects with `name`, `timestamp_unix_ns` and the same property-pair representation |
 | `links` | Objects with `trace_id`, `span_id` and `sampled` |
+
+The [per-process gang files](../runtime/gangs.md#follow-a-job-across-its-processes)
+use this same record format. The driver's `profiling::record` defines the
+GPU record names and property keys for both CUDA and HIP. Use
+`trace_id` and `parent_id` to find the submitting host span, not file order.
 
 For example, inspect recorded names and properties with `jq`, or select GPU
 completions while keeping device properties separate from the host lifetime:
@@ -736,7 +595,8 @@ python3 tools/inspect-trace.py ./trace.jsonl
 python3 tools/inspect-trace.py --phase placement.acquire_group ./trace.jsonl ./control.jsonl
 ```
 
-The default phase is the sole recorded root. If a name is ambiguous, select
+The default phase is the sole application root, ignoring independent device
+samples and their diagnostics. If a name is ambiguous, select
 `--phase TRACE_ID/SPAN_ID` from the reported choices. The reader holds one file
 in memory and follows parent IDs, even when a child's host span ends after the
 phase. The timeline shows recorded group acquisition or preparation, the first
@@ -770,15 +630,16 @@ Likewise, summed GPU event durations cannot establish copy/compute overlap.
 | Ordinary fastrace span duration | Inclusive host lifetime, including preparation, enqueueing and any ordinary suspension/waits |
 | `gpu.completion` span duration | Host time from enqueue to observing/reaping the completion; observation may be delayed |
 | `gpu.elapsed_ns` property | Native GPU event or WGPU pass timestamp interval, converted to nanoseconds |
+| `gpu.activity` properties `gpu.start_unix_ns`, `gpu.end_unix_ns` | Execution interval on this process's estimated Unix timeline; the host span times describe record delivery instead |
 
 GPU events surround the actual CUDA/HIP submission, after module loading,
 planning and argument preparation. They cover typed kernels, supported native
 cuBLASLt/hipBLASLt calls and graph replay. An event interval can still include
 stream scheduling gaps and contention; nanosecond units do not imply
-nanosecond precision or isolated kernel execution time. Device clocks are not
-calibrated onto the host wall-clock timeline.
+nanosecond precision or isolated kernel execution time. An elapsed duration
+alone cannot place GPU execution on the host timeline.
 
-Completion records include `gpu.backend`, `gpu.device`, `gpu.owner`,
+Completion records include `gpu.backend` (`CUDA` or `HIP`), `gpu.device`, `gpu.owner`,
 `gpu.stream`, `gpu.kind`, `gpu.operation` and `gpu.status`. Owner and stream IDs
 are process-local identities, so separate execution owners on one physical GPU
 do not merge accidentally. A successful sample carries `gpu.status=completed`
@@ -789,13 +650,234 @@ collection counters.
 
 Host scopes cover the existing binary/unary Tensor operations, matmul, AdamW,
 transfers, data fill/copy, RNG and backend launch functions. First-use
-compilation/module loading can appear in the host launch span. CUDA/HIP copy
-submissions also produce event durations, as described below.
+compilation/module loading can appear in the host launch span. For a typed
+kernel, the span named for the entry point sits inside that launch and parents
+the `gpu.completion` record; `gpu.operation` carries the same entry name.
+CUDA/HIP copy submissions also produce event durations, as described below.
 
 Nested host rows overlap, and independent GPU streams may overlap. Do not add
 host totals to GPU totals or treat summed GPU intervals as end-to-end wall time.
-Use native tools above for a GPU activity timeline, hardware counters and memory
-transfer analysis. The example validates reporting, not kernel performance.
+Use native tools above for per-kernel hardware counters and detailed memory analysis.
+
+### Record GPU activity
+
+Build the [trace client](#try-the-bounded-trace-client) with the same images
+as for event timing, plus `clumsy-gpu-driver/profiling`. For example:
+
+```sh
+cargo build --locked -p clumsy-tensor --example trace_probe --no-default-features \
+  --features cuda,built-in,fastrace,clumsy-gpu-driver/profiling
+CLUMSY_DEVICE='cuda(0)' CLUMSY_TRACE_GPU=activity CLUMSY_TRACE_FILE=./activity.jsonl \
+  target/debug/examples/trace_probe
+jq -c 'select(.name == "gpu.activity") | {trace_id, parent_id, properties}' ./activity.jsonl
+```
+
+For HIP replace `cuda` with `hip` in the build and device selector. Use a
+fresh file each time. Set `CLUMSY_TRACE_GPU=off` (the default) for the same
+workload without a profiler subscription, provider buffers or sampling workers.
+This switch does not install a reporter. It is read once at first native
+driver use, including device discovery. Set it before starting the process;
+in particular ROCprofiler must configure its tool before HIP initializes.
+Activity collection is process-wide, even when a particular region is not
+sampled. Do not combine it with another profiler or use it for clean timings.
+
+On Linux x86-64 the loader looks for `libcupti.so.13` (CUPTI API 130301)
+or `librocprofiler-sdk.so.1` (SDK 1.1.0). These are the
+[checked record layouts](https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/native-abi.md#checking-bindings-and-loaders),
+not minimum versions. Look for `gpu.coverage` on the first sampled submission
+per backend and ordinal: `gpu.activity=enabled` means the subscription started,
+not that every operation produced a record. `missing`, `incompatible`, `busy`,
+`denied`, `unsupported` or `error` leave ordinary event timing available.
+Do not interpret absent measurements as zeros.
+
+Read `gpu.activity` beside `gpu.completion`, not as another elapsed sample:
+
+- Follow the trace and parent IDs to the submitting host span and its member,
+  incarnation and pass. Use `gpu.backend` and `gpu.submission` **within one
+  process file** to group the activities of a single enqueue, including graph
+  replay. The provider's `gpu.correlation` need not be unique per activity.
+  The parent may already have ended when the reporter receives the records.
+- `gpu.device`, `gpu.owner`, `gpu.stream` and `gpu.operation` describe the
+  submission. `cupti.device/context/stream` or `rocprofiler.agent/queue`
+  identify execution; HIP memory copies give source and destination agents.
+  `gpu.kind=kernel` gives `gpu.grid_threads` and `gpu.block_threads` as
+  `x,y,z` thread counts, not block counts. `gpu.kind=transfer` gives the
+  provider's `gpu.direction` and `gpu.bytes`. A HIP copy can actually run a
+  kernel; use the completion record for its requested direction and extent.
+- `gpu.start_ns` and `gpu.end_ns` are provider timestamps, not callback arrival
+  times. Join `gpu.clock_id` to `gpu.clock` in this file. For each sample
+  the driver brackets a provider clock read (`gpu.timestamp_ns`) with host
+  `gpu.before_unix_ns` and `gpu.after_unix_ns`, keeping the narrowest of three
+  valid brackets. `gpu.offset_ns` is zero for a reading inside the bracket
+  (normally CUPTI), otherwise the signed host midpoint minus the reading.
+  Add that offset to either endpoint to reproduce the inline Unix estimate.
+  Failed calibration leaves only the raw interval. Half the bracket width
+  measures probe uncertainty, **not** clock accuracy. Compare samples from
+  the first submission, each drain and periodic probes during submission
+  (once per second) to check for drift and clock steps. IDs link hosts;
+  this does not synchronize them.
+- The driver retains the last 8,192 submissions and up to 8,192 ready records
+  per provider. CUPTI also has eight 512 KiB callback buffers and bounded
+  queues for out-of-order correlations. `gpu.loss` reports process-wide
+  deltas per provider: `gpu.dropped` for lost or invalid records, `gpu.errors`
+  for failed collection operations and `gpu.unmatched` for CUDA activities
+  evicted without a matching external ID. Once the 8,192-entry correlation
+  table has evicted IDs, drains also count still-unmatched activities. Each
+  counts once, even across drains. These can include unsampled work or
+  records that match later, not just lost executions. Event-pool and reporter
+  drops are separate. [Drain before flushing](#poll-drain-flush-then-inspect).
+
+### Read device counters
+
+Run the [same traced program](#record-gpu-activity) with `CLUMSY_TRACE_GPU=counters`.
+This requests activity **and** samples, without replaying work or fencing the
+application stream. Check `gpu.counters` on `gpu.coverage` for each device.
+`enabled` means collection started, not that the workload was long enough to
+yield a sample. Check for subsequent failures, including `overflow` and
+`incomplete`. When available, `gpu.provider_error` is the provider's numeric
+status. Missing symbols, unsupported metrics, another sampler or insufficient
+permission can leave activity intact. No change of privileges is needed to
+use the fallback.
+
+Look for `gpu.counter` with `gpu.scope=device` in the same process file. Use
+backend, ordinal and the mapped time interval to find overlapping work. Samples
+have **no submission or kernel parent**: they include other streams and can
+include other processes. Coverage gives `gpu.card`, the hex bytes of the CUDA
+device UUID or HIP PCI address (NUL padded). On one host, processes sharing a
+Linux network namespace elect a single sampler per backend and card using an
+abstract socket. A second process reports `busy`, even if its ordinal differs.
+Look in the owner's file; don't add the samples once for every member.
+
+`gpu.active_cycles_pct` is `100 × active cycles / elapsed cycles`. Aggregate
+whole, non-overlapping samples of **one device and metric pair** by summing each
+cycle count first, not by averaging percentages. The fraction has common units,
+but the hardware activity tests are **proxies**, not identical utilization or
+occupancy metrics:
+
+| Provider | Native values on each sample | Interval |
+| --- | --- | --- |
+| CUPTI | `gr__cycles_active.avg`, `gr__cycles_elapsed.avg`: GR active and elapsed system cycles | One-pass PM sampling with a 1 ms hardware trigger. Native interval timestamps use the CUPTI clock. |
+| ROCprofiler-SDK | `GRBM_GUI_ACTIVE`, `GRBM_COUNT`: GUI active and total GRBM clocks, one instance each | Differences of consecutive device reads. Endpoints estimate each read by its midpoint on the SDK clock, not a hardware trigger time. |
+
+The first sampled submission requests a worker for that card. Setup runs
+asynchronously, so samples can miss the start of the workload. Neither
+submissions nor `probe_gpu` wait for reads. The worker reads roughly every
+10 ms; a delay can coarsen HIP samples or overflow CUPTI's 4 MiB
+hardware buffer. A read returns at most 8,192 intervals. Invalid deltas,
+including observed resets and zero elapsed cycles, increment `gpu.counter_gaps`
+on `gpu.loss`; zero active cycles with a positive denominator really is 0%.
+Neither scheduling nor the counters establish exclusive ownership of a device.
+
+Drains request an extra read, with one queued request per worker. A drain
+waits up to one second per backend; the last local owner allows up to one
+second for final collection and teardown. A full queue or timeout reports
+`gpu.counters=incomplete`; late samples might miss the reporter flush. If
+the SDK fails to retire a session, `cleanup_failed` reports the failure and
+the process keeps its lease until exit rather than risk a second sampler.
+
+### Read GPU attachments
+
+The gang and `TraceProbe` JSONL reporters create a dense binary index beside
+each process file on the first native interval. Append `.gpu` to the complete
+filename. No index is needed for event timing or for reading the inline JSON.
+Each `gpu.activity` and `gpu.counter` has a `gpu.detail` property of the form
+`v1:offset:112` (decimal bytes), or `unavailable` on failure. A pre-existing
+attachment is never replaced. Rows follow delivery order, not execution order.
+Ignore a missing, truncated, mismatched or unknown-version attachment.
+
+All integers are unsigned little-endian. The 16-byte header is `CLMSYGPU`,
+then two 32-bit words: version 1 and row size 112. Each row starts with
+32-bit kind (1 kernel, 2 transfer, 3 sample), 32-bit provider (1 CUPTI,
+2 ROCprofiler-SDK), 64-bit device ordinal, 128-bit trace ID and four 64-bit
+values: span ID, clock ID (0 if absent), raw start and end ns. The remaining
+48 bytes are:
+
+- Activity: six 64-bit words. Submission, correlation, then CUDA device,
+  context and stream, or HIP agent, queue, kernel and dispatch. HIP transfers
+  instead use source agent, destination agent and a reserved zero. The final
+  word for either transfer is bytes; unused words are zero.
+- Sample: two IEEE 754 binary64 values, native active then elapsed cycles,
+  followed by 32 reserved zero bytes.
+
+For example, given a parsed JSON span and its file path, check a sample
+without either SDK:
+
+```python
+import struct
+
+def cycles(path, span):
+    try:
+        version, at, size = dict(span["properties"])["gpu.detail"].split(":")
+        at = int(at)
+        if (version, size) != ("v1", "112") or at < 16 or (at - 16) % 112:
+            return None
+        with open(str(path) + ".gpu", "rb") as f:
+            if f.read(16) != struct.pack("<8sII", b"CLMSYGPU", 1, 112):
+                return None
+            f.seek(at)
+            row = f.read(112)
+        if (len(row) == 112 and struct.unpack_from("<I", row)[0] == 3
+                and int.from_bytes(row[16:32], "little") == int(span["trace_id"], 16)
+                and int.from_bytes(row[32:40], "little") == int(span["span_id"], 16)):
+            return struct.unpack_from("<dd", row, 64)
+    except (KeyError, OSError, ValueError, OverflowError):
+        return None
+```
+
+### Follow a waiting member to its peer
+
+Start at `gang.receive` in the [per-process files](../runtime/gangs.md#follow-a-job-across-its-processes).
+Check `wait_ns` (peer and transport) versus `turn_ns` (local route). Follow
+`(trace_id, parent_id)` up to the pass announcement or window, then down to
+the peer's part of the **same** pass, including its slot and incarnation.
+Use the peer's file for submission IDs, clock samples and attachment offsets.
+
+For example, in a [two-member recording](https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/native-abi.md#record-a-mixed-gang)
+on one host, slot 0 waited 19.096 ms for four bytes in pass 17. Both
+`completion.pass` spans pointed to the same `gang.announce`. In slot 1:
+
+1. The first `completion_work` host call took 33 µs. Its `gpu.completion`
+   and `gpu.activity` children both identified submission 65. The latter
+   (`gpu.detail=v1:11216:112`) showed 20.815 ms on HIP queue 2.
+2. Queue 3 ran a second kernel concurrently. Both ran during 18.741 ms
+   of slot 0's `gang.receive`. Two device samples intersected that overlap;
+   neither belonged to either kernel. The two readbacks ran as blit kernels
+   before `gang.send`.
+3. In pass 16 the roles were reversed: slot 1 waited 20.420 ms. Two CUDA
+   kernels overlapped the receive for 19.250 ms, intersecting 20 samples.
+
+These joins work from JSON alone. The time comparisons use a shared host
+clock; across unsynchronized hosts compare local durations and follow IDs,
+not the apparent intersection of timestamps.
+
+### Measure recording overhead
+
+Keep host tracing, GPU event timing and the reporter on even for `off`.
+Change only `CLUMSY_TRACE_GPU` between jobs. The mixed gang above used
+CUDA 0 (AD103, CUPTI API 130301) and HIP 0 (gfx1201, ROCprofiler-SDK 1.1.0)
+on Linux x86-64. Both allowed counters as a non-root user without changing
+policy. Holding both sampler leases instead gave `busy` on each card, all
+208 activities and no samples. This was not a permission-denial test.
+
+Each pass ran two single-thread kernels on separate streams per card, read
+back one word from each and sent a word from the busier member. The cards
+alternated 200,000 and 2,000,000 iterations. These are medians of 12 fresh
+jobs per mode, running the same release executable in all six mode orders
+twice. After two warm-up passes, slot 0 timed 24 passes through the agreement
+that both had drained. Whole-job time includes launch, setup, warm-up, final
+flush and exit, not Cargo. Host enqueue times are medians of each job's 48
+timed `completion_work` host spans per card, then medians across jobs.
+
+| Mode | 24 passes vs off | Whole job vs off | Host enqueue CUDA / HIP | JSON + attachments per job |
+| --- | ---: | ---: | ---: | ---: |
+| `off` | 685.56 ms | 902.77 ms | 9.24 / 8.08 µs | 213 kB |
+| `activity` | 686.45 ms (+0.13%) | 920.31 ms (+1.94%) | 16.01 / 14.26 µs | 412 kB |
+| `counters` | 528.21 ms (−22.95%) | 799.95 ms (−11.39%) | 13.35 / 14.51 µs | 854 kB |
+
+**Recording changed the workload's timing.** Host submissions cost more,
+but the long HIP kernels' median event duration fell from 35.91 to 20.83 ms
+with counters. CUDA stayed near 21.9 ms. The shorter job is not evidence
+that profiling speeds up training. Use `off` for clean comparisons.
 
 ### WGPU passes
 
@@ -859,10 +941,10 @@ retain their own spans. Host summaries aggregate those lifetimes by name,
 including errors and cancellations; inspect raw console or JSON Lines
 properties when the outcome or backend matters.
 
-GPU copy records use `gpu.kind=transfer`, `gpu.operation=copy.h2d|copy.d2h`,
+GPU copy records use `gpu.kind=transfer`, `gpu.operation=copy.h2d|copy.d2h|copy.d2d`,
 `gpu.direction` and `gpu.bytes`. They bracket actual CUDA/HIP copies in owned
-transfer slots, pinned-host uploads and the driver's borrowed/raw upload and
-readback paths. Zero-byte copies add no event pair. A logical device-to-device
+transfer slots, pinned-host uploads, direct Linux device copies and the driver's
+borrowed/raw upload and readback paths. Zero-byte copies add no event pair. A logical device-to-device
 copy through staging appears as its actual D2H and H2D legs; it is not presented
 as one native peer-copy command.
 
@@ -923,7 +1005,7 @@ change its numerical contract. See [scaled FP8](../tensors/scaled-fp8.md).
 
 ### Poll, drain, flush, then inspect
 
-CUDA/HIP event pairs belong to their local stream. The collector's background thread
+CUDA/HIP event pairs belong to their local stream. The fastrace reporter thread
 receives only completed, owned fastrace records; it never reads native handles,
 Tensor owners or `Rc` state. Each stream retains at most **256 event pairs**.
 Ready pairs are reused, and a full pool drops a timing sample and proceeds with
@@ -937,10 +1019,13 @@ Use the shared APIs through `clumsy_tensor::profiling`,
 
 - `probe_gpu()` queries ready intervals on the calling thread without waiting for
   GPU completion. It suits periodic sampling during a live workload.
+  It also delivers activity already received from native callbacks.
 - `drain_gpu().await` repeatedly probes and yields until that thread's closed
   intervals are reaped. Close submission guards and finish native graph capture
   first. It actively polls with no timeout; cancellation leaves events owned by
   their streams for later probing or teardown.
+  In activity mode it also requests completed CUPTI records and reports
+  available activity. This is not a fence for other streams or threads.
 - `fastrace::flush()` delivers collected span records to the reporter. It does
   not query GPU events. For a complete finite report, await `drain_gpu()` while
   the runtime and device are alive, finish the root span, then flush.

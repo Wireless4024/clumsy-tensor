@@ -1,12 +1,11 @@
-NVTX3 C implementation used by Clumsy's optional CUDA profiling bridge.
+NVTX3 C implementation reference notice.
 Reference: NVIDIA cuda-nvtx-13-3 package, version 13.3.29-1.
 Core source headers: nvtx3/nvToolsExt.h and its nvtxDetail implementation includes.
 Upstream project: https://github.com/NVIDIA/NVTX
 License URL cited by the inspected headers: https://nvidia.github.io/NVTX/LICENSE.txt
 
-The NVTX headers are selected from the build environment, not bundled in this
-source package. Overrides may select different versions; retain the applicable
-notices for the implementation actually included in a distribution.
+This package neither bundles nor compiles the NVTX headers. For distributions
+that include NVTX, retain the notices for the implementation actually included.
 
 Retained core-header notice:
 

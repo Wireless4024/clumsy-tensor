@@ -27,8 +27,18 @@ use clumsy_transformer::{
 };
 use std::time::Instant;
 
-#[clumsy_tensor::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    #[cfg(feature = "fastrace")]
+    {
+        let probe = clumsy_tensor::profiling::TraceProbe::from_env(0)?;
+        if probe.file_enabled() {
+            fastrace::set_reporter(probe, fastrace::collector::Config::default());
+        }
+    }
+    clumsy_tensor::block_on(run())
+}
+
+async fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let directory = args.next().context(
         "usage: smollm3_decode <model-directory> <auto|eager|replay> <batch> <steps> [repetitions] [prompt-tokens=4]",
@@ -103,17 +113,23 @@ async fn main() -> Result<()> {
                 .map(|lane| LaneInput { lane, tokens: &token })
                 .collect::<Vec<_>>();
             let before = model.session(0)?.replay_stats();
-            #[cfg(any(feature = "cuda", feature = "hip"))]
-            let _span =
-                clumsy_nn::profiling::Span::start(c"decode.step", (u64::from(repetition) << 32) | u64::from(step));
-            let start = Instant::now();
-            let logits = model.append(&inputs, Logits::Last).await?;
-            final_tokens = extreme_index(&logits, 1, Extremum::Max, true)?
-                .to_device(&Device::Cpu)
-                .await?
-                .as_slice::<u32>()?
-                .to_vec();
-            let micros = start.elapsed().as_secs_f64() * 1e6;
+            let decode = async {
+                let start = Instant::now();
+                let logits = model.append(&inputs, Logits::Last).await?;
+                final_tokens = extreme_index(&logits, 1, Extremum::Max, true)?
+                    .to_device(&Device::Cpu)
+                    .await?
+                    .as_slice::<u32>()?
+                    .to_vec();
+                Ok::<_, anyhow::Error>(start.elapsed().as_secs_f64() * 1e6)
+            };
+            #[cfg(feature = "fastrace")]
+            let decode = fastrace::future::FutureExt::in_span(
+                decode,
+                fastrace::Span::enter_with_local_parent("decode.step")
+                    .with_properties(|| [("repetition", repetition.to_string()), ("step", step.to_string())]),
+            );
+            let micros = decode.await?;
             let after = model.session(0)?.replay_stats();
             samples.push(
                 serde_json::json!({"repetition":repetition,"step":step,"microseconds":micros,

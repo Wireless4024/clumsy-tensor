@@ -194,6 +194,8 @@ impl AdamWUpdate {
         second: &mut TensorMut,
         gradient: &Tensor,
     ) -> Result<()> {
+        #[cfg(feature = "fastrace")]
+        fastrace::local::LocalSpan::add_property(|| ("elements", parameter.numel().to_string()));
         self.validate(parameter, first, second, gradient)?;
         #[cfg(feature = "dynamic")]
         if let crate::DeviceRef::Dynamic(_) = parameter.device() {
@@ -227,111 +229,109 @@ impl AdamWUpdate {
                     .await
             };
         }
-        crate::profiling::range(c"clumsy.optim.adamw", parameter.numel() as u64, || {
-            let mut p = parameter.storage().write()?;
-            let mut m = first.storage().write()?;
-            let mut v = second.storage().write()?;
-            let g = gradient.storage().read()?;
-            let len = parameter.numel() as u64;
-            match (&mut *p, &mut *m, &mut *v, &*g) {
-                (Allocation::Cpu(p), Allocation::Cpu(m), Allocation::Cpu(v), Allocation::Cpu(g)) => {
+        let mut p = parameter.storage().write()?;
+        let mut m = first.storage().write()?;
+        let mut v = second.storage().write()?;
+        let g = gradient.storage().read()?;
+        let len = parameter.numel() as u64;
+        match (&mut *p, &mut *m, &mut *v, &*g) {
+            (Allocation::Cpu(p), Allocation::Cpu(m), Allocation::Cpu(v), Allocation::Cpu(g)) => {
+                let args = AdamWArgs {
+                    parameter: Global::new_mut(p.as_mut_ptr().cast()),
+                    first: Global::new_mut(m.as_mut_ptr().cast()),
+                    second: Global::new_mut(v.as_mut_ptr().cast()),
+                    gradient: Global::new(g.as_ptr().cast::<f32>().wrapping_add(gradient.start_offset())),
+                    len,
+                    coefficients: self.coefficients,
+                };
+                // SAFETY: `validate` checked four F32, contiguous, equally shaped and non-aliased storages;
+                // TensorMut values are zero-origin, the gradient offset is applied, and the write/read guards are
+                // held.
+                unsafe {
+                    args.dispatch();
+                }
+                Ok(())
+            }
+            #[cfg(feature = "cuda")]
+            (Allocation::Cuda(p), Allocation::Cuda(m), Allocation::Cuda(v), Allocation::Cuda(g)) => {
+                if len == 0 {
+                    return Ok(());
+                }
+                let device = p.device.clone();
+                let stream = device.stream();
+                device.context().bind_to_thread()?;
+                {
+                    let (parameter, _p_guard) = p.write();
+                    let (first, _m_guard) = m.write();
+                    let (second, _v_guard) = v.write();
+                    let (source, _g_guard) = g.read();
                     let args = AdamWArgs {
-                        parameter: Global::new_mut(p.as_mut_ptr().cast()),
-                        first: Global::new_mut(m.as_mut_ptr().cast()),
-                        second: Global::new_mut(v.as_mut_ptr().cast()),
-                        gradient: Global::new(g.as_ptr().cast::<f32>().wrapping_add(gradient.start_offset())),
+                        parameter: Global::new_mut(parameter as *mut f32),
+                        first: Global::new_mut(first as *mut f32),
+                        second: Global::new_mut(second as *mut f32),
+                        gradient: Global::new(
+                            (source + (gradient.start_offset() * size_of::<f32>()) as u64) as *const f32,
+                        ),
                         len,
                         coefficients: self.coefficients,
                     };
-                    // SAFETY: `validate` checked four F32, contiguous, equally shaped and non-aliased storages;
-                    // TensorMut values are zero-origin, the gradient offset is applied, and the write/read guards are
-                    // held.
+                    // SAFETY: `validate` checked four F32, contiguous, equally shaped and non-aliased storages on
+                    // this device; TensorMut values are zero-origin, the gradient offset is applied, and guards
+                    // outlive the enqueue.
                     unsafe {
-                        args.dispatch();
+                        device.modules().borrow_mut().launch(
+                            &clumsy_kernels::OPTIM,
+                            stream,
+                            &args.kernel(),
+                            &args,
+                            &(),
+                        )?;
                     }
-                    Ok(())
                 }
-                #[cfg(feature = "cuda")]
-                (Allocation::Cuda(p), Allocation::Cuda(m), Allocation::Cuda(v), Allocation::Cuda(g)) => {
-                    if len == 0 {
-                        return Ok(());
-                    }
-                    let device = p.device.clone();
-                    let stream = device.stream();
-                    device.context().bind_to_thread()?;
-                    {
-                        let (parameter, _p_guard) = p.write();
-                        let (first, _m_guard) = m.write();
-                        let (second, _v_guard) = v.write();
-                        let (source, _g_guard) = g.read();
-                        let args = AdamWArgs {
-                            parameter: Global::new_mut(parameter as *mut f32),
-                            first: Global::new_mut(first as *mut f32),
-                            second: Global::new_mut(second as *mut f32),
-                            gradient: Global::new(
-                                (source + (gradient.start_offset() * size_of::<f32>()) as u64) as *const f32,
-                            ),
-                            len,
-                            coefficients: self.coefficients,
-                        };
-                        // SAFETY: `validate` checked four F32, contiguous, equally shaped and non-aliased storages on
-                        // this device; TensorMut values are zero-origin, the gradient offset is applied, and guards
-                        // outlive the enqueue.
-                        unsafe {
-                            device.modules().borrow_mut().launch(
-                                &clumsy_kernels::OPTIM,
-                                stream,
-                                &args.kernel(),
-                                &args,
-                                &(),
-                            )?;
-                        }
-                    }
-                    device.context().check_err()?;
-                    Ok(())
-                }
-                #[cfg(feature = "hip")]
-                (Allocation::Hip(p), Allocation::Hip(m), Allocation::Hip(v), Allocation::Hip(g)) => {
-                    if len == 0 {
-                        return Ok(());
-                    }
-                    let device = p.device.clone();
-                    let stream = device.stream();
-                    device.context().bind_to_thread()?;
-                    {
-                        let (parameter, _p_guard) = p.write();
-                        let (first, _m_guard) = m.write();
-                        let (second, _v_guard) = v.write();
-                        let (source, _g_guard) = g.read();
-                        let args = AdamWArgs {
-                            parameter: Global::new_mut(parameter as *mut f32),
-                            first: Global::new_mut(first as *mut f32),
-                            second: Global::new_mut(second as *mut f32),
-                            gradient: Global::new(
-                                (source + (gradient.start_offset() * size_of::<f32>()) as u64) as *const f32,
-                            ),
-                            len,
-                            coefficients: self.coefficients,
-                        };
-                        // SAFETY: `validate` checked four F32, contiguous, equally shaped and non-aliased storages on
-                        // this device; TensorMut values are zero-origin, the gradient offset is applied, and guards
-                        // outlive the enqueue.
-                        unsafe {
-                            device.modules().borrow_mut().launch(
-                                &clumsy_kernels::OPTIM,
-                                stream,
-                                &args.kernel(),
-                                &args,
-                                &(),
-                            )?;
-                        }
-                    }
-                    device.context().check_err()?;
-                    Ok(())
-                }
-                #[cfg(any(feature = "cuda", feature = "hip", feature = "dynamic"))]
-                _ => Err(TensorError::BackendMismatch.into()),
+                device.context().check_err()?;
+                Ok(())
             }
-        })
+            #[cfg(feature = "hip")]
+            (Allocation::Hip(p), Allocation::Hip(m), Allocation::Hip(v), Allocation::Hip(g)) => {
+                if len == 0 {
+                    return Ok(());
+                }
+                let device = p.device.clone();
+                let stream = device.stream();
+                device.context().bind_to_thread()?;
+                {
+                    let (parameter, _p_guard) = p.write();
+                    let (first, _m_guard) = m.write();
+                    let (second, _v_guard) = v.write();
+                    let (source, _g_guard) = g.read();
+                    let args = AdamWArgs {
+                        parameter: Global::new_mut(parameter as *mut f32),
+                        first: Global::new_mut(first as *mut f32),
+                        second: Global::new_mut(second as *mut f32),
+                        gradient: Global::new(
+                            (source + (gradient.start_offset() * size_of::<f32>()) as u64) as *const f32,
+                        ),
+                        len,
+                        coefficients: self.coefficients,
+                    };
+                    // SAFETY: `validate` checked four F32, contiguous, equally shaped and non-aliased storages on
+                    // this device; TensorMut values are zero-origin, the gradient offset is applied, and guards
+                    // outlive the enqueue.
+                    unsafe {
+                        device.modules().borrow_mut().launch(
+                            &clumsy_kernels::OPTIM,
+                            stream,
+                            &args.kernel(),
+                            &args,
+                            &(),
+                        )?;
+                    }
+                }
+                device.context().check_err()?;
+                Ok(())
+            }
+            #[cfg(any(feature = "cuda", feature = "hip", feature = "dynamic"))]
+            _ => Err(TensorError::BackendMismatch.into()),
+        }
     }
 }

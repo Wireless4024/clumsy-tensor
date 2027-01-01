@@ -1,14 +1,19 @@
 //! Selected ABI subsets, or installed SDK bindings with `vendor-header`.
-//! cuBLASLt is the exception: its bindings always come from the installed SDK header.
+//! cuBLASLt always uses its installed SDK header. Profilers always use selected declarations.
 //! Core HIP loads libamdhip64; optional math libraries load lazily. No compiler library is required.
 //! Both symbol-table implementations resolve every selected function before use. The
 //! selected CUDA table marks the two an older driver may lack; `sys/abi.rs` gives the rules.
 
-#[cfg(all(any(feature = "cuda", feature = "hip"), not(feature = "vendor-header")))]
+#[cfg(any(
+    clumsy_gpu_activity,
+    all(any(feature = "cuda", feature = "hip"), not(feature = "vendor-header"))
+))]
 #[macro_use]
 #[path = "sys/abi.rs"]
 mod selected_abi;
 
+#[cfg(clumsy_gpu_activity)]
+pub mod profiler;
 #[cfg(all(feature = "hip", target_os = "linux"))]
 pub(crate) mod rocr;
 #[cfg(any(feature = "cuda", feature = "hip"))]
@@ -120,7 +125,7 @@ pub(crate) fn native_error_detail(api: crate::NativeApi, code: u32) -> String {
 }
 
 #[cfg(any(feature = "hip", feature = "cuda"))]
-fn is_missing_symbol(error: &libloading::Error) -> bool {
+pub(crate) fn is_missing_symbol(error: &libloading::Error) -> bool {
     matches!(
         error,
         libloading::Error::DlSym { .. }
@@ -257,6 +262,10 @@ pub mod hip {
     /// is read once, at first use; a failed load is returned rather than panicked.
     pub fn api() -> Result<&'static Api, super::LoadError> {
         API.get_or_init(|| {
+            // ROCprofiler must configure its tool before HIP initializes,
+            // including when enumeration is the first runtime call.
+            #[cfg(clumsy_gpu_activity)]
+            crate::profiling::activity::initialize(clumsy_compute::launch::Backend::Hip);
             super::load(
                 super::search::Library {
                     variable: "CLUMSY_HIP_LIBRARY",
@@ -317,6 +326,8 @@ pub mod cuda {
     /// Resolve the driver table, not libcudart, NVRTC, cuBLAS, or cuDNN.
     pub fn api() -> Result<&'static Api, super::LoadError> {
         API.get_or_init(|| {
+            #[cfg(clumsy_gpu_activity)]
+            crate::profiling::activity::initialize(clumsy_compute::launch::Backend::Cuda);
             super::load(
                 super::search::Library {
                     variable: "CLUMSY_CUDA_LIBRARY",

@@ -170,8 +170,8 @@ fn paths_and_missing_components_fail_before_download() {
     assert!(!f.options.cache.join("archives").exists());
     f.manifest.sdks[0].include_dirs[0].path = "sdk/include".into();
     f.save();
-    f.request.components.push("nvtx".into());
-    assert!(format!("{:#}", resolve(&f.request, &f.options).unwrap_err()).contains("no nvtx"));
+    f.request.components.push("cuda".into());
+    assert!(format!("{:#}", resolve(&f.request, &f.options).unwrap_err()).contains("no cuda"));
 }
 #[test]
 fn offline_and_unacknowledged_network_are_rejected() {
