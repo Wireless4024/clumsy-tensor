@@ -17,17 +17,14 @@ features; they do not instrument device code.
 `clumsy-gpu-driver/profiling` enables the driver's `fastrace`. It does not
 enable Tensor or model spans upstream. The driver uses its dynamically loaded
 [CUDA and HIP event ABI](https://github.com/Wireless4024/clumsy-tensor/tree/main/clumsy-gpu-driver/src/sys/abi),
-including in portable CUDA builds. No profiling SDK headers, profiler library
-or sampling worker are required. With `profiling` on Linux x86-64, the
-[`sys::profiler` tables](https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/native-abi.md#checking-bindings-and-loaders)
-expose version and timestamp queries for CUPTI (`cuda`) and ROCprofiler-SDK
-(`hip`). Only explicit callers load those libraries. For activity timelines
-and counters, use external tools.
+including in portable CUDA builds. No profiler is needed for event timing.
+On Linux x86-64, add [an activity timeline](#record-gpu-activity) with
+`CLUMSY_TRACE_GPU=activity`. Neither path needs profiling SDK headers to build.
 
 The application enables `fastrace/enable`, installs a reporter and creates a
 sampled parent span to collect traces. Library features add instrumentation
 without installing a global reporter or forcing collection. Without an active
-sampled parent, GPU tracing makes no native calls and allocates no events.
+sampled parent, the driver inserts no timing events or correlation IDs.
 Enabling tracing does not add a completion wait to ordinary launches or uploads;
 their existing ownership and completion contracts still apply.
 
@@ -544,7 +541,7 @@ whose summary groups are full or whose GPU duration is missing. It stores all
 
 The [per-process gang files](../runtime/gangs.md#follow-a-job-across-its-processes)
 use this same record format. The driver's `profiling::record` defines the
-`gpu.completion` span name and property keys for both CUDA and HIP. Use
+GPU record names and property keys for both CUDA and HIP. Use
 `trace_id` and `parent_id` to find the submitting host span, not file order.
 
 For example, inspect recorded names and properties with `jq`, or select GPU
@@ -630,13 +627,14 @@ Likewise, summed GPU event durations cannot establish copy/compute overlap.
 | Ordinary fastrace span duration | Inclusive host lifetime, including preparation, enqueueing and any ordinary suspension/waits |
 | `gpu.completion` span duration | Host time from enqueue to observing/reaping the completion; observation may be delayed |
 | `gpu.elapsed_ns` property | Native GPU event or WGPU pass timestamp interval, converted to nanoseconds |
+| `gpu.activity` properties `gpu.start_unix_ns`, `gpu.end_unix_ns` | Execution interval on this process's estimated Unix timeline; the host span times describe record delivery instead |
 
 GPU events surround the actual CUDA/HIP submission, after module loading,
 planning and argument preparation. They cover typed kernels, supported native
 cuBLASLt/hipBLASLt calls and graph replay. An event interval can still include
 stream scheduling gaps and contention; nanosecond units do not imply
-nanosecond precision or isolated kernel execution time. Device clocks are not
-calibrated onto the host wall-clock timeline.
+nanosecond precision or isolated kernel execution time. An elapsed duration
+alone cannot place GPU execution on the host timeline.
 
 Completion records include `gpu.backend` (`CUDA` or `HIP`), `gpu.device`, `gpu.owner`,
 `gpu.stream`, `gpu.kind`, `gpu.operation` and `gpu.status`. Owner and stream IDs
@@ -656,8 +654,71 @@ CUDA/HIP copy submissions also produce event durations, as described below.
 
 Nested host rows overlap, and independent GPU streams may overlap. Do not add
 host totals to GPU totals or treat summed GPU intervals as end-to-end wall time.
-Use native tools above for a GPU activity timeline, hardware counters and memory
-transfer analysis. The example validates reporting, not kernel performance.
+Use native tools above for hardware counters and detailed memory analysis.
+
+### Record GPU activity
+
+Build the [trace client](#try-the-bounded-trace-client) with the same images
+as for event timing, plus `clumsy-gpu-driver/profiling`. For example:
+
+```sh
+cargo build --locked -p clumsy-tensor --example trace_probe --no-default-features \
+  --features cuda,built-in,fastrace,clumsy-gpu-driver/profiling
+CLUMSY_DEVICE='cuda(0)' CLUMSY_TRACE_GPU=activity CLUMSY_TRACE_FILE=./activity.jsonl \
+  target/debug/examples/trace_probe
+jq -c 'select(.name == "gpu.activity") | {trace_id, parent_id, properties}' ./activity.jsonl
+```
+
+For HIP replace `cuda` with `hip` in the build and device selector. Use a
+fresh file each time. Set `CLUMSY_TRACE_GPU=off` (the default) for the same
+workload without a profiler subscription, provider buffers or sampling workers.
+This switch does not install a reporter. It is read once at first native
+driver use, including device discovery. Set it before starting the process;
+in particular ROCprofiler must configure its tool before HIP initializes.
+Activity collection is process-wide, even when a particular region is not
+sampled. Do not combine it with another profiler or use it for clean timings.
+
+On Linux x86-64 the loader looks for `libcupti.so.13` (CUPTI API 130301)
+or `librocprofiler-sdk.so.1` (SDK 1.1.0). These are the
+[checked record layouts](https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/native-abi.md#checking-bindings-and-loaders),
+not minimum versions. Look for `gpu.coverage` on the first sampled submission
+per backend and ordinal: `gpu.activity=enabled` means the subscription started,
+not that every operation produced a record. `missing`, `incompatible`, `busy`,
+`denied`, `unsupported` or `error` leave ordinary event timing available.
+Do not interpret absent measurements as zeros.
+
+Read `gpu.activity` beside `gpu.completion`, not as another elapsed sample:
+
+- Follow the trace and parent IDs to the submitting host span and its member,
+  incarnation and pass. Use `gpu.backend` and `gpu.submission` **within one
+  process file** to group the activities of a single enqueue, including graph
+  replay. The provider's `gpu.correlation` need not be unique per activity.
+  The parent may already have ended when the reporter receives the records.
+- `gpu.device`, `gpu.owner`, `gpu.stream` and `gpu.operation` describe the
+  submission. `cupti.device/context/stream` or `rocprofiler.agent/queue`
+  identify execution; HIP memory copies give source and destination agents.
+  `gpu.kind=kernel` gives `gpu.grid_threads` and `gpu.block_threads` as
+  `x,y,z` thread counts, not block counts. `gpu.kind=transfer` gives the
+  provider's `gpu.direction` and `gpu.bytes`. A HIP copy can actually run a
+  kernel; use the completion record for its requested direction and extent.
+- `gpu.start_ns` and `gpu.end_ns` are provider timestamps, not callback arrival
+  times. Join `gpu.clock_id` to `gpu.clock` in this file. For each sample
+  the driver brackets a provider clock read (`gpu.timestamp_ns`) with host
+  `gpu.before_unix_ns` and `gpu.after_unix_ns`, keeping the narrowest of three
+  valid brackets. `gpu.offset_ns` is zero for a reading inside the bracket
+  (normally CUPTI), otherwise the signed host midpoint minus the reading.
+  Add that offset to either endpoint to reproduce the inline Unix estimate.
+  Failed calibration leaves only the raw interval. Half the bracket width
+  measures probe uncertainty, **not** clock accuracy. Compare samples at
+  capture boundaries and at one-second intervals during active submissions
+  for drift and clock steps. IDs link hosts; this does not synchronize them.
+- The driver retains the last 8,192 submissions and up to 8,192 ready records
+  per provider. CUPTI also has eight 512 KiB callback buffers and bounded
+  queues for out-of-order correlations. `gpu.loss` reports process-wide
+  deltas per provider: `gpu.dropped` for lost or invalid records, `gpu.errors`
+  for failed collection operations and `gpu.unmatched` for evicted CUDA
+  activities without an external ID (including unsampled work). These are
+  independent of event-pool and reporter drops. [Drain before flushing](#poll-drain-flush-then-inspect).
 
 ### WGPU passes
 
@@ -721,10 +782,10 @@ retain their own spans. Host summaries aggregate those lifetimes by name,
 including errors and cancellations; inspect raw console or JSON Lines
 properties when the outcome or backend matters.
 
-GPU copy records use `gpu.kind=transfer`, `gpu.operation=copy.h2d|copy.d2h`,
+GPU copy records use `gpu.kind=transfer`, `gpu.operation=copy.h2d|copy.d2h|copy.d2d`,
 `gpu.direction` and `gpu.bytes`. They bracket actual CUDA/HIP copies in owned
-transfer slots, pinned-host uploads and the driver's borrowed/raw upload and
-readback paths. Zero-byte copies add no event pair. A logical device-to-device
+transfer slots, pinned-host uploads, direct Linux device copies and the driver's
+borrowed/raw upload and readback paths. Zero-byte copies add no event pair. A logical device-to-device
 copy through staging appears as its actual D2H and H2D legs; it is not presented
 as one native peer-copy command.
 
@@ -799,10 +860,13 @@ Use the shared APIs through `clumsy_tensor::profiling`,
 
 - `probe_gpu()` queries ready intervals on the calling thread without waiting for
   GPU completion. It suits periodic sampling during a live workload.
+  It also delivers activity already received from native callbacks.
 - `drain_gpu().await` repeatedly probes and yields until that thread's closed
   intervals are reaped. Close submission guards and finish native graph capture
   first. It actively polls with no timeout; cancellation leaves events owned by
   their streams for later probing or teardown.
+  In activity mode it also requests completed CUPTI records and reports
+  available activity. This is not a fence for other streams or threads.
 - `fastrace::flush()` delivers collected span records to the reporter. It does
   not query GPU events. For a complete finite report, await `drain_gpu()` while
   the runtime and device are alive, finish the root span, then flush.

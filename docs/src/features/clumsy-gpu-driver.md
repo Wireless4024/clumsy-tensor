@@ -65,7 +65,7 @@ driver path still loads the host's `libcuda` at run time.
 | Device facts | `Device::gpu()` fills the [launch facts](../kernels/launch.md#hardware-facts-versus-compiled-function-resources) from device attributes | The same fields. `compute_unit_count` counts physical CUs, from ROCr on Linux |
 | Several devices | Each `Device` owns one ordinal. Opening the same ordinal twice gives two independent owners | The same |
 | Device lock | Optional [single-machine development coordination](../getting-started/environment.md#queue-gpu-jobs-across-checkouts), off by default | The same |
-| [Profiling](../development/profiling.md) | `profiling` enables `fastrace` host spans and GPU event durations without SDK headers; explicit CUPTI version and timestamp queries on Linux x86-64 | The same, with ROCprofiler-SDK queries |
+| [Profiling](../development/profiling.md#record-gpu-activity) | `profiling` enables `fastrace` host spans and GPU event durations without SDK headers; opt-in CUPTI kernel and copy timelines on Linux x86-64 | The same, with ROCprofiler-SDK |
 | Vendor GEMM | cuBLASLt | hipBLASLt |
 
 The [environment variables](../getting-started/environment.md) chapter owns

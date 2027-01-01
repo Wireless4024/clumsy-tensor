@@ -548,7 +548,7 @@ impl<B: GpuBackend> Stream<B> {
                 .write_copy_of_slice(values)
                 .as_ptr()
                 .cast();
-            let copied = crate::profiling::copy(self, true, bytes, || unsafe {
+            let copied = crate::profiling::copy(self, crate::profiling::Direction::H2D, bytes, || unsafe {
                 B::htod(&self.device.native, self.raw, output.address(), src, bytes)
             });
             let completed = self.synchronize_raw();
@@ -720,7 +720,7 @@ impl<B: GpuBackend> Stream<B> {
         }
         let mut stage = ManuallyDrop::new(HostStage::<B, T>::new(&self.device, len)?);
         let dst = stage.values.as_mut_ptr().cast();
-        let copied = crate::profiling::copy(self, false, bytes, || unsafe {
+        let copied = crate::profiling::copy(self, crate::profiling::Direction::D2H, bytes, || unsafe {
             B::dtoh(&self.device.native, self.raw, dst, source, bytes)
         });
         self.synchronize_raw()?;

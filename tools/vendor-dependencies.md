@@ -50,7 +50,7 @@ building their Rust wrappers does not statically link the vendor runtime.
 | `cublasLt.h` and its includes | `cublaslt` | Header profile; optional cuBLASLt runtime acquired separately. |
 | `hip/hip_runtime_api.h` and AMD detail headers | HIP driver ABI with `vendor-header` | Matching HIP/CLR development payloads; runtime is `libamdhip64.so`. |
 | `hipblaslt/hipblaslt.h` | `hipblaslt,vendor-header` | Include hipBLAS-common and generated version/export headers as well as HIP. |
-| CUPTI / ROCprofiler-SDK | Explicit [`profiling` version and timestamp queries](native-abi.md#checking-bindings-and-loaders) on Linux x86-64 | Selected declarations, separately installed runtimes; not part of managed acquisition or required for event timing. |
+| CUPTI / ROCprofiler-SDK | Opt-in [`profiling` activity collectors](native-abi.md#checking-bindings-and-loaders) on Linux x86-64 | Selected declarations, separately installed runtimes; not part of managed acquisition or required for event timing. |
 | `libdevice.10.bc` | CUDA `vendor-math` | Device bitcode profile, with NVIDIA terms. No direct NVVM shared-library dependency is implied. |
 | `ocml.bc`, `ockl.bc`, `oclc_*.bc` | AMD `vendor-math` | Device bitcode profile, exact version and target configuration. |
 | LLVM TableGen files | Intrinsic schema | Already vendored with `LICENSE-LLVM` and checksums. |

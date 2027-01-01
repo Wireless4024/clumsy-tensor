@@ -143,7 +143,7 @@ feature disabled throughout the graph for normal CPU performance benchmarks.
 | `cuda`, `hip` | Selected x86-64 native ABI bindings for Linux and Windows, resource owners and registered transfer slots; no SDK headers needed. |
 | `cublaslt`, `hipblaslt` | Optional native GEMM bindings and stream-bound handles; include `cuda` / `hip` respectively. `cublaslt` has no checked-in declarations: every build generates them with bindgen/libclang from the `cublasLt.h` of the installed or managed CUDA SDK. |
 | `fastrace` | Local, bounded CUDA/HIP event collection and probe/drain APIs; no native backend is required for the empty CPU-side API. |
-| `profiling` | Enables the driver's `fastrace` and, on Linux x86-64, explicit CUPTI (`cuda`) and ROCprofiler-SDK (`hip`) version and timestamp queries. Compatible with portable CUDA. Event timing needs no profiler library or SDK headers. |
+| `profiling` | Enables the driver's `fastrace` and, on Linux x86-64, opt-in [activity timelines](../development/profiling.md#record-gpu-activity) from CUPTI (`cuda`) and ROCprofiler-SDK (`hip`). Compatible with portable CUDA. Event timing needs no profiler library or SDK headers. |
 | `vendor-library` | Managed acquisition of vendor-owned headers and runtimes through `clumsy-vendor`. The built-in profiles are x86-64 Linux; other targets supply their own manifest. |
 | `vendor-header` | Generate bindings from installed SDK headers with bindgen/libclang, replacing the selected CUDA, HIP and hipBLASLt declarations. Does not enable a backend. |
 

@@ -80,7 +80,7 @@ impl<B: GpuBackend> Stream<B> {
             .check(clumsy_runtime::buf::Access::Write, &[destination.byte_range()])?;
         if !bytes.is_empty() {
             submitted.pending = true;
-            let copied = crate::profiling::copy(self, true, bytes.len(), || unsafe {
+            let copied = crate::profiling::copy(self, crate::profiling::Direction::H2D, bytes.len(), || unsafe {
                 B::htod(
                     &self.device.native,
                     self.raw,

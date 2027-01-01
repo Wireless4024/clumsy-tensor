@@ -379,7 +379,9 @@ impl<B: GpuBackend> TransferPool<B> {
                 // No safe byte lease exists outside this payload. The temporary
                 // host borrow ends after enqueue; the payload survives completion.
                 let bytes = host.as_bytes_mut();
-                crate::profiling::copy(stream, upload, bytes.len(), || unsafe {
+                use crate::profiling::Direction;
+                let direction = if upload { Direction::H2D } else { Direction::D2H };
+                crate::profiling::copy(stream, direction, bytes.len(), || unsafe {
                     if upload {
                         B::htod(
                             &stream.context().native,
@@ -484,7 +486,9 @@ impl<B: GpuBackend> Stream<B> {
         if bytes != 0 {
             // SAFETY: both extents are live on this device and held by their leases, which
             // the payload keeps until the stream has passed this copy.
-            unsafe { B::dtod(&self.context().native, self.raw(), to, from, bytes)? };
+            crate::profiling::copy(self, crate::profiling::Direction::D2D, bytes, || unsafe {
+                B::dtod(&self.context().native, self.raw(), to, from, bytes)
+            })?;
         }
         match event.as_mut() {
             Some(event) => event.record(self)?,
@@ -632,7 +636,7 @@ impl<B: GpuBackend> Stream<B> {
             pool: None,
             enqueued: None,
         };
-        crate::profiling::copy(self, false, bytes, || unsafe {
+        crate::profiling::copy(self, crate::profiling::Direction::D2H, bytes, || unsafe {
             B::dtoh(&self.context().native, self.raw(), target.cast(), pointer, bytes)
         })
         .and_then(|()| match event.as_mut() {
@@ -837,7 +841,7 @@ impl<B: GpuBackend> PinnedHost<B> {
         let result = (|| {
             let (host, _, _) = pending.value.as_mut().expect("pinned upload");
             if !host.is_empty() {
-                crate::profiling::copy(stream, true, host.len(), || unsafe {
+                crate::profiling::copy(stream, crate::profiling::Direction::H2D, host.len(), || unsafe {
                     B::htod(
                         &stream.context().native,
                         stream.raw(),

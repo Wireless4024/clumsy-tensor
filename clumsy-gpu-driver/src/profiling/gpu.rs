@@ -136,9 +136,9 @@ fn enabled() -> bool {
 /// Other properties are `gpu.backend`, `gpu.device`, `gpu.owner`, `gpu.stream`,
 /// `gpu.operation`, `gpu.kind`, and `gpu.status` (`completed` or `error`). Errors
 /// carry `gpu.error` and omit `gpu.elapsed_ns` rather than reporting zero.
-/// Built-in copy records use `gpu.kind=transfer`, `gpu.operation=copy.h2d` or
-/// `copy.d2h`, `gpu.direction=h2d|d2h`, and `gpu.bytes` for the submitted extent.
-/// These are actual DMA legs; a logical device-to-device copy can have both.
+/// Built-in copy records use `gpu.kind=transfer`, `gpu.operation=copy.h2d`,
+/// `copy.d2h` or `copy.d2d`, `gpu.direction` and `gpu.bytes` for the submitted
+/// extent. A staged device-to-device copy has separate host transfer legs.
 /// Zero-byte transfers do not insert timing events. Dropping a transfer waiter
 /// does not cancel its already-submitted GPU interval.
 ///
@@ -146,8 +146,10 @@ fn enabled() -> bool {
 /// must reach the reporter. The trace root may already have finished: completed
 /// child records retain their original trace and parent IDs. Keeping the root
 /// open until draining can make grouping easier for external reporters. Merely
-/// flushing fastrace does not poll GPU events. Device clocks are not mapped onto
-/// the host timeline.
+/// flushing fastrace does not poll GPU events. With `profiling` and
+/// `CLUMSY_TRACE_GPU=activity`, guards also bracket an external correlation
+/// ID. Drop nested guards in reverse order. The provider reports actual
+/// execution intervals separately as `gpu.activity` under the same parent.
 #[must_use = "retain the guard until the GPU operation has been enqueued"]
 pub fn gpu_span<'a, B: GpuBackend>(
     stream: &'a Stream<B>,
@@ -157,11 +159,16 @@ pub fn gpu_span<'a, B: GpuBackend>(
     span(stream, kind, operation, None)
 }
 
-pub(crate) fn copy_span<B: GpuBackend>(stream: &Stream<B>, upload: bool, bytes: usize) -> GpuSpan<'_, B> {
-    let (direction, operation) = if upload {
-        ("h2d", "copy.h2d")
-    } else {
-        ("d2h", "copy.d2h")
+pub(crate) fn copy_span<B: GpuBackend>(
+    stream: &Stream<B>,
+    direction: super::Direction,
+    bytes: usize,
+) -> GpuSpan<'_, B> {
+    let (direction, operation) = match direction {
+        super::Direction::H2D => ("h2d", "copy.h2d"),
+        super::Direction::D2H => ("d2h", "copy.d2h"),
+        #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+        super::Direction::D2D => ("d2d", "copy.d2d"),
     };
     span(stream, "transfer", operation, Some(Transfer { direction, bytes }))
 }
@@ -174,6 +181,8 @@ fn span<'a, B: GpuBackend>(
 ) -> GpuSpan<'a, B> {
     let mut guard = GpuSpan {
         stream,
+        #[cfg(clumsy_gpu_activity)]
+        correlation: None,
         slot: None,
         failed: false,
     };
@@ -198,13 +207,26 @@ fn span<'a, B: GpuBackend>(
         return guard;
     };
     state.reap(&io);
+    #[cfg(clumsy_gpu_activity)]
+    let submission = super::activity::prepare(B::BACKEND, state.metadata, operation);
     guard.slot = state.start_with_transfer(&io, kind, operation, transfer);
+    #[cfg(clumsy_gpu_activity)]
+    if let Some(submission) = submission {
+        guard.correlation = submission.push();
+        if let Some(index) = guard.slot
+            && let Some(sample) = &mut state.slots[index].sample
+        {
+            sample.submission = guard.correlation.as_ref().map(|guard| guard.id);
+        }
+    }
     guard
 }
 
 /// A local GPU enqueue interval. Dropping it queues timing without waiting.
 pub struct GpuSpan<'a, B: GpuBackend> {
     stream: &'a Stream<B>,
+    #[cfg(clumsy_gpu_activity)]
+    correlation: Option<super::activity::Correlation>,
     slot: Option<usize>,
     failed: bool,
 }
@@ -219,6 +241,8 @@ impl<B: GpuBackend> GpuSpan<'_, B> {
 }
 impl<B: GpuBackend> Drop for GpuSpan<'_, B> {
     fn drop(&mut self) {
+        #[cfg(clumsy_gpu_activity)]
+        drop(self.correlation.take());
         let Some(index) = self.slot.take() else { return };
         let Ok(mut state) = self.stream.trace.try_borrow_mut() else {
             // Leave the slot owned by the stream; teardown can retire it safely.
@@ -284,6 +308,8 @@ pub(crate) fn register<B: GpuBackend>(stream: &Rc<Stream<B>>) {
 /// need no native calls; streams currently capturing are left untouched. The
 /// registry holds weak references and cannot keep devices or streams alive.
 pub fn probe_gpu() -> GpuTraceStats {
+    #[cfg(clumsy_gpu_activity)]
+    super::activity::report_ready();
     let pending = STREAMS
         .try_with(|streams| {
             let Ok(mut streams) = streams.try_borrow_mut() else {
@@ -312,12 +338,16 @@ pub fn probe_gpu() -> GpuTraceStats {
 /// deliver completed spans. Late completions keep their original parent IDs
 /// even if their trace root was already closed and reported.
 ///
-/// The future is local: native event handles never cross a host thread.
+/// The future is local: native event handles never cross a host thread. In
+/// activity mode a final provider buffer flush collects completed records
+/// process-wide, not a device fence or a drain of other threads' queues.
 pub async fn drain_gpu() -> GpuTraceStats {
     let local = PhantomData::<Rc<()>>;
     loop {
         let stats = probe_gpu();
         if stats.pending == 0 {
+            #[cfg(clumsy_gpu_activity)]
+            super::activity::flush();
             let _ = local;
             return stats;
         }
@@ -330,10 +360,10 @@ pub async fn drain_gpu() -> GpuTraceStats {
 /// Process-local identities shared by all timing records from one device queue.
 #[derive(Clone, Copy)]
 pub struct GpuTraceQueue {
-    backend: &'static str,
-    device: usize,
-    owner: u64,
-    stream: u64,
+    pub(super) backend: &'static str,
+    pub(super) device: usize,
+    pub(super) owner: u64,
+    pub(super) stream: u64,
 }
 impl GpuTraceQueue {
     /// Assign a new execution owner and its single stream to a provider queue.
@@ -351,6 +381,8 @@ impl GpuTraceQueue {
 /// Unlike driver events, these samples are not polled by [`probe_gpu`].
 pub struct GpuSample {
     span: TraceSpan,
+    #[cfg(clumsy_gpu_activity)]
+    submission: Option<u64>,
     kind: &'static str,
     operation: &'static str,
     failed: bool,
@@ -370,6 +402,8 @@ impl GpuSample {
     fn new(kind: &'static str, operation: &'static str, transfer: Option<Transfer>) -> Self {
         Self {
             span: TraceSpan::enter_with_local_parent(record::COMPLETION),
+            #[cfg(clumsy_gpu_activity)]
+            submission: None,
             kind,
             operation,
             failed: false,
@@ -381,6 +415,8 @@ impl GpuSample {
     pub fn finish(self, metadata: GpuTraceQueue, elapsed: Result<u64>) {
         let Self {
             span,
+            #[cfg(clumsy_gpu_activity)]
+            submission,
             kind,
             operation,
             transfer,
@@ -396,6 +432,10 @@ impl GpuSample {
             properties.push((record::STREAM, metadata.stream.to_string().into()));
             properties.push((record::OPERATION, operation.into()));
             properties.push((record::KIND, kind.into()));
+            #[cfg(clumsy_gpu_activity)]
+            if let Some(id) = submission {
+                properties.push((record::SUBMISSION, id.to_string().into()));
+            }
             if let Some(transfer) = transfer {
                 properties.push((record::DIRECTION, transfer.direction.into()));
                 properties.push((record::BYTES, transfer.bytes.to_string().into()));
@@ -655,7 +695,12 @@ pub(crate) fn close_stream<B: GpuBackend>(
     stream: B::RawStream,
     done: &Result<()>,
 ) -> bool {
-    state.close(&NativeEvents { device, stream }, done)
+    let retained = state.close(&NativeEvents { device, stream }, done);
+    #[cfg(clumsy_gpu_activity)]
+    if done.is_ok() && !state.slots.is_empty() {
+        super::activity::collector(B::BACKEND).flush();
+    }
+    retained
 }
 
 #[cfg(test)]

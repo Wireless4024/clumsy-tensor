@@ -46,14 +46,17 @@ attribute values and query signatures from `hsa/hsa.h` and `hsa/hsa_ext_amd.h`.
 signatures. The HSA runtime is a separate [distribution input](../tools/vendor-dependencies.md);
 the HIP header notices above do not cover that library.
 
-## Profiler queries
+## Profiler ABI
 
-The four Linux x86-64 C entry points in [sys/profiler.rs](src/sys/profiler.rs)
-are independently declared in Rust from the public version and timestamp API
-references: NVIDIA CUPTI 13.3.1 [version](https://docs.nvidia.com/cupti/13.3.1/api/group__CUPTI__VERSION__API.html)
-and [activity](https://docs.nvidia.com/cupti/13.3.1/api/group__CUPTI__ACTIVITY__API.html),
-and AMD [ROCprofiler-SDK 1.3.2](https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/docs-7.14.1/_doxygen/rocprofiler-sdk/html/group___v_e_r_s_i_o_n_i_n_g___g_r_o_u_p.html)
-and [timestamp types](https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/docs-7.14.1/api-reference/rocprofiler-sdk_api/global_data_structures_topics_files/global_basic_data_types.html).
+The Linux x86-64 declarations in [sys/profiler.rs](src/sys/profiler.rs) and
+the [collectors](src/profiling/activity.rs) are independently written Rust.
+The ABI facts (signatures, callbacks, field offsets and constants) come from
+NVIDIA CUPTI 13.3.1 [version](https://docs.nvidia.com/cupti/13.3.1/api/group__CUPTI__VERSION__API.html)
+and [activity](https://docs.nvidia.com/cupti/13.3.1/api/group__CUPTI__ACTIVITY__API.html)
+APIs and AMD [ROCprofiler-SDK](https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/docs-7.14.1/)
+registration and tracing APIs. The selected layouts were measured with
+`cupti.h` (API 130301) and `rocprofiler-sdk/{registration,rocprofiler}.h`
+(SDK 1.1.0). See the [ABI checks](../tools/native-abi.md#checking-bindings-and-loaders).
 No profiler headers, generated bindings, implementation code or binaries are
 included. Separately installed libraries retain their vendor terms.
 

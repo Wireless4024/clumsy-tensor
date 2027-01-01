@@ -39,8 +39,10 @@ Default files require an active owned runtime; see the
 executor integration.
 `profiling` enables the driver's `fastrace` instrumentation. It uses the same
 loaded CUDA or HIP event API as ordinary execution, with no profiling SDK.
-The application enables collection and installs its own reporter.
-See the [feature guide](../docs/src/getting-started/features.md).
+On Linux x86-64 set `CLUMSY_TRACE_GPU=activity` to also collect
+[kernel and copy intervals](../docs/src/development/profiling.md#record-gpu-activity)
+from a compatible CUPTI or ROCprofiler-SDK runtime. The application enables
+collection and installs its own reporter.
 
 `DeviceReservation` provides optional coordination for development jobs sharing
 GPUs on one machine. It defaults to off; normal workloads leave it off. See

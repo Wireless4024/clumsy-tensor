@@ -24,11 +24,12 @@ The selected path reduces host-wrapper build dependencies and preserves the
 existing GEMM precision, dispatch and runtime call paths.
 
 CUDA and HIP event timing uses the selected driver ABI without additional
-headers. On Linux x86-64, `profiling` also provides separate, explicitly loaded
-version and timestamp queries in [`sys::profiler`](../clumsy-gpu-driver/src/sys/profiler.rs):
+headers. On Linux x86-64, `profiling` also enables the
+[activity ABI](../clumsy-gpu-driver/src/sys/profiler.rs):
 `cuda` selects CUPTI and `hip` selects ROCprofiler-SDK. These declarations
-stay selected even with `vendor-header`; neither opening a device nor timing
-events loads these tables.
+stay selected even with `vendor-header`. Only `CLUMSY_TRACE_GPU=activity`
+requests a profiler when loading the corresponding driver. Check the returned
+version before registering a subscriber or using any record layout.
 
 GPU artifact generation retains its separate assembler/LLVM requirements. Other
 SDK/runtime versions and architectures require their own ABI and runtime checks.
@@ -88,16 +89,29 @@ CLUMSY_DEVICE_LOCK=wait CLUMSY_CUDA_PORTABLE=1 \
   -- --ignored --test-threads=1 --nocapture
 ```
 
-When updating the profiler declarations, check `cuptiGetVersion` and
-`cuptiGetTimestamp` against `cupti.h`, and `rocprofiler_get_version` and
-`rocprofiler_get_timestamp` against `rocprofiler-sdk/rocprofiler.h` from the
-[reference SDKs](../clumsy-gpu-driver/THIRD_PARTY_NOTICES.md#profiler-queries).
-Use a separate C++17 syntax-only check for each SDK, defining
-`__HIP_PLATFORM_AMD__` for AMD. Check that both result types are 32 bits,
-success is zero, and the C function pointers accept one `uint32_t*` per
-version component (one for CUPTI, three for ROCprofiler) or one `uint64_t*`
-for nanoseconds. The runtime probes exercise those calls; they do not validate
-activity layouts or align the clocks.
+When updating the [selected profiler ABI](../clumsy-gpu-driver/THIRD_PARTY_NOTICES.md#profiler-abi),
+use separate C++17 probes against `cupti.h` and
+`rocprofiler-sdk/{registration,rocprofiler}.h` (define `__HIP_PLATFORM_AMD__`).
+Compare `decltype` of the selected functions and callback pointers, enum
+values, integer widths, `sizeof`, `alignof` and `offsetof` against the Rust
+declarations and the [layout tests](../clumsy-gpu-driver/tests/profiler_abi.rs).
+Check the **callback** payloads on HIP, not the buffered records. The CUDA
+prefixes describe `CUpti_ActivityKernel11`, `CUpti_ActivityMemcpy6` and
+`CUpti_ActivityExternalCorrelation`; iterate with `cuptiActivityGetNextRecord`,
+not a prefix-size stride. The version/timestamp probes alone do not exercise
+any callback. With [completion test images](../clumsy-gpu-driver/tests/completion_kernel.cpp)
+for the installed devices, run both modes of the same native test:
+
+```sh
+# Set CLUMSY_COMPLETION_CUDA_IMAGE and CLUMSY_COMPLETION_HIP_IMAGE to the
+# matching cubin and HSACO; omit the backend you don't have.
+for mode in off activity; do
+  CLUMSY_TRACE_GPU=$mode CLUMSY_DEVICE_LOCK=wait CLUMSY_CUDA_PORTABLE=1 \
+    cargo test --locked -p clumsy-gpu-driver --no-default-features \
+    --features cuda,hip,profiling,fastrace/enable --test completion \
+    -- --ignored --test-threads=1 profiling::
+done
+```
 
 ## Attribution and acquisition
 

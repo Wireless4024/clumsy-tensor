@@ -153,6 +153,15 @@ fn generate(name: &str, header: &str, sdk: &environment::Sdk, functions: &[&str]
 }
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // Keep activity callbacks, their record layouts and the submission
+    // guards behind the same target ABI gate, including cross builds.
+    println!("cargo:rustc-check-cfg=cfg(clumsy_gpu_activity)");
+    #[cfg(all(feature = "profiling", any(feature = "cuda", feature = "hip")))]
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+        && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64")
+    {
+        println!("cargo:rustc-cfg=clumsy_gpu_activity");
+    }
     println!("cargo:rerun-if-env-changed=CLUMSY_CUDA_PORTABLE");
     if cfg!(feature = "cuda") && std::env::var_os("CLUMSY_CUDA_PORTABLE").as_deref() == Some("1".as_ref()) {
         for (enabled, feature) in [
