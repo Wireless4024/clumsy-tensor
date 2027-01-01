@@ -2,10 +2,9 @@ use std::borrow::Cow;
 
 const MARKER: &str = "LAUNCH_BOUNDS:";
 
-/// Move a `// LAUNCH_BOUNDS: maxntid=X,Y,Z [minnctapersm=N]` comment from a
-/// CUDA entry body to its header. Unmarked input is borrowed unchanged; an
-/// optional driver NUL is preserved. A prepared module can be passed again.
-pub fn prepare_launch_bounds(text: &str) -> Result<Cow<'_, str>, String> {
+/// Lower each native marker into its own CUDA entry header. Unmarked input is
+/// borrowed unchanged, including an optional driver NUL or already prepared PTX.
+pub(super) fn prepare_launch_bounds<'a>(text: &'a str, target: &str) -> Result<Cow<'a, str>, String> {
     if !text.contains(MARKER) {
         return Ok(Cow::Borrowed(text));
     }
@@ -24,11 +23,13 @@ pub fn prepare_launch_bounds(text: &str) -> Result<Cow<'_, str>, String> {
                     if conflict {
                         return Err("duplicate or conflicting launch bounds on PTX entry".into());
                     }
-                    let (dims, blocks) = parse(arguments)
-                        .ok_or("expected LAUNCH_BOUNDS: maxntid=X,Y,Z [minnctapersm=N] (positive integers)")?;
+                    let (threads, registers) = parse(arguments).ok_or(
+                        "expected LAUNCH_BOUNDS: max_threads=1..1024 [target_registers_per_thread=N] (positive integers)",
+                    )?;
                     result.push_str(&text[copied..brace]);
-                    result.push_str(&format!("\n.maxntid {}, {}, {}\n", dims[0], dims[1], dims[2]));
-                    if let Some(blocks) = blocks {
+                    result.push_str(&format!("\n.maxntid {threads}, 1, 1\n"));
+                    if let Some(registers) = registers {
+                        let blocks = blocks_per_sm(target, threads, registers)?;
                         result.push_str(&format!(".minnctapersm {blocks}\n"));
                     }
                     result.push_str(&text[brace..start]);
@@ -94,41 +95,71 @@ pub fn prepare_launch_bounds(text: &str) -> Result<Cow<'_, str>, String> {
     Ok(Cow::Owned(result))
 }
 
-fn parse(arguments: &str) -> Option<([u32; 3], Option<u32>)> {
+fn parse(arguments: &str) -> Option<(u32, Option<u32>)> {
     let positive = |s: &str| s.parse::<u32>().ok().filter(|&v| v != 0);
     let mut fields = arguments.split_ascii_whitespace();
-    let mut dims = fields.next()?.strip_prefix("maxntid=")?.split(',');
-    let xyz = [
-        positive(dims.next()?)?,
-        positive(dims.next()?)?,
-        positive(dims.next()?)?,
-    ];
-    let blocks = match fields.next() {
-        Some(field) => Some(positive(field.strip_prefix("minnctapersm=")?)?),
+    let threads = positive(fields.next()?.strip_prefix("max_threads=")?)?;
+    let registers = match fields.next() {
+        Some(field) => Some(positive(field.strip_prefix("target_registers_per_thread=")?)?),
         None => None,
     };
-    (dims.next().is_none() && fields.next().is_none()).then_some((xyz, blocks))
+    (threads <= 1024 && fields.next().is_none()).then_some((threads, registers))
+}
+
+fn blocks_per_sm(target: &str, threads: u32, registers: u32) -> Result<u32, String> {
+    // PTX can be packaged before a device is selected. Use its declared SM,
+    // not the assembler's destination or the GPU on the build machine.
+    let sm = target.parse::<clumsy_rustflags::Sm>().map_err(|e| e.to_string())?;
+    let (warp_limit, block_limit) = match sm.number {
+        75 => (32, 16),
+        86..=88 => (48, 16),
+        89 | 110 | 120 | 121 => (48, 24),
+        70 | 72 | 80 | 90 | 100 | 101 | 103 => (64, 32),
+        _ => return Err(format!("unknown register allocation limits for {target}")),
+    };
+    // Four partitions of 16,384 registers, in 256-register units per warp.
+    // Count whole units within the budget and charge even a partial warp in full.
+    let units_per_warp = (registers / 8).max(1);
+    let warps = (4 * (64 / units_per_warp)).min(warp_limit);
+    Ok((warps / threads.div_ceil(32)).clamp(1, block_limit))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    const COMMENT: &str = "// LAUNCH_BOUNDS: maxntid=256,1,1 minnctapersm=2";
+    const COMMENT: &str = "// LAUNCH_BOUNDS: max_threads=256 target_registers_per_thread=128";
     #[test]
     fn bounds_belong_only_to_the_containing_entry() {
         let source = format!(
             ".file 1 \"a{{b}}.rs\"\n/* .entry fake() {{ */\n.visible .entry k(\n.param .u32 x\n) {{\n{{ {COMMENT}\n}}\nret; }}\n.entry other() {{ret;}}\0"
         );
-        let prepared = prepare_launch_bounds(&source).unwrap();
+        let prepared = prepare_launch_bounds(&source, "sm_89").unwrap();
         let expected = source
             .replacen(") {\n", ") \n.maxntid 256, 1, 1\n.minnctapersm 2\n{\n", 1)
             .replace(COMMENT, "");
         assert_eq!(prepared, expected);
-        assert!(matches!(prepare_launch_bounds(&prepared).unwrap(), Cow::Borrowed(_)));
+        assert!(matches!(
+            prepare_launch_bounds(&prepared, "sm_89").unwrap(),
+            Cow::Borrowed(_)
+        ));
         assert_eq!(
-            prepare_launch_bounds(&source.replace(" minnctapersm=2", "")).unwrap(),
+            prepare_launch_bounds(&source.replace(" target_registers_per_thread=128", ""), "sm_89").unwrap(),
             expected.replace(".minnctapersm 2\n", "")
         );
+    }
+    #[test]
+    fn register_budget_respects_warps_and_residency_limits() {
+        for (sm, threads, registers, blocks) in [
+            ("sm_89", 128, 128, 4),
+            ("sm_89", 129, 128, 3),
+            ("sm_89", 128, 168, 3),
+            ("sm_89", 256, 256, 1),
+            ("sm_89", 32, 32, 24),
+            ("sm_75", 128, 32, 8),
+            ("sm_90a", 128, 32, 16),
+        ] {
+            assert_eq!(blocks_per_sm(sm, threads, registers).unwrap(), blocks);
+        }
     }
     #[test]
     fn invalid_markers_do_not_silently_change_launch_policy() {
@@ -137,8 +168,14 @@ mod tests {
             format!(".entry k() .reqntid 256 {{ {COMMENT}\n}}"),
             format!(".entry k() {{ {COMMENT}\n{COMMENT}\n}}"),
             format!(".entry k() {{ {}\n}}", COMMENT.replace("256", "0")),
+            format!(".entry k() {{ {}\n}}", COMMENT.replace("128", "0")),
+            format!(".entry k() {{ {}\n}}", COMMENT.replace("256", "1025")),
+            format!(
+                ".entry k() {{ {}\n}}",
+                COMMENT.replace("target_registers_per_thread", "min_blocks")
+            ),
         ] {
-            assert!(prepare_launch_bounds(&source).is_err(), "{source}");
+            assert!(prepare_launch_bounds(&source, "sm_89").is_err(), "{source}");
         }
     }
 }

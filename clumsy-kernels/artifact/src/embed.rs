@@ -622,7 +622,8 @@ mod tests {
         let mut module = ModuleBuilder::at("external", &directory, &directory).unwrap();
         module
             .ptx_source(
-                ".version 8.8\n.target sm_89\n.address_size 64\n.visible .entry probe(.param .b64 arg) { ret; }\n",
+                ".version 8.8\n.target sm_89\n.address_size 64\n.visible .entry probe(.param .b64 arg) {\n\
+                 // LAUNCH_BOUNDS: max_threads=128 target_registers_per_thread=128\nret; }\n",
             )
             .unwrap();
         assert!(module.ptx_source("anything").is_err());
@@ -632,7 +633,10 @@ mod tests {
         assert!(source.contains("Variant::new(BackendKey::CUDA)"));
         assert!(source.contains("external_cuda_symbols.rs"));
         assert!(!source.contains("Variant::new(BackendKey::HIP)"));
-        assert_eq!(fs::read(directory.join("external.ptx")).unwrap().last(), Some(&0));
+        let ptx = fs::read_to_string(directory.join("external.ptx")).unwrap();
+        assert!(ptx.ends_with('\0'));
+        assert!(ptx.contains(".maxntid 128, 1, 1\n.minnctapersm 4\n{"));
+        assert!(!ptx.contains("LAUNCH_BOUNDS"));
         let symbols = fs::read_to_string(directory.join("external_cuda_symbols.rs")).unwrap();
         assert!(symbols.contains("parameter_bytes: 8"));
         // A stale file from an earlier build does not invent a current variant.

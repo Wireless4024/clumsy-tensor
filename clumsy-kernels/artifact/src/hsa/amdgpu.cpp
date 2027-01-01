@@ -10,7 +10,7 @@
 //   atomics address device-local allocations only.
 //   https://llvm.org/docs/AMDGPUUsage.html#memory-model
 // - Entry-local LAUNCH_BOUNDS asm comments describe flat workgroup size and an
-//   optional minimum resident workgroups. flat-work-group-size=N is the package fallback.
+//   optional VGPR budget per lane. flat-work-group-size=N is the package fallback.
 //   https://llvm.org/docs/AMDGPUUsage.html#amdgpu-function-attributes
 // - Static shared_memory! markers become per-declaration, per-shape AS3 globals.
 //   LLVM owns LDS layout and static resource accounting; no dynamic bytes are used.
@@ -43,6 +43,7 @@
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/TargetParser/AMDGPUTargetParser.h"
 #include "llvm/TargetParser/Triple.h"
+#include <algorithm>
 #include <string>
 using namespace llvm;
 
@@ -137,9 +138,9 @@ bool lowerLdsFence(Module &M, StringRef Name, AtomicOrdering Order) {
   Marker->eraseFromParent();
   return true;
 }
-// LLVM accepts waves per execution unit, not workgroups per scheduling unit.
-// Round up partial waves *before* multiplying: two blocks cannot share a wave.
-std::optional<unsigned> wavesForBlocks(Function &F, unsigned Threads, unsigned Blocks) {
+// LLVM takes a minimum wave count per SIMD, not a register count or an
+// occupancy promise. Use the entry's subtarget, including feature overrides.
+std::optional<unsigned> wavesForRegisters(Function &F, unsigned Threads, unsigned Registers) {
   if (!F.hasFnAttribute("target-cpu")) return std::nullopt;
   StringRef CPU = F.getFnAttribute("target-cpu").getValueAsString();
   auto Kind = AMDGPU::parseArchAMDGCN(CPU);
@@ -153,12 +154,26 @@ std::optional<unsigned> wavesForBlocks(Function &F, unsigned Threads, unsigned B
   if (!STI) return std::nullopt;
   unsigned Width = STI->checkFeatures("+wavefrontsize32") ? 32 : STI->checkFeatures("+wavefrontsize64") ? 64 : 0;
   if (!Width) return std::nullopt;
-  // GCN/CDNA CUs and RDNA WGPs have four SIMDs. On a WGP-capable
-  // target in CU mode only the two SIMDs of one CU share a workgroup.
-  bool HalfWGP = (AMDGPU::getArchAttrAMDGCN(Kind) & AMDGPU::FEATURE_WGP) && STI->checkFeatures("+cumode");
-  uint64_t Waves = divideCeil(uint64_t(Blocks) * divideCeil(Threads, Width), HalfWGP ? 2u : 4u);
-  if (Waves > UINT32_MAX) return std::nullopt;
-  return static_cast<unsigned>(Waves);
+  // LLVM 23 AMDGPU IsaInfo's static VGPR allocation units. The plugin loads
+  // into rustc, which does not export LLVM's private AMDGPU utility library.
+  // Count 32-bit words per SIMD and per allocation unit, independent of width.
+  bool RDNA = AMDGPU::getArchAttrAMDGCN(Kind) & AMDGPU::FEATURE_WGP;
+  bool Unified = STI->checkFeatures("+gfx90a-insts");
+  bool Large = STI->checkFeatures("+1536-physical-vgprs");
+  bool Gfx103Plus = STI->checkFeatures("+gfx10-3-insts");
+  unsigned Capacity = Large ? 49152 : (RDNA || Unified) ? 32768 : 16384;
+  unsigned Unit = Large ? 768 : (Gfx103Plus || Unified) ? 512 : 256;
+  unsigned Limit = RDNA ? (Gfx103Plus ? 16 : 20) : Unified ? 8 : 10;
+
+  // Fit whole allocation units *within the target*. This is not the inverse
+  // question of how many waves fit after rounding an actual allocation up.
+  unsigned Units = std::max(1u, Registers / (Unit / Width));
+  unsigned Waves = std::min(Limit, Capacity / Unit / Units);
+  // RDNA CU mode shares a workgroup across two SIMDs rather than four.
+  // Never ask LLVM for fewer waves than one maximum-size group requires.
+  unsigned SIMDs = RDNA && STI->checkFeatures("+cumode") ? 2 : 4;
+  unsigned GroupMinimum = divideCeil(Threads, Width * SIMDs);
+  return std::max(GroupMinimum, Waves);
 }
 
 bool lowerLaunchBounds(Function &F, unsigned DefaultMax) {
@@ -182,15 +197,15 @@ bool lowerLaunchBounds(Function &F, unsigned DefaultMax) {
         return fail("expected one standalone asm comment in a kernel entry");
       SmallVector<StringRef, 2> Fields;
       SplitString(Text, Fields);
-      unsigned Blocks = 0;
+      unsigned Registers = 0;
       if (Fields.empty() || Fields.size() > 2 || !Fields[0].consume_front("max_threads=") ||
           Fields[0].getAsInteger(10, Max) || Max == 0 || Max > 1024 ||
-          (Fields.size() == 2 && (!Fields[1].consume_front("min_blocks=") ||
-                                 Fields[1].getAsInteger(10, Blocks) || Blocks == 0)))
-        return fail("expected max_threads=1..1024 and optional min_blocks=N (positive integer)");
-      if (Blocks) {
-        auto Hint = wavesForBlocks(F, Max, Blocks);
-        if (!Hint) return fail("cannot represent min_blocks for this kernel's target and wave mode");
+          (Fields.size() == 2 && (!Fields[1].consume_front("target_registers_per_thread=") ||
+                                 Fields[1].getAsInteger(10, Registers) || Registers == 0)))
+        return fail("expected max_threads=1..1024 and optional target_registers_per_thread=N (positive integer)");
+      if (Registers) {
+        auto Hint = wavesForRegisters(F, Max, Registers);
+        if (!Hint) return fail("cannot derive a VGPR budget for this kernel's target and wave mode");
         Waves = *Hint;
       }
       if (F.hasFnAttribute("amdgpu-flat-work-group-size") || F.hasFnAttribute("amdgpu-waves-per-eu"))

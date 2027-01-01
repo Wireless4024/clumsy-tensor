@@ -141,7 +141,7 @@ floating-point operand conversion.
 Register limits should target an actual residency threshold. On a device with
 65,536 registers per SM, four 128-thread blocks fit at 128 registers per thread;
 144 allocated registers permit only three. Launch bounds such as
-`max_threads=128, min_blocks=4` guide the compiler for one entry, not the
+`max_threads=128, target_registers_per_thread=128` guide the compiler for one entry, not the
 entire image. A few
 setup-to-epilogue spills can be worthwhile if they improve occupancy; inspect
 where local accesses execute and measure the result. A decode grid containing

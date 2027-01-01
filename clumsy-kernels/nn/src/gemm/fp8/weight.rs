@@ -267,7 +267,7 @@ macro_rules! tiled {
         /// Decode once per staged weight and reuse across the activation tile.
         /// # Safety
         /// Meet [`Fp8WeightArgs`]'s memory contract and the entry's admission or launch plan.
-        #[clumsy_compute::kernel(admit = admit_tile::<$input, $cell>, launch = plan_tile::<$input, $cell>, max_threads = WORKGROUP_SIZE, min_blocks = gemm::MIN_BLOCKS)]
+        #[clumsy_compute::kernel(admit = admit_tile::<$input, $cell>, launch = plan_tile::<$input, $cell>, max_threads = WORKGROUP_SIZE, target_registers_per_thread = 128)]
         pub unsafe fn $name(args: Fp8WeightArgs<$input>) {
             const SIZE: usize = TILE.elements();
             let $weight = args.weight;

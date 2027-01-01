@@ -815,7 +815,10 @@ matrix_pack!(clumsy_ggml_pack_d2s6, D2s6);
 #[cfg(any(not(clumsy_hip), clumsy_amdgpu_wave = "32"))]
 macro_rules! tiled_product {
     ($entry:ident, $weight:ty, $rows:literal, $tokens:literal, $pack:ident, $split:literal, $stream_k:literal, $plan:path) => {
-        #[clumsy_compute::kernel(launch = $plan, max_threads = ggml::MMQ_WORKGROUP_SIZE, min_blocks = 2,
+        // The wave32 decoders can use the full VGPR range. Applying the CUDA
+        // target to them would move live decoded weights into scratch.
+        #[clumsy_compute::kernel(launch = $plan, max_threads = ggml::MMQ_WORKGROUP_SIZE,
+            target_registers_per_thread = if cfg!(clumsy_hip) { 256 } else { 128 },
             shader_workgroup = [ggml::MMQ_WORKGROUP_SIZE as u32, 1, 1])]
         #[doc = concat!("Uses the `", stringify!($pack), "` activation pack.")]
         /// # Safety

@@ -862,10 +862,20 @@ mod tests {
                 .output()
                 .unwrap()
         };
-        let marker = r#"call void asm sideeffect "// LAUNCH_BOUNDS: max_threads=256 min_blocks=2", ""()"#;
-        let entry = format!(
-            "define amdgpu_kernel void @marked() \"target-cpu\"=\"gfx1201\" \"target-features\"=\"+wavefrontsize32,-wavefrontsize64\" {{\n{marker}\nret void }}"
-        );
+        let kernel = |cpu: &str, features: &str, marker: &str| {
+            format!(
+                "define amdgpu_kernel void @marked() \"target-cpu\"=\"{cpu}\" \"target-features\"=\"{features}\" {{\n{marker}\nret void }}"
+            )
+        };
+        let wave32 = "+wavefrontsize32,-wavefrontsize64";
+        let wave64 = "-wavefrontsize32,+wavefrontsize64";
+        let bounds = |threads, registers| {
+            format!(
+                r#"call void asm sideeffect "// LAUNCH_BOUNDS: max_threads={threads} target_registers_per_thread={registers}", ""()"#
+            )
+        };
+        let marker = bounds(128, 128);
+        let entry = kernel("gfx1201", wave32, &marker);
         let result = run(&entry);
         assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
         let ir = String::from_utf8(result.stdout).unwrap();
@@ -877,37 +887,39 @@ mod tests {
                 .find(|line| line.starts_with(&format!("attributes {id} =")))
                 .unwrap()
         };
-        assert!(attrs("@marked()").contains("\"amdgpu-flat-work-group-size\"=\"1,256\""));
-        assert!(attrs("@marked()").contains("\"amdgpu-waves-per-eu\"=\"4\""));
+        assert!(attrs("@marked()").contains("\"amdgpu-flat-work-group-size\"=\"1,128\""));
+        assert!(attrs("@marked()").contains("\"amdgpu-waves-per-eu\"=\"12\""));
         assert!(attrs("@control()").contains("\"amdgpu-flat-work-group-size\"=\"1,512\""));
         assert!(!attrs("@control()").contains("waves-per-eu"));
-        for (case, waves) in [
-            (entry.replace("min_blocks=2", "min_blocks=4"), 8),
-            (
-                entry.replace("+wavefrontsize32,-wavefrontsize64", "-wavefrontsize32,+wavefrontsize64"),
-                2,
-            ),
-            (entry.replace("+wavefrontsize32", "+cumode,+wavefrontsize32"), 8),
-            (
-                entry
-                    .replace("max_threads=256", "max_threads=65")
-                    .replace("min_blocks=2", "min_blocks=3"),
-                3,
-            ),
+        for (cpu, features, threads, registers, waves) in [
+            ("gfx1201", wave64, 256, 128, 6),
+            ("gfx1201", wave32, 65, 119, 16),
+            ("gfx1201", wave32, 128, 144, 10),
+            ("gfx1201", wave32, 1024, 256, 8),
+            ("gfx1201", "+cumode,+wavefrontsize32,-wavefrontsize64", 1024, 256, 16),
+            ("gfx1036", wave32, 128, 128, 8),
+            ("gfx1036", wave64, 128, 128, 4),
+            ("gfx1010", wave32, 128, 32, 20),
+            ("gfx90a", wave64, 128, 128, 4),
+            ("gfx900", wave64, 128, 128, 2),
         ] {
+            let case = kernel(cpu, features, &bounds(threads, registers));
             let result = run(&case);
             assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
-            assert!(String::from_utf8_lossy(&result.stdout).contains(&format!("\"amdgpu-waves-per-eu\"=\"{waves}\"")));
+            let ir = String::from_utf8_lossy(&result.stdout);
+            assert!(ir.contains(&format!("\"amdgpu-waves-per-eu\"=\"{waves}\"")), "{ir}");
         }
-        let size_only = run(&entry.replace(" min_blocks=2", ""));
+        let size_only = run(&entry.replace(" target_registers_per_thread=128", ""));
         assert!(size_only.status.success());
         let ir = String::from_utf8(size_only.stdout).unwrap();
-        assert!(ir.contains("\"amdgpu-flat-work-group-size\"=\"1,256\"") && !ir.contains("waves-per-eu"));
+        assert!(ir.contains("\"amdgpu-flat-work-group-size\"=\"1,128\"") && !ir.contains("waves-per-eu"));
         for invalid in [
-            entry.replace("max_threads=256", "max_threads=0"),
-            entry.replace("min_blocks", "minnctapersm"),
+            entry.replace("max_threads=128", "max_threads=0"),
+            entry.replace("target_registers_per_thread=128", "target_registers_per_thread=0"),
+            entry.replace("target_registers_per_thread", "min_blocks"),
+            entry.replace("gfx1201", "unknown"),
             entry.replace("amdgpu_kernel ", ""),
-            entry.replace(marker, &format!("{marker}\n{marker}")),
+            entry.replace(&marker, &format!("{marker}\n{marker}")),
         ] {
             let result = run(&invalid);
             assert!(!result.status.success() && String::from_utf8_lossy(&result.stderr).contains("LAUNCH_BOUNDS"));

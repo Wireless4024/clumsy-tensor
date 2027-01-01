@@ -289,7 +289,7 @@ mod tests {
         .unwrap();
         let ptx = concat!(
             ".version 7.0\n.target sm_75\n.address_size 64\n.visible .entry test_ptxas() {\n",
-            "// LAUNCH_BOUNDS: maxntid=256,1,1 minnctapersm=2\nret; }\0"
+            "// LAUNCH_BOUNDS: max_threads=256 target_registers_per_thread=128\nret; }\0"
         );
         let image = compiler.compile(ptx, 75).unwrap();
         assert!(!image.cached);

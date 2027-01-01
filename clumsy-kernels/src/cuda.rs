@@ -1219,7 +1219,7 @@ mod tests {
         let baseline = Rc::strong_count(&context);
         let good = Module::new("test_good").with_variant(Variant::new(BackendKey::CUDA).with_ptx(concat!(
             ".version 7.0\n.target sm_70\n.address_size 64\n.visible .entry test_good() {\n",
-            "// LAUNCH_BOUNDS: maxntid=256,1,1 minnctapersm=2\nret; }\0"
+            "// LAUNCH_BOUNDS: max_threads=256 target_registers_per_thread=128\nret; }\0"
         )));
         let bad = Module::new("test_bad").with_variant(Variant::new(BackendKey::CUDA).with_ptx(concat!(
             ".version 7.0\n.target sm_70\n.address_size 64\n",
