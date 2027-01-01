@@ -44,6 +44,7 @@ use super::{
         carried,
     },
 };
+pub use crate::window::NOTE_MAX;
 use crate::{
     IoBufMut,
     JoinHandle,
@@ -208,9 +209,6 @@ const AGREE_MAX: usize = 1 << 16;
 const GOODBYE: &[u8] = b"goodbye";
 /// What announces a pass, before its number, the span it is announced under and its note.
 const BEGIN: &[u8] = b"begin";
-/// The longest note a pass is announced with, in bytes.
-pub const NOTE_MAX: usize = 1 << 12;
-
 /// The span a pass is announced under, as the announcement carries it: the trace in sixteen
 /// bytes, the span in eight and whether it is sampled in one, each number big-endian. All
 /// zero when no span stands for the announcement, which is what a build that collects no

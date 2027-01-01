@@ -7,10 +7,14 @@ a *region*, a function over `MeshValue`s. Every owner runs that same function
 on the tensors it holds, and the places where owners must hand data to each
 other are named steps of it.
 
-**Today the owners are tasks of one thread, the processes of one gang, or the
-gangs of one job, and all of that has run on one machine.** A program enters a `World` and runs the
-coordinates it finds there. Started on its own, it runs every coordinate as a
-task of one thread, and `LocalExchange` hands bytes over in memory. Started by
+A program enters a `World` and runs the coordinates it finds there. Started
+on its own, it runs every coordinate as a task of one thread, and
+`LocalExchange` hands bytes over in memory. This also works inside a Web
+Worker. Two workers can instead use `World::pair`, one replica each, with a
+`MessageChannel` or a WebSocket relay between browsers. See the
+[standalone CPU example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/browser_mesh/README.md).
+
+On a native host, started by
 [`clumsy-gang`](../runtime/gangs.md), it is one member of a gang and runs one
 coordinate, and `GangExchange` hands bytes over the sessions between the
 members. Started as one of several gangs, its gang runs

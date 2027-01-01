@@ -27,9 +27,9 @@
 //! Labels and plans are plain data. They name no tensor or device, only a storage format, so
 //! they can be built, compared and sent to another thread without touching a payload.
 //!
-//! The members of a gang are processes, and `wasm32` has none. What is built there is what one
-//! thread runs: the labels, the plans, the regions and the [`LocalExchange`] between their
-//! coordinates. [`World`] has no value on that target, and the carriers of a gang are left out.
+//! A local [`World`] runs every coordinate on one thread, including on `wasm32`.
+//! Browser workers can also run one replica each over a paired message channel.
+//! Only native programs can join a gang of processes.
 
 mod canon;
 #[cfg(not(target_arch = "wasm32"))]
@@ -45,6 +45,8 @@ mod layout;
 mod local;
 #[cfg(not(target_arch = "wasm32"))]
 mod payload;
+#[cfg(target_arch = "wasm32")]
+mod peer;
 mod pieces;
 mod plan;
 mod refusal;
@@ -55,11 +57,8 @@ mod tape;
 mod tracing;
 mod transit;
 mod value;
-#[cfg(not(target_arch = "wasm32"))]
 mod world;
 
-#[cfg(not(target_arch = "wasm32"))]
-pub use cohort::Decided;
 pub use draw::{
     Distribution,
     DrawKey,
@@ -98,6 +97,8 @@ pub use local::{
     UnitFamily,
     UnitOutput,
 };
+#[cfg(target_arch = "wasm32")]
+pub use peer::PeerExchange;
 pub use pieces::{
     PieceMap,
     PieceSet,
@@ -152,33 +153,15 @@ pub use value::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use world::{
-    World,
     exit_status,
     leave,
     leaving,
 };
 
-#[cfg(target_arch = "wasm32")]
-/// The World a program runs in. Entering one and opening its windows go through
-/// `clumsy_runtime::gang`, which is built on processes and left out of `wasm32`. The type has
-/// no value there. It lets code that names a World or gathers an update through one compile;
-/// the part of it that needs a World is never reached.
-pub enum World {}
-
-#[cfg(target_arch = "wasm32")]
-impl World {
-    /// Never called: there is no World to gather through.
-    pub async fn gather_update(
-        &self,
-        _pass: u64,
-        _plan: &SemanticPlan,
-        _coord: MeshCoord,
-        _input: usize,
-        _part: &crate::Tensor,
-    ) -> crate::Result<crate::Tensor> {
-        match *self {}
-    }
-}
+pub use world::{
+    Decided,
+    World,
+};
 
 // Labels, refusals and plans are plain data that another thread may read.
 const _: () = {

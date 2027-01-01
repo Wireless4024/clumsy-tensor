@@ -8,6 +8,11 @@ on the slices or [stages](#qwen35-text-on-stages) of one gang and in a
 In the last case each gang runs one replica. [Where the weights can live](#bind-the-weights)
 depends on which exchanges the processes support.
 
+For a browser CPU, the [standalone ZeRO-1 example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/browser_mesh/README.md)
+uses `Trainer::new`, `At::inputs` and `Trainer::step` with two replicas in
+one worker, two workers or two browsers. The driver keeps state in memory.
+The launcher, pipelines, logs and checkpoint lineage below are native only.
+
 ```rust
 use clumsy_nn::mesh::{At, Decision, Lineage, Position, Seat, Trainer};
 

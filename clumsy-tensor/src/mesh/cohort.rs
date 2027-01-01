@@ -23,6 +23,7 @@ use futures_util::FutureExt as _;
 use futures_util::future::LocalBoxFuture;
 
 use super::{
+    Decided,
     Exchange,
     ExchangeEntry,
     ExchangeKey,
@@ -48,28 +49,6 @@ use crate::{
 };
 
 const REPLICA: MeshAxis = MeshAxis::Replica;
-
-/// What a window came to, as the process that decides it holds it before any other hears:
-/// the verdict, and what each process of a gang that stands said with what it found.
-pub struct Decided<'a> {
-    pub(super) verdict: Verdict,
-    pub(super) notes: Box<[(u32, u32, &'a [u8])]>,
-}
-
-impl Decided<'_> {
-    /// What the window comes to.
-    pub fn verdict(&self) -> Verdict {
-        self.verdict
-    }
-
-    /// The note of each process that reported, with its gang and its slot, in the order of
-    /// the gangs' numbers and then of the slots. A process alone is gang 0 and slot 0. A gang
-    /// that was lost has none, so the notes of a [void](Verdict::Void) window are not those
-    /// of every gang it was sealed with.
-    pub fn notes(&self) -> impl Iterator<Item = (u32, u32, &[u8])> {
-        self.notes.iter().copied()
-    }
-}
 
 /// A member's end of the cohort of its job.
 enum Part {

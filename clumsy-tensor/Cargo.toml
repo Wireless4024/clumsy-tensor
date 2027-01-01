@@ -105,6 +105,10 @@ name = "browser_cpu"
 crate-type = ["cdylib"]
 
 [[example]]
+name = "browser_mesh"
+crate-type = ["cdylib"]
+
+[[example]]
 name = "browser_webgpu"
 crate-type = ["cdylib"]
 required-features = ["wgpu"]

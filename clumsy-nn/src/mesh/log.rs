@@ -31,6 +31,10 @@ use serde::{
     Serialize,
 };
 
+use super::{
+    Decision,
+    Position,
+};
 use crate::{
     Result,
     StepControls,
@@ -38,39 +42,6 @@ use crate::{
 
 const FORMAT: &str = "clumsy.train.windows";
 const VERSION: u32 = 2;
-
-/// Where a run of windows stands: how many windows were applied to the state, and how many
-/// samples the windows that were decided have passed.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Position {
-    /// The number of committed windows the state holds.
-    pub version: u64,
-    /// The index of the next sample no window has taken.
-    pub cursor: u64,
-}
-
-/// What a window came to, as a log says it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Decision {
-    /// Every process applied the window.
-    Commit,
-    /// Nobody applied the window, and its samples are passed.
-    Skip,
-    /// Nobody applied the window, and its samples are taken again.
-    Void,
-}
-
-impl From<gang::Verdict> for Decision {
-    fn from(verdict: gang::Verdict) -> Self {
-        match verdict {
-            gang::Verdict::Commit => Self::Commit,
-            gang::Verdict::Skip => Self::Skip,
-            gang::Verdict::Void => Self::Void,
-        }
-    }
-}
 
 /// How a header writes the [base](gang::Base) of its epoch, which is the launcher's type:
 /// its three fields by their names, and no other.

@@ -57,7 +57,7 @@ use sha2::{
     Sha256,
 };
 
-use super::log::Position;
+use super::Position;
 use super::refused;
 use super::train::Seat;
 pub(super) use crate::checkpoint::Room;

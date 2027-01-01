@@ -39,3 +39,5 @@ For [selected full-rank training](../docs/src/training/resident-models.md#select
 choose layers or matrices before loading. To distribute training,
 [place each parameter](../docs/src/training/optimizers.md#values-held-in-parts)
 and [train in windows](../docs/src/training/mesh-training.md).
+The [browser mesh example](../clumsy-tensor/examples/browser_mesh/README.md)
+uses `Trainer::new` for a two-replica ZeRO-1 step without a launcher or disk log.

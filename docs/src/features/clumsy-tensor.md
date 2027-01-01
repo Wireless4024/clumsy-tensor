@@ -889,11 +889,13 @@ a built-in step have one dense element type, except that the choice of a
 maximum takes the U32 indices of its candidates beside their values. `silu`, `add`, `mul`
 and `linear` take element types that have a cotangent, so not an index.
 
-On `wasm32-unknown-unknown` the module has the labels, the plans, the regions
-and the in-process `LocalExchange`. A gang is made of processes, so `World` is
-a type without values there, and `GangExchange`, `Seating`, `Decided` and the
-exit-status helpers are left out. This part of the wasm32 build compiles; the
-repository has no browser check for it.
+On `wasm32-unknown-unknown`, `World::enter` runs every coordinate through
+`LocalExchange` in one worker. `World::pair` uses `PeerExchange` for two
+replicas in separate workers. The [browser CPU check](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/browser_mesh/README.md)
+compares an F32 forward and backward pass, a veto and a ZeRO-1 AdamW commit
+against native, including gradient all-reduce, gathered weights and sharded
+moments. It uses transferable buffers on one page and a binary WebSocket relay
+between browsers. Gang routing, supervision and recovery are native only.
 
 | Operation | Operands along a mesh axis | Result there |
 | --- | --- | --- |
@@ -968,7 +970,7 @@ derivative, not once per weight.
 | Where a program's coordinates run | `World::enter`: every coordinate in a process started on its own, one coordinate in each process that takes the invitation of [`clumsy-gang`](../runtime/gangs.md), which has run on one machine, where the gangs of a job of several are the [replicas of the mesh](../tensors/mesh.md#replicas-in-gangs) |
 | Card to card between two members | Linux, CUDA and HIP. `World::enter(mesh, &device)` names the card; a dense, contiguous tensor on it lands in a tensor on the other member's card through memory the two cards lend each other, a chunk of 1 MiB or more at a time, and through host memory otherwise. Where its card lends [memory for it](../runtime/gangs.md#how-a-payload-crosses), a tensor of 4 MiB or more lands there with one copy and keeps that memory lent while it lives. Run with two members on one card of each vendor and between two CUDA cards; HIP links one card only. `World::card_bytes` counts what crossed so and `World::block_bytes` what landed with one copy |
 | Payload accounting | `World::payload_bytes` counts this process's sends and receives inside its gang, including `card_bytes` and host routes. Both ends count each transfer; no framing, control messages or inter-gang traffic |
-| Windows of a state that changes in steps | `World::open`, `opened` and `close` in a process alone, one gang or several. Slot 0 of gang 0 decides in a job. With several gangs, `asking` and `admit` take back a gang that was lost |
+| Windows of a state that changes in steps | `World::open` and `close` locally or on both browser peers (replica 0 decides). Native jobs also use `opened`; slot 0 of gang 0 decides. With several gangs, `asking` and `admit` take back a gang that was lost |
 | Differentiation | First order, through `Run::backward`. The cotangent of a BF16 value is F32 |
 | Element types run | F64, F32 and BF16 on the CPU. F32 in a gang with CUDA at slot 0 and HIP at slot 1, within the F32 reference bound of the CPU. F32 and F64 with one card per replica. Small BF16 Qwen3.5 windows ran with [two slices or two replicas](../training/mesh-training.md#two-card-decoder-window) and with [replicas, stages and slices together](../training/mesh-training.md#replicas-stages-and-slices) on CPU and shared CUDA and HIP cards. No region has run on WGPU |
 

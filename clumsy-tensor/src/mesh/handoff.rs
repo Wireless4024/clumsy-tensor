@@ -163,12 +163,30 @@ impl Drop for Underway {
 /// little-endian bytes read back from the sender's device.
 #[derive(Debug, Default)]
 pub struct LocalExchange {
-    state: RefCell<State>,
+    inbox: Inbox<ExchangeKey>,
 }
 
-#[derive(Debug, Default)]
-struct State {
-    slots: HashMap<ExchangeKey, Slot>,
+/// A keyed rendezvous shared by local hand-offs and worker messages. The sender
+/// or receiver can arrive first; never wake a task while holding the borrow.
+#[derive(Debug)]
+pub(super) struct Inbox<K> {
+    state: RefCell<State<K>>,
+}
+
+impl<K> Default for Inbox<K> {
+    fn default() -> Self {
+        Self {
+            state: RefCell::new(State {
+                slots: HashMap::new(),
+                poisoned: None,
+            }),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct State<K> {
+    slots: HashMap<K, Slot>,
     /// Why nothing is carried any more.
     poisoned: Option<Box<str>>,
 }
@@ -180,7 +198,7 @@ enum Slot {
     Waiting(Waker),
 }
 
-impl State {
+impl<K> State<K> {
     fn check(&self) -> Result<()> {
         match &self.poisoned {
             Some(cause) => anyhow::bail!("the exchange carries nothing any more: {cause}"),
@@ -196,8 +214,9 @@ impl LocalExchange {
 
     /// The payloads handed over and not yet received.
     pub fn pending(&self) -> usize {
-        let state = self.state.borrow();
-        state
+        self.inbox
+            .state
+            .borrow()
             .slots
             .values()
             .filter(|slot| matches!(slot, Slot::Ready(_)))
@@ -205,55 +224,50 @@ impl LocalExchange {
     }
 }
 
-impl Exchange for LocalExchange {
-    fn send<'a>(&'a self, key: ExchangeKey, payload: &'a Tensor) -> LocalBoxFuture<'a, Result<()>> {
-        async move {
-            self.state.borrow().check()?;
-            let bytes = to_le_bytes(payload).await?.into_boxed_slice();
-            let before = {
-                let mut state = self.state.borrow_mut();
-                state.check()?;
-                if matches!(state.slots.get(&key), Some(Slot::Ready(_))) {
-                    anyhow::bail!("{key:?} already carries a payload");
-                }
-                state.slots.insert(key, Slot::Ready(bytes))
-            };
-            // The state is released first: a waker may poll its receiver at once.
-            if let Some(Slot::Waiting(receiver)) = before {
-                receiver.wake();
+impl<K: Copy + std::fmt::Debug + Eq + std::hash::Hash> Inbox<K> {
+    pub(super) fn check(&self) -> Result<()> {
+        self.state.borrow().check()
+    }
+
+    pub(super) fn put(&self, key: K, bytes: Box<[u8]>) -> Result<()> {
+        let before = {
+            let mut state = self.state.borrow_mut();
+            state.check()?;
+            if matches!(state.slots.get(&key), Some(Slot::Ready(_))) {
+                anyhow::bail!("{key:?} already carries a payload");
             }
-            Ok(())
+            state.slots.insert(key, Slot::Ready(bytes))
+        };
+        // The state is released first: a waker may poll its receiver at once.
+        if let Some(Slot::Waiting(receiver)) = before {
+            receiver.wake();
         }
-        .boxed_local()
+        Ok(())
     }
 
-    fn receive<'a>(&'a self, key: ExchangeKey, landing: Landing<'a>) -> LocalBoxFuture<'a, Result<Tensor>> {
-        async move {
-            let bytes = poll_fn(|context| {
-                let mut state = self.state.borrow_mut();
-                if let Err(poisoned) = state.check() {
-                    return Poll::Ready(Err(poisoned));
+    pub(super) async fn take(&self, key: K) -> Result<Box<[u8]>> {
+        poll_fn(|context| {
+            let mut state = self.state.borrow_mut();
+            if let Err(poisoned) = state.check() {
+                return Poll::Ready(Err(poisoned));
+            }
+            match state.slots.remove(&key) {
+                Some(Slot::Ready(bytes)) => Poll::Ready(Ok(bytes)),
+                Some(Slot::Waiting(_)) | None => {
+                    state.slots.insert(key, Slot::Waiting(context.waker().clone()));
+                    Poll::Pending
                 }
-                match state.slots.remove(&key) {
-                    Some(Slot::Ready(bytes)) => Poll::Ready(Ok(bytes)),
-                    Some(Slot::Waiting(_)) | None => {
-                        state.slots.insert(key, Slot::Waiting(context.waker().clone()));
-                        Poll::Pending
-                    }
-                }
-            })
-            .await?;
-            from_le_bytes(&bytes, landing.dtype, landing.dims, landing.device).await
-        }
-        .boxed_local()
+            }
+        })
+        .await
     }
 
-    fn poison(&self, cause: &str) {
+    pub(super) fn poison(&self, cause: &str) -> bool {
         let waiting: Vec<Waker> = {
             let mut state = self.state.borrow_mut();
             // The first cause is the one that explains the rest.
             if state.poisoned.is_some() {
-                return;
+                return false;
             }
             state.poisoned = Some(cause.into());
             let mut waiting = Vec::new();
@@ -270,5 +284,28 @@ impl Exchange for LocalExchange {
         for receiver in waiting {
             receiver.wake();
         }
+        true
+    }
+}
+
+impl Exchange for LocalExchange {
+    fn send<'a>(&'a self, key: ExchangeKey, payload: &'a Tensor) -> LocalBoxFuture<'a, Result<()>> {
+        async move {
+            self.inbox.check()?;
+            self.inbox.put(key, to_le_bytes(payload).await?.into_boxed_slice())
+        }
+        .boxed_local()
+    }
+
+    fn receive<'a>(&'a self, key: ExchangeKey, landing: Landing<'a>) -> LocalBoxFuture<'a, Result<Tensor>> {
+        async move {
+            let bytes = self.inbox.take(key).await?;
+            from_le_bytes(&bytes, landing.dtype, landing.dims, landing.device).await
+        }
+        .boxed_local()
+    }
+
+    fn poison(&self, cause: &str) {
+        self.inbox.poison(cause);
     }
 }
