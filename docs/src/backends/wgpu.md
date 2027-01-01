@@ -653,8 +653,8 @@ admission in `wait` mode uses a blocking file lock. An async signature does not
 preempt these cold operations.
 
 Native devices preserve order across prepared dispatches. By default they
-submit up to four together, or up to 32 on Vulkan 1.2+ with NVIDIA's
-proprietary driver or RADV. You can [set the Vulkan limit at build
+batch up to four ordinary `run()` dispatches, or up to 32 on Vulkan 1.2+ with
+NVIDIA's proprietary driver or RADV. You can [set the Vulkan limit at build
 time](../kernels/build-configuration.md#vulkan-submission-batches).
 On SPIR-V devices, ordinary dispatches in a batch share a compute pass.
 Each dispatch sampled by the tracer gets its own pass so its timestamps

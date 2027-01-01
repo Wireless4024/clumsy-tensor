@@ -215,15 +215,16 @@ and independent budgets.
 
 ## Vulkan submission batches
 
-To submit at most 16 dispatches together on native Vulkan, rebuild the host
-application with `CLUMSY_CONFIG_SET='clumsy.vulkan.dispatches_per_submission=16'`.
+To batch up to 16 ordinary `run()` dispatches on native Vulkan, rebuild the
+host application with `CLUMSY_CONFIG_SET='clumsy.vulkan.dispatches_per_submission=16'`.
 No shader rebuild is needed. The limit accepts integers from `1` (submit each
 dispatch immediately) to `65535`. Set `0` or leave the key absent or null to
 use the [driver defaults](../backends/wgpu.md#addressing-access-and-completion).
 
-Larger batches reduce submission overhead but retain bindings longer and can
+Larger batches can reduce submission overhead but retain bindings longer and
 delay the first dispatch. Readback and other synchronization points still
-submit a partial batch. This setting does not affect Metal or browser WebGPU.
+submit a partial batch. The limit does not split [explicit `time(n)` batches](../backends/wgpu.md#prepared-kernel-timing)
+or affect Metal or browser WebGPU.
 
 ## How a checkpoint is read
 
