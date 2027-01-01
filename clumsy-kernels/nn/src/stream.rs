@@ -46,9 +46,11 @@ pub struct StreamArgs {
 }
 
 const WIDTH: u32 = 64;
-const OUTPUT: usize = 128;
+const MAX_COLUMNS: usize = 128;
+const OUTPUT: usize = MAX_COLUMNS;
 const FACTOR: usize = OUTPUT + 512;
 const MASS: usize = FACTOR + 1;
+const CURRENT: usize = MASS + 1;
 
 #[clumsy_compute::kernel(plan)]
 fn admit(args: &StreamArgs) -> Result<u64, clumsy_compute::launch::LaunchError> {
@@ -105,6 +107,13 @@ pub unsafe fn clumsy_attention_stream_bf16(args: StreamArgs) {
     unsafe { stream(args, None) }
 }
 
+// Both dot products consume BF16 operands as F32. The exponent is already
+// in place after the shift, even for subnormals; no normalization is needed.
+#[inline(always)]
+fn operand(value: BF16) -> f32 {
+    f32::from_bits(u32::from(value.to_bits()) << 16)
+}
+
 #[inline(always)]
 unsafe fn stream(args: StreamArgs, lse: Option<Global<f32, ReadWrite>>) {
     let scale = args.scale * core::f32::consts::LOG2_E;
@@ -117,7 +126,7 @@ unsafe fn stream(args: StreamArgs, lse: Option<Global<f32, ReadWrite>>) {
     let Some(group) = core::num::NonZeroUsize::new(heads / args.kv_heads as usize) else {
         return;
     };
-    clumsy_compute::with_workgroup_scratch!(|scratch: [f32; MASS + 1]| {
+    clumsy_compute::with_workgroup_scratch!(|scratch: [f32; CURRENT + 1], value_bases: [usize; MAX_COLUMNS]| {
         let mut row = execution::workgroup_id_x() as usize;
         while row < args.tokens as usize * heads {
             let token = row / heads;
@@ -156,18 +165,19 @@ unsafe fn stream(args: StreamArgs, lse: Option<Global<f32, ReadWrite>>) {
                     let mut score = f32::NEG_INFINITY;
                     if i >= from && i < to {
                         let k = slot(begin + i);
+                        // Resolve the slot once per visible key and share its V
+                        // row across output channels. K and V strides can differ.
+                        value_bases.set(i, offset(args.strides[2], k, kv_head, 0));
                         score = 0.;
                         for d in 0..dim {
                             let q = args.query.get(offset(args.strides[0], token, head, d));
                             let key = args.key.get(offset(args.strides[1], k, kv_head, d));
-                            score = FusedMulAdd::mul_add(q.to_f32(), key.to_f32(), score);
+                            score = FusedMulAdd::mul_add(operand(q), operand(key), score);
                         }
                     }
                     scratch.set(i, score);
                 });
                 shared_barrier();
-                // Keep the two eight-column halves of each 16-column fragment
-                // separate until normalization, as in the portable matrix engine.
                 WorkItemDomain::Prefix(1).for_each_item(|_| {
                     let old = maximum;
                     for i in 0..columns {
@@ -176,8 +186,20 @@ unsafe fn stream(args: StreamArgs, lse: Option<Global<f32, ReadWrite>>) {
                     let current = if maximum == f32::NEG_INFINITY { 0. } else { maximum };
                     let factor = if step == 0 { 1. } else { exp2((old - current) * scale) };
                     scratch.set(FACTOR, factor);
+                    scratch.set(CURRENT, current);
+                });
+                shared_barrier();
+                WorkItemDomain::Virtual(args.columns).for_each_item(|i| {
+                    let i = i as usize;
+                    scratch.set(i, exp2(scratch.get(i) * scale - scratch.get(CURRENT) * scale));
+                });
+                shared_barrier();
+                // Keep the two eight-column halves of each 16-column fragment
+                // separate until normalization, as in the portable matrix engine.
+                WorkItemDomain::Prefix(1).for_each_item(|_| {
+                    let factor = scratch.get(FACTOR);
                     for i in 0..columns {
-                        let p = exp2(scratch.get(i) * scale - current * scale);
+                        let p = scratch.get(i);
                         if i % 16 < 8 {
                             low = if i == 0 {
                                 FusedMulAdd::mul_add(low, factor, p)
@@ -191,7 +213,6 @@ unsafe fn stream(args: StreamArgs, lse: Option<Global<f32, ReadWrite>>) {
                                 high + p
                             };
                         }
-                        scratch.set(i, BF16::from_f32(p).to_f32());
                     }
                     let mass = low + high;
                     scratch.set(MASS, mass);
@@ -208,6 +229,15 @@ unsafe fn stream(args: StreamArgs, lse: Option<Global<f32, ReadWrite>>) {
                     }
                 });
                 shared_barrier();
+                // The mass uses unrounded probabilities. Only the value product
+                // consumes BF16, and it never reads the masked columns.
+                WorkItemDomain::Virtual(args.columns).for_each_item(|i| {
+                    let i = i as usize;
+                    if i >= from && i < to {
+                        scratch.set(i, operand(BF16::from_f32(scratch.get(i))));
+                    }
+                });
+                shared_barrier();
                 WorkItemDomain::Virtual(args.dim).for_each_item(|d| {
                     let d = d as usize;
                     let mut sum = if step == 0 {
@@ -216,8 +246,8 @@ unsafe fn stream(args: StreamArgs, lse: Option<Global<f32, ReadWrite>>) {
                         scratch.get(OUTPUT + d) * scratch.get(FACTOR)
                     };
                     for i in from..to {
-                        let value = args.value.get(offset(args.strides[2], slot(begin + i), kv_head, d));
-                        sum = FusedMulAdd::mul_add(scratch.get(i), value.to_f32(), sum);
+                        let value = args.value.get(value_bases.get(i) + d * args.strides[2][2] as usize);
+                        sum = FusedMulAdd::mul_add(scratch.get(i), operand(value), sum);
                     }
                     if step == last - first {
                         let mass = scratch.get(MASS);
@@ -268,4 +298,16 @@ pub unsafe fn clumsy_attention_stream_backward_bf16(a: StreamBackwardArgs) {
         return;
     }
     unsafe { backward::by_head(a) }
+}
+
+#[test]
+fn attention_operands_match_scalar_widening() {
+    for bits in 0..=u16::MAX {
+        let value = BF16::from_bits(bits);
+        if value.is_nan() {
+            assert!(operand(value).is_nan());
+        } else {
+            assert_eq!(operand(value).to_bits(), value.to_f32().to_bits());
+        }
+    }
 }
