@@ -134,7 +134,9 @@ impl PackedRows<'_> {
     }
 
     pub fn selection(&self, logits: crate::Logits) -> Option<&[u32]> {
-        (logits == crate::Logits::Last).then_some(&self.last)
+        // With one packed row per lane, the hidden states are already in
+        // output order. Count device proposals as rows, not just host IDs.
+        (logits == crate::Logits::Last && self.counts().any(|rows| rows > 1)).then_some(&self.last)
     }
 
     // A full forward without a cache doesn't need a page table.
@@ -160,4 +162,31 @@ pub(crate) async fn select_rows(hidden: Tensor, last: Option<&[u32]>, device: &D
     hidden
         .index_select(&Tensor::from_slice_on(last, &[last.len()], device).await?, 0)
         .await
+}
+
+#[test]
+fn last_logits_skip_only_identity_selection() {
+    use crate::Logits;
+
+    let tokens = [U24::new(1), U24::new(2)];
+    let lane = |lane, n| LaneStep {
+        lane,
+        ..LaneStep::fresh(&tokens[..n], None, &[])
+    };
+    let decode = PackedRows {
+        lanes: &[lane(1, 1), lane(0, 1)],
+        extra: 0,
+        max_len: 1,
+        last: Box::new([0, 1]),
+    };
+    assert_eq!(decode.selection(Logits::Last), None);
+
+    let mixed = PackedRows {
+        lanes: &[lane(1, 2), lane(0, 1)],
+        extra: 0,
+        max_len: 2,
+        last: Box::new([1, 2]),
+    };
+    assert_eq!(mixed.selection(Logits::Last), Some([1, 2].as_slice()));
+    assert_eq!(mixed.selection(Logits::All), None);
 }
