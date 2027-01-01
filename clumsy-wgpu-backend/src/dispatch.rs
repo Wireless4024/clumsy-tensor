@@ -38,6 +38,9 @@ use wgpu::util::DeviceExt as _;
 const MAX_EXTENT: usize = i32::MAX as usize;
 /// Packets are small `repr(C)` structs; this bounds a kernel launch's upload.
 pub(crate) const MAX_PACKET: usize = 4096;
+// BF16 prefill and ten decode steps used at most 100 + 115 distinct packets.
+// Bound retained keys and buffer contents to 1 MiB each even as positions change.
+const MAX_CACHED_PACKETS: usize = 256;
 
 pub(crate) struct Dispatch {
     pipeline: Rc<Pipeline>,
@@ -198,17 +201,26 @@ impl Dispatch {
         // still reaches every item.
         let limit = device.raw.limits().max_compute_workgroups_per_dimension.min(65535);
         let workgroups = work_items.div_ceil(u64::from(pipeline.workgroup)).min(u64::from(limit)) as u32;
+        let mut fresh = None;
         let group = device
             .checked(|| {
                 #[cfg(feature = "fastrace")]
                 let packet_buffer = LocalSpan::enter_with_local_parent("wgpu.packet_buffer");
-                let metadata = device.raw.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("clumsy packet"),
-                    contents: packet,
-                    usage: wgpu::BufferUsages::STORAGE,
+                // Only the last, read-only binding is shared. The entry and data
+                // buffers can differ: all origins are already in the packet.
+                let packets = device.packets.borrow();
+                let cached = packets.get(packet);
+                let metadata = cached.unwrap_or_else(|| {
+                    fresh.insert(device.raw.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("clumsy packet"),
+                        contents: packet,
+                        usage: wgpu::BufferUsages::STORAGE,
+                    }))
                 });
                 #[cfg(feature = "fastrace")]
-                drop(packet_buffer);
+                drop(
+                    packet_buffer.with_property(|| ("wgpu.packet", if cached.is_some() { "reuse" } else { "create" })),
+                );
                 #[cfg(feature = "fastrace")]
                 let _bind_group = LocalSpan::enter_with_local_parent("wgpu.bind_group");
                 let mut entries: Vec<_> = buffers
@@ -230,6 +242,17 @@ impl Dispatch {
                 })
             })
             .await?;
+        // Publish only after the error scopes succeed. Eviction drops handles,
+        // never rewrites bytes still held by a pending or replayable bind group.
+        if device.passthrough
+            && let Some(buffer) = fresh
+        {
+            let mut packets = device.packets.borrow_mut();
+            if packets.len() == MAX_CACHED_PACKETS {
+                packets.clear();
+            }
+            packets.insert(packet.into(), buffer);
+        }
         Ok(Self {
             pipeline,
             group,
@@ -341,6 +364,41 @@ pub(crate) fn elapsed_ns(start: u64, end: u64, period_ns: f32) -> clumsy_gpu_dri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a reserved hardware adapter"]
+    fn native_replay_keeps_its_packet_after_eviction() -> Result<()> {
+        use crate::transfer;
+        use clumsy_compute::DType;
+        use clumsy_kernels::backend::{
+            BufferSpec,
+            Format,
+        };
+
+        clumsy_runtime::block_on_bare(async {
+            let device = Rc::new(Device::open(&crate::device::tests::selected("")?)?);
+            let bytes = |n| BufferSpec::new(Format::Dense(DType::U8), n, 1);
+            let input = Rc::new(device.allocate(bytes(2)?).await?);
+            let output = Rc::new(device.allocate(bytes(MAX_CACHED_PACKETS)?).await?);
+            // SAFETY: the buffers are private and all accesses use the same queue.
+            unsafe { transfer::write(device.clone(), input.clone(), 0, vec![1, 2]).await? };
+            let first = transfer::byte_copy(&device, &input.raw, &output.raw, 1, 0, 0).await?;
+            first.run(&device)?;
+            // Change only the offsets, filling every byte (including the first) with 2.
+            for dst in 0..MAX_CACHED_PACKETS {
+                transfer::byte_copy(&device, &input.raw, &output.raw, 1, 1, dst)
+                    .await?
+                    .run(&device)?;
+            }
+            assert!(device.packets.borrow().len() <= MAX_CACHED_PACKETS);
+            first.run(&device)?;
+            // SAFETY: readback follows all writes to this private allocation.
+            let result = unsafe { transfer::read(device, output, 0..MAX_CACHED_PACKETS).await? };
+            assert_eq!(result[0], 1);
+            assert_eq!(result[1..], [2; MAX_CACHED_PACKETS - 1]);
+            Ok(())
+        })
+    }
 
     #[test]
     fn timestamp_interval_uses_device_ticks_before_scaling() -> Result<()> {

@@ -24,6 +24,7 @@ use std::{
         OnceCell,
         RefCell,
     },
+    collections::HashMap,
     io,
     rc::{
         Rc,
@@ -81,6 +82,8 @@ pub(crate) struct Device {
     dispatches_per_submission: usize,
     /// One extracted archive and lazy pipeline table per shader table.
     modules: RefCell<Vec<(&'static Shaders, Loaded)>>,
+    /// Immutable storage for exact, rebased packets. Never holds tensor bindings.
+    pub packets: RefCell<HashMap<Box<[u8]>, wgpu::Buffer>>,
     /// Whether this device runs whole logical subgroups in invocation order, for each
     /// workgroup size [`crate::subgroup_order::ordered`] has checked.
     subgroup_order: RefCell<Vec<(u32, bool)>>,
@@ -335,6 +338,7 @@ impl Device {
             grants,
             dispatches_per_submission,
             modules: RefCell::new(Vec::new()),
+            packets: RefCell::default(),
             subgroup_order: RefCell::new(Vec::new()),
             copy: OnceCell::new(),
         }

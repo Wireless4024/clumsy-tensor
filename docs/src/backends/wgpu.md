@@ -674,8 +674,11 @@ unrelated work when supplying shape and stride tables. A batch stages at most
 
 On Vulkan devices with SPIR-V passthrough, each queue can keep up to 32 MiB
 of idle storage for reuse by same-size allocations across submission batches.
-Synchronizing the device releases these idle buffers. Budget separately for
-live tensors, work in flight and memory reserved by the allocator.
+Synchronizing the device releases these idle buffers. The device also keeps up
+to 256 read-only argument buffers across synchronizations, matching the exact
+packet bytes after applying view offsets. Budget up to 1 MiB each for these
+buffer contents and their host keys, separately from live tensors, work in
+flight and memory reserved by the allocator.
 
 Readback and synchronization return owned local futures. Native futures poll WGPU without
 blocking on the execution thread and cooperatively reschedule while pending. Tensor

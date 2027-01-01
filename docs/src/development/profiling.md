@@ -805,12 +805,14 @@ transfer analysis. The example validates reporting, not kernel performance.
 children by the parent's `wgpu.entry` shader name:
 
 - `wgpu.validate` rebases the argument packet and checks the resource views.
-- `wgpu.packet_buffer` creates and initializes the packet's storage buffer.
+- `wgpu.packet_buffer` looks up the final packet bytes. `wgpu.packet=reuse`
+  means an existing read-only buffer matched; `wgpu.packet=create` includes
+  creating and initializing a new one.
 - `wgpu.bind_group` builds the binding entries, gets the layout and creates the bind group.
 
 The parent also includes pipeline lookup or compilation, error scopes and any
 tuning. Don't add the child durations to the parent. Internal dispatches such as
-unaligned copies also record buffer and bind-group creation.
+unaligned copies also record packet and bind-group spans.
 
 On a sampled trace, a device with [pass timestamps](../backends/wgpu.md#prepared-kernel-timing)
 also emits `gpu.completion` for ordinary kernel dispatches, keyed by shader

@@ -249,9 +249,8 @@ fn wgpu_passes_reach_the_probe_at_readback_and_teardown() -> clumsy_tensor::Resu
     let Device::Dynamic(owner) = &device else {
         panic!("select the WGPU provider")
     };
-    let timed = clumsy_wgpu_backend::device_features(owner.erased())
-        .unwrap()
-        .contains(clumsy_wgpu_backend::TIMESTAMP_QUERY);
+    let features = clumsy_wgpu_backend::device_features(owner.erased()).unwrap();
+    let timed = features.contains(clumsy_wgpu_backend::TIMESTAMP_QUERY);
     clumsy_tensor::block_on(async {
         let input = Tensor::from_slice_on(&[1f32; 4096], &[4096], &device).await?;
         let output = input.neg().await?.neg().await?;
@@ -271,6 +270,7 @@ fn wgpu_passes_reach_the_probe_at_readback_and_teardown() -> clumsy_tensor::Resu
     let records = records.lock().unwrap();
     let prepares: Vec<_> = records.iter().filter(|s| s.name == "wgpu.prepare").collect();
     assert_eq!(prepares.len(), 3);
+    let mut packets = Vec::new();
     for prepare in prepares {
         assert!(
             prepare
@@ -279,15 +279,22 @@ fn wgpu_passes_reach_the_probe_at_readback_and_teardown() -> clumsy_tensor::Resu
                 .any(|(key, value)| key == "wgpu.entry" && value == "clumsy_neg_f32_contiguous")
         );
         for name in ["wgpu.validate", "wgpu.packet_buffer", "wgpu.bind_group"] {
-            assert_eq!(
-                records
-                    .iter()
-                    .filter(|s| s.parent_id == prepare.span_id && s.name == name)
-                    .count(),
-                1,
-                "expected one {name} child per preparation"
-            );
+            let mut children = records
+                .iter()
+                .filter(|s| s.parent_id == prepare.span_id && s.name == name);
+            let child = children.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(children.next().is_none(), "duplicate {name}");
+            if name == "wgpu.packet_buffer" {
+                let (_, action) = child.properties.iter().find(|(key, _)| key == "wgpu.packet").unwrap();
+                packets.push(action.as_ref());
+            }
         }
+    }
+    packets.sort_unstable();
+    if features.contains(clumsy_wgpu_backend::SHADER_PASSTHROUGH) {
+        assert_eq!(packets, ["create", "reuse", "reuse"]);
+    } else {
+        assert_eq!(packets, ["create"; 3]);
     }
     assert_eq!(snapshot.stats.gpu_errors, 0);
     assert_eq!(snapshot.stats.gpu_missing_elapsed, 0);
