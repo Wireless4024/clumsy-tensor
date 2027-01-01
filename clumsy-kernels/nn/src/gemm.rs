@@ -1012,7 +1012,7 @@ pub unsafe fn product<
                 let stored = epilogue.apply(*acc, at);
                 #[cfg(clumsy_spirv)]
                 if shader_pairs::<D>(TILE_M, TILE_N) {
-                    // The cooperative step returns four adjacent columns per
+                    // The cooperative tile returns four adjacent columns per
                     // invocation. Own complete words: masked half stores need
                     // device-scope atomics under the Vulkan memory model.
                     let store_pair = |cell| {

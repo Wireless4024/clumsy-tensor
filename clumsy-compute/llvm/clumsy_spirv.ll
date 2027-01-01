@@ -295,21 +295,29 @@ define void @__clumsy_spv_workgroup_barrier() convergent alwaysinline {
 %MC = type target("spirv.CooperativeMatrixKHR", float, 3, 16, 16, 2)
 declare %MA @__clumsy_matrix_load_shared_a(ptr addrspace(3) byref(i32), i32, i32) convergent
 declare %MB @__clumsy_matrix_load_shared_b(ptr addrspace(3) byref(i32), i32, i32) convergent
-declare %MC @__clumsy_matrix_load_shared_c(ptr addrspace(3) byref(i32), i32, i32) convergent
+declare %MC @__clumsy_matrix_splat(float) convergent
 declare %MC @__clumsy_matrix_multiply_add(%MA, %MB, %MC) convergent
 declare void @__clumsy_matrix_store(ptr addrspace(3) byref(i32), %MC, i32, i32) convergent
 
+define %MC @__clumsy_spv_bf16_zero_words() convergent alwaysinline {
+  %zero = call %MC @__clumsy_matrix_splat(float 0.0)
+  ret %MC %zero
+}
+
 ; One staged row-major K step. Strides count words: two BF16s or one F32.
-define void @__clumsy_spv_bf16_step_words(ptr addrspace(3) %lhs, i32 %a, ptr addrspace(3) %rhs, i32 %b, ptr addrspace(3) %scratch, i32 %dst) convergent alwaysinline {
+define %MC @__clumsy_spv_bf16_step_words(%MC %sum, ptr addrspace(3) %lhs, i32 %a, ptr addrspace(3) %rhs, i32 %b) convergent alwaysinline {
 entry:
   %pa = getelementptr i32, ptr addrspace(3) %lhs, i32 %a
   %pb = getelementptr i32, ptr addrspace(3) %rhs, i32 %b
-  %out = getelementptr i32, ptr addrspace(3) %scratch, i32 %dst
   %x = call %MA @__clumsy_matrix_load_shared_a(ptr addrspace(3) %pa, i32 0, i32 8)
   %y = call %MB @__clumsy_matrix_load_shared_b(ptr addrspace(3) %pb, i32 0, i32 8)
-  %sum = call %MC @__clumsy_matrix_load_shared_c(ptr addrspace(3) %out, i32 0, i32 16)
   %updated = call %MC @__clumsy_matrix_multiply_add(%MA %x, %MB %y, %MC %sum)
-  call void @__clumsy_matrix_store(ptr addrspace(3) %out, %MC %updated, i32 0, i32 16)
+  ret %MC %updated
+}
+
+define void @__clumsy_spv_bf16_store_words(%MC %sum, ptr addrspace(3) %scratch, i32 %dst) convergent alwaysinline {
+  %out = getelementptr i32, ptr addrspace(3) %scratch, i32 %dst
+  call void @__clumsy_matrix_store(ptr addrspace(3) %out, %MC %sum, i32 0, i32 16)
   ret void
 }
 

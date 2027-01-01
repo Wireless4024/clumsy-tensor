@@ -918,10 +918,10 @@ operation from validated SPIR-V, including its dimensions, and publishes them
 as the record's `bf16_mma` requirement; `#[kernel]` needs no feature list. Such
 a record has no WGSL translation. The [dense products](../kernels/alu-gemm.md)
 `clumsy_gemm_bf16_f32_16x16` and `clumsy_gemm_shader_bf16_coop` require
-the 16×16×16 shape. One hardware
-subgroup performs each step on the staged panels. The workgroup exchanges
-the accumulator through shared memory because KHR leaves its lane layout
-unspecified. No particular mapping of invocation IDs to lanes is required.
+the 16×16×16 shape. One hardware subgroup keeps the F32 matrix across all
+K steps on the staged panels. KHR leaves its lane layout unspecified, so the
+subgroup stores the completed matrix to shared memory once for the whole
+workgroup to read. No particular mapping of invocation IDs to lanes is required.
 
 Use SPIRV-Tools with `SPV_KHR_bfloat16` support for these entries. Version
 2026.1 works; 2025.1 rejects capability 5116. Set `SPIRV_OPT` and `SPIRV_VAL`

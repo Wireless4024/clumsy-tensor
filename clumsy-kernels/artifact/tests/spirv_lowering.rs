@@ -5342,6 +5342,16 @@ define void @main() {
     assert!(modes("", FLOAT).is_empty());
     // A module without floats has no behavior to pin.
     assert!(modes("<native=float16;int64;subgroup>", WORDS).is_empty());
+    // Seeding an opaque matrix with +0 does not compute in scalar F32.
+    let seed = r#"
+%C = type target("spirv.CooperativeMatrixKHR", float, 3, 16, 16, 2)
+declare %C @__clumsy_matrix_splat(float)
+define void @main() {
+  %sum = call %C @__clumsy_matrix_splat(float 0.0)
+  ret void
+}
+"#;
+    assert!(modes("<native=subgroup>", seed).is_empty());
     // Double asks for nearest/even rounding and special-value preservation.
     // No 64-bit denormal mode is part of the native shader contract.
     assert_eq!(
@@ -5940,28 +5950,59 @@ declare ptr @__clumsy_spv_workgroup_ptr(ptr, i32)
 
 #[test]
 #[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
-fn bf16_step_requires_native_subgroups_and_complete_shared_panels() {
+fn bf16_matrix_requires_native_subgroups_and_complete_shared_panels() {
+    let native =
+        "clumsy-spirv-prepare<native=subgroup>,function(infer-address-spaces,clumsy-spirv-accesses<native=subgroup>)";
     let body = format!(
         r#"{WORKGROUP_MARKER}
-declare void @__clumsy_spv_bf16_step(ptr, ptr, ptr)
-define void @step() {{
+declare i32 @__clumsy_spv_bf16_zero()
+declare i32 @__clumsy_spv_bf16_step(i32, ptr, ptr)
+declare void @__clumsy_spv_bf16_store(i32, ptr)
+define void @step(i1 %more) {{
+entry:
   %a = call ptr @__clumsy_spv_workgroup_ptr(ptr @site, i32 512)
-  %b = call ptr @__clumsy_spv_workgroup_ptr(ptr @site, i32 508)
+  %b = call ptr @__clumsy_spv_workgroup_ptr(ptr @site, i32 512)
   %c = call ptr @__clumsy_spv_workgroup_ptr(ptr @site, i32 1024)
-  call void @__clumsy_spv_bf16_step(ptr %a, ptr %b, ptr %c)
+  %zero = call i32 @__clumsy_spv_bf16_zero()
+  br label %loop
+loop:
+  %sum = phi i32 [ %zero, %entry ], [ %next, %loop ]
+  %next = call i32 @__clumsy_spv_bf16_step(i32 %sum, ptr %a, ptr %b)
+  br i1 %more, label %loop, label %exit
+exit:
+  call void @__clumsy_spv_bf16_store(i32 %next, ptr %c)
   ret void
 }}
 "#
+    );
+    let output = lower(native, &body);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let ir = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        ir.contains(r#"phi target("spirv.CooperativeMatrixKHR", float, 3, 16, 16, 2)"#),
+        "{ir}"
     );
     reject(
         "clumsy-spirv-prepare,function(infer-address-spaces,clumsy-spirv-accesses)",
         &body,
         "BF16 matrices require the native subgroup profile",
     );
+    for (from, to) in [("i32 512", "i32 508"), ("i32 1024", "i32 1020")] {
+        reject(
+            native,
+            &body.replace(from, to),
+            "workgroup access exceeds its declaration",
+        );
+    }
     reject(
-        "clumsy-spirv-prepare<native=subgroup>,function(infer-address-spaces,clumsy-spirv-accesses<native=subgroup>)",
-        &body,
-        "workgroup access exceeds its declaration",
+        native,
+        &body.replace("%zero, %entry", "0, %entry"),
+        "expected an opaque BF16 matrix accumulator",
+    );
+    reject(
+        native,
+        &body.replace("ret void", "store i32 %next, ptr %c\n  ret void"),
+        "BF16 matrix accumulator escapes its opaque operations",
     );
 }
 

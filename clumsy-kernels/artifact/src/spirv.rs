@@ -1066,9 +1066,8 @@ fn encode_matrix(bytes: &[u8]) -> Result<Vec<u8>> {
             (5, [id, ..]) => {
                 let name = bytes[(at + 2) * 4..end * 4].split(|&b| b == 0).next().unwrap();
                 let opcode = match name {
-                    b"__clumsy_matrix_load_shared_a"
-                    | b"__clumsy_matrix_load_shared_b"
-                    | b"__clumsy_matrix_load_shared_c" => Some(4457),
+                    b"__clumsy_matrix_splat" => Some(80), // OpCompositeConstruct
+                    b"__clumsy_matrix_load_shared_a" | b"__clumsy_matrix_load_shared_b" => Some(4457),
                     b"__clumsy_matrix_store" => Some(4458),
                     b"__clumsy_matrix_multiply_add" => Some(4459),
                     _ => None,
@@ -1089,8 +1088,9 @@ fn encode_matrix(bytes: &[u8]) -> Result<Vec<u8>> {
                     ensure!(args.len() == 4, "invalid matrix store");
                     out.push((5 << 16) | opcode);
                 } else {
-                    ensure!(args.len() == 3, "invalid matrix instruction operands");
-                    out.extend([(6 << 16) | opcode, *ty, *result]);
+                    let count = if opcode == 80 { 1 } else { 3 };
+                    ensure!(args.len() == count, "invalid matrix instruction operands");
+                    out.extend([((3 + count as u32) << 16) | opcode, *ty, *result]);
                 }
                 out.extend_from_slice(args);
             }

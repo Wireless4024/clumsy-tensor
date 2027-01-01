@@ -815,6 +815,8 @@ pub unsafe trait Tile {
     const A_LAYOUT: PanelLayout = PanelLayout::Rows;
     const B_LAYOUT: PanelLayout = PanelLayout::Rows;
     type Acc: Copy;
+    /// Accumulated values in `cell` order, ready for the epilogue.
+    type Cells: Copy;
     const ITEMS: usize;
     const M: usize;
     const N: usize;
@@ -823,6 +825,11 @@ pub unsafe trait Tile {
     /// Whether a full panel may duplicate the register step across K.
     const UNROLL_K: bool = true;
     fn zero() -> Self::Acc;
+    /// Expose the completed accumulator, including an empty contraction.
+    /// # Safety
+    /// All participants must call together, before masking any output cells.
+    /// `item` is the caller's index in `0..ITEMS`.
+    unsafe fn distribute(item: u32, acc: Self::Acc) -> Self::Cells;
     /// Row and column, within the unit, of `cell` in work-item `item`'s fragment.
     fn cell(item: u32, cell: usize) -> (u32, u32);
     /// Accumulate `K` terms. Add the logical origins to offsets before
@@ -855,6 +862,7 @@ unsafe impl<const N: usize, const A: usize> Tile for Decimal<N, A> {
     type A = BigDecimal<N>;
     type B = BigDecimal<N>;
     type Acc = BigDecimal<A, i64>;
+    type Cells = Self::Acc;
     const ITEMS: usize = 1;
     const M: usize = 1;
     const N: usize = 1;
@@ -862,6 +870,9 @@ unsafe impl<const N: usize, const A: usize> Tile for Decimal<N, A> {
 
     fn zero() -> Self::Acc {
         BigDecimal::ZERO
+    }
+    unsafe fn distribute(_: u32, acc: Self::Acc) -> Self::Cells {
+        acc
     }
     fn cell(_: u32, _: usize) -> (u32, u32) {
         (0, 0)
@@ -939,6 +950,7 @@ unsafe impl<Op: Atom, const R: usize, const C: usize> Tile for Registers<Op, R, 
     const A_LAYOUT: PanelLayout = Op::A_LAYOUT;
     const B_LAYOUT: PanelLayout = Op::B_LAYOUT;
     type Acc = [[Op::Acc; C]; R];
+    type Cells = Self::Acc;
     const ITEMS: usize = Op::ITEMS;
     const M: usize = R * Op::M;
     const N: usize = C * Op::N;
@@ -947,6 +959,10 @@ unsafe impl<Op: Atom, const R: usize, const C: usize> Tile for Registers<Op, R, 
     #[inline(always)]
     fn zero() -> Self::Acc {
         [[Op::zero(); C]; R]
+    }
+    #[inline(always)]
+    unsafe fn distribute(_: u32, acc: Self::Acc) -> Self::Cells {
+        acc
     }
     #[inline(always)]
     fn cell(item: u32, cell: usize) -> (u32, u32) {

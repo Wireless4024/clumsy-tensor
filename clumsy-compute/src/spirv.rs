@@ -23,13 +23,27 @@ pub(crate) fn subgroups() -> (u32, u32) {
     unsafe { (__clumsy_spv_subgroup_id(), __clumsy_spv_num_subgroups()) }
 }
 
-/// # Safety
-/// One whole subgroup accumulates into `dst` with uniform arguments. All
-/// three matrices are disjoint 16-byte aligned row-major 16×16 workgroup
-/// regions. Synchronize the workgroup before and after the step.
+// The donor's u32 is only an SSA token. The builder replaces it and its
+// loop phis with the hardware subgroup's opaque KHR accumulator type.
 #[inline(always)]
-pub(crate) unsafe fn bf16_step(lhs: *const crate::BF16, rhs: *const crate::BF16, dst: *mut f32) {
-    unsafe { __clumsy_spv_bf16_step(lhs.cast(), rhs.cast(), dst) }
+pub(crate) fn bf16_zero() -> u32 {
+    unsafe { __clumsy_spv_bf16_zero() }
+}
+
+/// # Safety
+/// One whole subgroup advances its sum with uniform, 16-byte aligned
+/// row-major 16×16 panels, readable until the next workgroup barrier.
+#[inline(always)]
+pub(crate) unsafe fn bf16_step(sum: u32, lhs: *const crate::BF16, rhs: *const crate::BF16) -> u32 {
+    unsafe { __clumsy_spv_bf16_step(sum, lhs.cast(), rhs.cast()) }
+}
+
+/// # Safety
+/// The same whole subgroup stores its sum to an exclusive, 16-byte aligned
+/// row-major 16×16 workgroup region. Synchronize before reading it.
+#[inline(always)]
+pub(crate) unsafe fn bf16_store(sum: u32, dst: *mut f32) {
+    unsafe { __clumsy_spv_bf16_store(sum, dst) }
 }
 
 unsafe extern "C" {
@@ -46,7 +60,9 @@ unsafe extern "C" {
     fn __clumsy_spv_subgroup_lane() -> u32;
     fn __clumsy_spv_subgroup_id() -> u32;
     fn __clumsy_spv_num_subgroups() -> u32;
-    fn __clumsy_spv_bf16_step(lhs: *const u16, rhs: *const u16, dst: *mut f32);
+    fn __clumsy_spv_bf16_zero() -> u32;
+    fn __clumsy_spv_bf16_step(sum: u32, lhs: *const u16, rhs: *const u16) -> u32;
+    fn __clumsy_spv_bf16_store(sum: u32, dst: *mut f32);
     fn __clumsy_spv_subgroup_shuffle(value: u32, source: u32) -> u32;
     fn __clumsy_spv_subgroup_ballot(predicate: u32, word: u32) -> u32;
     fn __clumsy_spv_unsupported_atomic() -> !;
