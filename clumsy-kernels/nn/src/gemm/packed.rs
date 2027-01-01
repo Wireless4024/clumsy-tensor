@@ -161,10 +161,8 @@ macro_rules! direct {
 
             /// # Safety
             /// As [`product`] with packed panels and the exact views admitted by the plan.
-            // Keeping F32 results live through the packed store needs more than
-            // the 168-register budget of the 16-bit output entries on SM89.
             #[clumsy_compute::kernel(launch = square::<$packet, LARGE, $bt_only>, max_threads = WORKGROUP_SIZE,
-                target_registers_per_thread = if size_of::<<$packet as Packet>::Output>() == 4 { 256 } else { 168 })]
+                target_registers_per_thread = if cfg!(clumsy_hip) { 512 } else { 168 })]
             pub unsafe fn [<clumsy_gemm_ $name _packed_64x64>](a: $packet) {
                 // SAFETY: the plan checks alignment and the unit stride in copy order.
                 unsafe { run!(a, $ty, LARGE, bt_only = $bt_only); }
@@ -173,8 +171,9 @@ macro_rules! direct {
             /// # Safety
             /// As [`product`] with complete 128×128 tiles and packed K-major B.
             // Like 128×256 on 256 threads, this tile needs 128 accumulators
-            // per thread before operands. Let the allocator choose the rest.
-            #[clumsy_compute::kernel(launch = square::<$packet, TALL, $bt_only>, max_threads = WORKGROUP_SIZE)]
+            // per thread before operands.
+            #[clumsy_compute::kernel(launch = square::<$packet, TALL, $bt_only>, max_threads = WORKGROUP_SIZE,
+                target_registers_per_thread = WIDE_REGISTERS)]
             pub unsafe fn [<clumsy_gemm_ $name _bt_128x128>](a: $packet) {
                 // SAFETY: the plan admits only whole, packet-aligned inputs.
                 unsafe { run!(a, $ty, TALL, TALL, true, Identity::default()); }

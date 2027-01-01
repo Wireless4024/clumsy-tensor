@@ -401,8 +401,15 @@ macro_rules! scaled_entry {
         #[clumsy_compute::kernel($(entry = $entry,)? admit = scaled::admit::<$ty, $out, $side, $bt>,
             launch = scaled::plan::<$ty, $out, $side, $bt>,
             max_threads = scaled::layout($side, $bt, cfg!(clumsy_hip)).width,
-            // Larger tiles keep both the K32 partial sum and the scaled total live.
-            target_registers_per_thread = if $side == SMALL { 128 } else { 256 },
+            // A 128 target slows 64×64 BT on gfx1201 even without spills.
+            // Keep it on CUDA to avoid a second pass over the grid.
+            target_registers_per_thread = if $side == TALL {
+                192
+            } else if cfg!(clumsy_hip) && $side == super::LARGE {
+                256
+            } else {
+                128
+            },
             shader_exclude = "Scaled FP8 requires the native or CPU matrix adapter")]
         pub unsafe fn $name(args: ScaledFp8Args<$ty, $out>) {
             let mut gemm = args.gemm;
@@ -451,7 +458,7 @@ macro_rules! scaled_entries {
             /// or native plan: one product, at most 64 rows, full packed K32 and N16.
             #[clumsy_compute::kernel(admit = scaled::admit::<$ty, $out, { direct::SIDE }, true>,
                 launch = scaled::plan::<$ty, $out, { direct::SIDE }, true>,
-                max_threads = direct::WIDTH, target_registers_per_thread = 128)]
+                max_threads = direct::WIDTH, target_registers_per_thread = 512)]
             pub unsafe fn [<$name _bt_16x16>](args: ScaledFp8Args<$ty, $out>) {
                 type Step = clumsy_compute::nn::tile::mma::Mma<$ty, f32>;
                 unsafe {
@@ -511,7 +518,7 @@ macro_rules! entries {
             /// # Safety
             /// Follow [`product`]'s storage contract and the direct plan: at most
             /// 32 rows, one unbatched product, full aligned K32 and N16 panels.
-            #[clumsy_compute::kernel(launch = direct::plan::<$ty>, max_threads = direct::WIDTH, target_registers_per_thread = 128)]
+            #[clumsy_compute::kernel(launch = direct::plan::<$ty>, max_threads = direct::WIDTH, target_registers_per_thread = 512)]
             pub unsafe fn [<$base _bt_16x16>](args: GemmArgs<$ty>) {
                 type Step = clumsy_compute::nn::tile::mma::Mma<$ty, $acc>;
                 unsafe {
@@ -539,7 +546,7 @@ macro_rules! entries {
                 if cfg!(clumsy_hip) { 128 } else { 256 });
             #[cfg(any(clumsy_host, $packed))]
             entry!([<$base _256x128>], $ty, $acc, all(); WIDE, TALL, bt_only = false,
-                if size_of::<$acc>() == 2 { 128 } else { 256 });
+                if size_of::<$acc>() == 2 { 128 } else { super::WIDE_REGISTERS });
 
             #[cfg(clumsy_host)]
             fn [<$base _tiles>](args: &GemmArgs<$ty>, gpu: &super::Gpu, t: Fp8Tiles)

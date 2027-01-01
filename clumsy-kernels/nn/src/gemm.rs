@@ -89,6 +89,10 @@ const B_PACK: usize = if cfg!(clumsy_hip) { 2 } else { 4 };
 type Alu = Registers<Fma<f32, 2, 16, B_PACK>, 8, { 4 / B_PACK }>;
 type SmallAlu = Registers<Fma<f32, 2, 16, 2>, 4, 1>;
 const WORKGROUP_SIZE: usize = 128;
+// Wide tiles keep 128 FP32 accumulators live before operands. These
+// register shares leave room for 256 lanes on SM89 and gfx1201 wave32.
+#[cfg(any(clumsy_cuda, clumsy_gfx12_wave32_wmma))]
+const WIDE_REGISTERS: usize = if cfg!(clumsy_hip) { 768 } else { 256 };
 #[cfg(clumsy_host)]
 const MIN_TILES: u64 = 64;
 
@@ -1105,7 +1109,7 @@ fn b_panel_start<const ROWS: usize, const STEP: usize, const DEPTH: usize>() -> 
 // Bind the launch geometry, panel storage and worker to the same constants.
 macro_rules! tile_kernel {
     ($name:ident, $packet:ty, $tile:ty, $sum:ty; $rows:ident, $cols:ident, $width:expr, full = $full:literal
-        $(, launch = $plan:ident $(, registers = $registers:expr)?)? $(, shader = $items:expr)?) => {
+        $(, launch = $plan:ident, registers = $registers:expr)? $(, shader = $items:expr)?) => {
         /// Fixed output tile with a single final store.
         /// # Safety
         /// As [`product`], including the packet's bias, if present. Use the selected entry
@@ -1113,7 +1117,7 @@ macro_rules! tile_kernel {
         /// entries require complete tiles and aligned packets even on CPU.
         #[clumsy_compute::kernel(
             $(launch = $plan::<$packet, $rows, $cols, { $width }>, max_threads = $width,
-              $(target_registers_per_thread = $registers,)?)?
+              target_registers_per_thread = $registers,)?
             $(admit = admit_tile::<<$packet as Packet>::Input, <$packet as Packet>::Output, $rows, $cols, { $items }>, shader_workgroup = [$items as u32, 1, 1],)?
         )]
         pub unsafe fn $name(packet: $packet) {
@@ -1179,10 +1183,8 @@ macro_rules! half_kernels {
             cfg_if::cfg_if! {
                 if #[cfg(any(clumsy_host, clumsy_cuda_cap = $cuda, clumsy_gfx12_wave32_wmma))] {
                     pub(crate) type [<$ty Step>] = clumsy_compute::nn::tile::mma::Mma<$ty>;
-                    // Eight 64×64 units keep 128 accumulators per lane before operands.
-                    // Leave the register target open and omit this tile on widening images.
                     $(tile_kernel!([<clumsy_gemm_ $name _128x256>], $packet, Registers<[<$ty Step>], 4, 4>, f32;
-                        TALL, WIDE, 256, full = true, launch = plan_matrix);)+
+                        TALL, WIDE, 256, full = true, launch = plan_matrix, registers = WIDE_REGISTERS);)+
                 } else {
                     // Same 16×16 output and 32 lanes, advancing K by one.
                     pub(crate) type [<$ty Step>] = Fma<f32, 16, 2, 8, $ty>;
