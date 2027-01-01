@@ -6,6 +6,7 @@ mod finalize;
 pub use backward::StreamBackwardArgs;
 use clumsy_compute::{
     BF16,
+    BF16x2,
     FusedMulAdd,
     execution,
     math::exp2_f32_approx as exp2,
@@ -13,6 +14,7 @@ use clumsy_compute::{
         Global,
         Memory,
         ReadWrite,
+        WorkgroupScratch,
     },
     workgroup::{
         WorkItemDomain,
@@ -72,8 +74,8 @@ fn admit(args: &StreamArgs) -> Result<u64, clumsy_compute::launch::LaunchError> 
 }
 
 #[inline(always)]
-fn offset(strides: [u64; 3], token: usize, head: usize, channel: usize) -> usize {
-    token * strides[0] as usize + head * strides[1] as usize + channel * strides[2] as usize
+fn row_base(strides: [u64; 3], token: usize, head: usize) -> usize {
+    token * strides[0] as usize + head * strides[1] as usize
 }
 
 /// Only a tracked forward binds the additional F32 statistics buffer.
@@ -112,6 +114,81 @@ pub unsafe fn clumsy_attention_stream_bf16(args: StreamArgs) {
 #[inline(always)]
 fn operand(value: BF16) -> f32 {
     f32::from_bits(u32::from(value.to_bits()) << 16)
+}
+
+#[inline(always)]
+unsafe fn dot(args: &StreamArgs, query: usize, key: usize) -> f32 {
+    let q = args.query.offset_elements(query);
+    let k = args.key.offset_elements(key);
+    let dim = args.dim as usize;
+    let mut score = 0.;
+    let mut d = 0;
+    // A view can start halfway through a word. Load only complete pairs
+    // from both rows, then consume their lanes in the scalar FMA order.
+    if cfg!(target_endian = "little") && args.strides[0][2] == 1 && args.strides[1][2] == 1 {
+        while d + 1 < dim {
+            let a = q.offset_elements(d).load_unaligned::<BF16x2>().lanes();
+            let b = k.offset_elements(d).load_unaligned::<BF16x2>().lanes();
+            for j in 0..2 {
+                score = FusedMulAdd::mul_add(operand(a[j]), operand(b[j]), score);
+            }
+            d += 2;
+        }
+    }
+    for j in d..dim {
+        let a = q.get(j * args.strides[0][2] as usize);
+        let b = k.get(j * args.strides[1][2] as usize);
+        score = FusedMulAdd::mul_add(operand(a), operand(b), score);
+    }
+    score
+}
+
+// Each lane walks the keys once for N adjacent output channels. Only full,
+// contiguous strips use paired reads; elsewhere N is one.
+#[inline(always)]
+unsafe fn values<const N: usize>(
+    args: &StreamArgs,
+    scratch: WorkgroupScratch<f32>,
+    bases: WorkgroupScratch<usize>,
+    keys: core::ops::Range<usize>,
+    channels: core::ops::Range<usize>,
+    first: bool,
+    output: Option<usize>,
+) {
+    WorkItemDomain::Virtual((channels.len() / N) as u32).for_each_item(|lane| {
+        let start = channels.start + lane as usize * N;
+        let mut sums = [0f32; N];
+        if !first {
+            for (j, sum) in sums.iter_mut().enumerate() {
+                *sum = scratch.get(OUTPUT + start + j) * scratch.get(FACTOR);
+            }
+        }
+        for i in keys.clone() {
+            let p = scratch.get(i);
+            let base = bases.get(i) + start * args.strides[2][2] as usize;
+            if N == 1 {
+                sums[0] = FusedMulAdd::mul_add(p, operand(args.value.get(base)), sums[0]);
+            } else {
+                for (j, pair) in sums.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    let address = args.value.offset_elements(base + j * 2);
+                    let v = address.load_unaligned::<BF16x2>().lanes();
+                    for k in 0..2 {
+                        pair[k] = FusedMulAdd::mul_add(p, operand(v[k]), pair[k]);
+                    }
+                }
+            }
+        }
+        for (j, sum) in sums.into_iter().enumerate() {
+            let d = start + j;
+            if let Some(row_base) = output {
+                let mass = scratch.get(MASS);
+                let inverse = if mass == 0. || mass.is_nan() { 1. } else { 1. / mass };
+                args.output.set(row_base + d, BF16::from_f32(sum * inverse));
+            } else {
+                scratch.set(OUTPUT + d, sum);
+            }
+        }
+    });
 }
 
 #[inline(always)]
@@ -167,13 +244,10 @@ unsafe fn stream(args: StreamArgs, lse: Option<Global<f32, ReadWrite>>) {
                         let k = slot(begin + i);
                         // Resolve the slot once per visible key and share its V
                         // row across output channels. K and V strides can differ.
-                        value_bases.set(i, offset(args.strides[2], k, kv_head, 0));
-                        score = 0.;
-                        for d in 0..dim {
-                            let q = args.query.get(offset(args.strides[0], token, head, d));
-                            let key = args.key.get(offset(args.strides[1], k, kv_head, d));
-                            score = FusedMulAdd::mul_add(operand(q), operand(key), score);
-                        }
+                        value_bases.set(i, row_base(args.strides[2], k, kv_head));
+                        let query = row_base(args.strides[0], token, head);
+                        let key = row_base(args.strides[1], k, kv_head);
+                        score = dot(&args, query, key);
                     }
                     scratch.set(i, score);
                 });
@@ -238,25 +312,17 @@ unsafe fn stream(args: StreamArgs, lse: Option<Global<f32, ReadWrite>>) {
                     }
                 });
                 shared_barrier();
-                WorkItemDomain::Virtual(args.dim).for_each_item(|d| {
-                    let d = d as usize;
-                    let mut sum = if step == 0 {
-                        0.
-                    } else {
-                        scratch.get(OUTPUT + d) * scratch.get(FACTOR)
-                    };
-                    for i in from..to {
-                        let value = args.value.get(value_bases.get(i) + d * args.strides[2][2] as usize);
-                        sum = FusedMulAdd::mul_add(scratch.get(i), operand(value), sum);
-                    }
-                    if step == last - first {
-                        let mass = scratch.get(MASS);
-                        let inverse = if mass == 0. || mass.is_nan() { 1. } else { 1. / mass };
-                        args.output.set(row * dim + d, BF16::from_f32(sum * inverse));
-                    } else {
-                        scratch.set(OUTPUT + d, sum);
-                    }
-                });
+                // A complete strip issues two BF16 words per lane. Avoid
+                // guards inside the key loop for short heads and the tail.
+                const PACK: usize = 4;
+                let full = if cfg!(target_endian = "little") && args.strides[2][2] == 1 {
+                    dim - dim % (PACK * WIDTH as usize)
+                } else {
+                    0
+                };
+                let output = (step == last - first).then_some(row * dim);
+                values::<PACK>(&args, scratch, value_bases, from..to, 0..full, step == 0, output);
+                values::<1>(&args, scratch, value_bases, from..to, full..dim, step == 0, output);
                 // Finish consuming the probabilities before the next score tile.
                 shared_barrier();
             }

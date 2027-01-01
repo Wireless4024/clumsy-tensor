@@ -276,7 +276,7 @@ Bind every packet view, even an unused input such as the weights in QK.
 | --- | --- | --- |
 | `nn` | KV append: F32 to F32 or BF16, or BF16 to BF16. Use distinct physical slots and element offsets into the cache. | 64 |
 | `nn` | Paged F32 QK and AV. Map query heads to KV groups; the block table need only cover visible keys. | 32 |
-| `nn` | Streaming BF16 forward, dense or paged. One workgroup per token and query head; dimensions 1–512, key tiles of 16, 32, 64 or 128. Requires 2,576 bytes of workgroup memory. The training entry also writes one F32 natural-log LSE per row. | 64 |
+| `nn` | Streaming BF16 forward, dense or paged. One workgroup per token and query head; dimensions 1–512, key tiles of 16, 32, 64 or 128. Requires 3,088 bytes of workgroup memory. The training entry also writes one F32 natural-log LSE per row. | 64 |
 | `nn` | Streaming BF16 backward. One workgroup per query head traverses all tokens and accumulates F32 gradients without atomics. Bind ten storage views plus the packet. Initialize dK/dV to zero in physical-slot, query-head, channel order. | 32 |
 | `nn` | Attention backward finalization: optionally scale each physical K or V gradient and round to BF16 before summing groups of 1–127 query heads. | 32 |
 | `nn` | Rotary on the first 64 of 256 channels: BF16 forward, F32 backward with saved BF16 factors. | 64 |
