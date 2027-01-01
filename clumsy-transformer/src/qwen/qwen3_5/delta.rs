@@ -29,6 +29,38 @@ use clumsy_nn::{
 use clumsy_tensor::operation::linalg::solve_lower_unit;
 use clumsy_tensor::operation::shape;
 
+const CHUNK_ROWS: usize = 64;
+
+/// All DeltaNet layers on the model's device use the same strict upper triangle
+/// and fill value. Initialize on first chunk, not during a load preview or decode.
+#[derive(Default)]
+pub(super) struct ChunkMask {
+    values: std::cell::OnceCell<(Tensor, Tensor)>,
+}
+
+impl ChunkMask {
+    async fn apply(&self, pairwise: &Tensor, tile: usize) -> Result<Tensor> {
+        let (upper, negative) = match self.values.get() {
+            Some(values) => values,
+            None => {
+                let device = pairwise.device().to_owned();
+                let upper: Vec<u8> = (0..CHUNK_ROWS)
+                    .flat_map(|row| (0..CHUNK_ROWS).map(move |col| u8::from(col > row)))
+                    .collect();
+                let upper = Tensor::from_slice_on(&upper, &[CHUNK_ROWS, CHUNK_ROWS], &device).await?;
+                let negative = Tensor::from_slice_on(&[f32::NEG_INFINITY], &[], &device).await?;
+                self.values.get_or_init(|| (upper, negative))
+            }
+        };
+        let upper = if tile == CHUNK_ROWS {
+            upper.clone()
+        } else {
+            upper.narrow(0, 0, tile)?.narrow(1, 0, tile)?
+        };
+        upper.where_cond(negative, pairwise).await
+    }
+}
+
 async fn zeros(dims: &[usize], device: &Device) -> Result<Tensor> {
     Ok(TensorMut::full(0f32, dims, device).await?.into_tensor())
 }
@@ -55,6 +87,7 @@ pub(super) async fn forward(
     value: &Tensor,
     g: &Tensor,
     beta: &Tensor,
+    mask: &ChunkMask,
     state: Option<&super::Past>,
     rows: Option<&mut super::Rows>,
 ) -> Result<(Tensor, Option<Tensor>)> {
@@ -121,7 +154,6 @@ pub(super) async fn forward(
     let value = transpose_float(value).await?;
     let beta = transpose_float(beta).await?;
     let decay = transpose_float(g).await?;
-    const CHUNK_ROWS: usize = 64;
     // Keep prefill's reference geometry. A short cached block has no second
     // chunk and needs no padded rows in its scan or triangular solves.
     let tile = if state.is_some() {
@@ -134,7 +166,10 @@ pub(super) async fn forward(
         Some(super::Past::Slots { .. }) => anyhow::bail!("paired state requires a single token"),
         None => zeros(&[1, h, k, v], &query.device().to_owned()).await?,
     };
-    let (output, next) = chunk(&query, &key, &value, &decay, &beta, &mut state, tile, h, k, v, dtype).await?;
+    let (output, next) = chunk(
+        &query, &key, &value, &decay, &beta, mask, &mut state, tile, h, k, v, dtype,
+    )
+    .await?;
     Ok((output, Some(next)))
 }
 
@@ -144,6 +179,7 @@ async fn chunk(
     value: &Tensor,
     decay: &Tensor,
     beta: &Tensor,
+    mask: &ChunkMask,
     state: &mut Tensor,
     tile: usize,
     h: usize,
@@ -168,13 +204,7 @@ async fn chunk(
         .reshape(&[1, h, chunks, tile, 1])?
         .sub(&cumulative.reshape(&[1, h, chunks, 1, tile])?)
         .await?;
-    let device = query.device().to_owned();
-    let upper: Vec<u8> = (0..tile)
-        .flat_map(|row| (0..tile).map(move |col| u8::from(col > row)))
-        .collect();
-    let upper = Tensor::from_slice_on(&upper, &[tile, tile], &device).await?;
-    let negative = Tensor::from_slice_on(&[f32::NEG_INFINITY], &[], &device).await?;
-    let pairwise = upper.where_cond(&negative, &pairwise).await?.exp().await?;
+    let pairwise = mask.apply(&pairwise, tile).await?.exp().await?;
     let key_t = key.permute(&[0, 1, 2, 4, 3])?;
     let system = k_beta.matmul(&key_t, None).await?.mul(&pairwise).await?;
     let attention = query.matmul(&key_t, None).await?.mul(&pairwise).await?;
@@ -235,4 +265,22 @@ async fn chunk(
             .await?,
         state.clone(),
     ))
+}
+
+#[cfg(test)]
+#[clumsy_compute_macros::test]
+#[ignore = "select CPU or a native device with CLUMSY_DEVICE"]
+async fn chunk_mask_keeps_the_diagonal_for_short_cached_blocks() -> Result<()> {
+    let device = Device::from_env()?;
+    let mask = ChunkMask::default();
+    for tile in [CHUNK_ROWS, 3] {
+        let values = vec![1f32; tile * tile];
+        let pairs = Tensor::from_slice_on(&values, &[1, 1, 1, tile, tile], &device).await?;
+        let masked = mask.apply(&pairs, tile).await?.to_device(&Device::Cpu).await?;
+        for (i, row) in masked.as_slice::<f32>()?.chunks_exact(tile).enumerate() {
+            assert!(row[..=i].iter().all(|&x| x == 1.));
+            assert!(row[i + 1..].iter().all(|&x| x == f32::NEG_INFINITY));
+        }
+    }
+    Ok(())
 }

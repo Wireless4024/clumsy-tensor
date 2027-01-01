@@ -606,6 +606,7 @@ impl TransformerModel for Model {
 pub struct Model {
     config: Config,
     rotary: Frequencies,
+    delta_mask: delta::ChunkMask,
     kv_format: KvFormat,
     device: Device,
     placement: Placement,
@@ -719,6 +720,7 @@ impl Model {
         Ok(Self {
             config,
             rotary,
+            delta_mask: Default::default(),
             kv_format,
             device,
             placement,
@@ -1351,6 +1353,7 @@ impl Model {
                                     &past,
                                     history,
                                     rotary,
+                                    &model.delta_mask,
                                     c,
                                     index,
                                     &mut |name, tensor| {
@@ -1547,6 +1550,7 @@ impl PlacedLayer {
                         &past,
                         None,
                         &rotary,
+                        &Default::default(),
                         &c,
                         index,
                         &mut |_, _| {},
@@ -1624,6 +1628,7 @@ impl Layer {
         past: &'a [Option<Past>],
         history: Option<(&'a mut HistoryPool, usize, &'a PagedBatch)>,
         rotary: &'a Rotary,
+        delta_mask: &'a delta::ChunkMask,
         c: &'a Config,
         index: usize,
         observe: &'a mut impl FnMut(ForwardPoint, &Tensor),
@@ -1644,7 +1649,7 @@ impl Layer {
                             )),
                             Mixer::Delta(delta) => {
                                 let (output, state) = delta
-                                    .forward(normalized, counts, past, &c.delta, index, observe, rows)
+                                    .forward(normalized, counts, past, delta_mask, &c.delta, index, observe, rows)
                                     .await?;
                                 Ok((output, Some(state)))
                             }
@@ -1882,6 +1887,7 @@ impl Delta {
         input: &Tensor,
         counts: &[usize],
         past: &[Option<Past>],
+        mask: &delta::ChunkMask,
         c: &DeltaConfig,
         index: usize,
         observe: &mut impl FnMut(ForwardPoint, &Tensor),
@@ -1966,8 +1972,17 @@ impl Delta {
             observe(ForwardPoint::Value(index), &value);
             observe(ForwardPoint::Decay(index), &g);
             observe(ForwardPoint::Beta(index), &beta);
-            let (core, recurrent) =
-                delta::forward(&query, &key, &value, &g, &beta, past.as_ref(), rows.as_deref_mut()).await?;
+            let (core, recurrent) = delta::forward(
+                &query,
+                &key,
+                &value,
+                &g,
+                &beta,
+                mask,
+                past.as_ref(),
+                rows.as_deref_mut(),
+            )
+            .await?;
             observe(ForwardPoint::DeltaCore(index), &core);
             cores.push(core);
             match (conv, recurrent) {
