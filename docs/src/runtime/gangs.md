@@ -832,6 +832,7 @@ When [native GPU recording](../development/profiling.md#record-gpu-activity)
 is on, keep each `.jsonl.gpu` attachment next to its `.jsonl`. Read only
 `*.jsonl` as text. Join submissions by trace and parent; device counters
 are independent intervals in the same process file, not children of a pass.
+See [how to follow a wait to the peer's kernels](../development/profiling.md#follow-a-waiting-member-to-its-peer).
 
 | Span | Written by | Under | What it holds |
 | --- | --- | --- | --- |

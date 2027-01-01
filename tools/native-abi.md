@@ -120,6 +120,40 @@ for mode in off activity counters; do
 done
 ```
 
+### Record a mixed gang
+
+On a Linux x86-64 host with both cards, run the [mixed fixture](../clumsy-gpu-driver/tests/completion/gang.rs)
+alone. Build its trusted test images for the two cards (replace `sm_89` and
+`gfx1201` as needed). The Rust build uses the selected ABI, not these SDK
+headers. Use the default per-card locks: a single shared lock path would make
+one member wait on the other before they could meet.
+
+```sh
+mkdir -p target
+run=$(mktemp -d "$PWD/target/mixed.XXXXXXXX")
+export CLUMSY_COMPLETION_CUDA_IMAGE="$run/completion.cubin"
+export CLUMSY_COMPLETION_HIP_IMAGE="$run/completion.hsaco"
+src=clumsy-gpu-driver/tests/completion_kernel.cpp
+nvcc -x cu -arch=sm_89 -cubin "$src" -o "$CLUMSY_COMPLETION_CUDA_IMAGE"
+hipcc --genco --offload-arch=gfx1201 "$src" -o "$CLUMSY_COMPLETION_HIP_IMAGE"
+for mode in off activity counters; do
+  CLUMSY_GANG_SPANS="$run/$mode" CLUMSY_TRACE_GPU=$mode \
+    CLUMSY_DEVICE_LOCK=wait CLUMSY_CUDA_PORTABLE=1 \
+    cargo test --locked -p clumsy-gpu-driver --no-default-features \
+    --features cuda,hip,profiling,fastrace/enable --test completion \
+    -- --exact gang::mixed_recording --ignored --nocapture
+done
+python3 tools/check-mixed-recording.py "$run/counters"
+```
+
+The test checks results and event counts in all modes. The offline check
+needs only the three JSONL files and Python's standard library. It expects
+working counters and reports one pass in each direction where both of the
+sender's kernels and a device sample overlapped the receiver's wait span.
+For [overhead measurements](../docs/src/development/profiling.md#measure-recording-overhead),
+build the test once with `--release --no-run`, then run the printed executable
+directly with the same test arguments and a fresh spans directory per job.
+
 ## Attribution and acquisition
 
 The crate includes [third-party notices](../clumsy-gpu-driver/THIRD_PARTY_NOTICES.md)

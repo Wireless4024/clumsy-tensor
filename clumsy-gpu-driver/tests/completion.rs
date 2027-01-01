@@ -287,6 +287,9 @@ mod shared;
 #[path = "completion/upload.rs"]
 mod upload;
 
+#[cfg(all(clumsy_gpu_activity, feature = "cuda", feature = "hip"))]
+#[path = "completion/gang.rs"]
+mod gang;
 #[cfg(feature = "fastrace")]
 #[path = "completion/profiling.rs"]
 mod profiling;

@@ -21,6 +21,7 @@ including in portable CUDA builds. No profiler is needed for event timing.
 On Linux x86-64, add [an activity timeline](#record-gpu-activity) with
 `CLUMSY_TRACE_GPU=activity` or also request [device counters](#read-device-counters)
 with `CLUMSY_TRACE_GPU=counters`. Neither needs profiling SDK headers to build.
+See [what recording costs](#measure-recording-overhead) before using it for timings.
 
 The application enables `fastrace/enable`, installs a reporter and creates a
 sampled parent span to collect traces. Library features add instrumentation
@@ -822,6 +823,61 @@ def cycles(path, span):
     except (KeyError, OSError, ValueError, OverflowError):
         return None
 ```
+
+### Follow a waiting member to its peer
+
+Start at `gang.receive` in the [per-process files](../runtime/gangs.md#follow-a-job-across-its-processes).
+Check `wait_ns` (peer and transport) versus `turn_ns` (local route). Follow
+`(trace_id, parent_id)` up to the pass announcement or window, then down to
+the peer's part of the **same** pass, including its slot and incarnation.
+Use the peer's file for submission IDs, clock samples and attachment offsets.
+
+For example, in a [two-member recording](https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/native-abi.md#record-a-mixed-gang)
+on one host, slot 0 waited 19.096 ms for four bytes in pass 17. Both
+`completion.pass` spans pointed to the same `gang.announce`. In slot 1:
+
+1. The first `completion_work` host call took 33 µs. Its `gpu.completion`
+   and `gpu.activity` children both identified submission 65. The latter
+   (`gpu.detail=v1:11216:112`) showed 20.815 ms on HIP queue 2.
+2. Queue 3 ran a second kernel concurrently. Both ran during 18.741 ms
+   of slot 0's `gang.receive`. Two device samples intersected that overlap;
+   neither belonged to either kernel. The two readbacks ran as blit kernels
+   before `gang.send`.
+3. In pass 16 the roles were reversed: slot 1 waited 20.420 ms. Two CUDA
+   kernels overlapped the receive for 19.250 ms, intersecting 20 samples.
+
+These joins work from JSON alone. The time comparisons use a shared host
+clock; across unsynchronized hosts compare local durations and follow IDs,
+not the apparent intersection of timestamps.
+
+### Measure recording overhead
+
+Keep host tracing, GPU event timing and the reporter on even for `off`.
+Change only `CLUMSY_TRACE_GPU` between jobs. The mixed gang above used
+CUDA 0 (AD103, CUPTI API 130301) and HIP 0 (gfx1201, ROCprofiler-SDK 1.1.0)
+on Linux x86-64. Both allowed counters as a non-root user without changing
+policy. Holding both sampler leases instead gave `busy` on each card, all
+208 activities and no samples. This was not a permission-denial test.
+
+Each pass ran two single-thread kernels on separate streams per card, read
+back one word from each and sent a word from the busier member. The cards
+alternated 200,000 and 2,000,000 iterations. These are medians of 12 fresh
+jobs per mode, running the same release executable in all six mode orders
+twice. After two warm-up passes, slot 0 timed 24 passes through the agreement
+that both had drained. Whole-job time includes launch, setup, warm-up, final
+flush and exit, not Cargo. Host enqueue times are medians of each job's 48
+timed `completion_work` host spans per card, then medians across jobs.
+
+| Mode | 24 passes vs off | Whole job vs off | Host enqueue CUDA / HIP | JSON + attachments per job |
+| --- | ---: | ---: | ---: | ---: |
+| `off` | 685.56 ms | 902.77 ms | 9.24 / 8.08 µs | 213 kB |
+| `activity` | 686.45 ms (+0.13%) | 920.31 ms (+1.94%) | 16.01 / 14.26 µs | 412 kB |
+| `counters` | 528.21 ms (−22.95%) | 799.95 ms (−11.39%) | 13.35 / 14.51 µs | 854 kB |
+
+**Recording changed the workload's timing.** Host submissions cost more,
+but the long HIP kernels' median event duration fell from 35.91 to 20.83 ms
+with counters. CUDA stayed near 21.9 ms. The shorter job is not evidence
+that profiling speeds up training. Use `off` for clean comparisons.
 
 ### WGPU passes
 
