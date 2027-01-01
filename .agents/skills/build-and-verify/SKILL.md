@@ -55,7 +55,8 @@ CLUMSY_DEVICE=cpu cargo run --locked -p clumsy-tensor \
 
 For editable Rust examples in mdBook, use the [interactive book build and
 browser check](../../../docs/src/development/documentation.md#interactive-book).
-The `wasm32-book` release case only compiles libraries.
+Use `cargo xtask clippy --case clippy-wasm32` for strict linting of the book's
+CPU libraries. The `wasm32-book` release case only compiles libraries.
 
 For a browser CPU check use the [WebAssembly example](../../../clumsy-tensor/README.md#run-on-the-browser-cpu).
 Verify `F32_MAPPING_MATCH`, `WORKER_WAKE_PASS` and `BROWSER_CPU_PASS` for the

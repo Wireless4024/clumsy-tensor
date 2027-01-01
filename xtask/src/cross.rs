@@ -23,6 +23,19 @@ use std::{
     process::Command,
 };
 
+/// Common target and feature selection for linting and building the book's CPU libraries.
+pub(super) const WASM32_BOOK: &[&str] = &[
+    "-Zbuild-std=std,panic_abort",
+    "--target",
+    "wasm32-unknown-unknown",
+    "-p",
+    "clumsy-tensor",
+    "-p",
+    "clumsy-nn",
+    "--features",
+    "clumsy-tensor/fast-cpu-compile,clumsy-nn/fast-cpu-compile",
+];
+
 /// llvm-mingw supplies the linker driver, the MinGW runtime, compiler-rt and
 /// libunwind that the `windows-gnullvm` target links against.
 const LLVM_MINGW_RELEASE: &str = "https://github.com/mstorsjo/llvm-mingw/releases/tag/20251104";

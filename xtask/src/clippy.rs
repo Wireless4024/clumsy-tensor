@@ -52,6 +52,9 @@ enum Case {
     /// Host CUDA, HIP, WGPU, GGML, fastrace and driver profiling together.
     #[value(name = "clippy-host-combined")]
     Combined,
+    /// The book's CPU-only Compute, Tensor and NN libraries for wasm32-unknown-unknown.
+    #[value(name = "clippy-wasm32")]
+    Wasm32,
     /// Apple Silicon macOS libraries and the portable WGPU benchmark.
     #[value(name = "clippy-macos")]
     Macos,
@@ -159,6 +162,10 @@ impl Case {
                     ]);
                 }
             }
+            Self::Wasm32 => {
+                // Lint Compute as a primary package too, as in docs/websandbox/clumsy.toml.
+                cargo.args(cross::WASM32_BOOK).args(["-p", "clumsy-compute"]);
+            }
             Self::Macos => {
                 // Select the libraries explicitly: linting the example alone
                 // would leave warnings in its dependencies out of the gate.
@@ -207,7 +214,7 @@ impl Case {
             Self::Nvptx64 if !rustlib.join("nvptx64-nvidia-cuda/lib").is_dir() => {
                 Some("missing nvptx64-nvidia-cuda target")
             }
-            Self::Aarch64 | Self::Wave32 | Self::Wave64 | Self::Spirv
+            Self::Wasm32 | Self::Aarch64 | Self::Wave32 | Self::Wave64 | Self::Spirv
                 if !rustlib.join("src/rust/library/Cargo.toml").is_file() =>
             {
                 Some("missing rust-src for -Zbuild-std")
@@ -373,6 +380,16 @@ mod tests {
                 assert!(args.contains(&"--lib") && args.contains(&"clumsy-tensor/wgpu"));
                 assert!(args.windows(2).any(|pair| pair == ["-p", "clumsy-runtime"]));
                 assert!(!args.contains(&"clumsy-kernels-ggml/ggml"));
+            } else if case == Case::Wasm32 {
+                assert!(
+                    args.windows(2)
+                        .any(|pair| pair == ["--target", "wasm32-unknown-unknown"])
+                );
+                assert!(args.contains(&"--lib") && args.contains(&"--no-default-features"));
+                assert!(args.contains(&"clumsy-tensor/fast-cpu-compile,clumsy-nn/fast-cpu-compile"));
+                for package in ["clumsy-compute", "clumsy-tensor", "clumsy-nn"] {
+                    assert!(args.windows(2).any(|pair| pair == ["-p", package]));
+                }
             } else if !case.is_host() {
                 assert!(args.contains(&"--lib") && args.contains(&"--target"), "{name}");
                 for &family in Family::ALL {

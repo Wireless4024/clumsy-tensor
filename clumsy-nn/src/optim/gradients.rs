@@ -173,6 +173,7 @@ pub(super) fn scannable(dtype: DType) -> bool {
     matches!(dtype, DType::F32 | DType::F64 | DType::BF16)
 }
 
+#[cfg(any(test, not(target_arch = "wasm32")))]
 /// Whether every element of `value`, an F32, F64 or BF16 tensor, is finite. A value on a card
 /// is reduced there, and scalars alone are read back.
 pub(crate) async fn all_finite(value: &Tensor) -> Result<bool> {

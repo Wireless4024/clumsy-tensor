@@ -1,5 +1,11 @@
 use super::*;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::{
+    Device,
+    TransferLimits,
+};
 
+#[cfg(not(target_arch = "wasm32"))]
 type Record<T> = state::Record<T, AdamWConfig<T>, Binding>;
 
 binding! {
@@ -37,12 +43,14 @@ pub struct GradientBytes {
     pub gpu: usize,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// One read-only preflight. Only commit publishes counts or touches a slot.
 pub(crate) struct PreparedStep<T: OptimizerElement> {
-    batch: Batch<T, AdamWConfig<T>, Binding, (Tensor, Prepared<T>)>,
+    batch: state::Batch<T, AdamWConfig<T>, Binding, (Tensor, Prepared<T>)>,
     spill: Option<TransferQueue>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<T: OptimizerElement> PreparedStep<T> {
     pub(crate) fn gradient_bytes(&self) -> GradientBytes {
         let mut bytes = GradientBytes::default();
@@ -198,6 +206,34 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
             .map(Self)
     }
 
+    pub fn options(&self) -> Result<AdamWOptions> {
+        Ok(self.0.record()?.options.expect("validated AdamW options"))
+    }
+    pub fn moments(&self, name: &str) -> Result<(&Tensor, &Tensor)> {
+        match &self.0.buffers(name)?.moments {
+            Moments::Dense { first, second } => Ok((first.as_tensor(), second.as_tensor())),
+            Moments::Bnb8(_) => {
+                anyhow::bail!("moments are encoded; use encoded_moments or decode explicitly")
+            }
+        }
+    }
+    pub fn encoded_moments(&self, name: &str) -> Result<&Bnb8Moments> {
+        match &self.0.buffers(name)?.moments {
+            Moments::Bnb8(value) => Ok(value),
+            Moments::Dense { .. } => anyhow::bail!("moments are dense"),
+        }
+    }
+    pub fn master_weight(&self, name: &str) -> Result<Option<&Tensor>> {
+        Ok(self.0.buffers(name)?.master.as_ref().map(TensorMut::as_tensor))
+    }
+    pub fn moment_format(&self, name: &str) -> Result<&MomentFormat> {
+        Ok(&self.0.bindings[self.0.index(name)?].moment_format)
+    }
+}
+
+// Only the mesh trainer prepares a step separately from committing it.
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
     pub(crate) fn check_shard(&self, name: &str, plan: &SemanticPlan, coord: MeshCoord, input: usize) -> Result<()> {
         let asked = UpdateShard::local(plan, input, coord)?;
         let held = self
@@ -284,29 +320,6 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
         let record: Record<T> = serde_json::from_str(text)?;
         self.0.validate(&record)?;
         Ok(record.step)
-    }
-    pub fn options(&self) -> Result<AdamWOptions> {
-        Ok(self.0.record()?.options.expect("validated AdamW options"))
-    }
-    pub fn moments(&self, name: &str) -> Result<(&Tensor, &Tensor)> {
-        match &self.0.buffers(name)?.moments {
-            Moments::Dense { first, second } => Ok((first.as_tensor(), second.as_tensor())),
-            Moments::Bnb8(_) => {
-                anyhow::bail!("moments are encoded; use encoded_moments or decode explicitly")
-            }
-        }
-    }
-    pub fn encoded_moments(&self, name: &str) -> Result<&Bnb8Moments> {
-        match &self.0.buffers(name)?.moments {
-            Moments::Bnb8(value) => Ok(value),
-            Moments::Dense { .. } => anyhow::bail!("moments are dense"),
-        }
-    }
-    pub fn master_weight(&self, name: &str) -> Result<Option<&Tensor>> {
-        Ok(self.0.buffers(name)?.master.as_ref().map(TensorMut::as_tensor))
-    }
-    pub fn moment_format(&self, name: &str) -> Result<&MomentFormat> {
-        Ok(&self.0.bindings[self.0.index(name)?].moment_format)
     }
 
     pub(crate) fn prepare_step(&self, controls: StepControls<T>) -> Result<PreparedStep<T>> {

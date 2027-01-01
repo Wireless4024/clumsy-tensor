@@ -1251,7 +1251,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
         // The cut is derived from the gangs the window is sealed with, never sent: the note
         // was taken before they were sealed.
         let replicas = world.replicas(&window);
-        super::parameter::check_owners(plan, &replicas)?;
+        super::binding::check_owners(plan, &replicas)?;
         if let Some(keeps) = &mut self.kept {
             keeps.owners.ready(world, &keeps.root, keeps.epoch)?;
             if replicas.len() < self.takes.len() {
@@ -1671,7 +1671,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
             };
             let variable = parameter.variable();
             refusing(
-                super::parameter::check_variable(variable, name, stored, coord)
+                super::binding::check_variable(variable, name, stored, coord)
                     .with_context(|| format!("input {input} at {coord}")),
             )?;
             if !run.tracks_input(input, variable.tensor()) {

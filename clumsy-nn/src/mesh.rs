@@ -27,6 +27,8 @@ use clumsy_tensor::mesh::{
 };
 
 #[cfg(not(target_arch = "wasm32"))]
+mod binding;
+#[cfg(not(target_arch = "wasm32"))]
 mod lineage;
 #[cfg(not(target_arch = "wasm32"))]
 mod log;
@@ -61,6 +63,8 @@ fn refusing<T>(made: Result<T>) -> Result<T> {
 
 pub use crate::optim::GradientBytes;
 #[cfg(not(target_arch = "wasm32"))]
+pub use binding::inputs;
+#[cfg(not(target_arch = "wasm32"))]
 pub use lineage::{
     Checkpoint,
     Lineage,
@@ -75,8 +79,6 @@ pub use log::{
     Record,
     path as log_path,
 };
-#[cfg(not(target_arch = "wasm32"))]
-pub use parameter::inputs;
 pub use parameter::{
     LocalParameter,
     Parameter,

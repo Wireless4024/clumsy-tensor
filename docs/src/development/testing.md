@@ -44,6 +44,7 @@ and examples), not every CPU or GPU architecture.
 ```sh
 cargo xtask clippy --list
 cargo xtask clippy
+cargo xtask clippy --case clippy-wasm32
 cargo xtask clippy --case clippy-macos
 cargo xtask clippy --case clippy-amdgcn-wave32
 ```
@@ -55,6 +56,12 @@ WGPU, GGML, tracing and driver profiling. The kernel checks select `clumsy-compu
 and every kernel family as libraries, not host tests: generic AArch64 Linux,
 the workspace NVPTX target, AMD wave32 and wave64, and the Rust SPIR-V donor.
 Linting the donor does not verify lowered shaders or run kernels.
+
+`clippy-wasm32` lints the [interactive book](documentation.md#interactive-book)'s
+Compute, Tensor and NN libraries together for `wasm32-unknown-unknown`. It uses
+the pinned nightly's `rust-src`, no default features and `fast-cpu-compile`.
+This catches warnings hidden by native-only callers. It does not run a browser
+or replace the `wasm32-book` release build.
 
 `clippy-macos` checks the Apple Silicon build of `clumsy-bench` with WGPU and
 no default features. It lints the runtime, GPU driver, WGPU backend and Tensor

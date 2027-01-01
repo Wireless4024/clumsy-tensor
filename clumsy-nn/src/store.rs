@@ -57,6 +57,7 @@ pub struct StateInfo {
     pub held: Option<Held>,
 }
 impl StateInfo {
+    #[cfg(not(target_arch = "wasm32"))]
     /// Mesh owners can hold different cuts of a declared whole. An ordinary
     /// tensor must still match an ordinary tensor of exactly the same shape.
     pub(crate) fn same_value(&self, other: &Self) -> bool {
@@ -426,6 +427,7 @@ impl VarStore {
     pub(crate) fn canonical_name(&self, name: &str) -> Result<Rc<str>> {
         Ok(self.read()?.entry(name)?.0.clone())
     }
+    #[cfg(not(target_arch = "wasm32"))]
     /// Bind an immutable mesh parameter by canonical name and exact ranges,
     /// without manufacturing a mutable optimizer owner for it.
     pub(crate) fn frozen_encoded(&self, name: &str, held: &Held) -> Result<Tensor> {

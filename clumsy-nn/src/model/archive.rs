@@ -747,15 +747,17 @@ impl<'a> SourceArchive<'a> {
             let owned = file.try_clone_std().await?;
             let identity = clumsy_runtime::run_blocking(move || -> std::io::Result<_> {
                 let metadata = owned.metadata()?;
-                let mut identity = serde_json::json!({"length": metadata.len(), "modified": metadata.modified().ok(),
+                let identity = serde_json::json!({"length": metadata.len(), "modified": metadata.modified().ok(),
                     "created": metadata.created().ok()});
                 #[cfg(unix)]
-                {
+                let identity = {
                     use std::os::unix::fs::MetadataExt;
+                    let mut identity = identity;
                     identity["device"] = metadata.dev().into();
                     identity["inode"] = metadata.ino().into();
                     identity["changed"] = serde_json::json!([metadata.ctime(), metadata.ctime_nsec()]);
-                }
+                    identity
+                };
                 Ok(identity)
             })
             .await??;

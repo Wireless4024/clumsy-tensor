@@ -208,6 +208,7 @@ impl SourceArchive<'_> {
         Ok(self.saved_state()?.metadata.clone())
     }
 }
+#[cfg(not(target_arch = "wasm32"))]
 /// The hash a checkpoint keeps of the bytes of a value: XXH3 of 128 bits, which `xxhsum`
 /// calls XXH128, in its canonical byte order. It costs a small part of what copying the
 /// bytes does.
@@ -230,6 +231,11 @@ impl Snapshot {
             .insert(STATE_METADATA_KEY.into(), serde_json::to_string(&self.manifest)?);
         Ok((self.header, self.data))
     }
+}
+
+// Only mesh lineage checks replicas and stages a subset of the snapshot for each writer.
+#[cfg(not(target_arch = "wasm32"))]
+impl Snapshot {
     /// The [hash](value_hash) of the bytes of each value, by its name, in the order of the
     /// store.
     pub(crate) fn hashes(&self) -> impl Iterator<Item = (&Rc<str>, [u8; 16])> {
@@ -285,6 +291,10 @@ impl Room {
         self.before -= usize::from(at < self.before);
         self.buffers.remove(at)
     }
+}
+
+#[cfg(any(test, not(target_arch = "wasm32")))]
+impl Room {
     /// Begin the reading of a checkpoint.
     pub(crate) fn begin(&mut self) {
         self.before = self.buffers.len();
@@ -299,11 +309,13 @@ impl Room {
         self.buffers.extend(read);
     }
 }
+#[cfg(not(target_arch = "wasm32"))]
 /// A file of values that was read and is not yet written.
 pub(crate) struct Staged {
     header: std::collections::HashMap<String, String>,
     values: Box<[(Box<str>, Dtype, Vec<usize>, Vec<u8>)]>,
 }
+#[cfg(not(target_arch = "wasm32"))]
 impl Staged {
     /// The buffers the values were read into, for a file that is written.
     pub(crate) fn into_buffers(self) -> impl Iterator<Item = Vec<u8>> {

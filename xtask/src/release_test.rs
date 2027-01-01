@@ -328,22 +328,8 @@ impl Runner<'_> {
                     // Let Cargo use the workspace's wasm32 baseline, not host CPU flags.
                     .env_remove("RUSTFLAGS")
                     .env_remove("CARGO_ENCODED_RUSTFLAGS")
-                    .args([
-                        "build",
-                        "--locked",
-                        "--release",
-                        "-Zbuild-std=std,panic_abort",
-                        "--target",
-                        "wasm32-unknown-unknown",
-                        "--lib",
-                        "-p",
-                        "clumsy-tensor",
-                        "-p",
-                        "clumsy-nn",
-                        "--no-default-features",
-                        "--features",
-                        "clumsy-tensor/fast-cpu-compile,clumsy-nn/fast-cpu-compile",
-                    ])
+                    .args(["build", "--locked", "--release", "--lib", "--no-default-features"])
+                    .args(super::cross::WASM32_BOOK)
                     .status()
                     .context("build the book's wasm32 libraries")?;
                 ensure!(status.success(), "wasm32 book build exited with {status}");

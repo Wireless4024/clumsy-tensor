@@ -2,7 +2,6 @@
 use crate::{
     DType,
     DTypeCapabilities,
-    Device,
     Held,
     Init,
     NamedVar,
@@ -11,7 +10,6 @@ use crate::{
     Result,
     Tensor,
     TensorMut,
-    TransferLimits,
     TransferQueue,
     VarBuilder,
 };
@@ -48,7 +46,6 @@ use std::{
 mod state;
 use state::{
     Algorithm,
-    Batch,
     Slot,
     State,
     UpdateShard,
@@ -261,6 +258,7 @@ macro_rules! single_buffer {
 }
 
 mod adamw;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use adamw::PreparedStep;
 pub use adamw::{
     AdamW,
@@ -295,6 +293,7 @@ pub use policy::{
     MomentPolicy,
 };
 mod gradients;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use gradients::all_finite;
 pub use gradients::{
     ClippedGradients,

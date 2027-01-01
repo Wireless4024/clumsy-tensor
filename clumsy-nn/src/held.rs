@@ -217,6 +217,7 @@ impl Held {
         dims
     }
 
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     /// How many elements the tensor that holds this part has, or `None` when that is more
     /// than a `usize` counts, which a description that was [checked](Self::check) never says.
     pub(crate) fn elements(&self) -> Option<usize> {
@@ -238,6 +239,7 @@ impl Held {
         }
     }
 
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     /// Whether this part and `other`, a part of the same whole value, both hold an element.
     /// A part holds every combination of what it holds along each axis, so two parts share an
     /// element when they share a place along every axis. A value without axes is one element.
