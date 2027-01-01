@@ -214,6 +214,12 @@ const BACKENDS: wgpu::Backends = if cfg!(target_vendor = "apple") {
 // Bound both the bindings retained by the encoder and the delay to first work.
 fn dispatches_per_submission(adapter: &wgpu::Adapter) -> usize {
     use ash::vk;
+    // Zero keeps driver selection; it must never reach the encoder as a limit.
+    const VULKAN_BATCH: usize =
+        clumsy_compute::clumsy_config_literal!("clumsy.vulkan.dispatches_per_submission", [0..=65535], 0);
+    if VULKAN_BATCH != 0 && vulkan_version(adapter).is_some() {
+        return VULKAN_BATCH;
+    }
     let mut driver = vk::PhysicalDeviceDriverProperties::default();
     properties(adapter, VULKAN_1_2, &mut driver);
     match driver.driver_id {

@@ -213,6 +213,18 @@ time, not at device open. Rebuild the host application, not the kernel images. S
 [borrowed transfers](../runtime/completion.md#borrowed-transfers) for misses
 and independent budgets.
 
+## Vulkan submission batches
+
+To submit at most 16 dispatches together on native Vulkan, rebuild the host
+application with `CLUMSY_CONFIG_SET='clumsy.vulkan.dispatches_per_submission=16'`.
+No shader rebuild is needed. The limit accepts integers from `1` (submit each
+dispatch immediately) to `65535`. Set `0` or leave the key absent or null to
+use the [driver defaults](../backends/wgpu.md#addressing-access-and-completion).
+
+Larger batches reduce submission overhead but retain bindings longer and can
+delay the first dispatch. Readback and other synchronization points still
+submit a partial batch. This setting does not affect Metal or browser WebGPU.
+
 ## How a checkpoint is read
 
 `clumsy.mesh.checkpoint.read` selects how a process of a

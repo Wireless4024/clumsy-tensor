@@ -1202,18 +1202,15 @@ pub(crate) mod tests {
                     crate::dispatch::Dispatch::new(&device, Rc::new(pipeline), &[&buffer.raw], &[0; 4], 1024).await?;
                 let limit = device.dispatches_per_submission;
                 eprintln!("{features}: {limit} dispatches per submission");
-                for _ in 0..limit {
+                for n in 1..=limit + 2 {
                     dispatch.run(&device)?;
+                    assert_eq!(
+                        device.completion.pending.borrow().as_ref().map_or(0, |b| b.dispatches),
+                        n % limit
+                    );
                 }
-                assert!(device.completion.pending.borrow().is_none());
-                dispatch.run(&device)?;
-                dispatch.run(&device)?;
-                assert_eq!(
-                    device.completion.pending.borrow().as_ref().map_or(0, |b| b.dispatches),
-                    2 % limit
-                );
-                // An aligned upload must overwrite both pending increments, not
-                // jump the queue and leave the first counter two ticks ahead.
+                // An aligned upload must overwrite both preceding increments,
+                // even if they are still pending.
                 // SAFETY: the counters are still private to this queue.
                 unsafe { transfer::write(device.clone(), buffer.clone(), 0, vec![0; 4]).await? };
                 assert!(device.completion.pending.borrow().is_none());
@@ -1270,7 +1267,7 @@ pub(crate) mod tests {
                 .borrow()
                 .as_ref()
                 .is_some_and(|b| b.pass.is_some());
-            assert_eq!(pass_open, device.passthrough);
+            assert_eq!(pass_open, device.passthrough && device.dispatches_per_submission > 1);
             let view = ResourceView::new(&*fresh, 0, 4, Access::Read, Initialization::Initialized)?;
             // SAFETY: the fresh upload is the only writer, ordered before this read.
             assert_eq!(unsafe { owner.readback(view).await? }, [1, 2, 3, 4]);
@@ -1299,7 +1296,9 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "requires a reserved hardware adapter"]
     fn native_deferred_submission_fault_is_reported_once_after_drain() -> Result<()> {
-        let device = Device::open(&selected("")?)?;
+        let mut device = Device::open(&selected("")?)?;
+        // This fault needs a pending dispatch even in a single-dispatch build.
+        device.dispatches_per_submission = 2;
         clumsy_runtime::block_on_bare(async {
             let spec = BufferSpec::new(Format::Dense(DType::U8), 4, 1)?;
             let input = device.allocate(spec).await?;

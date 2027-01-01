@@ -652,10 +652,12 @@ on the execution thread, and shared GPU
 admission in `wait` mode uses a blocking file lock. An async signature does not
 preempt these cold operations.
 
-Native devices preserve order across prepared dispatches and normally submit
-up to four together. On Vulkan 1.2+, NVIDIA's proprietary driver and RADV batch
-up to 32. On SPIR-V devices, ordinary dispatches in a batch share a compute
-pass. Each dispatch sampled by the tracer gets its own pass so its timestamps
+Native devices preserve order across prepared dispatches. By default they
+submit up to four together, or up to 32 on Vulkan 1.2+ with NVIDIA's
+proprietary driver or RADV. You can [set the Vulkan limit at build
+time](../kernels/build-configuration.md#vulkan-submission-batches).
+On SPIR-V devices, ordinary dispatches in a batch share a compute pass.
+Each dispatch sampled by the tracer gets its own pass so its timestamps
 measure only that kernel. A readback, overwrite, explicit timing, synchronization
 or teardown submits earlier work first. Use
 `device.synchronize().await` to finish an otherwise short chain; `run()` alone

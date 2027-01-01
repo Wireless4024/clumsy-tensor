@@ -71,6 +71,7 @@ dots is different from nested objects. Follow the existing Cargo
 | `clumsy.gemm.bf16.odd_bt` | `Off` / `On` for [odd-pitch BT staging](../../../docs/src/kernels/build-configuration.md#odd-column-pitches-in-bf16-split-k) in `Fast` BF16 split K; rebuild host and NN image |
 | `clumsy.layout.inline_rank` | Inline metadata capacity in [dynamic.rs](../../../clumsy-compute/src/dynamic.rs), not maximum Tensor rank |
 | `clumsy.transfer.cache_mib` | Retained host MiB per CUDA/HIP owner in [staging.rs](../../../clumsy-tensor/src/device/staging.rs); [rebuild the host](../../../docs/src/kernels/build-configuration.md#ordinary-gpu-transfer-cache) |
+| `clumsy.vulkan.dispatches_per_submission` | Maximum dispatches in a [native Vulkan submission](../../../docs/src/kernels/build-configuration.md#vulkan-submission-batches) in [native.rs](../../../clumsy-wgpu-backend/src/device/native.rs); `0` selects driver defaults, rebuild the host only |
 
 To check that a build accepts a setting:
 
