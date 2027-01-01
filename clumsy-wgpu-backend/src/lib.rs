@@ -219,10 +219,18 @@ unsafe impl Backend for Wgpu {
         module: Option<&Rc<Self::Module>>,
         options: PrepareOptions,
     ) -> Result<Self::Dispatch> {
-        #[cfg(feature = "fastrace")]
-        let _span = clumsy_kernels::profiling::fastrace::Span::enter_with_local_parent("wgpu.prepare");
         // SAFETY: the caller retains grants through preparation and each replay.
-        unsafe { dispatch::prepare(device, operation, resources, module, options).await }
+        let prepare = unsafe { dispatch::prepare(device, operation, resources, module, options) };
+        #[cfg(feature = "fastrace")]
+        let prepare = {
+            use clumsy_kernels::profiling::fastrace::{
+                Span,
+                future::FutureExt,
+            };
+            let span = Span::enter_with_local_parent("wgpu.prepare").with_property(|| ("wgpu.entry", operation.name()));
+            prepare.in_span(span)
+        };
+        prepare.await
     }
     unsafe fn run(device: &Rc<Self::Device>, dispatch: &mut Self::Dispatch) -> Result<()> {
         dispatch.run(device)

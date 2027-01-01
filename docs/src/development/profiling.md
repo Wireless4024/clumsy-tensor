@@ -800,11 +800,24 @@ transfer analysis. The example validates reporting, not kernel performance.
 ### WGPU passes
 
 `wgpu.prepare`, `wgpu.allocate`, `wgpu.encode`, `wgpu.submit`, `wgpu.stage`,
-`wgpu.write`, `wgpu.read` and `wgpu.synchronize` are host spans. On a sampled
-trace, a device with [pass timestamps](../backends/wgpu.md#prepared-kernel-timing)
+`wgpu.write`, `wgpu.read` and `wgpu.synchronize` are host spans. To break down
+`wgpu.prepare` in the [raw trace](#stream-raw-records-to-json-lines), group its
+children by the parent's `wgpu.entry` shader name:
+
+- `wgpu.validate` rebases the argument packet and checks the resource views.
+- `wgpu.packet_buffer` creates and initializes the packet's storage buffer.
+- `wgpu.bind_group` builds the binding entries, gets the layout and creates the bind group.
+
+The parent also includes pipeline lookup or compilation, error scopes and any
+tuning. Don't add the child durations to the parent. Internal dispatches such as
+unaligned copies also record buffer and bind-group creation.
+
+On a sampled trace, a device with [pass timestamps](../backends/wgpu.md#prepared-kernel-timing)
 also emits `gpu.completion` for ordinary kernel dispatches, keyed by shader
 entry, adapter ordinal, owner and queue. Each sampled dispatch needs its own
-pass, so measure the benefit of shared passes with tracing off. Without
+pass, so measure the benefit of shared passes with tracing off. To collect only
+host spans while keeping shared passes, hold `profiling::suppress_gpu()` during
+each synchronous poll of the work, never across an `.await`. Without
 timestamps (including `features=none`) only host spans are recorded. Transfers,
 tuning trials and explicit `time(n)` calls do not generate additional pass samples.
 

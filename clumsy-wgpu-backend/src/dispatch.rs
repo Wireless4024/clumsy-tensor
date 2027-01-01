@@ -16,6 +16,8 @@ use anyhow::{
     Result,
     ensure,
 };
+#[cfg(feature = "fastrace")]
+use clumsy_kernels::profiling::fastrace::local::LocalSpan;
 use clumsy_kernels::{
     TuningPolicy,
     backend::{
@@ -82,6 +84,8 @@ pub(crate) async unsafe fn prepare(
     };
     let module = module.context("a WGPU kernel launch requires its loaded module")?;
     let pipeline = module.entry(device, call.entry).await?;
+    #[cfg(feature = "fastrace")]
+    let validate = LocalSpan::enter_with_local_parent("wgpu.validate");
     let (selected, packet) = kernel(resources, call)?;
     let work_items = call.work_items;
     ensure!(
@@ -111,6 +115,8 @@ pub(crate) async unsafe fn prepare(
         }
     }
     let buffers: Vec<_> = selected.iter().map(|resource| &resource.buffer.raw).collect();
+    #[cfg(feature = "fastrace")]
+    drop(validate);
     let mut dispatch = Dispatch::new(device, pipeline, &buffers, &packet, work_items).await?;
     if let TuningPolicy::Enabled(level) = options.tuning {
         // SAFETY: the same grants cover every trial; the recipe admits only complete overwrites.
@@ -194,11 +200,17 @@ impl Dispatch {
         let workgroups = work_items.div_ceil(u64::from(pipeline.workgroup)).min(u64::from(limit)) as u32;
         let group = device
             .checked(|| {
+                #[cfg(feature = "fastrace")]
+                let packet_buffer = LocalSpan::enter_with_local_parent("wgpu.packet_buffer");
                 let metadata = device.raw.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("clumsy packet"),
                     contents: packet,
                     usage: wgpu::BufferUsages::STORAGE,
                 });
+                #[cfg(feature = "fastrace")]
+                drop(packet_buffer);
+                #[cfg(feature = "fastrace")]
+                let _bind_group = LocalSpan::enter_with_local_parent("wgpu.bind_group");
                 let mut entries: Vec<_> = buffers
                     .iter()
                     .enumerate()

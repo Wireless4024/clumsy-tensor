@@ -243,7 +243,8 @@ fn hip_report_covers_async_dispatches() {
 fn wgpu_passes_reach_the_probe_at_readback_and_teardown() -> clumsy_tensor::Result<()> {
     let _session = SESSION.lock().unwrap();
     let probe = profiling::TraceProbe::new(128);
-    fastrace::set_reporter(probe.clone(), Config::default());
+    let records = Arc::new(Mutex::new(Vec::new()));
+    fastrace::set_reporter(probe.reporter(RecordingReporter(records.clone())), Config::default());
     let device = Device::from_env()?;
     let Device::Dynamic(owner) = &device else {
         panic!("select the WGPU provider")
@@ -267,6 +268,27 @@ fn wgpu_passes_reach_the_probe_at_readback_and_teardown() -> clumsy_tensor::Resu
             .any(|row| row.name == "wgpu.encode" && row.count == 3)
     );
     assert!(snapshot.host.iter().any(|row| row.name == "wgpu.submit"));
+    let records = records.lock().unwrap();
+    let prepares: Vec<_> = records.iter().filter(|s| s.name == "wgpu.prepare").collect();
+    assert_eq!(prepares.len(), 3);
+    for prepare in prepares {
+        assert!(
+            prepare
+                .properties
+                .iter()
+                .any(|(key, value)| key == "wgpu.entry" && value == "clumsy_neg_f32_contiguous")
+        );
+        for name in ["wgpu.validate", "wgpu.packet_buffer", "wgpu.bind_group"] {
+            assert_eq!(
+                records
+                    .iter()
+                    .filter(|s| s.parent_id == prepare.span_id && s.name == name)
+                    .count(),
+                1,
+                "expected one {name} child per preparation"
+            );
+        }
+    }
     assert_eq!(snapshot.stats.gpu_errors, 0);
     assert_eq!(snapshot.stats.gpu_missing_elapsed, 0);
     assert_eq!(snapshot.stats.gpu_samples, if timed { 3 } else { 0 });
