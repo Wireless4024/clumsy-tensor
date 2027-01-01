@@ -531,9 +531,9 @@ Use the owner's named targets for shared dispatch, completion, and other backend
 contracts. A host compile check does not count as device execution. For the
 isolated external-image path, disable the owner's `built-in` default and select
 the relevant features and image; don't run it in a combined built-in build.
-For driver profiling, compile `clumsy-gpu-driver` with the selected backend and
-`profiling`, using NVTX on CUDA or roctx on HIP. Profiling is not needed for
-ordinary backend tests.
+For [driver profiling](profiling.md), select the backend and `profiling` on
+`clumsy-gpu-driver`. For Tensor operation spans, also select Tensor's `fastrace`.
+Neither requires SDK headers or is needed for ordinary backend tests.
 
 ### Native family qualification
 

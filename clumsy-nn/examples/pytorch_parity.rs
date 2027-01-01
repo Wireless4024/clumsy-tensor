@@ -515,21 +515,34 @@ async fn run_backend(root: &Path, suite: &Suite, backend: &str) -> Result<Vec<Re
     Ok(results)
 }
 
+// Keep the sample independent: making it the local parent would inject
+// per-dispatch GPU timing events into the batch we are measuring.
+#[cfg(feature = "fastrace")]
+fn sample_span(device: &Device, case: &str, sample: usize) -> fastrace::Span {
+    fastrace::Span::root("parity.sample", fastrace::collector::SpanContext::random()).with_properties(|| {
+        [
+            ("device", device.to_string()),
+            ("case", case.to_owned()),
+            ("sample", sample.to_string()),
+        ]
+    })
+}
+
 #[cfg(any(feature = "cuda", feature = "hip"))]
 async fn gpu_samples<B: clumsy_gpu_driver::GpuBackend>(
     stream: &std::rc::Rc<clumsy_gpu_driver::Stream<B>>,
     device: &Device,
-    name: &str,
+    _name: &str,
     samples: usize,
     mut batch: impl AsyncFnMut() -> Result<()>,
 ) -> Result<(Vec<f64>, Vec<f64>)> {
     let mut start = stream.context().new_event(true)?;
     let mut end = stream.context().new_event(true)?;
-    let label = std::ffi::CString::new(format!("parity/{name}"))?;
     let mut wall = Vec::with_capacity(samples);
     let mut gpu = Vec::with_capacity(samples);
-    for sample in 0..samples {
-        let _span = clumsy_tensor::profiling::Span::start(&label, sample as u64);
+    for _sample in 0..samples {
+        #[cfg(feature = "fastrace")]
+        let _span = sample_span(device, _name, _sample);
         let now = std::time::Instant::now();
         start.record(stream)?;
         batch().await?;
@@ -645,7 +658,9 @@ async fn benchmark(root: &Path, suite: &Suite, backend: &str, ordinal: usize, ti
                 Device::Hip(d) => gpu_samples(d.stream(), &device, &case.name, samples, batch).await?,
                 Device::Cpu => {
                     let mut wall = Vec::with_capacity(samples);
-                    for _ in 0..samples {
+                    for _sample in 0..samples {
+                        #[cfg(feature = "fastrace")]
+                        let _span = sample_span(&device, &case.name, _sample);
                         let start = std::time::Instant::now();
                         batch().await?;
                         wall.push(start.elapsed().as_secs_f64() * 1e6);
@@ -914,6 +929,13 @@ fn main() -> Result<()> {
         suite.provenance
     );
     if bench {
+        #[cfg(feature = "fastrace")]
+        {
+            let probe = clumsy_tensor::profiling::TraceProbe::from_env(0)?;
+            if probe.file_enabled() {
+                fastrace::set_reporter(probe, fastrace::collector::Config::default());
+            }
+        }
         let timing = Timing {
             warmup,
             samples,
@@ -921,7 +943,10 @@ fn main() -> Result<()> {
             prepared_blas,
         };
         for backend in backends {
-            clumsy_runtime::block_on(benchmark(&root, &suite, backend, ordinal.unwrap_or(0), &timing))?;
+            let result = clumsy_runtime::block_on(benchmark(&root, &suite, backend, ordinal.unwrap_or(0), &timing));
+            #[cfg(feature = "fastrace")]
+            fastrace::flush();
+            result?;
         }
         return Ok(());
     }

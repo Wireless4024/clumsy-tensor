@@ -14,6 +14,7 @@ use std::{
     vec::Vec,
 };
 
+use clumsy_gpu_driver::profiling::record;
 use fastrace::collector::{
     Reporter,
     SpanRecord,
@@ -97,6 +98,9 @@ impl TraceProbe {
     /// A bounded buffer is flushed after each batch, without fsync. File I/O
     /// runs on the reporter thread after releasing the aggregate-state lock.
     /// The first write error disables this sink and is available in file_status.
+    /// Native intervals also link to a new `.gpu` file beside the JSONL. A
+    /// failure of that optional index sets `gpu.detail=unavailable` on the
+    /// line without disabling JSON or affecting downstream reporters.
     pub fn with_json_file(self, path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
         if path.as_os_str().is_empty() {
@@ -193,14 +197,14 @@ impl TraceProbe {
         }
     }
 
-    fn record_batch(&self, spans: &[SpanRecord]) {
+    fn record_batch(&self, spans: &mut [SpanRecord]) {
         {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             increment(&mut state.stats.batches);
             if spans.is_empty() {
                 increment(&mut state.stats.empty_batches);
             }
-            for span in spans {
+            for span in spans.iter() {
                 increment(&mut state.stats.records);
                 state.record_host(span.name.as_ref(), span.duration_ns);
                 state.record_gpu(span);
@@ -213,8 +217,8 @@ impl TraceProbe {
 }
 
 impl Reporter for TraceProbe {
-    fn report(&mut self, spans: Vec<SpanRecord>) {
-        self.record_batch(&spans);
+    fn report(&mut self, mut spans: Vec<SpanRecord>) {
+        self.record_batch(&mut spans);
     }
 }
 
@@ -226,8 +230,8 @@ pub struct TraceProbeReporter<R> {
 }
 
 impl<R: Reporter> Reporter for TraceProbeReporter<R> {
-    fn report(&mut self, spans: Vec<SpanRecord>) {
-        self.probe.record_batch(&spans);
+    fn report(&mut self, mut spans: Vec<SpanRecord>) {
+        self.probe.record_batch(&mut spans);
         self.inner.report(spans);
     }
 }
@@ -334,7 +338,7 @@ impl ProbeState {
 
     fn record_gpu(&mut self, span: &SpanRecord) {
         let properties = GpuProperties::read(span);
-        if span.name.as_ref() != "gpu.completion" && properties.elapsed.is_none() && properties.status.is_none() {
+        if span.name.as_ref() != record::COMPLETION && properties.elapsed.is_none() && properties.status.is_none() {
             return;
         }
         if properties.status == Some("error") {
@@ -426,14 +430,14 @@ impl<'a> GpuProperties<'a> {
         for (key, value) in &span.properties {
             let value = value.as_ref();
             match key.as_ref() {
-                "gpu.backend" => properties.backend = Some(value),
-                "gpu.device" => properties.device = Some(value),
-                "gpu.owner" => properties.owner = Some(value),
-                "gpu.stream" => properties.stream = Some(value),
-                "gpu.operation" => properties.operation = Some(value),
-                "gpu.kind" => properties.kind = Some(value),
-                "gpu.status" => properties.status = Some(value),
-                "gpu.elapsed_ns" => {
+                record::BACKEND => properties.backend = Some(value),
+                record::DEVICE => properties.device = Some(value),
+                record::OWNER => properties.owner = Some(value),
+                record::STREAM => properties.stream = Some(value),
+                record::OPERATION => properties.operation = Some(value),
+                record::KIND => properties.kind = Some(value),
+                record::STATUS => properties.status = Some(value),
+                record::ELAPSED_NS => {
                     properties.duplicate_elapsed |= properties.elapsed.replace(value).is_some();
                 }
                 _ => {}

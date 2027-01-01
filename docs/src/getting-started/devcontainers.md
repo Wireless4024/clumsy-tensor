@@ -137,9 +137,9 @@ Rust builds with `hip` use Clumsy's checked-in bindings by default. For HIP C++,
 with `hip,vendor-header`, select `full` and rebuild. To regenerate the hipBLASLt
 bindings too (`hipblaslt,vendor-header`), install `hipblaslt-dev` in `full`.
 
-For [CUDA profiling](../development/cuda-debugging.md), the `profiling` feature
-needs NVTX headers; NVIDIA's `cuda-nvtx-13-3` package supplies them. Install the
-profiler for your target separately. Selecting a GPU image does not grant
+Clumsy's [profiling](../development/profiling.md) needs no SDK headers. Install
+external [CUDA profilers](../development/cuda-debugging.md) separately.
+Selecting a GPU image does not grant
 profiling permissions.
 
 The Docker build installs tools only. Source is mounted by the editor or

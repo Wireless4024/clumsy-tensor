@@ -232,7 +232,7 @@ Inspect the **builder and its inputs**, not just `ldd` in the final image.
 | `nvidia/cuda` build stage and `cuda-nvcc-*` package | Use Ubuntu plus Rust/LLVM. Installing that package brings in CUDA tools even when the build never invokes `nvcc`. |
 | `ptxas` and prebuilt `.cubin` files | The ordinary bundler assembles PTX for `CLUMSY_BUNDLE_SMS`. Portable archives must contain per-target PTX, not cubins from the current build, a cache, or an older image store. |
 | NVIDIA `libdevice.10.bc` | Do not link it into kernels. Dropping the `.bc` file from the final layer would not remove code already linked from it. |
-| `cublaslt`, `vendor-header`, `vendor-library`, CUDA `profiling` | Respectively require `cublasLt.h`, regenerate declarations from SDK headers such as `cuda.h`, acquire vendor SDK material, or compile against NVTX headers. Keep these features off for the portable image. |
+| `cublaslt`, `vendor-header`, `vendor-library` | Respectively require `cublasLt.h`, regenerate declarations from SDK headers such as `cuda.h`, or acquire vendor SDK material. Keep these features off for the portable image. |
 | SDK binaries copied from another stage | Do not ship `libcublasLt.so`, `libcudart.so`, a CUDA stub/compatibility driver, or inspection tools such as `nvdisasm`. None is needed to pass Clumsy PTX to the host driver. |
 
 **Not removed:** PTX emitted by Rust/LLVM, Clumsy's checked-in CUDA driver ABI

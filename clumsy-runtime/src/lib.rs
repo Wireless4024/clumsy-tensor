@@ -61,6 +61,8 @@ mod embedded;
 pub mod fs;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gang;
+#[cfg(feature = "fastrace")]
+pub mod gpu_trace;
 pub mod io;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod net;

@@ -1,4 +1,4 @@
-//! Cargo builds and embeds the device artifacts; native annotations belong to the driver.
+//! Cargo builds and embeds the device artifacts.
 //! https://doc.rust-lang.org/cargo/reference/unstable.html#artifact-dependencies
 #[cfg(any(feature = "cuda", feature = "hip", feature = "shaders"))]
 use std::env;

@@ -37,7 +37,7 @@ complete dependency closure.
 | `clumsy-misc-kernels` | [Zstandard adaptations, local changes and validation](clumsy-misc/kernels/THIRD_PARTY_NOTICES.md) |
 | `clumsy-misc` | [Embedded Zstandard notice](clumsy-misc/LICENSE-ZSTD) |
 | `clumsy-gpu-intrinsics` | [LLVM intrinsic definitions, including the LLVM exception](clumsy-gpu-intrinsics/README.md#license-and-attribution) |
-| `clumsy-gpu-driver` | [AMD-derived declarations, vendor API provenance and the optional NVTX implementation](clumsy-gpu-driver/THIRD_PARTY_NOTICES.md) |
+| `clumsy-gpu-driver` | [AMD-derived declarations and vendor API provenance](clumsy-gpu-driver/THIRD_PARTY_NOTICES.md) |
 | `vendor/cudaforge` | [CudaForge authorship, declared license and release reference](vendor/cudaforge/THIRD_PARTY_NOTICES.md) |
 | `vendor/dirs-sys` | [Upstream source, local XDG parser changes and retained licenses](vendor/dirs-sys/THIRD_PARTY_NOTICES.md) |
 | `vendor/hf-hub` | [Hugging Face Hub release source, progress-task backport and Apache-2.0 license](vendor/hf-hub/THIRD_PARTY_NOTICES.md) |

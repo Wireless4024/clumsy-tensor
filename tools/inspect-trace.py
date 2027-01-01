@@ -71,7 +71,8 @@ def load_phase(path, selector):
                 children[span.trace, span.parent].append(span)
             except (KeyError, TypeError, ValueError) as err:
                 raise ValueError(f"{path}:{n}: {err}") from err
-    roots = [s for s in spans.values() if s.parent == "0" * 16]
+    # Independent device samples (and their losses) are not application phases.
+    roots = [s for s in spans.values() if s.parent == "0" * 16 and s.props.get("gpu.scope") != "device"]
     matches = roots if selector is None else [s for s in spans.values() if selector in (s.name, s.ref)]
     if len(matches) != 1:
         choices = matches or roots or list(spans.values())
@@ -254,7 +255,7 @@ def inspect(path, selector):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", type=Path, nargs="+", help="one JSONL capture, optionally followed by a matched control")
-    parser.add_argument("--phase", help="exact span name or TRACE_ID/SPAN_ID (default: the sole recorded root)")
+    parser.add_argument("--phase", help="exact span name or TRACE_ID/SPAN_ID (default: the sole application root)")
     args = parser.parse_args()
     try:
         for path in args.trace:

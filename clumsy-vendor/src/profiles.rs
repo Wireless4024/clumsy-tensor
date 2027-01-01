@@ -75,9 +75,6 @@ fn cuda(request: &Request, options: &Options, cache: &Path) -> Result<Sdk> {
     if request.components.iter().any(|s| s == "cublaslt") {
         keys.push("libcublas");
     }
-    if request.components.iter().any(|s| s == "nvtx") {
-        keys.push("cuda_nvtx");
-    }
     let mut archives = Vec::new();
     let mut roots = BTreeMap::new();
     let mut include_dirs = Vec::new();
@@ -131,24 +128,14 @@ fn cuda(request: &Request, options: &Options, cache: &Path) -> Result<Sdk> {
             library: None,
         },
     );
-    for (component, key, header, library) in [
-        (
-            "cublaslt",
-            "libcublas",
-            "include/cublasLt.h",
-            Some("lib/libcublasLt.so"),
-        ),
-        ("nvtx", "cuda_nvtx", "include/nvtx3/nvToolsExt.h", None),
-    ] {
-        if roots.contains_key(key) {
-            components.insert(
-                component.into(),
-                Component {
-                    header: Some(location(key, header)),
-                    library: library.map(|p| location(key, p)),
-                },
-            );
-        }
+    if roots.contains_key("libcublas") {
+        components.insert(
+            "cublaslt".into(),
+            Component {
+                header: Some(location("libcublas", "include/cublasLt.h")),
+                library: Some(location("libcublas", "lib/libcublasLt.so")),
+            },
+        );
     }
     Ok(Sdk {
         backend: "cuda".into(),
@@ -194,13 +181,6 @@ fn rocm(request: &Request, options: &Options) -> Result<Sdk> {
         Component {
             header: Some(location("include/hipblaslt/hipblaslt.h")),
             library: Some(location("lib/libhipblaslt.so")),
-        },
-    );
-    components.insert(
-        "roctx".into(),
-        Component {
-            header: None,
-            library: Some(location("lib/librocprofiler-sdk-roctx.so")),
         },
     );
     Ok(Sdk {

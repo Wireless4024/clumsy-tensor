@@ -77,6 +77,50 @@ fn read_lines(path: &Path) -> Vec<Value> {
 }
 
 #[test]
+fn attachment_failure_preserves_inline_values_and_forwarded_records() {
+    let directory = Directory::new();
+    for exists in [false, true] {
+        let path = directory.0.join(if exists { "busy.jsonl" } else { "new.jsonl" });
+        let attachment = path.with_extension("jsonl.gpu");
+        if exists {
+            fs::write(&attachment, b"already here").unwrap();
+        }
+        let probe = TraceProbe::new(0).with_json_file(&path).unwrap();
+        let (inner, forwarded) = fastrace::collector::TestReporter::new();
+        let mut reporter = probe.reporter(inner);
+        let mut span = host("gpu.activity");
+        span.properties = [
+            ("gpu.provider", "cupti"),
+            ("gpu.device", "0"),
+            ("gpu.kind", "transfer"),
+            ("gpu.start_ns", "2"),
+            ("gpu.end_ns", "5"),
+            ("gpu.submission", "9"),
+            ("gpu.correlation", "17"),
+            ("cupti.device", "0"),
+            ("cupti.context", "27"),
+            ("cupti.stream", "33"),
+            ("gpu.bytes", "8192"),
+        ]
+        .map(|(k, v)| (k.into(), v.into()))
+        .into();
+        reporter.report(vec![span]);
+        let records = forwarded.lock();
+        assert_eq!(records[0].properties.len(), 11);
+        let lines = read_lines(&path);
+        assert_eq!(lines[0]["properties"][10], json!(["gpu.bytes", "8192"]));
+        let link = if exists { "unavailable" } else { "v1:16:112" };
+        assert_eq!(lines[0]["properties"][11], json!(["gpu.detail", link]));
+        let data = fs::read(attachment).unwrap();
+        if exists {
+            assert_eq!(data, b"already here");
+        } else {
+            assert_eq!(&data[120..], &8192u64.to_le_bytes());
+        }
+    }
+}
+
+#[test]
 fn json_lines_preserve_all_raw_fields_and_flush_every_batch_without_group_capacity() {
     let directory = Directory::new();
     let path = directory.0.join("raw.jsonl");

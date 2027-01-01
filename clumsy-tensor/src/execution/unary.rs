@@ -54,10 +54,7 @@ async fn apply_unary<Op: 'static>(op: Op, input: &Tensor) -> Result<Tensor> {
             }
         };
     }
-    let output = crate::profiling::range(c"clumsy.tensor.apply", input.numel() as u64, || {
-        crate::capabilities::runtime_scalars!(dispatch)
-    })?;
-    match output {
+    match crate::capabilities::runtime_scalars!(dispatch)? {
         Either::Left(output) => Ok(output),
         Either::Right(pending) => pending.await,
     }

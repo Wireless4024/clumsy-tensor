@@ -561,7 +561,6 @@ name = "clumsy-gpu-driver"
 version = "0.1.0"
 dependencies = [
  "bindgen",
- "cc",
  "clumsy-compute",
  "clumsy-runtime",
  "clumsy-simd",

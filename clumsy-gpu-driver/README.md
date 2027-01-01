@@ -20,7 +20,7 @@ CUDA/HIP surface, minimal execution dependencies and optional vendor GEMM.
 | Select file I/O policy and read reports | [File I/O policy](../docs/src/runtime/providers.md) |
 | Configure SDKs and runtime visibility | [Environment](../docs/src/getting-started/environment.md) |
 | Compile and probe DLLs on Windows | [Windows setup and verified scope](../docs/src/getting-started/windows.md) |
-| Add profiling annotations | [Profiling](../docs/src/development/profiling.md) |
+| Trace host work and GPU durations | [Profiling](../docs/src/development/profiling.md) |
 
 ## Features
 
@@ -37,10 +37,13 @@ available, otherwise bounded workers and staging copies with local buffer owners
 Default files require an active owned runtime; see the
 [runtime guide](../docs/src/runtime/index.md) for application entry points and
 executor integration.
-`profiling` adds NVTX3 (`cuda`) or ROCTx (`hip`) host range annotations and is
-enabled directly on this crate by the application (`clumsy-gpu-driver/profiling`);
-Tensor and NN do not forward it, and without it the same calls are no-ops.
-See the [feature guide](../docs/src/getting-started/features.md).
+`profiling` enables the driver's `fastrace` instrumentation. It uses the same
+loaded CUDA or HIP event API as ordinary execution, with no profiling SDK.
+On Linux x86-64 set `CLUMSY_TRACE_GPU=activity` to also collect
+[kernel and copy intervals](../docs/src/development/profiling.md#record-gpu-activity)
+from a compatible CUPTI or ROCprofiler-SDK runtime, or `counters` to request
+device-wide cycle samples alongside them. Check `gpu.coverage` per device.
+The application enables collection and installs its own reporter.
 
 `DeviceReservation` provides optional coordination for development jobs sharing
 GPUs on one machine. It defaults to off; normal workloads leave it off. See
@@ -227,10 +230,8 @@ the symbol name and asks for a compatible runtime. CUDA/HIP native error display
 include their runtime description when the API is already loaded; BLASLt errors
 include status names. Formatting an error does not initialize a driver.
 
-Two features need SDK headers without `vendor-header`. `cublaslt` is described
-above. `profiling,cuda` compiles the NVTX3 C bridge and needs
-[NVTX3 headers](https://github.com/NVIDIA/NVTX), taken from `NVTX_INCLUDE_DIR`,
-the managed bundle or the same header search. Building GPU artifacts can require separate
+`cublaslt` needs SDK headers even without `vendor-header`, as described above.
+Building GPU artifacts can require separate
 assembler/LLVM tools even when the host driver uses selected declarations.
 
 Maintainers can compare the selected declarations with freshly generated headers:
@@ -265,9 +266,8 @@ into a leased slot. `RegisteredBuffers::new(pool.allocations())` registers the p
 HIP uses `hipMalloc`/`hipFree` for device allocations by default; asynchronous
 host waiting does not require stream-ordered allocation.
 
-Runnable consumers are [`completion`](examples/completion.rs),
-[`owned_pipeline`](examples/owned_pipeline.rs) and
-[`profiling`](examples/profiling.rs). Each explains the backend features it
+Runnable consumers are [`completion`](examples/completion.rs) and
+[`owned_pipeline`](examples/owned_pipeline.rs). Each explains the backend features it
 needs. For example:
 
 ```sh

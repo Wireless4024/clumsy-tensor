@@ -216,7 +216,6 @@ memchr = { version = "2.8.3", default-features = false }
 clap = { version = "4.6", features = ["derive"] }
 # Exact: `[patch.crates-io]` substitutes a fork of this release.
 hf-hub = { version = "=1.0.0", features = ["rustls-tls"] }
-cc = "1.5"
 jobserver = "0.1.35"
 bindgen = { version = "0.73.2", default-features = false }
 flate2 = "1.1"

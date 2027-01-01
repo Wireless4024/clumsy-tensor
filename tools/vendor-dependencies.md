@@ -5,8 +5,8 @@
 CUDA, HIP and hipBLASLt use selected x86-64 ABI declarations by
 default on Linux and Windows. Opt-in `vendor-header` replaces them with
 bindings from the installed SDK; it performs no downloads. cuBLASLt bindings
-are always generated from the installed `cublasLt.h`. CUDA profiling still
-needs NVTX3 headers. See
+are always generated from the installed `cublasLt.h`. Profiling adds no SDK
+requirement. See
 [native setup](../clumsy-gpu-driver/README.md#native-setup) for the implemented
 feature contract, installation links and conformance command.
 
@@ -48,10 +48,9 @@ building their Rust wrappers does not statically link the vendor runtime.
 |---|---|---|
 | `cuda.h` | CUDA driver ABI generation with `vendor-header` | Header profile; installed `libcuda.so.1` and GPU driver remain runtime prerequisites. |
 | `cublasLt.h` and its includes | `cublaslt` | Header profile; optional cuBLASLt runtime acquired separately. |
-| `nvtx3/nvToolsExt.h` | Optional CUDA profiling C bridge | Upstream header-only NVTX; bridge links system `dl` on Linux. |
 | `hip/hip_runtime_api.h` and AMD detail headers | HIP driver ABI with `vendor-header` | Matching HIP/CLR development payloads; runtime is `libamdhip64.so`. |
 | `hipblaslt/hipblaslt.h` | `hipblaslt,vendor-header` | Include hipBLAS-common and generated version/export headers as well as HIP. |
-| SDK ROCTX annotation ABI | Optional HIP profiling | Manually declared ABI; no header needed by the normal Rust build. Runtime is separate. |
+| CUPTI / ROCprofiler-SDK | Opt-in [`profiling` activity collectors](native-abi.md#checking-bindings-and-loaders) on Linux x86-64 | Selected declarations, separately installed runtimes; not part of managed acquisition or required for event timing. |
 | `libdevice.10.bc` | CUDA `vendor-math` | Device bitcode profile, with NVIDIA terms. No direct NVVM shared-library dependency is implied. |
 | `ocml.bc`, `ockl.bc`, `oclc_*.bc` | AMD `vendor-math` | Device bitcode profile, exact version and target configuration. |
 | LLVM TableGen files | Intrinsic schema | Already vendored with `LICENSE-LLVM` and checksums. |
@@ -125,9 +124,7 @@ Verify where the selected archive places `cuda.h`; do not add the separate
 driver-stub package speculatively.
 
 The [CCCL license](https://github.com/NVIDIA/cccl/blob/main/LICENSE) contains
-separate Apache/LLVM-exception, BSD and other component notices. The
-[NVTX license](https://github.com/NVIDIA/NVTX/blob/release-v3/LICENSE.txt)
-is Apache-2.0 with LLVM exceptions; NVTX can be pinned directly from upstream.
+separate Apache/LLVM-exception, BSD and other component notices.
 
 ### Hosting terms and package lifecycle
 
@@ -271,7 +268,6 @@ Existing backend and component features determine what the resolver acquires.
 
 Neither new selection enables CUDA, HIP, vendor GEMM, profiling or compiler
 tools by itself. `vendor-library` does not imply bindgen/libclang.
-The NVTX bridge's header requirement remains separate.
 
 | Environment variable | Meaning |
 |---|---|

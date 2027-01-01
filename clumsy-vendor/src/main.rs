@@ -3,7 +3,7 @@ fn main() -> anyhow::Result<()> {
     let backend = args.next().unwrap_or_default();
     anyhow::ensure!(
         matches!(backend.as_str(), "cuda" | "rocm"),
-        "usage: cargo run -p clumsy-vendor -- <cuda|rocm> [cublaslt|nvtx|hipblaslt|roctx ...]; configuration uses CLUMSY_VENDOR_* and CLUMSY_CUDA/ROCM_VERSION"
+        "usage: cargo run -p clumsy-vendor -- <cuda|rocm> [cublaslt|hipblaslt]; configuration uses CLUMSY_VENDOR_* and CLUMSY_CUDA/ROCM_VERSION"
     );
     let mut components = vec![if backend == "cuda" { "cuda" } else { "hip" }.into()];
     components.extend(args);
