@@ -2,13 +2,15 @@
 //! a resident training projection and optionally Tanh. Never infer repeatability
 //! from a `DynModule` signature, its first kernel or the previous host decision.
 //!
-//! Capture the head, MSE and full detached backward together. This needs no
-//! second derivative interpreter, but ties the head to one prefix's saved values
-//! and duplicates the prefix's backward launches in each distinct head graph.
-//! Use one exclusive CUDA stream, tuning off, with no parameter writes between
-//! forward and backward. Host work, transfers, readbacks and AdamW stay eager.
+//! On one owner each head captures its own full backward through the prefix.
+//! Across owners, cut at the actual transfer. The head computes a local input
+//! gradient, the transfer's eager VJP returns it, and both heads share one
+//! prefix backward graph. No native graph spans streams or performs a transfer.
+//! Use one exclusive stream per owner, tuning off, with no parameter writes
+//! between forward and backward. Host work, readbacks and AdamW stay eager.
 
 use super::{
+    Optimizers,
     capture,
     endpoint_spread,
     mse,
@@ -34,9 +36,10 @@ use std::{
 pub(super) struct Replay(Rc<Cache>);
 
 struct Cache {
-    device: Device,
     features: Calls<Features, 1>,
     training: Calls<Training, 2>,
+    remote: Calls<Training, 3>,
+    backward: Calls<GradStore, 1>,
 }
 
 #[derive(Clone)]
@@ -49,11 +52,12 @@ struct Evaluation {
 clumsy_runtime::task_local! { static ACTIVE: Evaluation; }
 
 impl Replay {
-    pub(super) fn new(device: &Device) -> Self {
+    pub(super) fn new() -> Self {
         Self(Rc::new(Cache {
-            device: device.clone(),
             features: Calls(RefCell::default()),
             training: Calls(RefCell::default()),
+            remote: Calls(RefCell::default()),
+            backward: Calls(RefCell::default()),
         }))
     }
 
@@ -65,11 +69,16 @@ impl Replay {
         ACTIVE.scope(evaluation, step()).await
     }
 
-    /// Number of prepared graphs and successful launches for this exact block.
+    /// Preparations and launches for the forward call, including fused backward.
     pub(super) fn counts(&self, block: &Block) -> (usize, usize) {
         let (a, b) = self.0.features.counts(block);
         let (c, d) = self.0.training.counts(block);
-        (a + c, b + d)
+        let (e, f) = self.0.remote.counts(block);
+        (a + c + e, b + d + f)
+    }
+
+    pub(super) fn backward_counts(&self, block: &Block) -> (usize, usize) {
+        self.0.backward.counts(block)
     }
 }
 
@@ -102,17 +111,23 @@ impl<T, const N: usize> Calls<T, N> {
             .fold((0, 0), |(n, launches), e| (n + 1, launches + e.launches))
     }
 
-    // Only the two closed Block methods below can supply a body. A miss on a
+    // Only closed Block methods supply a body. A miss on a
     // different layout or producer runs eagerly instead of growing a shape cache.
     async fn execute(
         &self,
         block: &Block,
-        device: &Device,
         lineage: Option<TensorId>,
         inputs: [&Tensor; N],
         work: impl AsyncFn([&Tensor; N]) -> Result<T>,
     ) -> Result<Option<Rc<T>>> {
-        if !block.eligible(device) || inputs.iter().any(|x| !dense(x, device) || x.requires_grad()) {
+        let Some(device) = &block.owner else {
+            return Ok(None);
+        };
+        if !autograd::recording()
+            || clumsy_tensor::capture::is_active()
+            || amp::casts_dense_projection(DType::F32, DType::F32, Some(DType::F32))
+            || inputs.iter().any(|x| !dense(x, device) || x.requires_grad())
+        {
             return Ok(None);
         }
         // Retaining the immutable sequence identifies the whole operation *and*
@@ -169,6 +184,7 @@ impl<T, const N: usize> Calls<T, N> {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Block {
     layers: Rc<Sequential>,
     owner: Option<Device>,
@@ -181,7 +197,7 @@ impl Block {
         let owner = projection.weight().as_tensor().ok().and_then(|weight| {
             let device = weight.device().to_owned();
             let bias = projection.bias()?.as_tensor().ok()?;
-            (matches!(device, Device::Cuda(_))
+            (device.as_ref().native_gpu().is_some()
                 && projection.execution_group().is_none()
                 && projection.tuning_context().is_none()
                 && projection.adapter().is_none()
@@ -199,22 +215,19 @@ impl Block {
         }
     }
 
-    fn eligible(&self, device: &Device) -> bool {
-        self.owner.as_ref().is_some_and(|owner| owner.same_device(device))
-            && autograd::recording()
-            && !clumsy_tensor::capture::is_active()
-            && !amp::casts_dense_projection(DType::F32, DType::F32, Some(DType::F32))
-    }
-
     pub(super) async fn forward(&self, x: &Tensor, train: bool) -> Result<Hidden> {
         let work = async |[x]: [&Tensor; 1]| {
             let value = self.layers.forward_single_t(x, train).await?;
             let score = endpoint_spread(&value).await?;
-            Ok(Features { value, score })
+            Ok(Features {
+                producer: self.clone(),
+                value,
+                score,
+            })
         };
         if train
             && let Some(Evaluation { cache, ticket }) = ACTIVE.try_with(Clone::clone)
-            && let Some(values) = cache.features.execute(self, &cache.device, None, [x], work).await?
+            && let Some(values) = cache.features.execute(self, None, [x], work).await?
         {
             return Ok(Hidden {
                 values,
@@ -227,44 +240,112 @@ impl Block {
         })
     }
 
+    async fn train(&self, input: Tensor, target: &Tensor, seed: &Tensor) -> Result<Training> {
+        let prediction = self.layers.forward_single_t(&input, true).await?;
+        let loss = mse(&prediction, target).await?;
+        let gradients = autograd::backward(&loss, Some(seed), BackwardMode::Detached).await?;
+        Ok(Training {
+            input,
+            prediction,
+            loss,
+            gradients,
+        })
+    }
+
     pub(super) async fn mse_backward(&self, hidden: &Hidden, target: &Tensor, seed: &Tensor) -> Result<Update> {
         let x = &hidden.values.value;
-        let work = async |[target, seed]: [&Tensor; 2]| {
-            let prediction = self.layers.forward_single_t(x, true).await?;
-            let loss = mse(&prediction, target).await?;
-            let gradients = autograd::backward(&loss, Some(seed), BackwardMode::Detached).await?;
-            Ok(Training {
-                prediction,
-                loss,
-                gradients,
-            })
-        };
-        // Only the live, tracked result of a prepared prefix can be the root
-        // of a repeatable backward. An eager or unrelated history stays eager.
-        if let Some(ticket) = &hidden.ticket {
+        // Reject expired history before reading it, even for eager fallback.
+        let cache = if let Some(ticket) = &hidden.ticket {
             let Evaluation { cache, .. } = ACTIVE
                 .try_with(Clone::clone)
                 .filter(|s| Rc::ptr_eq(&s.ticket, ticket))
                 .context("expired training activation")?;
-            if let Some(id) = x.id()
-                && let Some(output) = cache
-                    .training
-                    .execute(self, &cache.device, Some(id), [target, seed], work)
+            Some(cache)
+        } else {
+            None
+        };
+        // Placement comes from the model. Same-owner to_device just clones the
+        // handle; a real transfer creates the tracked edge for this batch only.
+        let input = if let Some(owner) = &self.owner {
+            if !x.device().same_device(&owner.as_ref()) {
+                check_handoff(x.device(), owner.as_ref());
+            }
+            x.to_device(owner).await?
+        } else {
+            x.clone()
+        };
+        if let (Some(cache), Some(id)) = (cache, x.id()) {
+            if x.device().same_device(&input.device()) {
+                let work = async |[target, seed]: [&Tensor; 2]| self.train(input.clone(), target, seed).await;
+                if let Some(head) = cache.training.execute(self, Some(id), [target, seed], work).await? {
+                    return Ok(Update { head, prefix: None });
+                }
+            } else {
+                // Bind the changing activation at a stable address. A local
+                // leaf stops the captured backward before it can cross owners.
+                let work =
+                    async |[value, target, seed]: [&Tensor; 3]| self.train(value.with_grad()?, target, seed).await;
+                if let Some(head) = cache
+                    .remote
+                    .execute(self, Some(id), [&input.detach(), target, seed], work)
                     .await?
-            {
-                return Ok(Update(output));
+                {
+                    let dy = head
+                        .gradients
+                        .get(&head.input)?
+                        .context("missing head input gradient")?;
+                    let prefix = hidden.values.backward(&cache, &input, dy).await?;
+                    return Ok(Update {
+                        head,
+                        prefix: Some(prefix),
+                    });
+                }
             }
         }
-        Ok(Update(Rc::new(work([target, seed]).await?)))
+        Ok(Update {
+            head: Rc::new(self.train(input, target, seed).await?),
+            prefix: None,
+        })
+    }
+}
+
+// The driver rejects an actual capture; also exclude its resource-recording pass.
+fn check_handoff(from: DeviceRef<'_>, to: DeviceRef<'_>) {
+    for device in [from, to] {
+        let active = match device {
+            DeviceRef::Cuda(d) => d.stream().has_capture_frame(),
+            #[cfg(feature = "hip")]
+            DeviceRef::Hip(d) => d.stream().has_capture_frame(),
+            _ => false,
+        };
+        assert!(!active, "training transfer inside native capture");
     }
 }
 
 // These leases deliberately never lend a clonable device Tensor or GradStore.
 // The graph may write the same addresses only after the last lease goes away.
 struct Features {
+    producer: Block,
     value: Tensor,
     score: Tensor,
 }
+impl Features {
+    async fn backward(&self, cache: &Cache, transferred: &Tensor, dy: &Tensor) -> Result<Rc<GradStore>> {
+        // Walk only this batch's transfer edge. The head's stable input leaf
+        // has no such edge; using it as the VJP root would silently return zero.
+        let x = &self.value;
+        check_handoff(transferred.device(), x.device());
+        let dx = autograd::vjp(&[(transferred, dy)], &[x], autograd::ConstantOutputs::Reject).await?;
+        let work = async |[seed]: [&Tensor; 1]| autograd::backward(x, Some(seed), BackwardMode::Detached).await;
+        // A previous update can still hold the shared gradient destinations.
+        // Only this remaining backward needs to run eagerly in that case.
+        match cache.backward.execute(&self.producer, x.id(), [&dx[0]], work).await? {
+            Some(gradients) => Ok(gradients),
+            None => Ok(Rc::new(work([&dx[0]]).await?)),
+        }
+    }
+}
+
 pub(super) struct Hidden {
     values: Rc<Features>,
     ticket: Option<Rc<()>>,
@@ -279,14 +360,27 @@ impl Hidden {
 }
 
 struct Training {
+    input: Tensor,
     prediction: Tensor,
     loss: Tensor,
     gradients: GradStore,
 }
-pub(super) struct Update(Rc<Training>);
+pub(super) struct Update {
+    head: Rc<Training>,
+    prefix: Option<Rc<GradStore>>,
+}
 impl Update {
-    pub(super) async fn apply(&self, optimizer: &mut AdamW) -> Result<usize> {
-        optimizer.step(&self.0.gradients).await
+    fn gradients(&self, owner: &Device) -> &GradStore {
+        if let Some(prefix) = &self.prefix
+            && !owner.as_ref().same_device(&self.head.loss.device())
+        {
+            return prefix;
+        }
+        &self.head.gradients
+    }
+
+    pub(super) async fn apply(&self, optimizers: &mut Optimizers) -> Result<usize> {
+        super::step_owners(optimizers, |device| self.gradients(device)).await
     }
 
     pub(super) async fn check(
@@ -294,11 +388,18 @@ impl Update {
         step: u64,
         expected: &(Tensor, Tensor),
         baseline: &GradStore,
-        eager: &AdamW,
-        replay: &AdamW,
+        eager: &Optimizers,
+        replay: &Optimizers,
     ) -> Result<()> {
-        super::same(step, "prediction", &expected.0, &self.0.prediction).await?;
-        super::same(step, "loss", &expected.1, &self.0.loss).await?;
-        super::check_gradients(step, baseline, &self.0.gradients, eager, replay).await
+        assert_eq!(self.head.loss.device(), expected.1.device());
+        super::same(step, "prediction", &expected.0, &self.head.prediction).await?;
+        super::same(step, "loss", &expected.1, &self.head.loss).await?;
+        let mut leaves = self.head.gradients.len()?;
+        if let Some(prefix) = &self.prefix {
+            leaves += prefix.len()?;
+        }
+        // Only a split backward has an extra leaf for the head's local input.
+        assert_eq!(leaves, baseline.len()? + usize::from(self.prefix.is_some()));
+        super::check_gradients(step, baseline, |device| self.gradients(device), eager, replay).await
     }
 }
