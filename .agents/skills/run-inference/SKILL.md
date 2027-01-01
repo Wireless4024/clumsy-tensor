@@ -309,6 +309,9 @@ There is no file-output CLI flag. The file preserves all delivered SpanRecord
 fields, including hexadecimal IDs, events, links and ordered property pairs
 with duplicate keys. It is independent of summary capacity, but cannot recover
 records lost to sampling, the fastrace collector or native event limits.
+For a timeline and duration-weighted flame graph, [convert the finished JSONL
+file to Perfetto](../../../docs/src/development/profiling.md#open-a-trace-in-perfetto).
+`CLUMSY_TRACE_PERFETTO` belongs to the Tensor `trace_probe` example, not inference.
 
 For [kernel and copy timelines](../../../docs/src/development/profiling.md#record-gpu-activity)
 the driver must also be built with `profiling`. Set `CLUMSY_TRACE_GPU=activity`

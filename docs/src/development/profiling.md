@@ -9,7 +9,8 @@ For where to optimize and how to interpret a comparison, start with
 [AMDGPU kernel optimization](amdgpu-optimization.md). This chapter owns the
 profiling setup and capture recipes.
 
-Start with the [bounded trace client](#try-the-bounded-trace-client). Select
+Start with the [bounded trace client](#try-the-bounded-trace-client) or
+[open a saved recording in Perfetto](#open-a-trace-in-perfetto). Select
 `fastrace` on Tensor, NN or Transformer to trace operations and the layers they
 call. Add `cuda` or `hip` for sampled GPU event durations. These are host
 features; they do not instrument device code.
@@ -582,6 +583,81 @@ and native event-pool drops can omit records before this reporter sees them;
 raw export does not recover those losses. The exporter preserves arbitrary
 application properties and log events without redaction, so inspect them before
 sharing a trace. Clumsy's runtime storage spans omit file paths and contents.
+
+### Open a trace in Perfetto
+
+Convert a [raw JSON Lines file](#stream-raw-records-to-json-lines) or the
+whole [gang directory](../runtime/gangs.md#follow-a-job-across-its-processes).
+No need to rerun the job, load a device or install a profiler SDK:
+
+```sh
+cargo run --locked -p clumsy-kernels --no-default-features \
+  --features fastrace,fast-cpu-compile --bin clumsy-perfetto -- ./trace.jsonl ./trace.pftrace
+# Or, for CLUMSY_GANG_SPANS=./spans:
+target/debug/clumsy-perfetto ./spans ./job.pftrace
+```
+
+Give the output a new name in an existing directory. Conversion holds the
+recording in memory and reads each `*.jsonl` file in the directory as one
+process. Keep the original filenames to distinguish restarts. Missing members
+or parents don't hide the other spans. A malformed line stops conversion with
+its filename and line number; check for an interrupted write.
+
+For a small live example, `trace_probe` can also write a finished `.pftrace`
+directly. Both outputs are optional and use the same reporter:
+
+```sh
+CLUMSY_DEVICE=cpu CLUMSY_TRACE_PERFETTO=./run.pftrace CLUMSY_TRACE_FILE=./run.jsonl \
+  cargo run --locked -p clumsy-tensor --no-default-features \
+  --features fastrace,fast-cpu-compile --example trace_probe
+```
+
+1. Choose **Open trace file** at [ui.perfetto.dev](https://ui.perfetto.dev/)
+   and select the `.pftrace`. Expand the group for a process and trace. Look
+   for the `clumsy_tensor::block_on` slice and `readback` marker in the example.
+2. Click a slice or marker to see its arguments. Events carry the owning span's
+   ID. Perfetto replaces dots and brackets in argument names with underscores;
+   colliding properties get a `property_` prefix with the pair index. For a gang,
+   select `gang.announce` and follow the flows to work on that pass in each slot.
+3. Drag across the **Host** tracks and time range of interest, or use **Ctrl+A**
+   for the whole trace. Press **F** to zoom to the selection. Open **Slice
+   Flamegraph** and choose **Duration**. Width measures inclusive lifetime,
+   **including waits**, not sampled CPU time. Overlapping tracks can sum to
+   more than wall time.
+
+Host tracks are lanes, not threads. Only fully contained children with no
+overlapping sibling on that lane nest. Other relationships use flow arrows
+and trace, span, parent and link IDs. Unix timestamps do **not** synchronize
+hosts. Trust IDs for causality, not apparent cross-host gaps. Where clocks put
+the destination before the source, look at the IDs instead of a reversed arrow.
+
+`gpu.completion` stays on the host timeline. Its `gpu.elapsed_ns` argument is
+a duration, not a start time. Only [mapped activity](#record-gpu-activity)
+places kernels and transfers on device/stream tracks. Unmapped records appear
+as host observation markers. [Device counters](#read-device-counters) plot
+values at sample starts; use the `gpu.counter` slices for the actual intervals,
+not a held graph value across a gap. The `.gpu` index is optional: the JSON
+lines already contain those endpoints and values.
+
+In a finite application, enable collection and install one reporter as in
+`trace_probe`. Use the original batches, not `probe.snapshot()` summaries:
+
+```rust,ignore
+use clumsy_tensor::profiling::{TraceProbe, fastrace, perfetto};
+
+let probe = TraceProbe::new(128);
+let (sink, capture) = perfetto::capture();
+fastrace::set_reporter(probe.reporter(sink), fastrace::collector::Config::default());
+// Run the workload, drain any device work and close the outermost root here.
+let recording = capture.finish(); // flushes the collector
+let mut bytes = Vec::new();
+recording.write_to(&mut bytes)?; // no filesystem or environment lookup
+// Or: recording.write_file("./run.pftrace")?;
+```
+
+Live capture retains every delivered span until `finish`, regardless of
+summary capacity. For a service, stream JSONL and convert a finished recording
+instead. Both formats include application properties; review before sharing.
 
 ### Inspect a recorded loading phase
 

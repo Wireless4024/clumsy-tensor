@@ -110,7 +110,9 @@ delegates to the same runtime.
 The trace client, inference, `smollm3_decode` and `pytorch_parity --bench`
 use `TraceProbe::from_env` to honor `CLUMSY_TRACE_FILE` when built with
 `fastrace`; ordinary library instrumentation does not read it.
-The file records delivered spans independently of bounded summary groups. See
+The file records delivered spans independently of bounded summary groups.
+`clumsy-kernels/fastrace` also provides [Perfetto export and offline conversion](../development/profiling.md#open-a-trace-in-perfetto).
+See
 [profiling](../development/profiling.md#fastrace-host-spans-and-gpu-durations)
 for duration semantics, JSON Lines export, bounded probes and completion handling.
 

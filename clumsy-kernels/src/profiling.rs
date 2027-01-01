@@ -73,6 +73,8 @@ pub use clumsy_gpu_driver::profiling::{
 #[cfg(feature = "fastrace")]
 pub use fastrace;
 #[cfg(feature = "fastrace")]
+pub mod perfetto;
+#[cfg(feature = "fastrace")]
 mod probe;
 #[cfg(feature = "fastrace")]
 pub use probe::{
