@@ -41,6 +41,14 @@ fn admit(args: &GemmArgs<BF16>) -> Result<u64, clumsy_compute::launch::LaunchErr
     Ok(args.len / 2 * DEFAULT_LANES as u64)
 }
 
+// A BF16 is already the high half of an F32, even for subnormals. Feed the
+// two halves straight to the FMAs instead of normalizing each significand.
+#[inline(always)]
+fn operands(pair: BF16x2) -> [f32; 2] {
+    let bits = pair.to_bits();
+    [f32::from_bits(bits << 16), f32::from_bits(bits & 0xffff_0000)]
+}
+
 /// Split K over a logical subgroup, sharing each input word between two F32 sums.
 /// # Safety
 /// The packet passes this entry's admission. Both inputs cover their initialized
@@ -60,9 +68,9 @@ pub unsafe fn clumsy_gemv_shader_bf16(args: GemmArgs<BF16>) {
             let mut p = lane as usize;
             while p < words {
                 // SAFETY: K is even and each weight row starts on a word boundary.
-                let a = unsafe { x.get(p) }.conv::<[f32; 2]>();
+                let a = operands(unsafe { x.get(p) });
                 for (col, sum) in sums.iter_mut().enumerate() {
-                    let b = unsafe { w.get(first + col * words + p) }.conv::<[f32; 2]>();
+                    let b = operands(unsafe { w.get(first + col * words + p) });
                     for i in 0..2 {
                         *sum = FusedMulAdd::mul_add(a[i], b[i], *sum);
                     }
@@ -84,5 +92,19 @@ pub unsafe fn clumsy_gemv_shader_bf16(args: GemmArgs<BF16>) {
         // SAFETY: only lane zero writes this pair, even on a capped grid.
         unsafe { result.write_lane(out.offset_elements(pair), 0) };
         pair += execution::num_workgroups_x() as usize;
+    }
+}
+
+#[test]
+fn both_operands_match_scalar_widening() {
+    for bits in 0..=u16::MAX {
+        let pair = BF16x2::from_lanes([BF16::from_bits(bits), BF16::from_bits(!bits)]);
+        for (actual, lane) in operands(pair).into_iter().zip(pair.lanes()) {
+            if lane.is_nan() {
+                assert!(actual.is_nan());
+            } else {
+                assert_eq!(actual.to_bits(), lane.to_f32().to_bits());
+            }
+        }
     }
 }
