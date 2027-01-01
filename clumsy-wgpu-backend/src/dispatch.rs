@@ -89,7 +89,10 @@ pub(crate) async unsafe fn prepare(
     let pipeline = module.entry(device, call.entry).await?;
     #[cfg(feature = "fastrace")]
     let validate = LocalSpan::enter_with_local_parent("wgpu.validate");
-    let (selected, packet) = kernel(resources, call)?;
+    let packet = kernel_packet(resources, call)?;
+    // Rebasing checked every resource index. Use the packet's binding order
+    // directly for both access checks and the final bind group.
+    let selected = call.views.iter().map(|view| &resources[view.resource]);
     let work_items = call.work_items;
     ensure!(
         selected.len() == pipeline.writable.len(),
@@ -98,13 +101,13 @@ pub(crate) async unsafe fn prepare(
         pipeline.writable.len(),
         selected.len()
     );
-    for (index, (resource, &writable)) in selected.iter().zip(&pipeline.writable).enumerate() {
+    for (index, (resource, &writable)) in selected.clone().zip(&pipeline.writable).enumerate() {
         if writable {
             ensure!(resource.access.writes(), "WGPU view {index} requires write access");
             // WebGPU forbids one buffer in a writable and another binding of a dispatch.
             ensure!(
                 selected
-                    .iter()
+                    .clone()
                     .enumerate()
                     .all(|(other, peer)| other == index || !peer.allocation.same(&resource.allocation)),
                 "WGPU writable view {index} shares its root allocation with another view"
@@ -117,10 +120,10 @@ pub(crate) async unsafe fn prepare(
             );
         }
     }
-    let buffers: Vec<_> = selected.iter().map(|resource| &resource.buffer.raw).collect();
     #[cfg(feature = "fastrace")]
     drop(validate);
-    let mut dispatch = Dispatch::new(device, pipeline, &buffers, &packet, work_items).await?;
+    let buffers = selected.map(|resource| &resource.buffer.raw);
+    let mut dispatch = Dispatch::new(device, pipeline, buffers, &packet, work_items).await?;
     if let TuningPolicy::Enabled(level) = options.tuning {
         // SAFETY: the same grants cover every trial; the recipe admits only complete overwrites.
         unsafe { tuning::select(device, call, module, &mut dispatch, packet, level)? };
@@ -147,20 +150,15 @@ fn checked_origin(offset: usize, available: usize, relative: usize, bytes: usize
     Ok(origin)
 }
 
-/// A kernel launch's views in binding order, and its packet with each view
-/// rebased onto its physical origin in the root buffer its binding names.
+/// Rebase each view in the packet onto its physical origin in the root buffer.
 /// The provider cannot see what a kernel accesses, so a view's resource must
 /// end below the extent limit, and the rebased packet must be one the entry
 /// rebuilds.
-fn kernel<'a>(
-    resources: &'a [TypedResource<Buffer>],
-    call: &KernelOperation<'_>,
-) -> Result<(Vec<&'a TypedResource<Buffer>>, Vec<u8>)> {
+fn kernel_packet(resources: &[TypedResource<Buffer>], call: &KernelOperation<'_>) -> Result<Vec<u8>> {
     ensure!(
         !call.packet.is_empty() && call.packet.len() <= MAX_PACKET,
         "WGPU kernel packet must hold 1 to {MAX_PACKET} bytes"
     );
-    let mut selected = Vec::with_capacity(call.views.len());
     let packet = call.rebased(|view, relative| {
         let resource = resources
             .get(view.resource)
@@ -170,7 +168,6 @@ fn kernel<'a>(
             .bytes
             .checked_sub(relative)
             .context("WGPU kernel view starts outside its resource")?;
-        selected.push(resource);
         Ok(origin(resource, relative, rest)? as u64)
     })?;
     // An entry that cannot rebuild its packet returns without running.
@@ -180,19 +177,20 @@ fn kernel<'a>(
          shader profile's range or its axes are external metadata",
         call.entry
     );
-    Ok((selected, packet))
+    Ok(packet)
 }
 
 impl Dispatch {
     /// Buffer handles are whole roots, bound in view order; all byte origins
     /// live in the packet, which takes the binding after the views.
-    pub(crate) async fn new(
+    pub(crate) async fn new<'a>(
         device: &Device,
         pipeline: Rc<Pipeline>,
-        buffers: &[&wgpu::Buffer],
+        buffers: impl IntoIterator<Item = &'a wgpu::Buffer, IntoIter: ExactSizeIterator>,
         packet: &[u8],
         work_items: u64,
     ) -> Result<Self> {
+        let buffers = buffers.into_iter();
         ensure!(
             buffers.len() == pipeline.writable.len() && !packet.is_empty() && packet.len() % 4 == 0,
             "WGPU dispatch disagrees with its entry's bindings"
@@ -223,21 +221,18 @@ impl Dispatch {
                 );
                 #[cfg(feature = "fastrace")]
                 let _bind_group = LocalSpan::enter_with_local_parent("wgpu.bind_group");
-                let mut entries: Vec<_> = buffers
-                    .iter()
+                let entries: Vec<_> = buffers
+                    .map(|buffer| buffer.as_entire_binding())
+                    .chain([metadata.as_entire_binding()])
                     .enumerate()
-                    .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                    .map(|(binding, resource)| wgpu::BindGroupEntry {
                         binding: binding as u32,
-                        resource: buffer.as_entire_binding(),
+                        resource,
                     })
                     .collect();
-                entries.push(wgpu::BindGroupEntry {
-                    binding: buffers.len() as u32,
-                    resource: metadata.as_entire_binding(),
-                });
                 device.raw.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some(pipeline.entry),
-                    layout: &pipeline.raw.get_bind_group_layout(0),
+                    layout: &pipeline.group_layout,
                     entries: &entries,
                 })
             })

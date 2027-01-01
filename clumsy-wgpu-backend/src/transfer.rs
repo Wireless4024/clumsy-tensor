@@ -91,7 +91,7 @@ pub(crate) async fn byte_copy(
     Dispatch::new(
         device,
         device.byte_copy().await?,
-        &[input, output],
+        [input, output],
         &packet,
         words as u64,
     )

@@ -1194,7 +1194,7 @@ pub(crate) mod tests {
                     .await?,
             );
             let dispatch =
-                crate::dispatch::Dispatch::new(&device, pipeline, &[&output.raw], packet.bytes(), work).await?;
+                crate::dispatch::Dispatch::new(&device, pipeline, [&output.raw], packet.bytes(), work).await?;
             // SAFETY: private buffer, initialized guards and ordered access on one queue.
             let bytes = unsafe {
                 transfer::write(device.clone(), output.clone(), 0, vec![0; 67 * 4]).await?;
@@ -1278,7 +1278,7 @@ pub(crate) mod tests {
                 // SAFETY: this test exclusively owns the counters and orders all accesses on one queue.
                 unsafe { transfer::write(device.clone(), buffer.clone(), 0, vec![0; 4096]).await? };
                 let dispatch =
-                    crate::dispatch::Dispatch::new(&device, Rc::new(pipeline), &[&buffer.raw], &[0; 4], 1024).await?;
+                    crate::dispatch::Dispatch::new(&device, Rc::new(pipeline), [&buffer.raw], &[0; 4], 1024).await?;
                 let limit = device.dispatches_per_submission;
                 eprintln!("{features}: {limit} dispatches per submission");
                 for n in 1..=limit + 2 {

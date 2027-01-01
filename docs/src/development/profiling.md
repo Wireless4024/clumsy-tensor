@@ -808,7 +808,7 @@ children by the parent's `wgpu.entry` shader name:
 - `wgpu.packet_buffer` looks up the final packet bytes. `wgpu.packet=reuse`
   means an existing read-only buffer matched; `wgpu.packet=create` includes
   creating and initializing a new one.
-- `wgpu.bind_group` builds the binding entries, gets the layout and creates the bind group.
+- `wgpu.bind_group` builds the binding entries and creates the bind group with the pipeline's layout.
 
 The parent also includes pipeline lookup or compilation, error scopes and any
 tuning. Don't add the child durations to the parent. Internal dispatches such as
