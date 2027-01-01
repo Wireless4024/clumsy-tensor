@@ -77,6 +77,10 @@ fn report(device: Device, backend: &str) {
                 let lhs = Tensor::from_slice(&[1f32, 2.], &[1, 2]).unwrap();
                 let rhs = Tensor::from_slice(&[3f32, 4.], &[2, 1]).unwrap();
                 lhs.matmul(&rhs, None).await.unwrap();
+                let matrix = Tensor::from_slice(&[1f32, 2., 3., 4.], &[2, 2]).unwrap();
+                clumsy_tensor::operation::linalg::gemm(&matrix, &rhs, clumsy_tensor::Gemm::default())
+                    .await
+                    .unwrap();
                 let mut p = TensorMut::full(1f32, &[3], &device).await.unwrap();
                 let mut m = TensorMut::full(0f32, &[3], &device).await.unwrap();
                 let mut v = TensorMut::full(0f32, &[3], &device).await.unwrap();
@@ -118,6 +122,7 @@ fn report(device: Device, backend: &str) {
         assert_eq!(values("clumsy_tensor::tensor::div_custom", "elements"), ["3"]);
         assert_eq!(values("clumsy_tensor::tensor::map_binary", "elements"), ["1"]);
         assert_eq!(values("clumsy_tensor::nn::matmul", "elements"), ["2"]);
+        assert_eq!(values("clumsy_tensor::nn::gemm", "elements"), ["4"]);
         assert_eq!(values("clumsy_tensor::optim::apply", "elements"), ["3"]);
     }
     for span in spans

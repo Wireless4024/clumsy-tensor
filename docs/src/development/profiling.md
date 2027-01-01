@@ -366,7 +366,7 @@ The operation span carries its own input size as a decimal property:
 | --- | --- | --- |
 | `clumsy_tensor::tensor::add` and the other generated binary methods, `div_custom`, `map_binary` | `elements` | Left operand, before broadcasting |
 | `clumsy_tensor::tensor::apply` | `elements` | Unary input |
-| `clumsy_tensor::nn::matmul` | `elements` | Left operand |
+| `clumsy_tensor::nn::matmul` and `clumsy_tensor::nn::gemm` | `elements` | Left operand |
 | `clumsy_tensor::optim::apply` | `elements` | AdamW parameter |
 | `clumsy_tensor::tensor::to_device` | `backing_bytes` | Full backing allocation, including for a view. A same-owner call copies no bytes. |
 

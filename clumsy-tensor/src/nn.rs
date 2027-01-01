@@ -182,7 +182,10 @@ fn default_matmul(lhs: &Tensor, rhs: &Tensor) -> impl Future<Output = Result<Ten
 /// retain graph backward; new narrow/configurable signatures are first-order.
 /// Registered decimals always retain their wider working context; these
 /// primitive binary-precision permissions do not reduce decimal precision.
+#[cfg_attr(feature = "fastrace", fastrace::trace(name = "clumsy_tensor::nn::gemm"))]
 pub async fn gemm(lhs: &Tensor, rhs: &Tensor, operation: Gemm) -> Result<Tensor> {
+    #[cfg(feature = "fastrace")]
+    fastrace::local::LocalSpan::add_property(|| ("elements", lhs.numel().to_string()));
     if lhs.quantization().is_some() || rhs.quantization().is_some() {
         anyhow::ensure!(
             operation == Gemm::default(),
