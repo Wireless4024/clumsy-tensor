@@ -217,6 +217,11 @@ environment lookup or file I/O. See the
 [JSON Lines contract](../docs/src/development/profiling.md#stream-raw-records-to-json-lines)
 for schema, file errors and sharing considerations.
 
+Set `CLUMSY_TRACE_PERFETTO=./run.pftrace` on `trace_probe` to retain the run
+and write it at the end, with or without JSON Lines. You can also
+[open a saved recording in Perfetto](../docs/src/development/profiling.md#open-a-trace-in-perfetto)
+without rerunning the workload.
+
 With a configured CUDA/HIP backend and matching operation images, add the
 backend and `built-in` features and set `CLUMSY_DEVICE` to `cuda(0)` or `hip(0)`.
 Host spans describe inclusive operation lifetimes; native `gpu.elapsed_ns`

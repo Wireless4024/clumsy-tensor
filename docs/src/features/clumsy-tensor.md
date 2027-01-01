@@ -1051,6 +1051,7 @@ exact size and owner. The small header caches hold 512 slots per thread each.
 | `NativeGraphCapture`, `NativeGraph` | A native launch graph with fixed addresses | No | Yes | No |
 | `Prepared::time` | Repetitions of one prepared kernel, timed on the device | No | Yes | [With pass timestamps](../backends/wgpu.md#prepared-kernel-timing) |
 | [`fastrace`](../development/profiling.md#fastrace-host-spans-and-gpu-durations) | Host spans and sampled GPU intervals | Host only | Yes | [Host and optional pass timestamps](../development/profiling.md#wgpu-passes) |
+| [Perfetto export](../development/profiling.md#open-a-trace-in-perfetto) with `fastrace` | Timeline from live spans or saved JSON Lines | Host slices and events | Also mapped activity and device counters when recorded | Host slices and events; pass durations as arguments |
 
 A capture session refuses anything it cannot replay: every derivative
 transform, every `TensorMut` write and optimizer step, random number

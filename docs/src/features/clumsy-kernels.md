@@ -16,6 +16,10 @@ The `backend` SDK supports optional [memory domains, capacity snapshots
 and recoverable allocation errors](../backends/dynamic.md#capacity-and-allocation-errors).
 WGPU reports a domain when PCI information is available, but not free bytes.
 
+With `fastrace`, `profiling::perfetto` writes a finished trace to memory or
+a file. The [clumsy-perfetto command](../development/profiling.md#open-a-trace-in-perfetto)
+converts saved JSON Lines on a CPU-only host, including recorded device activity.
+
 ## Author build commands
 
 The installable `clumsy-kernels-artifact` command compiles CUDA cubins and AMDGPU

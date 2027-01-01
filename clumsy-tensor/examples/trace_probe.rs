@@ -5,6 +5,7 @@
 //! CUDA/HIP/WGPU: enable the backend and its kernel images, then set CLUMSY_DEVICE.
 //! See docs/src/development/profiling.md for the native setup commands.
 //! Set CLUMSY_TRACE_FILE=./trace.jsonl to also stream full records to a new file.
+//! Set CLUMSY_TRACE_PERFETTO=./trace.pftrace for a finished Perfetto recording.
 //!
 //! A library's fastrace feature only adds instrumentation. This example's dev
 //! dependency enables collection; downstream applications enable fastrace/enable.
@@ -17,6 +18,7 @@ use clumsy_tensor::{
         self,
         TraceProbe,
         fastrace,
+        perfetto,
     },
 };
 use fastrace::collector::Config;
@@ -25,7 +27,14 @@ fn main() -> Result<()> {
     // The reporter receives owned records on its collector thread. Only the
     // calling thread ever probes native events or touches GPU stream handles.
     let probe = TraceProbe::from_env(128)?;
-    fastrace::set_reporter(probe.clone(), Config::default());
+    let export = if let Some(path) = std::env::var_os("CLUMSY_TRACE_PERFETTO") {
+        let (reporter, capture) = perfetto::capture();
+        fastrace::set_reporter(probe.reporter(reporter), Config::default());
+        Some((capture, path))
+    } else {
+        fastrace::set_reporter(probe.clone(), Config::default());
+        None
+    };
     let device = Device::from_env()?;
     println!("Source: clumsy-tensor/examples/trace_probe.rs");
     let (result, native) = clumsy_tensor::block_on(async {
@@ -35,6 +44,9 @@ fn main() -> Result<()> {
         let native = profiling::drain_gpu().await;
         (result, native)
     });
+    if let Some((capture, path)) = export {
+        capture.finish().write_file(path)?;
+    }
     let mut snapshot = probe.snapshot();
     snapshot.host.sort_by_key(|span| std::cmp::Reverse(span.total_ns));
     snapshot.gpu.sort_by_key(|span| std::cmp::Reverse(span.total_ns));
@@ -86,6 +98,9 @@ async fn workload(device: &Device) -> Result<()> {
     for _ in 0..16 {
         value = value.add(&bias).await?.neg().await?;
     }
+    fastrace::local::LocalSpan::add_event(
+        fastrace::Event::new("readback").with_property(|| ("elements", input.len().to_string())),
+    );
     let host = value.to_device(&Device::Cpu).await?;
     assert_eq!(host.as_slice::<f32>()?, input.as_slice());
     Ok(())

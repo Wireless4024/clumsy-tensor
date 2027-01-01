@@ -179,5 +179,9 @@ platform-shaders = ["shaders"]
 # HIP already embeds target/kernels/images (or CLUMSY_KERNEL_BUNDLE) without this feature.
 bundle = []
 
+[[bin]]
+name = "clumsy-perfetto"
+required-features = ["fastrace"]
+
 [lints]
 workspace = true
