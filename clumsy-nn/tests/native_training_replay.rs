@@ -1,4 +1,4 @@
-//! Keep the training cases in one CUDA test: unrelated teardown in the same
+//! Run the native cases in isolation: unrelated teardown in the same
 //! process can invalidate an active capture on the shared primary context.
 #![cfg(feature = "cuda")]
 
@@ -45,37 +45,44 @@ fn batch(i: usize) -> ([f32; ROWS], [f32; ROWS]) {
     (x, x.map(f32::sin))
 }
 
-async fn training(device: &Device, rng: Rng) -> Result<(Linear, Linear, AdamW)> {
+// AdamW's parameters and moments must reside on its execution owner.
+type Optimizers = [(Device, AdamW)];
+
+async fn training(device: &Device, head: &Device, rng: Rng) -> Result<(Linear, Linear, Box<Optimizers>)> {
     let store = VarStore::for_training()?;
     let vb = VarBuilder::from_store(store.clone(), DType::F32, device.clone()).with_rng(rng);
     let (hidden, output) = with_linear_init(Init::XavierUniform { gain: 1.0 }, async {
         Ok::<_, Error>((
             linear(1, 16, vb.pp("hidden")).await?,
-            linear(16, 1, vb.pp("output")).await?,
+            linear(16, 1, vb.with_device(head.clone()).pp("output")).await?,
         ))
     })
     .await?;
-    let optimizer = AdamW::new_with_options(
-        store.parameters(),
-        AdamWConfig {
-            learning_rate: 0.01,
-            weight_decay: 0.0,
-            ..Default::default()
-        },
-        StepSchedules::default(),
-        AdamWOptions {
-            moments: MomentPolicy::Dense,
-            ..Default::default()
-        },
-        VarBuilder::from_store(VarStore::new(), DType::F32, device.clone()),
-    )
-    .await?;
-    Ok((hidden, output, optimizer))
+    let mut optimizers = Vec::new();
+    for (owner, parameters) in store.parameters().by_device() {
+        let optimizer = AdamW::new_with_options(
+            parameters,
+            AdamWConfig {
+                learning_rate: 0.01,
+                weight_decay: 0.0,
+                ..Default::default()
+            },
+            StepSchedules::default(),
+            AdamWOptions {
+                moments: MomentPolicy::Dense,
+                ..Default::default()
+            },
+            VarBuilder::from_store(VarStore::new(), DType::F32, owner.clone()),
+        )
+        .await?;
+        optimizers.push((owner, optimizer));
+    }
+    Ok((hidden, output, optimizers.into_boxed_slice()))
 }
 
 impl Mlp {
-    async fn new(device: &Device, rng: Rng) -> Result<(Self, AdamW)> {
-        let (hidden, output, optimizer) = training(device, rng).await?;
+    async fn new(device: &Device, head: &Device, rng: Rng) -> Result<(Self, Box<Optimizers>)> {
+        let (hidden, output, optimizer) = training(device, head, rng).await?;
         Ok((
             Self {
                 hidden: seq().add(hidden).add(Tanh::default()),
@@ -87,11 +94,16 @@ impl Mlp {
 
     async fn forward(&self, input: &Tensor, target: &Tensor) -> Result<(Tensor, Tensor)> {
         let hidden = self.hidden.forward_single_t(input, true).await?;
-        self.project(&hidden, target).await
+        self.project(&hidden, target, false).await
     }
 
-    async fn project(&self, hidden: &Tensor, target: &Tensor) -> Result<(Tensor, Tensor)> {
+    async fn project(&self, hidden: &Tensor, target: &Tensor, nonlinear: bool) -> Result<(Tensor, Tensor)> {
         let prediction = self.output.forward_single_t(hidden, true).await?;
+        let prediction = if nonlinear {
+            prediction.tanh().await?
+        } else {
+            prediction
+        };
         let loss = mse(&prediction, target).await?;
         Ok((prediction, loss))
     }
@@ -145,39 +157,54 @@ async fn same(step: u64, name: &str, expected: &Tensor, actual: &Tensor) -> Resu
     Ok(host)
 }
 
-async fn check_state(step: u64, eager: &AdamW, replay: &AdamW) -> Result<()> {
-    assert_eq!(eager.step_count()?, step);
-    assert_eq!(replay.step_count()?, step);
-    for p in eager.parameters().iter() {
-        let name = p.name();
-        assert_eq!(eager.parameter_update_count(name)?, step);
-        assert_eq!(replay.parameter_update_count(name)?, step);
-        let q = replay.parameters().get(name)?;
-        same(step, name, p.variable().tensor(), q.variable().tensor()).await?;
-        let (m, v) = eager.moments(name)?;
-        let (rm, rv) = replay.moments(name)?;
-        same(step, "first moment", m, rm).await?;
-        same(step, "second moment", v, rv).await?;
+async fn step_owners<'a>(optimizers: &mut Optimizers, gradients: impl Fn(&Device) -> &'a GradStore) -> Result<usize> {
+    let mut updated = 0;
+    for (device, optimizer) in optimizers {
+        updated += optimizer.step(gradients(device)).await?;
+    }
+    Ok(updated)
+}
+
+async fn check_state(step: u64, eager: &Optimizers, replay: &Optimizers) -> Result<()> {
+    assert_eq!(eager.len(), replay.len());
+    for ((owner, eager), (device, replay)) in eager.iter().zip(replay) {
+        assert_eq!(owner, device);
+        assert_eq!(eager.step_count()?, step);
+        assert_eq!(replay.step_count()?, step);
+        for p in eager.parameters().iter() {
+            let name = p.name();
+            assert_eq!(eager.parameter_update_count(name)?, step);
+            assert_eq!(replay.parameter_update_count(name)?, step);
+            let q = replay.parameters().get(name)?;
+            same(step, name, p.variable().tensor(), q.variable().tensor()).await?;
+            let (m, v) = eager.moments(name)?;
+            let (rm, rv) = replay.moments(name)?;
+            same(step, "first moment", m, rm).await?;
+            same(step, "second moment", v, rv).await?;
+        }
     }
     Ok(())
 }
 
-async fn check_gradients(
+async fn check_gradients<'a>(
     step: u64,
     baseline: &GradStore,
-    gradients: &GradStore,
-    eager: &AdamW,
-    replay: &AdamW,
+    gradients: impl Fn(&Device) -> &'a GradStore,
+    eager: &Optimizers,
+    replay: &Optimizers,
 ) -> Result<()> {
-    assert_eq!(baseline.len()?, gradients.len()?);
     let mut reached_hidden = false;
-    for p in eager.parameters().iter() {
-        let q = replay.parameters().get(p.name())?;
-        let a = baseline.get(p.variable().tensor())?.expect("eager gradient");
-        let b = gradients.get(q.variable().tensor())?.expect("replayed gradient");
-        let gradient = same(step, p.name(), a, b).await?;
-        if p.name() == "hidden.weight" {
-            reached_hidden = gradient.as_slice::<f32>()?.iter().any(|&v| v != 0.0);
+    for ((_, eager), (device, replay)) in eager.iter().zip(replay) {
+        let gradients = gradients(device);
+        for p in eager.parameters().iter() {
+            let q = replay.parameters().get(p.name())?;
+            let a = baseline.get(p.variable().tensor())?.expect("eager gradient");
+            let b = gradients.get(q.variable().tensor())?.expect("replayed gradient");
+            assert_eq!(b.device(), device.as_ref());
+            let gradient = same(step, p.name(), a, b).await?;
+            if p.name() == "hidden.weight" {
+                reached_hidden = gradient.as_slice::<f32>()?.iter().any(|&v| v != 0.0);
+            }
         }
     }
     assert!(reached_hidden, "step {step}: no gradient reached hidden.weight");
@@ -186,8 +213,8 @@ async fn check_gradients(
 
 async fn compare_training(device: &Device, case: Capture) -> Result<()> {
     let rng = Rng::new(42);
-    let (model, mut replay) = Mlp::new(device, rng.clone()).await?;
-    let (reference, mut eager) = Mlp::new(device, Rng::new(42)).await?;
+    let (model, mut replay) = Mlp::new(device, device, rng.clone()).await?;
+    let (reference, mut eager) = Mlp::new(device, device, Rng::new(42)).await?;
     let positions = || (rng.position(), Rng::thread_default().position());
     let initial = positions();
 
@@ -223,7 +250,7 @@ async fn compare_training(device: &Device, case: Capture) -> Result<()> {
             unsafe { a.launch()? };
             let (b, (outputs, gradients)) = capture(device, async || {
                 let gated = hidden.mul(&weight).await?;
-                let outputs = model.project(&gated, &target).await?;
+                let outputs = model.project(&gated, &target, false).await?;
                 let gradients = backward(&outputs.1, Some(&unit), BackwardMode::Detached).await?;
                 Ok((outputs, gradients))
             })
@@ -252,7 +279,7 @@ async fn compare_training(device: &Device, case: Capture) -> Result<()> {
             let score = same(step, "spread", &s, spread).await?.get::<f32>(&[])?;
             chosen = if score > 0.1 { 0.5 } else { 1.0 };
             let gain = Tensor::from_slice_on(&[chosen], &[], device).await?;
-            reference.project(&h.mul(&gain).await?, &y_ref).await?
+            reference.project(&h.mul(&gain).await?, &y_ref, false).await?
         } else {
             reference.forward(&x_ref, &y_ref).await?
         };
@@ -274,11 +301,12 @@ async fn compare_training(device: &Device, case: Capture) -> Result<()> {
             same(step, "loss", &objective, &loss).await?;
         }
         let baseline = backward(&objective, Some(&seed_ref), BackwardMode::Detached).await?;
-        check_gradients(step, &baseline, &gradients, &eager, &replay).await?;
+        assert_eq!(baseline.len()?, gradients.len()?);
+        check_gradients(step, &baseline, |_| &gradients, &eager, &replay).await?;
         // Replay overwrites the captured fresh-window destinations. Resetting the
         // host store would hide them; replay does not rerun the host bookkeeping.
-        assert_eq!(eager.step(&baseline).await?, 4);
-        assert_eq!(replay.step(&gradients).await?, 4);
+        assert_eq!(step_owners(&mut eager, |_| &baseline).await?, 4);
+        assert_eq!(step_owners(&mut replay, |_| &gradients).await?, 4);
         check_state(step, &eager, &replay).await?;
         assert_eq!(positions(), initial);
     }
@@ -286,18 +314,19 @@ async fn compare_training(device: &Device, case: Capture) -> Result<()> {
     Ok(())
 }
 
-async fn compare_branches(device: &Device) -> Result<()> {
+async fn compare_branches(device: &Device, destination: &Device) -> Result<()> {
     use replay::{
         Block,
         Replay,
     };
     let rng = Rng::new(42);
     let reference_rng = Rng::new(42);
-    let (hidden, output, mut optimizer) = training(device, rng.clone()).await?;
+    let split = !device.same_device(destination);
+    let (hidden, output, mut optimizer) = training(device, destination, rng.clone()).await?;
     let trunk = Block::new(hidden, Some(Tanh::default()));
     let plain = Block::new(output.clone(), None);
     let nonlinear = Block::new(output, Some(Tanh::default()));
-    let (reference, mut eager) = Mlp::new(device, reference_rng.clone()).await?;
+    let (reference, mut eager) = Mlp::new(device, destination, reference_rng.clone()).await?;
     let positions = || {
         (
             rng.position(),
@@ -309,15 +338,16 @@ async fn compare_branches(device: &Device) -> Result<()> {
     assert_eq!(initial.0, initial.1);
     check_state(0, &eager, &optimizer).await?;
 
-    let mut replay = Replay::new(device);
+    let mut replay = Replay::new();
     let mut effects = 0;
     let mut plain_steps = 0;
     for i in 0..STEPS {
         let step = i as u64 + 1;
         let (x, y) = batch(i);
         let x = Tensor::from_slice_on(&x, &[ROWS, 1], device).await?;
-        let y = Tensor::from_slice_on(&y, &[ROWS, 1], device).await?;
-        let seed = Tensor::from_slice_on(&[1f32], &[], device).await?;
+        let y = Tensor::from_slice_on(&y, &[ROWS, 1], destination).await?;
+        let scale = if split { 1.0 - i as f32 / 1024.0 } else { 1.0 };
+        let seed = Tensor::from_slice_on(&[scale], &[], destination).await?;
 
         let (hidden, score, update) = replay
             .run(async || {
@@ -345,28 +375,25 @@ async fn compare_branches(device: &Device) -> Result<()> {
             assert_eq!(choose_plain, [true, false, true][i], "expected B → C → B");
         }
         plain_steps += usize::from(choose_plain);
-        let projection = reference.output.forward_single_t(&h, true).await?;
-        let prediction = if choose_plain {
-            projection
-        } else {
-            projection.tanh().await?
-        };
-        let loss = mse(&prediction, &y).await?;
-        let baseline = backward(&loss, Some(&seed), BackwardMode::Detached).await?;
-        update
-            .check(step, &(prediction, loss), &baseline, &eager, &optimizer)
-            .await?;
-        assert_eq!(eager.step(&baseline).await?, 4);
+        let h = h.to_device(destination).await?;
+        let expected = reference.project(&h, &y, !choose_plain).await?;
+        let baseline = backward(&expected.1, Some(&seed), BackwardMode::Detached).await?;
+        update.check(step, &expected, &baseline, &eager, &optimizer).await?;
+        assert_eq!(step_owners(&mut eager, |_| &baseline).await?, 4);
         assert_eq!(update.apply(&mut optimizer).await?, 4);
         check_state(step, &eager, &optimizer).await?;
         assert_eq!(positions(), initial);
 
         let actual = [&trunk, &plain, &nonlinear].map(|block| replay.counts(block));
         let launches = [i + 1, plain_steps, i + 1 - plain_steps];
+        let reverse = replay.backward_counts(&trunk);
+        assert_eq!(reverse, if split { (1, i + 1) } else { (0, 0) });
         if matches!(device, Device::Cuda(_)) {
             assert_eq!(actual, launches.map(|n| (usize::from(n != 0), n)), "step {step}");
             if i < 3 || i + 1 == STEPS {
-                eprintln!("CUDA segmented step {step}: A/B/C (preparations, launches) {actual:?}, effects {effects}");
+                eprintln!(
+                    "{device} → {destination} step {step}: A/B/C (preparations, launches) {actual:?}, A backward {reverse:?}, effects {effects}"
+                );
             }
         } else {
             assert_eq!(actual, [(0, 0); 3]);
@@ -374,24 +401,33 @@ async fn compare_branches(device: &Device) -> Result<()> {
     }
     assert_eq!(plain_steps, STEPS / 2);
     if matches!(device, Device::Cuda(_)) {
-        check_reuse_guards(device, &mut replay, &trunk, &plain, &reference, &eager, &optimizer).await?;
+        check_reuse_guards(
+            [device, destination],
+            &mut replay,
+            [&trunk, &plain, &nonlinear],
+            &reference,
+            &eager,
+            &optimizer,
+        )
+        .await?;
     }
     Ok(())
 }
 
 async fn check_reuse_guards(
-    device: &Device,
+    [device, destination]: [&Device; 2],
     replay: &mut replay::Replay,
-    trunk: &replay::Block,
-    head: &replay::Block,
+    [trunk, head, alternate]: [&replay::Block; 3],
     reference: &Mlp,
-    eager: &AdamW,
-    optimizer: &AdamW,
+    eager: &Optimizers,
+    optimizer: &Optimizers,
 ) -> Result<()> {
     let (x, y) = batch(0);
     let x = Tensor::from_slice_on(&x, &[ROWS, 1], device).await?;
-    let y = Tensor::from_slice_on(&y, &[ROWS, 1], device).await?;
-    let seed = Tensor::from_slice_on(&[1f32], &[], device).await?;
+    let y = Tensor::from_slice_on(&y, &[ROWS, 1], destination).await?;
+    let seed = Tensor::from_slice_on(&[1f32], &[], destination).await?;
+    let next_x = y.to_device(device).await?;
+    let next_y = x.to_device(destination).await?;
     let (held, update) = replay
         .run(async || {
             let h = trunk.forward(&x, true).await?;
@@ -401,6 +437,7 @@ async fn check_reuse_guards(
         .await?;
     let saved = held.snapshot().await?;
     let counts = [replay.counts(trunk), replay.counts(head)];
+    let reverse = replay.backward_counts(trunk);
     // Keeping the prefix must protect both its output and its saved input.
     // A different evaluation cannot feed this old history to backward.
     let mut attempts = 0;
@@ -416,9 +453,9 @@ async fn check_reuse_guards(
     assert_eq!(attempts, 1);
     replay
         .run(async || {
-            let fresh = trunk.forward(&y, true).await?;
+            let fresh = trunk.forward(&next_x, true).await?;
             assert_ne!(saved.as_slice::<f32>()?, fresh.snapshot().await?.as_slice::<f32>()?);
-            head.mse_backward(&fresh, &x, &seed).await?;
+            head.mse_backward(&fresh, &next_y, &seed).await?;
             Ok(())
         })
         .await?;
@@ -427,23 +464,42 @@ async fn check_reuse_guards(
     drop(held);
 
     // The prefix is free again, but the detached gradient destinations are not.
-    replay
+    let alternate_counts = replay.counts(alternate);
+    let (busy, shared) = replay
         .run(async || {
-            let fresh = trunk.forward(&y, true).await?;
-            head.mse_backward(&fresh, &x, &seed).await?;
-            Ok(())
+            let fresh = trunk.forward(&next_x, true).await?;
+            let busy = head.mse_backward(&fresh, &next_y, &seed).await?;
+            let shared = if !device.same_device(destination) {
+                // C can run while B's update is live, but neither may overwrite
+                // the prefix gradient buffers they normally share.
+                Some(alternate.mse_backward(&fresh, &next_y, &seed).await?)
+            } else {
+                None
+            };
+            Ok((busy, shared))
         })
         .await?;
     assert_eq!(replay.counts(trunk), (1, counts[0].1 + 1));
     assert_eq!(replay.counts(head), counts[1]);
-    let expected = reference.forward(&x, &y).await?;
-    let baseline = backward(&expected.1, Some(&seed), BackwardMode::Detached).await?;
-    update.check(0, &expected, &baseline, eager, optimizer).await?;
+    let check = async |result: &replay::Update, input: &Tensor, target: &Tensor, nonlinear: bool| {
+        let h = reference.hidden.forward_single_t(input, true).await?;
+        let expected = reference
+            .project(&h.to_device(destination).await?, target, nonlinear)
+            .await?;
+        let baseline = backward(&expected.1, Some(&seed), BackwardMode::Detached).await?;
+        result.check(0, &expected, &baseline, eager, optimizer).await
+    };
+    check(&busy, &next_x, &next_y, false).await?;
+    if let Some(shared) = shared {
+        assert_eq!(replay.counts(alternate), (alternate_counts.0, alternate_counts.1 + 1));
+        check(&shared, &next_x, &next_y, true).await?;
+    }
+    check(&update, &x, &y, false).await?;
     drop(update);
 
     // An identical layout is not the same saved lineage. Nor may changing
     // training mode, recording policy or layout launch the original prefix.
-    let (other, _, _) = training(device, Rng::new(99)).await?;
+    let (other, _, _) = training(device, destination, Rng::new(99)).await?;
     let other = replay::Block::new(other, Some(Tanh::default()));
     replay
         .run(async || {
@@ -456,6 +512,8 @@ async fn check_reuse_guards(
         })
         .await?;
     assert_eq!(replay.counts(&other), (1, 1));
+    assert_eq!(replay.backward_counts(trunk), reverse);
+    assert_eq!(replay.backward_counts(&other), (0, 0));
     assert_eq!(replay.counts(trunk), (1, counts[0].1 + 1));
     assert_eq!(replay.counts(head), counts[1]);
     Ok(())
@@ -463,11 +521,11 @@ async fn check_reuse_guards(
 
 #[clumsy_compute_macros::test]
 async fn cpu_training_blocks_stay_eager() -> Result<()> {
-    compare_branches(&Device::Cpu).await
+    compare_branches(&Device::Cpu, &Device::Cpu).await
 }
 
 #[clumsy_compute_macros::test]
-#[ignore = "requires a CUDA device and matching kernel images"]
+#[ignore = "requires CUDA and matching images; with feature hip also requires a HIP device and its images"]
 async fn cuda_combined_and_split_training_replay_match_eager_steps() -> Result<()> {
     let device = DeviceSelector::Cuda(0).open_with_env_images()?;
     without_tuning(async || {
@@ -475,7 +533,18 @@ async fn cuda_combined_and_split_training_replay_match_eager_steps() -> Result<(
             eprintln!("CUDA training replay: {case:?}");
             compare_training(&device, case).await?;
         }
-        compare_branches(&device).await
+        compare_branches(&device, &device).await?;
+        #[cfg(feature = "hip")]
+        {
+            let hip = DeviceSelector::Hip(0).open_with_env_images()?;
+            for info in Device::list().devices {
+                if matches!(info.selector, DeviceSelector::Cuda(0) | DeviceSelector::Hip(0)) {
+                    eprintln!("{}: {} {:?}", info.selector, info.name, info.target);
+                }
+            }
+            compare_branches(&device, &hip).await?;
+        }
+        Ok(())
     })
     .await
 }

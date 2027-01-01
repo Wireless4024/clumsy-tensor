@@ -503,7 +503,8 @@ cargo test --locked -p clumsy-tensor --no-default-features \
 
 ## Native qualification
 
-Use Cargo's default profile and one backend at a time; a run on a card is a correctness check, not release qualification. Match the target to the attached
+Use Cargo's default profile and one backend at a time unless testing transfers between them.
+A run on a card is a correctness check, not release qualification. Match the target to the attached
 [CUDA](../backends/cuda.md) or [HIP](../backends/hip.md) device and ensure the
 runner loads the matching kernel images. For example, run the Tensor and NN
 checks that exercise configured activations, model execution and training replay on CUDA:
@@ -514,6 +515,16 @@ CLUMSY_DEVICE='cuda(0)' cargo test --locked -p clumsy-tensor \
   -- --ignored --exact cuda_configured_activations_and_views --test-threads=1
 CLUMSY_DEVICE='cuda(0)' cargo test --locked -p clumsy-nn \
   --features cuda --test cuda --test native_training_replay -- --ignored --test-threads=1
+```
+
+To also check training replay from `cuda(0)` to `hip(0)` and gradients back to
+CUDA, point `CLUMSY_KERNEL_IMAGES` at a store with matching images for both
+devices. Run the test alone: unrelated CUDA teardown can invalidate capture.
+
+```sh
+CLUMSY_DEVICE_LOCK=wait cargo test --locked -p clumsy-nn --no-default-features \
+  --features cuda,hip,fast-cpu-compile --test native_training_replay -- \
+  --ignored --exact cuda_combined_and_split_training_replay_match_eager_steps --test-threads=1 --show-output
 ```
 
 Use the owner's named targets for shared dispatch, completion, and other backend
