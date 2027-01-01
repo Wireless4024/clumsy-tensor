@@ -16,6 +16,7 @@ use super::{
 };
 use clumsy_compute::{
     BF16,
+    TypedKernel,
     memory::Global,
     ops::Sigmoid,
 };
@@ -24,12 +25,14 @@ use clumsy_kernels::{
     transformer::delta_gates::{
         DeltaGatesArgs,
         clumsy_delta_gates_bf16,
+        clumsy_delta_gates_bf16_bias_bf16,
     },
 };
 use clumsy_tensor::{
     DType,
     Result,
     Tensor,
+    TensorElement,
     ValueSpec,
     operation::kernel::Kernel,
 };
@@ -42,12 +45,14 @@ pub(crate) async fn gates(a: &Tensor, b: &Tensor, dt_bias: &Tensor, rate: &Tenso
     let shape @ [_, heads] = dimensions(a)?;
     operand(a, b, shape, a.dtype())?;
     operand(a, dt_bias, [heads], dt_bias.dtype())?;
-    anyhow::ensure!(
-        matches!(dt_bias.dtype(), DType::BF16 | DType::F32),
-        "invalid DeltaNet bias dtype"
-    );
     operand(a, rate, [heads], DType::F32)?;
-    if let Some(pair) = fused(a, b, dt_bias, rate).await? {
+    let inputs = [a, b, dt_bias, rate];
+    let pair = match dt_bias.dtype() {
+        DType::BF16 => fused(inputs, shape, &clumsy_delta_gates_bf16_bias_bf16::TYPED).await?,
+        DType::F32 => fused(inputs, shape, &clumsy_delta_gates_bf16::TYPED).await?,
+        _ => anyhow::bail!("invalid DeltaNet bias dtype"),
+    };
+    if let Some(pair) = pair {
         return Ok(pair);
     }
     let beta = b.sigmoid().await?;
@@ -62,17 +67,20 @@ pub(crate) async fn gates(a: &Tensor, b: &Tensor, dt_bias: &Tensor, rate: &Tenso
     Ok((rate.mul(&softplus).await?, beta))
 }
 
-async fn fused(a: &Tensor, b: &Tensor, dt_bias: &Tensor, rate: &Tensor) -> Result<Option<(Tensor, Tensor)>> {
-    let shape = [a.layout().dim(0), a.layout().dim(1)];
+async fn fused<B: TensorElement>(
+    inputs: [&Tensor; 4],
+    shape: [usize; 2],
+    entry: &TypedKernel<DeltaGatesArgs<B>>,
+) -> Result<Option<(Tensor, Tensor)>> {
     let [Ok(tokens), Ok(heads)] = shape.map(u32::try_from) else {
         return Ok(None);
     };
-    let inputs = [a, b, dt_bias, rate];
-    if a.dtype() != DType::BF16 || dt_bias.dtype() != DType::F32 || !super::untracked_fusion(&inputs)? {
+    let a = inputs[0];
+    if a.dtype() != DType::BF16 || !super::untracked_fusion(&inputs)? {
         return Ok(None);
     }
     let owner = a.device().to_owned();
-    let kernel = Kernel::new(&owner, &TRANSFORMER, &clumsy_delta_gates_bf16::TYPED);
+    let kernel = Kernel::new(&owner, &TRANSFORMER, entry);
     // SAFETY: dense bindings include view offsets. Each worker reads one
     // projection pair and its head's parameters, initializing the same
     // unique position in both disjoint, fresh outputs.
@@ -90,7 +98,7 @@ async fn fused(a: &Tensor, b: &Tensor, dt_bias: &Tensor, rate: &Tensor) -> Resul
                     Ok(DeltaGatesArgs {
                         a: Global::new(i[0].dense::<BF16>()?),
                         b: Global::new(i[1].dense::<BF16>()?),
-                        dt_bias: Global::new(i[2].dense::<f32>()?),
+                        dt_bias: Global::new(i[2].dense::<B>()?),
                         rate: Global::new(i[3].dense::<f32>()?),
                         g: Global::new_mut(o[0].dense::<f32>()?),
                         beta: Global::new_mut(o[1].dense::<BF16>()?),

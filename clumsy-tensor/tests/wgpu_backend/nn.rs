@@ -27,6 +27,7 @@ fn transformer_inventory() -> Result<()> {
         (delta_conv::clumsy_delta_conv4_bf16::TYPED.name(), "conv"),
         (delta_qkv::clumsy_delta_silu_qkv_bf16::TYPED.name(), "split_qkv"),
         (delta_gates::clumsy_delta_gates_bf16::TYPED.name(), "gates"),
+        (delta_gates::clumsy_delta_gates_bf16_bias_bf16::TYPED.name(), "gates"),
         (delta_norm::clumsy_delta_norm128_bf16_f32::TYPED.name(), "normalize"),
         (
             delta_norm::clumsy_delta_norm128_bf16_f32_backward::TYPED.name(),

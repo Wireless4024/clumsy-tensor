@@ -1149,6 +1149,7 @@ pub(crate) mod tests {
                 let dispatch =
                     crate::dispatch::Dispatch::new(&device, Rc::new(pipeline), &[&buffer.raw], &[0; 4], 1024).await?;
                 let limit = device.passes_per_submission;
+                eprintln!("{features}: {limit} compute passes per submission");
                 for _ in 0..limit {
                     dispatch.run(&device)?;
                 }

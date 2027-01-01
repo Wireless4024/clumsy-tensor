@@ -652,9 +652,10 @@ on the execution thread, and shared GPU
 admission in `wait` mode uses a blocking file lock. An async signature does not
 preempt these cold operations.
 
-Ordinary kernels each get a compute pass. A native device submits up to four passes
-together, preserving order across prepared dispatches. On Vulkan 1.2+ RADV it
-keeps one pass per submission to avoid slower prefill. A transfer, explicit
+Ordinary kernels each get a compute pass. Native devices preserve order across
+prepared dispatches and normally submit up to four passes together. On Vulkan
+1.2+, NVIDIA's proprietary driver batches up to 16 passes to reduce decode
+overhead, while RADV submits each pass to avoid slower prefill. A transfer, explicit
 timing, synchronization or teardown submits earlier work first. Use
 `device.synchronize().await` to finish an otherwise short chain; `run()` alone
 does not imply that the GPU has started. Submission errors can surface at that

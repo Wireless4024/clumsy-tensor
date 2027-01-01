@@ -376,7 +376,9 @@ async fn check_delta_gates(device: &Device) -> Result<()> {
         let b = projection(12).await?;
         let mut bias = samples(h + 1, 13);
         bias[3] = 0.;
-        let bias = Tensor::from_slice_on(&bias, &[h + 1], device).await?.narrow(0, 1, h)?;
+        let bias = Tensor::from_slice_on(&bias, &[h + 1], device).await?;
+        let rounded = bias.to_dtype(DType::BF16).await?.narrow(0, 1, h)?;
+        let bias = bias.narrow(0, 1, h)?;
         let rate = Tensor::from_slice_on(&samples(h + 1, 14), &[h + 1], device)
             .await?
             .narrow(0, 1, h)?;
@@ -384,7 +386,7 @@ async fn check_delta_gates(device: &Device) -> Result<()> {
         let x = a
             .to_dtype(DType::F32)
             .await?
-            .add(&bias.to_dtype(DType::BF16).await?.to_dtype(DType::F32).await?)
+            .add(&rounded.to_dtype(DType::F32).await?)
             .await?;
         let softplus = x
             .gt(&threshold)
@@ -392,22 +394,13 @@ async fn check_delta_gates(device: &Device) -> Result<()> {
             .where_cond(&x, &x.exp().await?.log1p().await?)
             .await?;
         let g = rate.mul(&softplus).await?;
-        let (actual_g, actual_beta) = delta::gates(&a, &b, &bias, &rate).await?;
-        for t in [&actual_g, &actual_beta] {
-            assert!(t.layout().dims().eq([n, h]) && t.layout().is_contiguous());
-        }
-        let actual_g = actual_g.to_device(&Device::Cpu).await?;
-        let g = g.to_device(&Device::Cpu).await?;
-        same_bits(&actual_g.as_slice::<f32>()?, &g.as_slice::<f32>()?);
-        let actual = actual_beta.to_device(&Device::Cpu).await?;
-        let expected = beta.to_device(&Device::Cpu).await?;
-        for (i, (x, y)) in actual
-            .as_slice::<BF16>()?
-            .iter()
-            .zip(expected.as_slice::<BF16>()?.iter())
-            .enumerate()
-        {
-            assert_eq!(x.to_bits(), y.to_bits(), "beta element {i}");
+        for dt_bias in [&bias, &rounded] {
+            let (actual_g, actual_beta) = delta::gates(&a, &b, dt_bias, &rate).await?;
+            for t in [&actual_g, &actual_beta] {
+                assert!(t.layout().is_contiguous());
+            }
+            exact(&actual_g, &g, device).await?;
+            exact(&actual_beta, &beta, device).await?;
         }
     }
     Ok(())
@@ -550,16 +543,19 @@ async fn shader_delta_projections() -> Result<()> {
     }
 
     // Bias rounds through BF16; cross the softplus threshold with a signed rate.
-    let gates = async |x: &Tensor| {
+    let gates = async |x: &Tensor, dtype| {
         let owner = x.device().to_owned();
         let a = x.narrow(0, 1, 162)?.reshape(&[27, 6])?;
         let b = x.narrow(0, 164, 162)?.reshape(&[27, 6])?;
         let bias = Tensor::from_slice_on(&[0.11f32, -0.17, 0., 19., 20., 100.], &[6], &owner).await?;
         let rate = Tensor::from_slice_on(&[-1f32, -2., -0.5, -0.25, -4., -8.], &[6], &owner).await?;
-        delta::gates(&a, &b, &bias, &rate).await
+        delta::gates(&a, &b, &bias.to_dtype(dtype).await?, &rate).await
     };
-    let (g, beta) = gates(&gpu).await?;
-    let (expected, update) = gates(&host).await?;
+    let (g, beta) = gates(&gpu, clumsy_tensor::DType::F32).await?;
+    let (compact_g, compact_beta) = gates(&gpu, clumsy_tensor::DType::BF16).await?;
+    exact(&compact_g, &g, &device).await?;
+    exact(&compact_beta, &beta, &device).await?;
+    let (expected, update) = gates(&host, clumsy_tensor::DType::F32).await?;
     exact(&beta, &update, &device).await?;
     assert!(g.device().same_device(&device.as_ref()));
     assert_eq!(g.shape(), expected.shape());

@@ -211,17 +211,18 @@ const BACKENDS: wgpu::Backends = if cfg!(target_vendor = "apple") {
     wgpu::Backends::VULKAN
 };
 
-// Amortize queue submission over short chains without holding an unbounded
-// number of resources or waiting for the end of a long chain to start work.
+// Bound both the bindings retained by the encoder and the delay to first work.
 fn passes_per_submission(adapter: &wgpu::Adapter) -> usize {
     use ash::vk;
-    // On RADV even short batches increased device time for compute-heavy
-    // passes enough to outweigh the host savings. Keep its immediate cadence.
     let mut driver = vk::PhysicalDeviceDriverProperties::default();
-    if properties(adapter, VULKAN_1_2, &mut driver) && driver.driver_id == vk::DriverId::MESA_RADV {
-        1
-    } else {
-        4
+    properties(adapter, VULKAN_1_2, &mut driver);
+    match driver.driver_id {
+        // Even short batches slowed compute-heavy passes more than they saved on the host.
+        vk::DriverId::MESA_RADV => 1,
+        // Amortize queue submission on long chains of small decode kernels.
+        vk::DriverId::NVIDIA_PROPRIETARY => 16,
+        // Includes non-Vulkan adapters, for which the driver ID stays unset.
+        _ => 4,
     }
 }
 

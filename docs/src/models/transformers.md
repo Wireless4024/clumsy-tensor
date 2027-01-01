@@ -255,8 +255,8 @@ key head individually; GGML repeats the whole sequence of heads. Value
 heads stay in file order.
 
 On those same backends, `gated_delta::gates` can prepare both recurrent
-gates from untracked BF16 projections and F32 per-head parameters. The bias
-rounds through BF16; the signed rate stays in F32. Other inputs use the
+gates from untracked BF16 projections, BF16 or F32 per-head bias and a signed
+F32 rate. The bias rounds through BF16; the rate stays in F32. Other inputs use the
 ordinary sigmoid and thresholded softplus operations.
 
 For 128-wide BF16 DeltaNet output heads with F32 weights, `gated_delta::gated_norm` can
