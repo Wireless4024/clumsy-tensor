@@ -1,5 +1,4 @@
 use super::*;
-#[cfg(not(target_arch = "wasm32"))]
 use crate::{
     Device,
     TransferLimits,
@@ -43,14 +42,12 @@ pub struct GradientBytes {
     pub gpu: usize,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 /// One read-only preflight. Only commit publishes counts or touches a slot.
 pub(crate) struct PreparedStep<T: OptimizerElement> {
     batch: state::Batch<T, AdamWConfig<T>, Binding, (Tensor, Prepared<T>)>,
     spill: Option<TransferQueue>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl<T: OptimizerElement> PreparedStep<T> {
     pub(crate) fn gradient_bytes(&self) -> GradientBytes {
         let mut bytes = GradientBytes::default();
@@ -232,7 +229,6 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
 }
 
 // Only the mesh trainer prepares a step separately from committing it.
-#[cfg(not(target_arch = "wasm32"))]
 impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
     pub(crate) fn check_shard(&self, name: &str, plan: &SemanticPlan, coord: MeshCoord, input: usize) -> Result<()> {
         let asked = UpdateShard::local(plan, input, coord)?;
@@ -247,7 +243,10 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
         );
         Ok(())
     }
+}
 
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
     pub(crate) fn record_key(&self) -> String {
         self.0.variables.path(AdamWConfig::<T>::KEY)
     }
@@ -321,7 +320,9 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
         self.0.validate(&record)?;
         Ok(record.step)
     }
+}
 
+impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
     pub(crate) fn prepare_step(&self, controls: StepControls<T>) -> Result<PreparedStep<T>> {
         reject_capture()?;
         Ok(PreparedStep {

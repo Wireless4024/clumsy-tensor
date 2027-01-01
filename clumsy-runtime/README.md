@@ -59,6 +59,9 @@ With an existing local executor, await `nested` instead. `block_on` drives
 local tasks synchronously but panics rather than parking for a browser event.
 The native services below (OS readiness, timers, file workers, networking,
 gangs and CPU domains) aren't available in the browser.
+The portable [window types](src/window.rs) do not require those services.
+In the [browser mesh example](../clumsy-tensor/examples/browser_mesh/README.md),
+JavaScript delivers peer messages to the worker; Rust decides the step.
 
 Clumsy runs ambient Rayon submissions inline unless you install a pool. In a
 [shared-memory build](../clumsy-tensor/README.md#add-two-rayon-workers),

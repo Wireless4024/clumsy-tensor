@@ -83,6 +83,7 @@ pub mod topology;
 pub mod transfer;
 #[cfg(target_os = "linux")]
 mod uring;
+pub mod window;
 mod worker;
 
 pub use bare::block_on_bare;

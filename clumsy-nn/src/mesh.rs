@@ -1,14 +1,11 @@
-//! What the processes of a mesh program tell their stores, and how they train: the driver of
-//! their steps, the log of its windows, and the lineage it keeps its checkpoints in.
+//! A mesh program's parameters, inputs and training windows.
 //!
-//! `wasm32` has no gang, so the driver, its log, its lineage, `inputs` and `replica_samples` are
-//! left out there. A store can still be told the [parameters](Parameter) of a mesh program and
-//! what a coordinate [holds](held) of a value.
+//! [`Trainer::new`] trains in memory on native hosts and in Wasm. The launcher,
+//! pipelines, on-disk logs and checkpoint lineage require native processes.
 use crate::{
     Held,
     Result,
 };
-#[cfg(not(target_arch = "wasm32"))]
 use anyhow::Error;
 use anyhow::{
     bail,
@@ -16,6 +13,7 @@ use anyhow::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use clumsy_runtime::gang;
+use clumsy_runtime::window::Refusal;
 #[cfg(not(target_arch = "wasm32"))]
 use clumsy_tensor::mesh::PieceMap;
 use clumsy_tensor::mesh::{
@@ -26,7 +24,6 @@ use clumsy_tensor::mesh::{
     ValueLabel,
 };
 
-#[cfg(not(target_arch = "wasm32"))]
 mod binding;
 #[cfg(not(target_arch = "wasm32"))]
 mod lineage;
@@ -35,7 +32,6 @@ mod log;
 mod parameter;
 #[cfg(feature = "fastrace")]
 mod tracing;
-#[cfg(not(target_arch = "wasm32"))]
 mod train;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -46,23 +42,20 @@ pub use train::pipeline::{
     PipelineSchedule,
 };
 
-#[cfg(not(target_arch = "wasm32"))]
 /// A program error that another attempt would meet again. A launcher must not restart
 /// a gang for a configuration or binding mistake.
 fn refused(reason: String) -> Error {
-    gang::Refusal::new(reason).into()
+    Refusal::new(reason).into()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn refusing<T>(made: Result<T>) -> Result<T> {
-    made.map_err(|error| match error.is::<gang::Refusal>() {
+    made.map_err(|error| match error.is::<Refusal>() {
         true => error,
         false => refused(format!("{error:#}")),
     })
 }
 
 pub use crate::optim::GradientBytes;
-#[cfg(not(target_arch = "wasm32"))]
 pub use binding::inputs;
 #[cfg(not(target_arch = "wasm32"))]
 pub use lineage::{
@@ -72,10 +65,8 @@ pub use lineage::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use log::{
     Checkpointed,
-    Decision,
     Header,
     Log,
-    Position,
     Record,
     path as log_path,
 };
@@ -85,9 +76,11 @@ pub use parameter::{
     PlacedParameter,
 };
 #[cfg(not(target_arch = "wasm32"))]
+pub use train::Saved;
 pub use train::{
     At,
-    Saved,
+    Decision,
+    Position,
     Seat,
     Settled,
     Trainer,

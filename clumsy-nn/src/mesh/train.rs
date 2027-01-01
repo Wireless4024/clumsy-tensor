@@ -6,9 +6,13 @@
 
 use core::cell::RefCell;
 use core::ops::Range;
+#[cfg(not(target_arch = "wasm32"))]
 use core::result::Result as Outcome;
+#[cfg(not(target_arch = "wasm32"))]
 use core::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
 use std::rc::Rc;
 
 use anyhow::{
@@ -16,7 +20,9 @@ use anyhow::{
     bail,
     ensure,
 };
-use clumsy_runtime::gang::{
+#[cfg(not(target_arch = "wasm32"))]
+use clumsy_runtime::gang;
+use clumsy_runtime::window::{
     self,
     Finding,
 };
@@ -39,19 +45,19 @@ use serde::{
     Serialize,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
 use super::lineage::{
     self,
     Checkpoint,
     Identity,
     Lineage,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use super::log::{
     Checkpointed,
-    Decision,
     Header,
     Line,
     Log,
-    Position,
     Record,
     Writer,
 };
@@ -61,6 +67,8 @@ use super::{
     refused,
     refusing,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::Error;
 use crate::optim::{
     GradientBytes,
     PreparedStep,
@@ -69,7 +77,6 @@ use crate::optim::{
 use crate::{
     AdamW,
     DType,
-    Error,
     Result,
     StepControls,
     Tensor,
@@ -78,7 +85,41 @@ use crate::{
 
 const REPLICA: MeshAxis = MeshAxis::Replica;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) mod pipeline;
+
+/// Where a run of windows stands: how many windows were applied to the state, and how many
+/// samples the windows that were decided have passed.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Position {
+    /// The number of committed windows the state holds.
+    pub version: u64,
+    /// The index of the next sample no window has taken.
+    pub cursor: u64,
+}
+
+/// What a window came to, as a log says it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    /// Every process applied the window.
+    Commit,
+    /// Nobody applied the window, and its samples are passed.
+    Skip,
+    /// Nobody applied the window, and its samples are taken again.
+    Void,
+}
+
+impl From<window::Verdict> for Decision {
+    fn from(verdict: window::Verdict) -> Self {
+        match verdict {
+            window::Verdict::Commit => Self::Commit,
+            window::Verdict::Skip => Self::Skip,
+            window::Verdict::Void => Self::Void,
+        }
+    }
+}
 
 /// How many bytes the loss of a step takes at most in what a process says of its window: the
 /// longest an `f64` and a `u64` are written.
@@ -87,7 +128,7 @@ const LOSS_SAID: usize = 56;
 /// Reports get shorter with more replicas. A loss is the longest report;
 /// a checkpoint sends only the digest, not a coordinate or a list of ranges.
 fn roomy(replicas: u32) -> Result<()> {
-    let holds = gang::report_note_max(replicas);
+    let holds = window::report_note_max(replicas);
     ensure!(
         LOSS_SAID <= holds,
         "a mesh of {replicas} replicas leaves what a process says of a window {holds} bytes, and this driver says \
@@ -122,7 +163,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> Seat<T> {
     /// it.
     ///
     /// An optimizer whose parameter `model` does not hold under the parameter's name, or
-    /// that keeps a moment outside `state`, is [refused](gang::Refusal): a checkpoint of the
+    /// that keeps a moment outside `state`, is [refused](window::Refusal): a checkpoint of the
     /// two stores would not be the state the optimizer steps. A parameter the optimizer
     /// leaves out of its updates has no moments to keep, and encoded moments are kept as
     /// their codes and scales.
@@ -238,6 +279,7 @@ struct Joined {
     gangs: Box<[u32]>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// What a process takes from the note of a window. The rest it compares, as text, with what
 /// it would have said itself.
 #[derive(Deserialize)]
@@ -253,6 +295,7 @@ struct Opened {
     joined: Option<Joined>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 enum Handed {
     Checkpoint(Duration),
     // An unreadable note is diagnosed at the step, after deciding whether
@@ -262,9 +305,11 @@ enum Handed {
 
 /// The kind of a window that takes a step.
 const STEP: &str = "step";
+#[cfg(not(target_arch = "wasm32"))]
 /// The kind of a window that takes a checkpoint.
 const CHECKPOINT: &str = "checkpoint";
 
+#[cfg(not(target_arch = "wasm32"))]
 /// What the process that opens a window says of one that takes a checkpoint: where the run
 /// stands, and how many milliseconds a process has to write its parts.
 #[derive(Serialize)]
@@ -274,6 +319,7 @@ struct Checkpointing {
     within: u64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// What a checkpoint window came to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Saved {
@@ -289,6 +335,7 @@ pub struct Saved {
     pub kept: Outcome<Box<str>, Box<str>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// How a process counts to its launcher while it reads and hashes its stores for a
 /// checkpoint. `clumsy.mesh.checkpoint.read` selects it when this crate is built.
 ///
@@ -309,6 +356,7 @@ enum CheckpointRead {
     Running,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The lineage a driver keeps its log and its checkpoints in.
 struct Keeps {
     root: Box<Path>,
@@ -316,6 +364,7 @@ struct Keeps {
     owners: lineage::Owners,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// How the process that opens the windows takes back the gangs that ask.
 struct Admits {
     /// How long a process has to write its parts of the checkpoint a gang is taken back on.
@@ -326,6 +375,7 @@ struct Admits {
     gap: u64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Admits {
     /// A try to take gangs back has ended, and `took` one or none. After one that took a gang
     /// back the gap is one step again. After one that took none, as many steps as the gap is
@@ -363,6 +413,7 @@ fn total(said: impl IntoIterator<Item = (u32, Option<(f64, u64)>)>) -> Option<(f
     all.filter(|(sum, _)| sum.is_finite())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Where the windows of a run come from.
 enum Source<T> {
     /// From the World: this process opens them, or waits for the process that does.
@@ -400,15 +451,20 @@ pub struct Trainer<'w, T> {
     /// How many samples each replica takes in a window it has a term of.
     takes: Box<[u64]>,
     at: Position,
+    #[cfg(not(target_arch = "wasm32"))]
     source: Source<T>,
+    #[cfg(not(target_arch = "wasm32"))]
     /// Where the run keeps its log and its checkpoints, when it keeps any.
     kept: Option<Keeps>,
+    #[cfg(not(target_arch = "wasm32"))]
     /// The host memory the last checkpoint was read into, for the next one.
     room: lineage::Room,
+    #[cfg(not(target_arch = "wasm32"))]
     /// Set when the program has the driver take back the gangs that ask.
     admits: Option<Admits>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The extents of the World's mesh in the order of its axes.
 fn extents(world: &World) -> [u32; 3] {
     MeshAxis::ALL.map(|axis| world.mesh().extent(axis))
@@ -485,12 +541,12 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// starts at `from`.
     ///
     /// `samples` describes the whole window: the row's input of samples or, for a pipeline,
-    /// [`super::PipelinePlan::samples`], not a microbatch. A replica takes as many samples as
+    /// `PipelinePlan::samples`, not a microbatch. A replica takes as many samples as
     /// it holds along tensor axis `axis`. Only the replica axis may split the samples:
     /// slices and stages of a replica work on the same range.
     ///
     /// Every optimizer has taken as many steps as `from` has versions. What is wrong with the
-    /// seats, the samples or the start is [refused](gang::Refusal): another attempt would be
+    /// seats, the samples or the start is [refused](window::Refusal): another attempt would be
     /// handed the same. So is a mesh of more replicas than leave the report of a process room
     /// for the loss of a step.
     pub fn new(
@@ -500,17 +556,12 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
         axis: usize,
         from: Position,
     ) -> Result<Self> {
-        let source = Source::World {
-            writer: None,
-            unheard: false,
-            met: false,
-            stepped: false,
-        };
-        let made =
-            roomy(world.mesh().extent(REPLICA)).and_then(|()| Self::seated(world, seats, samples, axis, from, source));
-        refusing(made)
+        refusing(roomy(world.mesh().extent(REPLICA)).and_then(|()| Self::seated(world, seats, samples, axis, from)))
     }
+}
 
+#[cfg(not(target_arch = "wasm32"))]
+impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// A driver that takes its windows from `log` instead of opening them: the run of a
     /// process alone that applies what the job of the log applied.
     ///
@@ -545,8 +596,8 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
         let header = log.header.context(
             "the log ends before its header: its epoch decided no window, and a replay has nowhere to start",
         )?;
-        let source = Source::Log(log.windows.into_iter());
-        let replay = Self::seated(world, seats, samples, axis, header.start, source)?;
+        let mut replay = Self::seated(world, seats, samples, axis, header.start)?;
+        replay.source = Source::Log(log.windows.into_iter());
         let mesh = extents(world);
         ensure!(
             header.mesh == mesh,
@@ -561,14 +612,15 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
         );
         Ok(replay)
     }
+}
 
+impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     fn seated(
         world: &'w World,
         mut seats: Vec<Seat<T>>,
         samples: &ValueLabel,
         axis: usize,
         from: Position,
-        source: Source<T>,
     ) -> Result<Self> {
         let takes = takes(world, samples, axis)?;
         let mut placed = Vec::with_capacity(seats.len());
@@ -585,15 +637,27 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             seats: placed.into(),
             takes,
             at: from,
-            source,
+            #[cfg(not(target_arch = "wasm32"))]
+            source: Source::World {
+                writer: None,
+                unheard: false,
+                met: false,
+                stepped: false,
+            },
+            #[cfg(not(target_arch = "wasm32"))]
             kept: None,
+            #[cfg(not(target_arch = "wasm32"))]
             room: lineage::Room::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             admits: None,
         };
         trainer.in_step()?;
         Ok(trainer)
     }
+}
 
+#[cfg(not(target_arch = "wasm32"))]
+impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// A driver that keeps its windows and its checkpoints in `lineage`, and starts where the
     /// epoch of the lineage does. Every process of a program builds it alike, before the
     /// World starts, so that what it reads is read within the time the processes have to
@@ -603,7 +667,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// both stores of every seat is restored from it, whatever part of the value the seat
     /// holds, with the record of its optimizer, and the run stands where the checkpoint does.
     /// The seats hold the same values as the checkpoint, described the same way but for what
-    /// each holds of them, or the driver is [refused](gang::Refusal) and nothing is written. A
+    /// each holds of them, or the driver is [refused](window::Refusal) and nothing is written. A
     /// process that runs every coordinate also holds every value the checkpoint does. An epoch
     /// without a base starts at sample 0 and at the version its optimizers have counted to.
     ///
@@ -612,7 +676,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// combined coverage of a restore at its first window, before doing work.
     ///
     /// Checkpoints cut dense values and frozen Q8_0 rows only. Other encoded
-    /// cuts are [refused](gang::Refusal) here. So is a mesh whose
+    /// cuts are [refused](window::Refusal) here. So is a mesh whose
     /// reports have no room for the loss of a step, or for the hash of what a coordinate
     /// holds in a checkpoint.
     ///
@@ -680,24 +744,13 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                 (Position { version, cursor: 0 }, None)
             }
         };
-        let source = Source::World {
-            writer: None,
-            unheard: false,
-            met: false,
-            stepped: false,
-        };
-        let mut trainer = Self::seated(world, seats, samples, axis, start, source)?;
+        let mut trainer = Self::seated(world, seats, samples, axis, start)?;
         trainer.kept = Some(Keeps {
             root: lineage.directory().into(),
             epoch: lineage.epoch(),
             owners: lineage::Owners::register(world, lineage, &trainer.seats, checkpoint.as_ref())?,
         });
         Ok(trainer)
-    }
-
-    /// The seats, for the driver that goes on from where this one stands.
-    pub fn into_seats(self) -> Box<[Seat<T>]> {
-        self.seats
     }
 
     /// Have the driver take back a gang of the job that was lost and that its launcher
@@ -726,10 +779,10 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// For a process that is taken back, what goes wrong at its first window is an ordinary
     /// error, which its launcher answers by starting the gang again: a checkpoint that does
     /// not read, a position other than the window's, controls other than the note's. A seat
-    /// that does not hold what the checkpoint does is [refused](gang::Refusal), as it is
+    /// that does not hold what the checkpoint does is [refused](window::Refusal), as it is
     /// where a driver is [built](Self::resume).
     ///
-    /// A driver that keeps no lineage is [refused](gang::Refusal), and a replay takes no
+    /// A driver that keeps no lineage is [refused](window::Refusal), and a replay takes no
     /// notice.
     pub fn admits(&mut self, within: Duration) -> Result<()> {
         if matches!(self.source, Source::Log(_)) {
@@ -876,10 +929,10 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     ///
     /// An epoch [marks its windows](gang::Ledger::mark) while it is the last one of its
     /// lineage. Once another run has begun an epoch in the directory, the process that would
-    /// mark the window is [refused](gang::Refusal), and this run ends there.
+    /// mark the window is [refused](window::Refusal), and this run ends there.
     ///
     /// Nothing is returned by a replay, which writes nothing, and once the process that opens
-    /// the windows has parted. A driver that keeps no lineage is [refused](gang::Refusal).
+    /// the windows has parted. A driver that keeps no lineage is [refused](window::Refusal).
     /// So is a process that waits here and whose first window takes a step: its program
     /// calls something else than the process that opens the windows. One that has met a
     /// window before, or whose gang that window [takes back](Self::admits), leaves with an
@@ -936,7 +989,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     ///
     /// A checkpoint is of one position. A process that stands elsewhere than the window was
     /// started for another run when the window is the first it meets, and is
-    /// [refused](gang::Refusal). Later it has diverged.
+    /// [refused](window::Refusal). Later it has diverged.
     fn handed(&mut self, window: &gang::Window) -> Result<Handed> {
         let Ok(opened) = serde_json::from_slice::<Opened>(&window.note) else {
             return Ok(Handed::Step(None));
@@ -1001,7 +1054,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             CheckpointRead::Running => take.await?,
         };
         let written = lineage::put(world, &identity, &mut taken, within, &mut self.room).await?;
-        let longest = gang::report_note_max(world.mesh().extent(REPLICA));
+        let longest = window::report_note_max(world.mesh().extent(REPLICA));
         let note = lineage::Said::note(&taken, &written, longest)?;
         let Source::World { writer, .. } = &mut self.source else {
             unreachable!("a replay takes no window from its World");
@@ -1072,7 +1125,9 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             kept,
         })
     }
+}
 
+impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// Where the run stands.
     pub fn position(&self) -> Position {
         self.at
@@ -1081,6 +1136,11 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// The seats, in the order of the coordinates this process runs.
     pub fn seats(&self) -> &[Seat<T>] {
         &self.seats
+    }
+
+    /// The seats, for the driver that goes on from where this one stands.
+    pub fn into_seats(self) -> Box<[Seat<T>]> {
+        self.seats
     }
 
     /// The version is this run's own count. The step count of every optimizer goes with it,
@@ -1101,7 +1161,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
 
     /// Run one window, and say what it came to.
     ///
-    /// Pass the agreed `plan` that `each` follows, or [`super::PipelinePlan::plan`] for a
+    /// Pass the agreed `plan` that `each` follows, or `PipelinePlan::plan` for a
     /// pipeline stage's local weight bindings. Before calling `each`, the driver
     /// checks that the sealed gangs still hold every named input range, even when
     /// the run keeps no lineage. Losing the only owner ends this attempt.
@@ -1110,19 +1170,19 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// for it. `each` is then called once for every coordinate this process runs, all of them
     /// together: it follows the row under [`At::pass`] on the samples of [`At::samples`], says
     /// the [loss](At::loss), and hands its run and its seeds to [`At::backward`], or runs
-    /// its stage with [`super::PipelinePlan`]. On commit every seat takes its step.
+    /// its stage with `PipelinePlan`. On commit every seat takes its step.
     ///
     /// Nothing is returned, and `each` is not called, once the run has reached the version or
     /// the cursor of `until`, whichever comes first, or once the process that opens the
     /// windows has parted. A window that is opened takes all of its samples, so the cursor may
     /// end past the bound.
     ///
-    /// Where the program [has gangs taken back](Self::admits), the process that opens the
+    /// Where the program has gangs taken back, the process that opens the
     /// windows takes a checkpoint here first when a gang asks, and a process of a gang the
     /// window takes back restores that checkpoint before it runs the step.
     ///
     /// A process that finds a cotangent or a loss that is not finite vetoes the window. What
-    /// the program itself gets wrong is [refused](gang::Refusal) before the process says
+    /// the program itself gets wrong is [refused](window::Refusal) before the process says
     /// anything of the window, since another attempt would get it wrong again: a coordinate
     /// that sends nothing back, a parameter the optimizer updates that no cotangent comes
     /// back for, a cotangent of other dims or another element type than its parameter
@@ -1142,26 +1202,39 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
         }
         self.in_step()?;
         let reached = self.at.version >= until.version || self.at.cursor >= until.cursor;
+        #[cfg(not(target_arch = "wasm32"))]
         match &mut self.source {
-            Source::Log(_) if reached => Ok(None),
-            Source::Log(_) => self.replayed(plan, &each).await,
-            Source::World { writer, unheard, .. } if reached => {
+            Source::Log(_) if !reached => return self.replayed(plan, &each).await,
+            Source::World {
+                writer: Some(writer),
+                unheard,
+                ..
+            } if reached && *unheard => {
                 // The last window was closed, so every process that stands has heard of it.
-                if let (Some(writer), true) = (writer, *unheard) {
-                    writer.append(&Line::<T>::Heard).await?;
-                    *unheard = false;
-                }
-                Ok(None)
+                writer.append(&Line::<T>::Heard).await?;
+                *unheard = false;
             }
-            Source::World { .. } => self.windowed(plan, &each).await,
+            _ => {}
         }
+        if reached {
+            return Ok(None);
+        }
+        self.windowed(plan, &each).await
     }
 
-    async fn windowed(
-        &mut self,
-        plan: &SemanticPlan,
-        each: &impl AsyncFn(&At<'_, T>) -> Result<()>,
-    ) -> Result<Option<Settled>> {
+    // The opener, native members and browser peers must describe the same step.
+    fn step_note(&self, cursor: u64, controls: &StepControls<T>, joined: Option<&Joined>) -> Result<String> {
+        Ok(serde_json::to_string(&Open {
+            kind: STEP,
+            cursor,
+            controls,
+            takes: &self.takes,
+            joined,
+        })?)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn next_window(&mut self) -> Result<Option<(Rc<window::Window>, StepControls<T>, Option<Joined>)>> {
         let world = self.world;
         // A window that takes a checkpoint is served where it is met, and the wait goes on
         // for one that takes a step.
@@ -1188,24 +1261,9 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
         // Read before any gang is taken back: a step that fails here has promised nothing.
         let (controls, _) = controls(&self.seats).await?.map_err(&differs)?;
         let joined = if world.opens() { self.taken_back().await? } else { None };
-        let Source::World {
-            writer,
-            unheard,
-            met,
-            stepped,
-        } = &mut self.source
-        else {
-            unreachable!("a replay takes no window from its World");
-        };
         let window = if world.opens() {
-            let note = Open {
-                kind: STEP,
-                cursor: self.at.cursor,
-                controls: &controls,
-                takes: &self.takes,
-                joined: joined.as_ref(),
-            };
-            world.open(self.at.version, &serde_json::to_vec(&note)?).await?
+            let note = self.step_note(self.at.cursor, &controls, joined.as_ref())?;
+            world.open(self.at.version, note.as_bytes()).await?
         } else {
             let (window, note) = handed.expect("a process that opens no window was handed one");
             let (number, version) = (window.number, self.at.version);
@@ -1229,14 +1287,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                     "window {number} starts at sample {cursor} and this process starts at sample {own}"
                 )));
             }
-            let note = Open {
-                kind: STEP,
-                cursor,
-                controls: &controls,
-                takes: &self.takes,
-                joined: joined.as_ref(),
-            };
-            let ours = serde_json::to_string(&note)?;
+            let ours = self.step_note(cursor, &controls, joined.as_ref())?;
             if ours.as_bytes() != &*window.note {
                 return Err(differs(format!(
                     "window {number} is opened with {theirs} and this process holds {ours}"
@@ -1245,13 +1296,38 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             self.at.cursor = cursor;
             window
         };
+        let Source::World { met, stepped, .. } = &mut self.source else {
+            unreachable!("a replay takes no window from its World");
+        };
         *met = true;
         *stepped = true;
+        Ok(Some((window, controls, joined)))
+    }
+
+    async fn windowed(
+        &mut self,
+        plan: &SemanticPlan,
+        each: &impl AsyncFn(&At<'_, T>) -> Result<()>,
+    ) -> Result<Option<Settled>> {
+        let world = self.world;
+        #[cfg(not(target_arch = "wasm32"))]
+        let Some((window, controls, joined)) = self.next_window().await? else {
+            return Ok(None);
+        };
+        #[cfg(target_arch = "wasm32")]
+        let (window, controls) = {
+            // Fixed membership: each worker must propose the same step, including
+            // its sample range and optimizer controls, before running any seat.
+            let (controls, _) = controls(&self.seats).await?.map_err(refused)?;
+            let note = self.step_note(self.at.cursor, &controls, None)?;
+            (world.open(self.at.version, note.as_bytes()).await?, controls)
+        };
 
         // The cut is derived from the gangs the window is sealed with, never sent: the note
         // was taken before they were sealed.
         let replicas = world.replicas(&window);
         super::binding::check_owners(plan, &replicas)?;
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(keeps) = &mut self.kept {
             keeps.owners.ready(world, &keeps.root, keeps.epoch)?;
             if replicas.len() < self.takes.len() {
@@ -1268,22 +1344,11 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
         let note = serde_json::to_vec(&Said {
             loss: found.loss.filter(|_| !found.veto),
         })?;
-        let sealed = window
-            .sealed
-            .iter()
-            .map(|member| [u64::from(member.gang), member.incarnation]);
-        let line = Record {
-            window: window.number,
-            generation: window.generation,
-            state: self.at.version,
-            cursor: self.at.cursor,
-            sealed: sealed.collect(),
-            cut,
-            controls,
-            verdict: Decision::Void,
-            loss: None,
+        let samples = cut.iter().map(|[_, count]| count).sum::<u64>();
+        #[cfg(not(target_arch = "wasm32"))]
+        let Source::World { writer, unheard, .. } = &mut self.source else {
+            unreachable!("a replay takes no window from its World");
         };
-        let samples = line.samples();
         let record = async |decided: &Decided<'_>| {
             let verdict = Decision::from(decided.verdict());
             // A gang that was lost said nothing, so no note of a void window is read, and a
@@ -1300,8 +1365,24 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             } else {
                 None
             };
+            #[cfg(not(target_arch = "wasm32"))]
             if let Some(writer) = writer {
-                writer.append(&Line::Window(Record { verdict, loss, ..line })).await?;
+                let line = Record {
+                    window: window.number,
+                    generation: window.generation,
+                    state: self.at.version,
+                    cursor: self.at.cursor,
+                    sealed: window
+                        .sealed
+                        .iter()
+                        .map(|member| [u64::from(member.gang), member.incarnation])
+                        .collect(),
+                    cut,
+                    controls,
+                    verdict,
+                    loss,
+                };
+                writer.append(&Line::Window(line)).await?;
                 *unheard = true;
             }
             Ok(serde_json::to_vec(&Said { loss })?)
@@ -1328,6 +1409,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
         // them stands in it. One that is void, or that every named gang had left before it
         // was sealed, may have taken nobody back. The gangs a void window did take stand in
         // the next window all the same.
+        #[cfg(not(target_arch = "wasm32"))]
         if let (Some(joined), Some(admits)) = (&joined, &mut self.admits) {
             let stand = world.replicas(&window);
             let stood = joined.gangs.iter().any(|gang| stand.contains(gang));
@@ -1341,6 +1423,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
         }))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     async fn replayed(
         &mut self,
         plan: &SemanticPlan,
@@ -1572,7 +1655,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
     }
 
     /// Prepared gradient payload by location after [`Self::backward`] or
-    /// [`super::PipelinePlan::run`], zero before it.
+    /// `PipelinePlan::run`, zero before it.
     pub fn gradient_bytes(&self) -> GradientBytes {
         self.step
             .borrow()
@@ -1692,7 +1775,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use core::time::Duration;
 

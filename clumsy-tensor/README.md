@@ -151,6 +151,10 @@ JavaScript event between batches. A synchronous kernel still occupies the
 worker, not the page. This build runs Rayon submissions inline. Neither build
 uses WebGPU or the `mesh` module.
 
+For two replicas training with sharded AdamW, use the standalone
+[browser mesh example](examples/browser_mesh/README.md). It compares one
+worker, two workers and two browsers with the same native CPU run.
+
 ### Add two Rayon workers
 
 Build a separate module with shared memory, atomics and the linker's stack and

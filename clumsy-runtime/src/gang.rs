@@ -58,6 +58,17 @@ mod slots;
 mod tracing;
 mod wire;
 
+pub use crate::window::{
+    Finding,
+    Member,
+    OUTCOME_NOTE_MAX,
+    Outcome,
+    Refusal,
+    Verdict,
+    Window,
+    report_note_max,
+    window_note_max,
+};
 pub use attempt::{
     Announced,
     Attempt,
@@ -69,19 +80,11 @@ pub use bootstrap::{
     Invitation,
 };
 pub use cohort::{
-    Finding,
-    Member,
-    OUTCOME_NOTE_MAX,
-    Outcome,
     Publisher,
     Relay,
     Reports,
     Shards,
     Spoke,
-    Verdict,
-    Window,
-    report_note_max,
-    window_note_max,
 };
 pub use fabric::Fabric;
 pub use launch::{
@@ -315,28 +318,6 @@ impl fmt::Display for Entries {
         Ok(())
     }
 }
-
-/// Why a member was turned away for good: an invitation, a setting, a build or a plan that
-/// does not fit its gang, or a [lineage](Ledger::mark) that has gone on without its epoch.
-/// Another attempt would be turned away the same, so a member that meets one
-/// [tells](leaving) its launcher and leaves with [`EXIT_REFUSED`].
-#[derive(Debug)]
-pub struct Refusal(Box<str>);
-
-impl Refusal {
-    /// A refusal for `reason`, which names what does not fit.
-    pub fn new(reason: impl Into<Box<str>>) -> Self {
-        Self(reason.into())
-    }
-}
-
-impl fmt::Display for Refusal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for Refusal {}
 
 /// The refusal `error` carries, if it is one.
 pub fn refusal(error: &io::Error) -> Option<&Refusal> {
