@@ -216,7 +216,9 @@ owner outside Auto as well.
 
 For resident Qwen3.5-0.8B BF16 text generation on Vulkan, use the
 [WGPU example and cached-state check](../backends/wgpu.md#qwen35-text-inference).
-Select individual weights and BF16 KV. Under `Fast`, WGPU can use the untracked
+Select individual weights. The example uses BF16 KV; applications with `ggml`
+can also select [Q8_0 KV](../features/clumsy-tensor.md#paged-attention) for inference.
+Under `Fast`, WGPU can use the untracked
 DeltaNet forward kernels below. It does not use paired-slot replay or fused
 gradients.
 

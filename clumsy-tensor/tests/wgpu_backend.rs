@@ -3981,13 +3981,13 @@ async fn wgpu_ggml_reconstruction_and_mixed_products() -> Result<()> {
         .with_grad()?;
     let error = tracked.matmul(&moved, None).await.unwrap_err();
     assert!(error.is::<UnsupportedOperation>(), "{error:#}");
-    // Compare against the dense reconstruction. An encoded CPU product can
-    // additionally quantize the activation to Q8_1, unlike this route.
+    // A non-unit activation K stride keeps this a decoded product even
+    // when the bundle includes the Fast packed entries.
     for (activation, reconstruction) in [(DType::F32, DType::BF16), (DType::BF16, DType::F32)] {
         let values = (0..5 * hidden)
             .map(|at| (at % 23) as f32 * 0.5 - 5.)
             .collect::<Vec<_>>();
-        let x = Tensor::from_slice(&values, &[5, hidden])?.to_dtype(activation).await?;
+        let x = Tensor::from_slice(&values, &[hidden, 5])?.to_dtype(activation).await?;
         let weight = match reconstruction {
             DType::BF16 => {
                 clumsy_tensor::quantized::dequantize::<BF16>(&host)
@@ -3997,16 +3997,24 @@ async fn wgpu_ggml_reconstruction_and_mixed_products() -> Result<()> {
             }
             _ => clumsy_tensor::quantized::dequantize::<f32>(&host).await?,
         };
-        let expected = x
-            .to_dtype(DType::F32)
-            .await?
-            .matmul(&weight.permute(&[1, 0])?, None)
-            .await?
-            .to_dtype(activation)
-            .await?;
+        // Vulkan's tiled F32 product accumulates in ascending K order.
+        // CPU matmul can instead choose a subgroup reduction for five rows.
+        // The half-integer activations are exact in both input types.
+        let mut dots = Vec::with_capacity(5 * out);
+        for row in 0..5 {
+            for column in weight.as_slice::<f32>()?.chunks_exact(hidden) {
+                let dot = column
+                    .iter()
+                    .enumerate()
+                    .fold(0f32, |sum, (k, &w)| values[k * 5 + row].mul_add(w, sum));
+                dots.push(dot);
+            }
+        }
+        let expected = Tensor::from_slice(&dots, &[5, out])?.to_dtype(activation).await?;
         let product = x
             .to_device(&owner)
             .await?
+            .permute(&[1, 0])?
             .matmul(&moved.with_dequant_dtype(reconstruction)?, None)
             .await?;
         assert!(product.device().same_device(&owner.as_ref()));

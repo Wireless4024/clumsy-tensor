@@ -45,8 +45,10 @@ impl Tensor {
     /// F32 accumulation and separate batch metadata for broadcast views.
     /// F32 and BF16 gradients require the casts, transposed F32 products and
     /// batch reductions to fit. Narrow operands or gradients are first-order only.
-    /// Encoded right operands decode on the device first, and those products are
-    /// forward only on WGPU.
+    /// Encoded right operands are forward only on WGPU. Under `Fast`, SPIR-V
+    /// and WGSL can pack F32 or BF16 activations for aligned GGML weights with
+    /// F32 reconstruction. If either shader is absent or exceeds device limits,
+    /// WGPU falls back to decoding the weight on the device.
     /// Registered Decimal128/512 use the shared scalar GEMM with 9/33 working
     /// coefficient limbs, I64 working scale and half-even rounding, then round
     /// to the stored precision. Only the CPU image has the decimal entries;
@@ -280,9 +282,8 @@ async fn matmul(lhs: &Tensor, rhs: &Tensor, policy: Gemm) -> Result<Tensor> {
             quantized::validate_semantic(lhs, rhs)?;
             let tracked = crate::autograd::recording() && (lhs.requires_grad() || rhs.requires_grad());
             crate::execution::family::output_bytes(prepared.output_layout().numel(), lhs.dtype().size_in_bytes())?;
-            // An encoded weight its provider does not multiply decodes on the
-            // device and the dense product takes its values, as on every
-            // other device.
+            // The provider's own encoded product takes precedence over
+            // family shaders, including a packed GGML pair.
             let decoded = !crate::execution::dynamic::provider_multiplies(device, lhs, rhs, &prepared, policy)?;
             // Check the product, any decode and required adjoints before
             // transfer and allocation. A provider accepting the semantic
@@ -293,6 +294,15 @@ async fn matmul(lhs: &Tensor, rhs: &Tensor, policy: Gemm) -> Result<Tensor> {
                         device,
                         "tracked decoded matrix product",
                     ));
+                }
+                #[cfg(feature = "ggml")]
+                if !mixed && let Some(allocation) = quantized::shader::matmul(device, lhs, rhs, &prepared).await? {
+                    // SAFETY: the second pass wrote the complete fresh result.
+                    return Tensor::from_storage(
+                        unsafe { Storage::initialized(lhs.dtype(), allocation) },
+                        prepared.into_output_layout(),
+                        0,
+                    );
                 }
                 quantized::dense_product_offered(device, lhs, rhs)
             } else {

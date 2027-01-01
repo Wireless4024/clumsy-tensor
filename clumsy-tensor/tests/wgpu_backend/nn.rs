@@ -90,6 +90,9 @@ fn inventory() -> Result<()> {
         (cache::clumsy_slab_narrow::TYPED.name(), "F32 to BF16 KV append"),
         (cache::clumsy_slab_bf16::TYPED.name(), "BF16 KV append"),
         (cache::clumsy_slab_f32::TYPED.name(), "F32 KV append"),
+        // The NN shader build enables ggml independently of the Tensor host.
+        ("clumsy_slab_q8", "BF16 to Q8_0 KV append with ggml"),
+        ("clumsy_attention_stream_q8", "paged Q8_0 inference with ggml"),
         (
             gemm::clumsy_gemm_bf16_f32_16x16::TYPED.name(),
             "kernel only: BF16 product with F32 output",

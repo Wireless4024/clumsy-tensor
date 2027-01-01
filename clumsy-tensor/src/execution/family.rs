@@ -1,4 +1,4 @@
-//! Launch kernel-family entries over dense inputs on their owner. The caller
+//! Launch kernel-family entries over inputs on their owner. The caller
 //! binds the operation's packets; this module owns leases and fresh results.
 use super::calibration;
 use crate::storage::Allocation;
@@ -51,6 +51,8 @@ pub(crate) async fn gradient_axes<const N: usize, const ROWS: usize>(
 /// The built-in family whose image holds the entry on a GPU backend.
 #[derive(Clone, Copy)]
 pub(crate) enum Family {
+    #[cfg(all(feature = "dynamic", feature = "ggml"))]
+    Ggml,
     #[cfg(feature = "dynamic")]
     Nn,
     Ternary,
@@ -63,6 +65,8 @@ pub(crate) enum Family {
 impl Family {
     fn module(self) -> &'static clumsy_kernels::Module {
         match self {
+            #[cfg(all(feature = "dynamic", feature = "ggml"))]
+            Family::Ggml => &clumsy_kernels::GGML,
             #[cfg(feature = "dynamic")]
             Family::Nn => &clumsy_kernels::NN,
             Family::Ternary => &clumsy_kernels::TERNARY,
@@ -206,7 +210,7 @@ pub(crate) async fn prepare_entries<A>(
     Ok(Some(prepared))
 }
 
-/// Dense built-in family entries on a Dynamic owner. Each output and each
+/// Built-in family entries on a Dynamic owner. Each output and each
 /// scratch range has its own root. The enclosing operation owns tracking
 /// and capture, including whether any auxiliary results may be retained.
 ///
@@ -247,7 +251,11 @@ pub(crate) async unsafe fn launch_dynamic<A, const O: usize>(
     });
     let leases = inputs
         .iter()
-        .map(|input| input.storage().read())
+        .map(|input| match family {
+            #[cfg(all(feature = "dynamic", feature = "ggml"))]
+            Family::Ggml => input.storage().read_encoded(),
+            _ => input.storage().read(),
+        })
         .collect::<Result<Vec<_>>>()?;
     let reads = leases.iter().map(|lease| &**lease).collect::<Vec<_>>();
     // SAFETY: same-owner reads are held through submission and the caller

@@ -35,8 +35,9 @@ token selection and readback. Neither rate includes model loading.
   [one classifier AdamW step against CPU](../backends/wgpu.md#first-order-training).
   This does not establish transformer training support.
 
-Q8_0 describes the weights only. WGPU decodes them on the GPU before dense
-multiplication and does not support a [Q8_0 KV cache](../features/clumsy-tensor.md#paged-attention).
+The 2B run decoded its weights on the GPU before dense multiplication. It did
+not exercise [packed products](../tensors/quantization.md#wgpu-ggml-inference)
+or a [Q8_0 KV cache](../features/clumsy-tensor.md#paged-attention).
 
 ## Test machines
 

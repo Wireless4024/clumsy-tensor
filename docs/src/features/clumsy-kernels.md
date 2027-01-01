@@ -275,8 +275,10 @@ Bind every packet view, even an unused input such as the weights in QK.
 | Family | Entry and packet contract | Workgroup X |
 | --- | --- | --- |
 | `nn` | KV append: F32 to F32 or BF16, or BF16 to BF16. Use distinct physical slots and element offsets into the cache. | 64 |
+| `nn` | `clumsy_slab_q8`: append finite BF16 K/V to disjoint byte regions of one Q8_0 slab. Each head ends on a 34-byte block boundary. | 32 |
 | `nn` | Paged F32 QK and AV. Map query heads to KV groups; the block table need only cover visible keys. | 32 |
 | `nn` | Streaming BF16 forward, dense or paged. One workgroup per token and query head; dimensions 1–512, key tiles of 16, 32, 64 or 128. Requires 3,088 bytes of workgroup memory. The training entry also writes one F32 natural-log LSE per row. | 64 |
+| `nn` | `clumsy_attention_stream_q8`: paged inference with the same streaming geometry, BF16 queries and output. K/V byte strides address the packed rows; only visible channels are decoded. | 64 |
 | `nn` | Streaming BF16 backward. One workgroup per query head traverses all tokens and accumulates F32 gradients without atomics. Bind ten storage views plus the packet. Initialize dK/dV to zero in physical-slot, query-head, channel order. | 32 |
 | `nn` | Attention backward finalization: optionally scale each physical K or V gradient and round to BF16 before summing groups of 1–127 query heads. | 32 |
 | `nn` | Rotary on the first 64 of 256 channels: BF16 forward, F32 backward with saved BF16 factors. | 64 |
@@ -435,12 +437,18 @@ For both Q8_0 and tensor-scaled FP8, initialize the status word to zero.
 The encoder writes only the payload. Reject the result on nonzero status,
 even when other workers have already written valid blocks.
 
-For a standalone packed vector product, pack the F32 or BF16 activations
-first, then dispatch the matching MMVQ entry with the completed pack. Its
-36-byte activation blocks include a sum and are **not** Q8_0 weight blocks.
+For [Tensor WGPU inference](clumsy-tensor.md#matmul-routes), `PackedProduct::prepare_shader`
+selects the vector pack and MMVQ for one to seven activation rows. From eight
+rows it selects the matching matrix pack and whole-K 64×32 MMQ. Both routes
+accept all thirteen formats. The temporary Q8 activation blocks are **not**
+Q8_0 weight blocks. The vector layout includes a sum and takes 36 bytes per
+32 values; the matrix layout takes 144 bytes per 128. Both pad K to 512.
+
+For standalone launches, pack the F32 or BF16 activations first.
 Use the [packed product declarations](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/ggml/src/packed.rs)
 for the recipe and scratch sizes. Bind LHS, RHS, output, batch axes and
-packed storage in that order, then the packet. Reserve unused bindings.
+packed storage in that order, then the packet. The pack's unused output slot
+is read-only: bind an initialized input again, not a fresh destination.
 Use a one-dimensional grid and the shader's workgroup, not a CUDA/HIP plan.
 
 | Stage | Standalone SPIR-V | Workgroup X |
@@ -456,11 +464,10 @@ requires an F32 output plane per part; Stream-K requires two writable F32 tile
 slots per worker after the pack. Finish only after the product writes are
 visible. Check the device's [workgroup storage grant](../backends/wgpu.md#device-limits)
 against the record, even for 64-row tiles. For example, Q8_0 needs 23.5 KiB
-at 64×32 and 42.5 KiB at 128×32. These packed products quantize the
-activation as well. Tensor WGPU instead multiplies the original activation
-by the [reconstructed weight](clumsy-tensor.md#matmul-routes).
+at 64×32 and 42.5 KiB at 128×32. Split-K, Stream-K, alternative MMQ tiles
+and the separate contiguous F32 row pack are standalone shader options.
 
-WGSL translations of whole-K, Split-K and Stream-K products can exceed the
+WGSL translations of MMVQ, whole-K MMQ, Split-K and Stream-K products can exceed the
 [WGSL limits](../backends/spirv.md#entry-records)
 on function variables (including Q4_K and Q5_K tiles) or both function
 variables and array constructors (including IQ1_S). Check
@@ -600,7 +607,8 @@ Tensor uses the NN `flash` entries on CPU, CUDA and HIP. See
 Use the NN `cache` writers on CPU, CUDA or HIP. Supply a physical slot per
 token and independent K and V strides. Write only private slots; scaled FP8
 may also rewrite the live prefix of the page. The [Tensor caches](../tensors/paged-attention.md)
-use these entries on native backends. Only F32 and BF16 slabs have shader writers.
+use these entries on native backends. [Shader writers](#attention-and-recurrent-shader-builds)
+cover F32, BF16 and Q8_0 slabs.
 
 | Storage | Append and attention |
 | --- | --- |

@@ -1,12 +1,10 @@
 //! GGML Q8_0 pages. Each slot/head contains consecutive 32-value blocks;
-//! partial blocks are zero-padded. FA2 decodes only visible shared-memory tiles.
+//! partial blocks are zero-padded. Attention decodes only visible coordinates.
 use super::{
     KvSequence,
-    MODULE,
     PagedBatch,
     flash_attention_from,
 };
-use crate::operation::kernel::Kernel;
 use crate::{
     BF16,
     DType,
@@ -19,24 +17,18 @@ use anyhow::{
     Context,
     ensure,
 };
-use clumsy_compute::memory::{
-    Global,
-    Memory,
-};
+use clumsy_compute::memory::Global;
 use clumsy_kernels::nn::{
-    cache::{
-        Append,
-        q8::{
-            Blocks,
-            clumsy_cache_q8,
-        },
+    cache::q8::{
+        Blocks,
+        clumsy_cache_q8,
     },
     flash,
 };
 
 /// Inference-only GGML Q8_0 K/V storage, accepting BF16 model projections.
 /// Every 32 values use one F16 scale and 32 signed bytes. Decode rounds to BF16
-/// at the existing FA2 matrix-operand boundary; no dense history is allocated.
+/// at the attention operand boundary; no dense history is allocated.
 /// Page ownership/publication follows PagedKv; no training VJP is supplied.
 pub struct Q8PagedKv {
     slab: TensorMut,
@@ -296,41 +288,17 @@ impl Q8PagedKv {
         for input in [key, value] {
             self.projection(input, batch.tokens, self.heads as usize)?;
         }
-        let offsets = [2 * layer * self.region, (2 * layer + 1) * self.region];
-        let strides = [
-            std::array::from_fn(|axis| key.layout().stride(axis) as u64),
-            std::array::from_fn(|axis| value.layout().stride(axis) as u64),
-        ];
-        let tokens = u32::try_from(batch.tokens)?;
-        let width = self.heads as usize * (self.dim as usize).div_ceil(32) * 34;
-        let writes = [(0, batch.append_ranges(&offsets.map(|base| (base, width)), false)?)];
-        // SAFETY: `append_kv` matched BF16 K/V to [tokens, heads, dim]; slots are unique and below capacity
-        // (`BatchMetadata::new`), each part's region covers every slot/head block, and `write_into` rejects slab/input
-        // aliasing.
-        unsafe {
-            Kernel::new(&self.device, &MODULE, &clumsy_cache_q8::TYPED)
-                .write_ranges(&writes)
-                .write_into(
-                    &[key, value, &batch.slots],
-                    &mut [&mut self.slab],
-                    &[],
-                    &(),
-                    |input, output, _| {
-                        let cache = Global::new_mut(output[0].dense::<u8>()?);
-                        Ok(Append {
-                            input: [Global::new(input[0].dense()?), Global::new(input[1].dense()?)],
-                            cache: offsets.map(|offset| cache.offset_elements(offset)),
-                            slots: Global::new(input[2].dense()?),
-                            strides,
-                            tokens,
-                            heads: self.heads,
-                            dim: self.dim,
-                        })
-                    },
-                )
-                .await?;
-        }
-        Ok(())
+        super::append_pages(
+            &self.device,
+            &mut self.slab,
+            layer,
+            batch,
+            [key, value],
+            &clumsy_cache_q8::TYPED,
+            #[cfg(feature = "dynamic")]
+            &clumsy_kernels::nn::cache::q8::clumsy_slab_q8::TYPED,
+        )
+        .await
     }
     /// Append KV, then attend with the [attention-scale contract](crate::paged#attention-scale).
     /// Failure may leave provisional KV writes.
@@ -346,7 +314,7 @@ impl Q8PagedKv {
         self.append_kv(layer, batch, key, value).await?;
         self.attention(layer, batch, query, scale, None).await
     }
-    /// Attend directly to visible encoded pages, using the dense BF16 FA2 math.
+    /// Attend directly to visible encoded pages using BF16 attention operands.
     /// A positive window includes the current query position.
     /// `scale` follows the [attention-scale contract](crate::paged#attention-scale).
     pub async fn attention(
@@ -369,6 +337,29 @@ impl Q8PagedKv {
         let bytes = self.slab.narrow(0, layer, 1)?.reshape(&[2 * self.region])?;
         let key = bytes.narrow(0, 0, self.region)?;
         let value = bytes.narrow(0, self.region, self.region)?;
+        #[cfg(feature = "dynamic")]
+        if matches!(self.device, Device::Dynamic(_)) {
+            // Byte strides address each head; the shader decodes its channels in place.
+            let shape = [
+                (self.block_count * self.block_size) as usize,
+                self.heads as usize,
+                (self.dim as usize).div_ceil(32) * 34,
+            ];
+            let (output, _) = super::stream_attention(
+                &self.device,
+                batch,
+                query,
+                &key.reshape(&shape)?,
+                &value.reshape(&shape)?,
+                scale,
+                window,
+                false,
+                &clumsy_kernels::nn::stream::clumsy_attention_stream_q8::TYPED,
+                None,
+            )
+            .await?;
+            return Ok(output);
+        }
         let (output, _) = flash_attention_from::<BF16, Blocks>(
             &self.device,
             &[&key, &value],
