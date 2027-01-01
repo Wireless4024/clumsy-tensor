@@ -29,6 +29,14 @@ impl Reporter for RecordingReporter {
     }
 }
 
+fn is_kernel_completion(span: &SpanRecord) -> bool {
+    span.name == "gpu.completion"
+        && span
+            .properties
+            .iter()
+            .any(|(key, value)| key == "gpu.kind" && value == "kernel")
+}
+
 fn report(device: Device, backend: &str) {
     let _session = SESSION.lock().unwrap();
     let records = Arc::new(Mutex::new(Vec::new()));
@@ -142,17 +150,9 @@ fn report(device: Device, backend: &str) {
             )
         });
         assert_eq!(launches.count(), 2, "expected two host launches");
-        let kernels: Vec<_> = spans
-            .iter()
-            .filter(|span| {
-                span.properties
-                    .iter()
-                    .any(|(key, value)| key == "gpu.kind" && value == "kernel")
-            })
-            .collect();
+        let kernels: Vec<_> = spans.iter().filter(|span| is_kernel_completion(span)).collect();
         assert_eq!(kernels.len(), 2, "each submitted kernel needs one completion record");
         for kernel in kernels {
-            assert_eq!(kernel.name, "gpu.completion");
             let submission = spans.iter().find(|s| s.span_id == kernel.parent_id).unwrap();
             assert!(
                 kernel
@@ -405,13 +405,7 @@ fn prepared_timing_suppresses_gpu_events(device: Device) {
     let records = records.lock().unwrap();
     let kernels = records
         .iter()
-        .filter(|span| {
-            span.trace_id == context.trace_id
-                && span
-                    .properties
-                    .iter()
-                    .any(|(key, value)| key == "gpu.kind" && value == "kernel")
-        })
+        .filter(|span| span.trace_id == context.trace_id && is_kernel_completion(span))
         .count();
     assert_eq!(kernels, 1, "only the ordinary run should contribute GPU timing");
 }
