@@ -889,11 +889,12 @@ fn delta_conv_gates_and_qkv_match_the_host_kernels() {
                     a: Global::new(a),
                     b: Global::new(b),
                     dt_bias: Global::new(bias),
-                    rate: Global::new(rate),
+                    decay: Global::new(rate),
                     g: Global::new_mut(g),
                     beta: Global::new_mut(beta),
                     tokens: tokens as u32,
                     heads: heads as u32,
+                    log_decay: 0,
                     sigmoid: Sigmoid::default(),
                 }
             };

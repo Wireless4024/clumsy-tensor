@@ -1849,21 +1849,8 @@ impl Delta {
     }
     async fn gates(&self, a: &Tensor, b: &Tensor) -> Result<(Tensor, Tensor)> {
         let decay = self.decay.acquire().await?;
-        let rate = if self.log_decay {
-            decay
-                .to_dtype(DType::BF16)
-                .await?
-                .to_dtype(DType::F32)
-                .await?
-                .exp()
-                .await?
-                .neg()
-                .await?
-        } else {
-            decay.to_dtype(DType::F32).await?
-        };
         let dt_bias = self.dt_bias.acquire().await?;
-        let gates = gated_delta::gates(a, b, &dt_bias, &rate).await;
+        let gates = gated_delta::gates(a, b, &dt_bias, &decay, self.log_decay).await;
         dt_bias.finish().await?;
         decay.finish().await?;
         gates

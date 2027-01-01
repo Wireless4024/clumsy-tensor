@@ -394,12 +394,21 @@ async fn check_delta_gates(device: &Device) -> Result<()> {
             .where_cond(&x, &x.exp().await?.log1p().await?)
             .await?;
         let g = rate.mul(&softplus).await?;
-        for dt_bias in [&bias, &rounded] {
-            let (actual_g, actual_beta) = delta::gates(&a, &b, dt_bias, &rate).await?;
+        let log = rate.to_dtype(DType::BF16).await?;
+        let signed = log.to_dtype(DType::F32).await?.exp().await?.neg().await?;
+        let log_g = signed.mul(&softplus).await?;
+        for (dt_bias, decay, log_decay, expected) in [
+            (&bias, &rate, false, &g),
+            (&rounded, &rate, false, &g),
+            (&bias, &rate, true, &log_g),
+            (&rounded, &rate, true, &log_g),
+            (&rounded, &log, true, &log_g),
+        ] {
+            let (actual_g, actual_beta) = delta::gates(&a, &b, dt_bias, decay, log_decay).await?;
             for t in [&actual_g, &actual_beta] {
                 assert!(t.layout().is_contiguous());
             }
-            exact(&actual_g, &g, device).await?;
+            exact(&actual_g, expected, device).await?;
             exact(&actual_beta, &beta, device).await?;
         }
     }
@@ -413,15 +422,15 @@ async fn cpu_delta_gates_match_eager() -> Result<()> {
     let w = Tensor::from_slice(&[1f32; 2], &[2])?;
     let b = x.with_grad()?;
     let rate = w.with_grad()?;
-    let (g, beta) = delta::gates(&x, &b, &w, &rate).await?;
+    let (g, beta) = delta::gates(&x, &b, &w, &rate, true).await?;
     assert!(backward(&g, None, BackwardMode::Detached).await?.get(&rate)?.is_some());
     assert!(backward(&beta, None, BackwardMode::Detached).await?.get(&b)?.is_some());
-    let (_, strided) = delta::gates(&x, &x.transpose(0, 1)?, &w, &w).await?;
+    let (_, strided) = delta::gates(&x, &x.transpose(0, 1)?, &w, &w, false).await?;
     assert_eq!(to_le_bytes(&strided).await?, to_le_bytes(&beta).await?);
-    assert!(delta::gates(&x, &x, &w.narrow(0, 0, 1)?, &w).await.is_err());
+    assert!(delta::gates(&x, &x, &w.narrow(0, 0, 1)?, &w, false).await.is_err());
     let captured = clumsy_tensor::capture::with_capture(async {
         clumsy_tensor::capture::input("a", &x)?;
-        delta::gates(&x, &x, &w, &w).await
+        delta::gates(&x, &x, &w, &w, false).await
     })
     .await;
     assert!(captured.is_err(), "gate selection rejects capture");
@@ -549,7 +558,7 @@ async fn shader_delta_projections() -> Result<()> {
         let b = x.narrow(0, 164, 162)?.reshape(&[27, 6])?;
         let bias = Tensor::from_slice_on(&[0.11f32, -0.17, 0., 19., 20., 100.], &[6], &owner).await?;
         let rate = Tensor::from_slice_on(&[-1f32, -2., -0.5, -0.25, -4., -8.], &[6], &owner).await?;
-        delta::gates(&a, &b, &bias.to_dtype(dtype).await?, &rate).await
+        delta::gates(&a, &b, &bias.to_dtype(dtype).await?, &rate, false).await
     };
     let (g, beta) = gates(&gpu, clumsy_tensor::DType::F32).await?;
     let (compact_g, compact_beta) = gates(&gpu, clumsy_tensor::DType::BF16).await?;

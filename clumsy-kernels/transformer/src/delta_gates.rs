@@ -13,6 +13,7 @@ use clumsy_compute::{
     ops::{
         Exp,
         Log1p,
+        Neg,
         Sigmoid,
         UnaryOp,
     },
@@ -24,11 +25,13 @@ pub struct DeltaGatesArgs<B> {
     pub a: Global<BF16>,
     pub b: Global<BF16>,
     pub dt_bias: Global<B>,
-    pub rate: Global<f32>,
+    pub decay: Global<f32>,
     pub g: Global<f32, ReadWrite>,
     pub beta: Global<BF16, ReadWrite>,
     pub tokens: u32,
     pub heads: u32,
+    /// Nonzero for a log-decay weight; zero for an already signed F32 rate.
+    pub log_decay: u32,
     pub sigmoid: Sigmoid,
 }
 
@@ -46,11 +49,11 @@ fn plan<B>(
     clumsy_compute::launch::LaunchPlan::linear(admit(args)?, 128, 8, context)
 }
 
-/// Compute both gates from the projections and per-head bias and signed rate.
+/// Compute both gates from the projections and per-head bias and decay.
 ///
 /// # Safety
 /// `a`, `b`, `g` and `beta` cover contiguous `[tokens, heads]` and `dt_bias`
-/// and `rate` cover `[heads]`. Inputs are initialized and the two outputs are
+/// and `decay` cover `[heads]`. Inputs are initialized and the two outputs are
 /// exclusively writable and disjoint from each other and the inputs. Extents
 /// fit `usize`. Launch a one-dimensional grid.
 #[clumsy_compute::kernel(launch=plan, admit=admit, shader_workgroup=[128,1,1])]
@@ -76,11 +79,17 @@ unsafe fn gates<B: MemoryValue + CastImpl<BF16>>(args: DeltaGatesArgs<B>) {
     let mut i = execution::global_id_x();
     while i < args.tokens as usize * heads {
         let head = i % heads;
-        // Only the bias rounds through BF16; the signed rate stays in F32.
+        let decay = args.decay.get(head);
+        // Only log weights round through BF16. A signed rate is already final.
+        let rate = if args.log_decay != 0 {
+            Neg.scalar(Exp.scalar(BF16::from_f32(decay).to_f32()))
+        } else {
+            decay
+        };
         let bias = args.dt_bias.get(head).conv::<BF16>().to_f32();
         let x = args.a.get(i).to_f32() + bias;
         let softplus = if x > 20.0 { x } else { Log1p.scalar(Exp.scalar(x)) };
-        args.g.set(i, args.rate.get(head) * softplus);
+        args.g.set(i, rate * softplus);
         args.beta.set(i, args.sigmoid.scalar(args.b.get(i)));
         i += execution::global_size_x();
     }
