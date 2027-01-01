@@ -163,7 +163,7 @@ unsafe impl Backend for Wgpu {
     async fn allocate(device: Rc<Self::Device>, spec: BufferSpec) -> Result<Self::Buffer> {
         #[cfg(feature = "fastrace")]
         let _span = clumsy_kernels::profiling::fastrace::Span::enter_with_local_parent("wgpu.allocate");
-        device.allocate(spec).await
+        device.allocate_uninitialized(spec).await
     }
     fn buffer_spec(buffer: &Self::Buffer) -> BufferSpec {
         buffer.spec

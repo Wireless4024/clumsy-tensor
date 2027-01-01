@@ -672,6 +672,11 @@ of the earlier commands can reference a new buffer. This avoids waiting for
 unrelated work when supplying shape and stride tables. A batch stages at most
 4 KiB of fresh uploads in total. Other uploads still submit and wait.
 
+On Vulkan devices with SPIR-V passthrough, each queue can keep up to 32 MiB
+of idle storage for reuse by same-size allocations across submission batches.
+Synchronizing the device releases these idle buffers. Budget separately for
+live tensors, work in flight and memory reserved by the allocator.
+
 Readback and synchronization return owned local futures. Native futures poll WGPU without
 blocking on the execution thread and cooperatively reschedule while pending. Tensor
 continues to hold its normal Storage guards while awaiting transfers; prepared

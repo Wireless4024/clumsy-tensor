@@ -25,7 +25,10 @@ use std::{
         RefCell,
     },
     io,
-    rc::Rc,
+    rc::{
+        Rc,
+        Weak,
+    },
     sync::{
         Arc,
         Mutex,
@@ -114,6 +117,7 @@ impl Pending {
 
 struct Completion {
     pending: RefCell<Option<Pending>>,
+    idle: RefCell<IdleStorage>,
     staged_bytes: Cell<usize>,
     #[cfg(feature = "fastrace")]
     trace: trace::Trace,
@@ -148,6 +152,9 @@ impl Completion {
     }
 
     fn flush(&self) {
+        // Full encoders submit without a wait. A completion boundary ends the
+        // chain, so idle storage need not outlive it, even on cancellation.
+        self.idle.take();
         if self.has_pending() {
             self.submit([]);
         }
@@ -238,6 +245,41 @@ pub(crate) struct Buffer {
     pub raw: wgpu::Buffer,
     pub spec: BufferSpec,
     pub padded: u64,
+    recycle: Weak<Completion>,
+}
+
+// Cover a layer's overlapping temporaries (about 31 MiB idle at peak in
+// BF16 prefill) without retaining every size in a long, unsynchronized chain.
+const MAX_IDLE_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Default)]
+struct IdleStorage {
+    buffers: Vec<wgpu::Buffer>,
+    bytes: usize,
+}
+
+impl IdleStorage {
+    fn take(&mut self, bytes: usize) -> Option<wgpu::Buffer> {
+        let index = self.buffers.iter().rposition(|b| b.size() == bytes as u64)?;
+        self.bytes -= bytes;
+        Some(self.buffers.swap_remove(index))
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        // Prepared SDK dispatches and transfers hold the logical Buffer. Only
+        // encoded commands can still use its backing now, and later commands
+        // on this same queue are ordered after them, even within one pass.
+        let Some(owner) = self.recycle.upgrade() else { return };
+        if owner.pending.borrow().is_some() {
+            let mut idle = owner.idle.borrow_mut();
+            if self.spec.bytes() <= MAX_IDLE_BYTES - idle.bytes {
+                idle.bytes += self.spec.bytes();
+                idle.buffers.push(self.raw.clone());
+            }
+        }
+    }
 }
 
 /// Every storage buffer is bound as a whole, including its private word padding.
@@ -274,6 +316,7 @@ impl Device {
         });
         let completion = Rc::new(Completion {
             pending: RefCell::new(None),
+            idle: RefCell::default(),
             staged_bytes: Cell::new(0),
             #[cfg(feature = "fastrace")]
             trace: trace::Trace::new(_ordinal),
@@ -407,13 +450,42 @@ impl Device {
         Ok(value)
     }
 
-    pub(crate) async fn allocate(&self, spec: BufferSpec) -> Result<Buffer> {
+    /// Internal buffers, including the subgroup probe, start zeroed.
+    pub(crate) fn allocate(&self, spec: BufferSpec) -> impl Future<Output = Result<Buffer>> {
+        self.storage(spec, false)
+    }
+
+    /// SDK allocations are uninitialized. Keep padded tails zeroed and always
+    /// give stage_fresh new backing: its queue writes precede encoded readers.
+    pub(crate) fn allocate_uninitialized(&self, spec: BufferSpec) -> impl Future<Output = Result<Buffer>> {
+        let bytes = spec.bytes();
+        let reuse =
+            self.passthrough && bytes % 4 == 0 && bytes > crate::dispatch::MAX_PACKET && bytes <= MAX_IDLE_BYTES;
+        self.storage(spec, reuse)
+    }
+
+    async fn storage(&self, spec: BufferSpec, reuse: bool) -> Result<Buffer> {
         let limits = self.raw.limits();
         ensure!(
             spec.alignment() <= limits.min_storage_buffer_offset_alignment as usize,
             "WGPU allocation alignment exceeds the portable storage-buffer guarantee"
         );
         let padded = storage_size(spec.bytes(), &limits)?;
+        let recycle = if reuse {
+            let recycle = Rc::downgrade(&self.completion);
+            if let Some(raw) = self.completion.idle.borrow_mut().take(spec.bytes()) {
+                self.check_error()?;
+                return Ok(Buffer {
+                    raw,
+                    spec,
+                    padded,
+                    recycle,
+                });
+            }
+            recycle
+        } else {
+            Weak::new()
+        };
         let raw = self
             .checked(|| {
                 self.raw.create_buffer(&wgpu::BufferDescriptor {
@@ -424,9 +496,12 @@ impl Device {
                 })
             })
             .await?;
-        // WebGPU zero-initializes the physical allocation, including the private
-        // padded tail required by packed masked stores. Logical extent stays exact.
-        Ok(Buffer { raw, spec, padded })
+        Ok(Buffer {
+            raw,
+            spec,
+            padded,
+            recycle,
+        })
     }
 
     pub(crate) fn module(&self, name: &'static str, shaders: &'static Shaders) -> Result<Loaded> {
@@ -1239,6 +1314,53 @@ pub(crate) mod tests {
             })?;
         }
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a reserved hardware adapter"]
+    fn native_reuse_orders_old_readers_before_new_writers() -> Result<()> {
+        use clumsy_kernels::backend::Backend as _;
+
+        let mut device = Device::open(&selected("")?)?;
+        // Keep the first reader pending, submit with the next writer.
+        device.dispatches_per_submission = 2;
+        let device = Rc::new(device);
+        clumsy_runtime::block_on_bare(async {
+            let staged = crate::dispatch::MAX_PACKET;
+            for len in [staged, staged + 4] {
+                let spec = BufferSpec::new(Format::Dense(DType::U8), len, 1)?;
+                let input = Rc::new(crate::Wgpu::allocate(device.clone(), spec).await?);
+                let saved = Rc::new(device.allocate(spec).await?);
+                let zero = device.allocate(spec).await?;
+                let result = Rc::new(device.allocate(spec).await?);
+                // SAFETY: private input, initialized before any readers.
+                unsafe { transfer::write(device.clone(), input.clone(), 0, vec![0x5a; len]).await? };
+                transfer::byte_copy(&device, &input.raw, &saved.raw, len, 0, 0)
+                    .await?
+                    .run(&device)?;
+                let previous = input.raw.clone();
+                drop(input);
+
+                let next = crate::Wgpu::allocate(device.clone(), spec).await?;
+                let reuse = device.passthrough && len > staged;
+                assert_eq!(next.raw == previous, reuse);
+                transfer::byte_copy(&device, &zero.raw, &next.raw, len, 0, 0)
+                    .await?
+                    .run(&device)?;
+                transfer::byte_copy(&device, &next.raw, &result.raw, len, 0, 0)
+                    .await?
+                    .run(&device)?;
+                drop(next);
+                assert_eq!(device.completion.idle.borrow().bytes, if reuse { len } else { 0 });
+                // SAFETY: both copies fully initialize private outputs on this queue.
+                unsafe {
+                    assert_eq!(transfer::read(device.clone(), saved, 0..len).await?, vec![0x5a; len]);
+                    assert_eq!(transfer::read(device.clone(), result, 0..len).await?, vec![0; len]);
+                }
+                assert!(device.completion.idle.borrow().buffers.is_empty());
+            }
+            Ok(())
+        })
     }
 
     #[test]
