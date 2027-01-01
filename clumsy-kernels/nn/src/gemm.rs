@@ -91,7 +91,13 @@ type SmallAlu = Registers<Fma<f32, 2, 16, 2>, 4, 1>;
 const WORKGROUP_SIZE: usize = 128;
 // Wide tiles keep 128 FP32 accumulators live before operands. These
 // register shares leave room for 256 lanes on SM89 and gfx1201 wave32.
-#[cfg(any(clumsy_cuda, clumsy_gfx12_wave32_wmma))]
+#[cfg(any(
+    clumsy_cuda_cap = "mma_m16n8k16_bf16_f32",
+    clumsy_cuda_cap = "mma_m16n8k16_f16_f32",
+    clumsy_cuda_cap = "mma_m16n8k32_fp8_f32",
+    clumsy_cuda_cap = "mma_m16n8k32_fp8_f16",
+    clumsy_gfx12_wave32_wmma
+))]
 const WIDE_REGISTERS: usize = if cfg!(clumsy_hip) { 768 } else { 256 };
 #[cfg(clumsy_host)]
 const MIN_TILES: u64 = 64;
