@@ -312,6 +312,7 @@ Tensor decodes supported FP8 weights on WGPU before dense multiplication.
 | `clumsy_gemm_bf16_f32_16x16` | BF16 inputs, F32 accumulation and output. One group per 16×16 tile, 2 KiB per group. Requires [16×16×16 subgroup cooperative matrices](../backends/spirv.md#bf16-cooperative-matrices). No portable record. | 64 |
 | `clumsy_gemm_shader_{bf16,f16,e4m3fn,e5m2}` | Matching inputs and output, F32 sums. One group per 32×32 tile. | 128 |
 | `clumsy_gemm_shader_bf16_coop` | BF16 inputs and output, F32 sums. One group per 16×16 tile, same cooperative requirement as the F32-output entry. Writes pairs of BF16 values; the output must be word aligned with an even column count. | 64 |
+| `clumsy_gemv_shader_bf16` | One unbatched BF16 row times dense transposed weights `[N,K]`. Word-aligned inputs and output, even N and K, K ≥ 128. One logical subgroup per output pair, F32 lane sums and tree, one BF16 pair store. | 32 |
 | Unit-lower solve | Dense F32, implicit diagonal. Reserve 16 KiB per workgroup. Shader admission counts one group per eight RHS columns per batch through 256 rows, then one invocation per column per batch. | 256 |
 
 ## Optimizer shader builds

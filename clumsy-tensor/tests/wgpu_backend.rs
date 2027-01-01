@@ -3733,6 +3733,7 @@ async fn wgpu_bf16_products_run_the_nn_family_entry() -> Result<()> {
         (3, 5, 7),
         (129, 257, 64),
         (1, 9, 1028),
+        (1, 10, 1026), // five paired outputs, one last K word in lane zero
         (4, 6, 0),
     ] {
         let a: Vec<BF16> = (0..m * k).map(|at| value(at * 3 + 1)).collect();

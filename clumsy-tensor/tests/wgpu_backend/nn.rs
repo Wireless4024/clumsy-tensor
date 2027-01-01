@@ -97,6 +97,7 @@ fn inventory() -> Result<()> {
         (gemm::clumsy_gemm_f32_64x64::TYPED.name(), "matmul and GEMM"),
         (gemm::clumsy_gemm_shader_bf16::TYPED.name(), "matmul and GEMM"),
         (gemm::clumsy_gemm_shader_bf16_coop::TYPED.name(), "matmul and GEMM"),
+        (gemm::clumsy_gemv_shader_bf16::TYPED.name(), "matmul and GEMM"),
         (gemm::clumsy_gemm_shader_f16::TYPED.name(), "matmul and GEMM"),
         (gemm::clumsy_gemm_shader_e4m3fn::TYPED.name(), "matmul and GEMM"),
         (gemm::clumsy_gemm_shader_e5m2::TYPED.name(), "matmul and GEMM"),

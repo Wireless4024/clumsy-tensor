@@ -12,6 +12,7 @@ use clumsy_compute::{
 };
 use clumsy_kernels_nn::gemm::{
     GemmArgs,
+    clumsy_gemv_shader_bf16,
     select_bf16,
     select_bf16_f32,
     select_f8e4m3fn,
@@ -32,6 +33,9 @@ mod fixture;
 mod scaled;
 #[path = "support/weight.rs"]
 mod weight;
+
+#[repr(C, align(16))]
+struct Aligned<T>(T);
 
 #[test]
 fn weight_only_fp8() {
@@ -268,8 +272,6 @@ fn full_tile_with_adjacent_fragment_cells_accepts_either_output_alignment() {
     // The emulated MMA owns a column, not a row. Give each CPU lane a
     // horizontal pair, as in the CUDA fragment, and multiply by the identity.
     type Pair = Registers<Fma<BF16, 8, 4, 2>, 1, 1>;
-    #[repr(C, align(16))]
-    struct Aligned<T>(T);
     let lhs: Aligned<[BF16; 64]> = Aligned(core::array::from_fn(|i| {
         BF16::from_f32(if i % 9 == 0 { 1.0 } else { 0.0 })
     }));
@@ -416,6 +418,66 @@ fn epilogue_receives_the_group_then_each_complete_fragment_before_store() {
         assert_eq!(output[col], f64::from(Silu::default().scalar(x)));
     }
     assert_eq!(output[65], 99.0);
+}
+
+#[test]
+fn shader_vector_covers_partial_strips_and_only_writes_paired_columns() {
+    const K: usize = 130;
+    const N: usize = 6;
+    let value = |i: usize| BF16::from_f32(((i * 7 % 29) as f32 - 14.0) / 16.0);
+    let lhs = Aligned(core::array::from_fn::<_, K, _>(value));
+    let rhs = Aligned(core::array::from_fn::<_, { N * K }, _>(|i| value(3 * i + 1)));
+    let guard = BF16::from_f32(999.0);
+    let mut out = Aligned([guard; N + 4]);
+    let args = GemmArgs {
+        lhs: Global::from(&lhs.0),
+        rhs: Global::from(&rhs.0),
+        output: Global::new_mut(out.0.as_mut_ptr().wrapping_add(2)),
+        axes: Global::new(core::ptr::null()),
+        len: N as u64,
+        m: 1,
+        n: N as u32,
+        k: K as u32,
+        batch_rank: 0,
+        lhs_strides: [0, 1],
+        rhs_strides: [1, K as u32],
+    };
+    let entry = clumsy_gemv_shader_bf16::TYPED;
+    let admit = entry.admission().unwrap();
+    assert_eq!(admit(&args), Ok(3 * 32));
+    // SAFETY: aligned dense inputs and an exclusive N-element row inside the guards.
+    unsafe { entry.dispatch(args) };
+    for (col, row) in rhs.0.as_chunks::<K>().0.iter().enumerate() {
+        // All dyadic products sum exactly in F32, independently of the reduction tree.
+        let sum = lhs.0.iter().zip(row).map(|(a, b)| a.to_f32() * b.to_f32()).sum();
+        assert_eq!(out.0[2 + col], BF16::from_f32(sum));
+    }
+    assert_eq!(&out.0[..2], &[guard; 2]);
+    assert_eq!(&out.0[2 + N..], &[guard; 2]);
+
+    let output = Global::new_mut(out.0.as_mut_ptr().wrapping_add(1));
+    let rhs = Global::new(rhs.0.as_ptr().wrapping_add(1));
+    let k = args.k - 1;
+    for view in [
+        GemmArgs { output, ..args },
+        GemmArgs { rhs, ..args },
+        GemmArgs {
+            rhs_strides: [N as u32, 1],
+            ..args
+        },
+        GemmArgs {
+            n: args.n - 1,
+            len: args.len - 1,
+            ..args
+        },
+        GemmArgs {
+            k,
+            rhs_strides: [1, k],
+            ..args
+        },
+    ] {
+        assert!(admit(&view).is_err());
+    }
 }
 
 #[test]

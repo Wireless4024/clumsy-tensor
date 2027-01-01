@@ -698,7 +698,9 @@ WGPU reads batch sizes and strides from a separate buffer, so alternating
 broadcasts do not need to fit an inline axis list. Under `Fast`, BF16
 products with an even output width and word-aligned output can use
 [Vulkan cooperative matrices](../backends/spirv.md#bf16-cooperative-matrices)
-instead of the portable product. Accumulation order can differ.
+instead of the portable product. For one unbatched row against dense transposed
+weights, that route prefers [paired GEMV](clumsy-kernels.md#additional-nn-matrix-shader-builds)
+when the packet and device admit it. Either optimization can change summation order.
 WGPU records dense products when the required casts, transposed
 products and batch reductions fit the device. Gradients default to F32.
 An explicit BF16 gradient rounds **after** the F32 product and batch reduction.

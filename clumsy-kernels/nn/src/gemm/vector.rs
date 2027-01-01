@@ -30,6 +30,9 @@ use clumsy_compute::{
 };
 
 const LANES: usize = 32;
+// Amortize the reduction over at least four terms per lane.
+#[cfg(clumsy_host)]
+pub(super) const MIN_K: u32 = 4 * LANES as u32;
 // Limit the strip to 16 bytes. Two F64 columns leave twice as many
 // independent lane groups to stream a row-major matrix as four columns.
 const fn strip<T>() -> usize {
@@ -110,9 +113,7 @@ pub(super) fn units(gpu: Option<&super::Gpu>) -> u64 {
 pub(super) fn candidate<T, D>(args: &GemmArgs<T, T, D>) -> Option<Layout> {
     use clumsy_compute::ops::NumericalPolicy;
 
-    // A single vector needs at least four terms per lane to amortize the
-    // reduction. Only Fast permits the change in summation order.
-    (matches!(NumericalPolicy::default(), NumericalPolicy::Fast) && args.k >= 128 && args.len != 0)
+    (matches!(NumericalPolicy::default(), NumericalPolicy::Fast) && args.k >= MIN_K && args.len != 0)
         .then(|| Layout::new(args))
 }
 
