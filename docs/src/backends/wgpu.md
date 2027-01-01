@@ -654,7 +654,7 @@ preempt these cold operations.
 
 Native devices preserve order across prepared dispatches and normally submit
 up to four together. On Vulkan 1.2+, NVIDIA's proprietary driver and RADV batch
-up to 16. On SPIR-V devices, ordinary dispatches in a batch share a compute
+up to 32. On SPIR-V devices, ordinary dispatches in a batch share a compute
 pass. Each dispatch sampled by the tracer gets its own pass so its timestamps
 measure only that kernel. A readback, overwrite, explicit timing, synchronization
 or teardown submits earlier work first. Use

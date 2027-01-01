@@ -218,7 +218,7 @@ fn dispatches_per_submission(adapter: &wgpu::Adapter) -> usize {
     properties(adapter, VULKAN_1_2, &mut driver);
     match driver.driver_id {
         // Amortize pass and submission overhead on long chains of small kernels.
-        vk::DriverId::NVIDIA_PROPRIETARY | vk::DriverId::MESA_RADV => 16,
+        vk::DriverId::NVIDIA_PROPRIETARY | vk::DriverId::MESA_RADV => 32,
         // Includes non-Vulkan adapters, for which the driver ID stays unset.
         _ => 4,
     }
