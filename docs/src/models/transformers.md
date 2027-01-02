@@ -216,7 +216,9 @@ owner outside Auto as well.
 
 For resident Qwen3.5-0.8B BF16 text generation on Vulkan, use the
 [WGPU example and cached-state check](../backends/wgpu.md#qwen35-text-inference).
-Select individual weights and BF16 KV. Under `Fast`, WGPU can use the untracked
+Select individual weights. The example uses BF16 KV; applications with `ggml`
+can also select [Q8_0 KV](../features/clumsy-tensor.md#paged-attention) for inference.
+Under `Fast`, WGPU can use the untracked
 DeltaNet forward kernels below. It does not use paired-slot replay or fused
 gradients.
 
@@ -255,9 +257,10 @@ key head individually; GGML repeats the whole sequence of heads. Value
 heads stay in file order.
 
 On those same backends, `gated_delta::gates` can prepare both recurrent
-gates from untracked BF16 projections and F32 per-head parameters. The bias
-rounds through BF16; the signed rate stays in F32. Other inputs use the
-ordinary sigmoid and thresholded softplus operations.
+gates from untracked BF16 projections, a BF16 or F32 per-head bias and a decay
+parameter. HF rounds `A_log` through BF16 before computing `-exp(A_log)` in F32.
+GGML supplies the signed rate directly. The bias rounds through BF16 in both
+cases. Other inputs use the ordinary sigmoid and thresholded softplus operations.
 
 For 128-wide BF16 DeltaNet output heads with F32 weights, `gated_delta::gated_norm` can
 combine RMS normalization, scaling and the SiLU gate in one operation.

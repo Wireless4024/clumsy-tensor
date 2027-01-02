@@ -60,6 +60,13 @@ async fn projection(
     dim: usize,
     device: &Device,
 ) -> Result<Tensor> {
+    // Pair gapped K with contiguous V. D256 also exercises contiguous Q and four-channel V strips.
+    if part == 1 || (part == 2 && dim == 256) {
+        let values = (start..start + count)
+            .flat_map(|p| (0..heads).flat_map(move |h| (0..dim).map(move |d| sample(part, p, h, d))))
+            .collect::<Vec<_>>();
+        return Tensor::from_slice_on(&values, &[count, heads, dim], device).await;
+    }
     let values = (start..start + count)
         .flat_map(|p| {
             (0..heads).flat_map(move |h| (0..dim).flat_map(move |d| [sample(part, p, h, d), BF16::from_f32(991.)]))
@@ -128,9 +135,9 @@ async fn packed_history_survives_cache_destruction_without_requantization() -> R
 async fn q8_pages_match_codec_and_decoded_attention() -> Result<()> {
     let device = Device::from_env()?;
     let blocks = (0..20).map(|p| (p * 7) % 20).collect::<Vec<u32>>();
-    // A partial codec block and the model's D128 width; permuted pages, strided
+    // A partial codec block and the models' D128 and D256 widths; permuted pages, strided
     // projections, GQA, untouched layers, prefill, decode and a sliding window.
-    for dim in [13, 128] {
+    for dim in [13, 128, 256] {
         let mut cache = Q8PagedKv::new(2, 20, 7, 2, dim, &device).await?;
         let mut dense = Bf16PagedKv::new(2, 20, 7, 2, dim, &device).await?;
         let row_bytes = dim.div_ceil(32) * 34;
@@ -184,11 +191,9 @@ async fn q8_pages_match_codec_and_decoded_attention() -> Result<()> {
             cache.append_kv(1, &batch, &key, &value).await?;
             dense.append_kv(1, &batch, &decoded[0], &decoded[1]).await?;
             let scale = 1. / (dim as f32).sqrt();
-            let actual = cache
-                .attention(1, &batch, &query, scale, window)
-                .await?
-                .to_device(&Device::Cpu)
-                .await?;
+            let actual = cache.attention(1, &batch, &query, scale, window).await?;
+            assert!(actual.device().same_device(&device.as_ref()));
+            let actual = actual.to_device(&Device::Cpu).await?;
             let expected = dense
                 .attention(1, &batch, &query, scale, window)
                 .await?

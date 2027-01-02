@@ -85,8 +85,8 @@ impl Int64Policy {
 
     fn preferred(self) -> &'static str {
         match self {
-            Self::Software => "float16;subgroup;float64",
-            Self::Native => "float16;int64;subgroup;float64",
+            Self::Software => "float16;subgroup;float64;dot4",
+            Self::Native => "float16;int64;subgroup;float64;dot4",
         }
     }
 }
@@ -1066,9 +1066,8 @@ fn encode_matrix(bytes: &[u8]) -> Result<Vec<u8>> {
             (5, [id, ..]) => {
                 let name = bytes[(at + 2) * 4..end * 4].split(|&b| b == 0).next().unwrap();
                 let opcode = match name {
-                    b"__clumsy_matrix_load_shared_a"
-                    | b"__clumsy_matrix_load_shared_b"
-                    | b"__clumsy_matrix_load_shared_c" => Some(4457),
+                    b"__clumsy_matrix_splat" => Some(80), // OpCompositeConstruct
+                    b"__clumsy_matrix_load_shared_a" | b"__clumsy_matrix_load_shared_b" => Some(4457),
                     b"__clumsy_matrix_store" => Some(4458),
                     b"__clumsy_matrix_multiply_add" => Some(4459),
                     _ => None,
@@ -1089,8 +1088,9 @@ fn encode_matrix(bytes: &[u8]) -> Result<Vec<u8>> {
                     ensure!(args.len() == 4, "invalid matrix store");
                     out.push((5 << 16) | opcode);
                 } else {
-                    ensure!(args.len() == 3, "invalid matrix instruction operands");
-                    out.extend([(6 << 16) | opcode, *ty, *result]);
+                    let count = if opcode == 80 { 1 } else { 3 };
+                    ensure!(args.len() == count, "invalid matrix instruction operands");
+                    out.extend([((3 + count as u32) << 16) | opcode, *ty, *result]);
                 }
                 out.extend_from_slice(args);
             }
@@ -2909,7 +2909,10 @@ impl Family<'_> {
         capture(
             llvm.command("llc")
                 .args(["-O0", "-filetype=obj"])
-                .arg("--spirv-ext=+SPV_KHR_vulkan_memory_model,+SPV_KHR_bfloat16,+SPV_KHR_cooperative_matrix")
+                .arg(concat!(
+                    "--spirv-ext=+SPV_KHR_vulkan_memory_model,+SPV_KHR_bfloat16,",
+                    "+SPV_KHR_cooperative_matrix,+SPV_KHR_integer_dot_product"
+                ))
                 .arg(format!("-mtriple={SHADER}"))
                 .arg(&lowered)
                 .arg("-o")
@@ -3073,7 +3076,7 @@ mod tests {
         ] {
             let policy = Cli::try_parse_from(arguments).unwrap().build.int64;
             assert_eq!(policy, expected);
-            for capability in ["float16", "float64", "subgroup"] {
+            for capability in ["float16", "float64", "subgroup", "dot4"] {
                 assert!(policy.preferred().split(';').any(|name| name == capability));
             }
             assert_eq!(

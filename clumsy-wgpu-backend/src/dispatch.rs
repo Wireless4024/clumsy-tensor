@@ -16,6 +16,8 @@ use anyhow::{
     Result,
     ensure,
 };
+#[cfg(feature = "fastrace")]
+use clumsy_kernels::profiling::fastrace::local::LocalSpan;
 use clumsy_kernels::{
     TuningPolicy,
     backend::{
@@ -35,7 +37,10 @@ use wgpu::util::DeviceExt as _;
 /// donor's `isize` limit (see `clumsy_compute::shader_arg`).
 const MAX_EXTENT: usize = i32::MAX as usize;
 /// Packets are small `repr(C)` structs; this bounds a kernel launch's upload.
-const MAX_PACKET: usize = 4096;
+pub(crate) const MAX_PACKET: usize = 4096;
+// BF16 prefill and ten decode steps used at most 100 + 115 distinct packets.
+// Bound retained keys and buffer contents to 1 MiB each even as positions change.
+const MAX_CACHED_PACKETS: usize = 256;
 
 pub(crate) struct Dispatch {
     pipeline: Rc<Pipeline>,
@@ -82,7 +87,12 @@ pub(crate) async unsafe fn prepare(
     };
     let module = module.context("a WGPU kernel launch requires its loaded module")?;
     let pipeline = module.entry(device, call.entry).await?;
-    let (selected, packet) = kernel(resources, call)?;
+    #[cfg(feature = "fastrace")]
+    let validate = LocalSpan::enter_with_local_parent("wgpu.validate");
+    let packet = kernel_packet(resources, call)?;
+    // Rebasing checked every resource index. Use the packet's binding order
+    // directly for both access checks and the final bind group.
+    let selected = call.views.iter().map(|view| &resources[view.resource]);
     let work_items = call.work_items;
     ensure!(
         selected.len() == pipeline.writable.len(),
@@ -91,13 +101,13 @@ pub(crate) async unsafe fn prepare(
         pipeline.writable.len(),
         selected.len()
     );
-    for (index, (resource, &writable)) in selected.iter().zip(&pipeline.writable).enumerate() {
+    for (index, (resource, &writable)) in selected.clone().zip(&pipeline.writable).enumerate() {
         if writable {
             ensure!(resource.access.writes(), "WGPU view {index} requires write access");
             // WebGPU forbids one buffer in a writable and another binding of a dispatch.
             ensure!(
                 selected
-                    .iter()
+                    .clone()
                     .enumerate()
                     .all(|(other, peer)| other == index || !peer.allocation.same(&resource.allocation)),
                 "WGPU writable view {index} shares its root allocation with another view"
@@ -110,8 +120,10 @@ pub(crate) async unsafe fn prepare(
             );
         }
     }
-    let buffers: Vec<_> = selected.iter().map(|resource| &resource.buffer.raw).collect();
-    let mut dispatch = Dispatch::new(device, pipeline, &buffers, &packet, work_items).await?;
+    #[cfg(feature = "fastrace")]
+    drop(validate);
+    let buffers = selected.map(|resource| &resource.buffer.raw);
+    let mut dispatch = Dispatch::new(device, pipeline, buffers, &packet, work_items).await?;
     if let TuningPolicy::Enabled(level) = options.tuning {
         // SAFETY: the same grants cover every trial; the recipe admits only complete overwrites.
         unsafe { tuning::select(device, call, module, &mut dispatch, packet, level)? };
@@ -138,20 +150,15 @@ fn checked_origin(offset: usize, available: usize, relative: usize, bytes: usize
     Ok(origin)
 }
 
-/// A kernel launch's views in binding order, and its packet with each view
-/// rebased onto its physical origin in the root buffer its binding names.
+/// Rebase each view in the packet onto its physical origin in the root buffer.
 /// The provider cannot see what a kernel accesses, so a view's resource must
 /// end below the extent limit, and the rebased packet must be one the entry
 /// rebuilds.
-fn kernel<'a>(
-    resources: &'a [TypedResource<Buffer>],
-    call: &KernelOperation<'_>,
-) -> Result<(Vec<&'a TypedResource<Buffer>>, Vec<u8>)> {
+fn kernel_packet(resources: &[TypedResource<Buffer>], call: &KernelOperation<'_>) -> Result<Vec<u8>> {
     ensure!(
         !call.packet.is_empty() && call.packet.len() <= MAX_PACKET,
         "WGPU kernel packet must hold 1 to {MAX_PACKET} bytes"
     );
-    let mut selected = Vec::with_capacity(call.views.len());
     let packet = call.rebased(|view, relative| {
         let resource = resources
             .get(view.resource)
@@ -161,7 +168,6 @@ fn kernel<'a>(
             .bytes
             .checked_sub(relative)
             .context("WGPU kernel view starts outside its resource")?;
-        selected.push(resource);
         Ok(origin(resource, relative, rest)? as u64)
     })?;
     // An entry that cannot rebuild its packet returns without running.
@@ -171,19 +177,20 @@ fn kernel<'a>(
          shader profile's range or its axes are external metadata",
         call.entry
     );
-    Ok((selected, packet))
+    Ok(packet)
 }
 
 impl Dispatch {
     /// Buffer handles are whole roots, bound in view order; all byte origins
     /// live in the packet, which takes the binding after the views.
-    pub(crate) async fn new(
+    pub(crate) async fn new<'a>(
         device: &Device,
         pipeline: Rc<Pipeline>,
-        buffers: &[&wgpu::Buffer],
+        buffers: impl IntoIterator<Item = &'a wgpu::Buffer, IntoIter: ExactSizeIterator>,
         packet: &[u8],
         work_items: u64,
     ) -> Result<Self> {
+        let buffers = buffers.into_iter();
         ensure!(
             buffers.len() == pipeline.writable.len() && !packet.is_empty() && packet.len() % 4 == 0,
             "WGPU dispatch disagrees with its entry's bindings"
@@ -192,32 +199,55 @@ impl Dispatch {
         // still reaches every item.
         let limit = device.raw.limits().max_compute_workgroups_per_dimension.min(65535);
         let workgroups = work_items.div_ceil(u64::from(pipeline.workgroup)).min(u64::from(limit)) as u32;
+        let mut fresh = None;
         let group = device
             .checked(|| {
-                let metadata = device.raw.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("clumsy packet"),
-                    contents: packet,
-                    usage: wgpu::BufferUsages::STORAGE,
+                #[cfg(feature = "fastrace")]
+                let packet_buffer = LocalSpan::enter_with_local_parent("wgpu.packet_buffer");
+                // Only the last, read-only binding is shared. The entry and data
+                // buffers can differ: all origins are already in the packet.
+                let packets = device.packets.borrow();
+                let cached = packets.get(packet);
+                let metadata = cached.unwrap_or_else(|| {
+                    fresh.insert(device.raw.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("clumsy packet"),
+                        contents: packet,
+                        usage: wgpu::BufferUsages::STORAGE,
+                    }))
                 });
-                let mut entries: Vec<_> = buffers
-                    .iter()
+                #[cfg(feature = "fastrace")]
+                drop(
+                    packet_buffer.with_property(|| ("wgpu.packet", if cached.is_some() { "reuse" } else { "create" })),
+                );
+                #[cfg(feature = "fastrace")]
+                let _bind_group = LocalSpan::enter_with_local_parent("wgpu.bind_group");
+                let entries: Vec<_> = buffers
+                    .map(|buffer| buffer.as_entire_binding())
+                    .chain([metadata.as_entire_binding()])
                     .enumerate()
-                    .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                    .map(|(binding, resource)| wgpu::BindGroupEntry {
                         binding: binding as u32,
-                        resource: buffer.as_entire_binding(),
+                        resource,
                     })
                     .collect();
-                entries.push(wgpu::BindGroupEntry {
-                    binding: buffers.len() as u32,
-                    resource: metadata.as_entire_binding(),
-                });
                 device.raw.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some(pipeline.entry),
-                    layout: &pipeline.raw.get_bind_group_layout(0),
+                    layout: &pipeline.group_layout,
                     entries: &entries,
                 })
             })
             .await?;
+        // Publish only after the error scopes succeed. Eviction drops handles,
+        // never rewrites bytes still held by a pending or replayable bind group.
+        if device.passthrough
+            && let Some(buffer) = fresh
+        {
+            let mut packets = device.packets.borrow_mut();
+            if packets.len() == MAX_CACHED_PACKETS {
+                packets.clear();
+            }
+            packets.insert(packet.into(), buffer);
+        }
         Ok(Self {
             pipeline,
             group,
@@ -235,6 +265,10 @@ impl Dispatch {
             label: Some(self.pipeline.entry),
             timestamp_writes,
         });
+        self.record(&mut pass, repetitions);
+    }
+
+    fn record(&self, pass: &mut wgpu::ComputePass<'_>, repetitions: usize) {
         pass.set_pipeline(&self.pipeline.raw);
         pass.set_bind_group(0, &self.group, &[]);
         for _ in 0..repetitions {
@@ -242,7 +276,7 @@ impl Dispatch {
         }
     }
 
-    /// Untimed warmups and staged uploads submit immediately.
+    /// Untimed warmups and byte copies for unaligned writes submit immediately.
     pub(crate) fn enqueue(&self, device: &Device) -> Result<()> {
         device.check_error()?;
         ensure!(self.workgroups != 0, "empty WGPU dispatch");
@@ -255,13 +289,13 @@ impl Dispatch {
     }
 
     /// Replay reuses the pipeline, bindings and packet. Only ordinary runs
-    /// participate in sampled device timing, never tuning or staged uploads.
+    /// participate in sampled device timing, never tuning or unaligned writes.
     pub(crate) fn run(&self, device: &Device) -> Result<()> {
         device.check_error()?;
         if self.workgroups == 0 {
             return Ok(());
         }
-        device.encode(self.pipeline.entry, |encoder, writes| self.encode(encoder, 1, writes));
+        device.encode(self.pipeline.entry, |pass| self.record(pass, 1));
         device.check_error()
     }
 
@@ -325,6 +359,41 @@ pub(crate) fn elapsed_ns(start: u64, end: u64, period_ns: f32) -> clumsy_gpu_dri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a reserved hardware adapter"]
+    fn native_replay_keeps_its_packet_after_eviction() -> Result<()> {
+        use crate::transfer;
+        use clumsy_compute::DType;
+        use clumsy_kernels::backend::{
+            BufferSpec,
+            Format,
+        };
+
+        clumsy_runtime::block_on_bare(async {
+            let device = Rc::new(Device::open(&crate::device::tests::selected("")?)?);
+            let bytes = |n| BufferSpec::new(Format::Dense(DType::U8), n, 1);
+            let input = Rc::new(device.allocate(bytes(2)?).await?);
+            let output = Rc::new(device.allocate(bytes(MAX_CACHED_PACKETS)?).await?);
+            // SAFETY: the buffers are private and all accesses use the same queue.
+            unsafe { transfer::write(device.clone(), input.clone(), 0, vec![1, 2]).await? };
+            let first = transfer::byte_copy(&device, &input.raw, &output.raw, 1, 0, 0).await?;
+            first.run(&device)?;
+            // Change only the offsets, filling every byte (including the first) with 2.
+            for dst in 0..MAX_CACHED_PACKETS {
+                transfer::byte_copy(&device, &input.raw, &output.raw, 1, 1, dst)
+                    .await?
+                    .run(&device)?;
+            }
+            assert!(device.packets.borrow().len() <= MAX_CACHED_PACKETS);
+            first.run(&device)?;
+            // SAFETY: readback follows all writes to this private allocation.
+            let result = unsafe { transfer::read(device, output, 0..MAX_CACHED_PACKETS).await? };
+            assert_eq!(result[0], 1);
+            assert_eq!(result[1..], [2; MAX_CACHED_PACKETS - 1]);
+            Ok(())
+        })
+    }
 
     #[test]
     fn timestamp_interval_uses_device_ticks_before_scaling() -> Result<()> {

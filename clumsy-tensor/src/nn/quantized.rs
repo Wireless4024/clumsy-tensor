@@ -35,6 +35,8 @@ use futures_util::{
 
 #[cfg(feature = "ggml")]
 mod rms;
+#[cfg(all(feature = "dynamic", feature = "ggml"))]
+pub(super) mod shader;
 
 /// A dense row and its optional private Q8_1 pack. Consume it within the
 /// forward that produced it, before leaving any native recording scope.
@@ -139,12 +141,17 @@ fn packed_weight(input: &Tensor, weight: &Tensor) -> Result<Option<Tensor>> {
     }
     let transposed = weight.layout().permute(&[1, 0])?;
     let prepared = PreparedMatmul::new(input.layout(), &transposed)?;
+    let physical = weight.with_dequant_dtype(DType::F32)?;
+    #[cfg(feature = "dynamic")]
+    if let crate::DeviceRef::Dynamic(device) = input.device() {
+        let usable = shader::prepare(device, input, &physical, &prepared)?.is_some();
+        return Ok(usable.then_some(physical));
+    }
     let args = QuantizedMatmulArgs::new(
         prepared.bind::<crate::BF16>(core::ptr::null(), core::ptr::null(), core::ptr::null_mut()),
         core::ptr::null(),
         weight.start_offset(),
     );
-    let physical = weight.with_dequant_dtype(DType::F32)?;
     let Some(product) = packed_product(input, &physical, &prepared, &args)? else {
         return Ok(None);
     };

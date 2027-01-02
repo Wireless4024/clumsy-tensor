@@ -675,7 +675,7 @@ For residual fitting, `optim::newton_cg::least_squares_loss` computes
 | `operation::linalg::gemm` | F32 as F32 or TF32. F64. F16 accumulating in F32 or F16. BF16 accumulating in F32. FP8 accumulating in F32 or F16 | Yes | Yes. TF32 matrix instructions need `sm_80` or newer | Yes | Same inputs as `matmul` with F32 accumulation only; TF32 permission keeps full F32 |
 | dense BF16 `matmul` with bias | BF16 | Yes | Yes | Yes | No |
 | `operation::linalg::scaled_mm` | F32, F16 or BF16 activations on scaled FP8 weights | Yes | Yes | Yes | No |
-| `matmul` with an encoded right operand | F32, F16 or BF16 activations | Yes | Yes | Yes | GGML, scaled or block-scaled FP8 decoded to F32, BF16 or F16 |
+| `matmul` with an encoded right operand | F32, F16 or BF16 activations | Yes | Yes | Yes | Packed GGML via SPIR-V or WGSL under `Fast`; GGML, scaled or block-scaled FP8 decoded to F32, BF16 or F16 |
 | `operation::linalg::solve_lower_unit` | F32 | Yes | Yes | Yes | F32 forward and first-order gradients; 256 invocations and 16 KiB per workgroup |
 
 `x.matmul(&weight, Some(&bias))` takes a dense `[N]` bias. For the dense
@@ -698,7 +698,9 @@ WGPU reads batch sizes and strides from a separate buffer, so alternating
 broadcasts do not need to fit an inline axis list. Under `Fast`, BF16
 products with an even output width and word-aligned output can use
 [Vulkan cooperative matrices](../backends/spirv.md#bf16-cooperative-matrices)
-instead of the portable product. Accumulation order can differ.
+instead of the portable product. For one unbatched row against dense transposed
+weights, that route prefers [paired GEMV](clumsy-kernels.md#additional-nn-matrix-shader-builds)
+when the packet and device admit it. Either optimization can change summation order.
 WGPU records dense products when the required casts, transposed
 products and batch reductions fit the device. Gradients default to F32.
 An explicit BF16 gradient rounds **after** the F32 product and batch reduction.
@@ -706,10 +708,18 @@ Only a BF16 product whose tracked inputs all request BF16 takes a BF16 seed.
 Ordinary F32 `matmul` with F32 gradients supports retained derivatives;
 F16, BF16 or FP8 operands, BF16 gradients and TF32 permission are first-order only.
 
-Encoded products are forward only on WGPU. Mixed activation and reconstruction types
-widen to F32 and the result converts back to the activation type. Allow for
-the decoded weight and any casts. The [layout limits](../backends/wgpu.md#supported-execution)
-apply to the dense product after decoding.
+Encoded products are forward only on WGPU. With `ggml` and `Fast`, SPIR-V
+and WGSL can multiply all thirteen GGML formats without a dense weight copy.
+Use F32 reconstruction, F32 or BF16 activations on the same device, unit K
+strides and whole, block-aligned weight rows. Outside capture, Tensor packs
+the activation for [MMVQ or MMQ](clumsy-kernels.md#ggml-shader-entries).
+This changes the arithmetic: expect differences from a decoded product.
+Both shaders must be present and fit the device, including workgroup storage.
+
+Otherwise allow for the decoded weight and any casts. Mixed activation and
+reconstruction types widen to F32 and the result converts back to the activation
+type. The [layout limits](../backends/wgpu.md#supported-execution) apply to
+the dense product after decoding.
 
 | Cargo feature | Tried for | Otherwise |
 | --- | --- | --- |
@@ -798,7 +808,7 @@ codec only.
 | `quantize_fp8_blockwise`, `quantize_fp8_groupwise`, `quantize_fp8_rowwise` | Yes | E4M3FN: 128 by 128 cells, groups of 128 columns or full rows |
 | `with_fp8_scale`, `with_fp8_block_scales` | Yes | Import existing codes without requantizing |
 | `dequantize` | Yes | Scaled and block-scaled FP8 or GGML to F32, F16 or BF16 |
-| `matmul` on an encoded weight | Yes | [GGML and scaled or block-scaled FP8 via dense reconstruction](#matmul-routes) |
+| `matmul` on an encoded weight | Yes | [Packed GGML or dense reconstruction of GGML and scaled or block-scaled FP8](#matmul-routes) |
 
 WGPU encoding needs the corresponding [Data shaders](clumsy-kernels.md#data-shader-entries).
 For Q8_0 also load the [GGML shaders](clumsy-kernels.md#ggml-shader-entries).
@@ -846,7 +856,7 @@ be accepted. See [model loading](../models/loading.md) and
 | `F32PagedKv` | F32 | Yes | F32 append and QK → softmax → AV forward, no sliding window | No |
 | `Fp8PagedKv`, `sdpa_fp8` | BF16 or F32 projections, scaled FP8 storage | Yes; CUDA needs [SM89 or later](../tensors/paged-attention.md#scaled-fp8-attention) | No | First order, straight-through |
 | `TurboQuantPagedKv` | BF16 projections, 1 to 8 bits each for keys and values | Yes | No | No |
-| `Q8PagedKv`, with `ggml` | BF16 projections | Yes | No | No |
+| `Q8PagedKv`, with `ggml` | BF16 projections | Yes | Q8_0 append and streaming inference with optional window, SPIR-V or WGSL | No |
 | `sdpa`, `sdpa_masked_window`, `sdpa_noncausal` | BF16 keys and values, BF16 or F32 queries | Yes | Vulkan SPIR-V | First order with BF16 Q/K/V |
 | `sdpa_padded_prefix` | Real rows only; ordinary noncausal inference, BF16 masked rounding when recording gradients for any Q, K or V | Yes | Vulkan SPIR-V | First order with BF16 Q/K/V |
 | `sdpa_masked_noncausal` | BF16 queries, keys and values | Yes | Vulkan SPIR-V | First order |
@@ -854,8 +864,10 @@ be accepted. See [model loading](../models/loading.md) and
 The head dimension is at most 512 for every entry except `F32PagedKv`, which
 has no such cap. On WGPU, BF16 attention streams keys through a fixed workgroup
 buffer instead of allocating a score matrix. The [NN shaders](clumsy-kernels.md#attention-and-recurrent-shader-builds)
-accept independently strided K and V. KV append and both BF16 streaming
-forward entries have WGSL translations. F32 paged attention needs a separate
+accept independently strided K and V. KV append, both BF16 streaming
+forward entries and Q8_0 streaming have WGSL translations. Q8_0 uses
+[34 bytes per 32 channels](../tensors/turboquant.md) per head and operand,
+padding the last block without allocating a dense history. F32 paged attention needs a separate
 score tensor and a matching softmax shader from `reduce`. Check the
 [workgroup and WGSL limits](clumsy-kernels.md#reduction-shader-builds) for the row width.
 The F32 cache and F32 queries are forward only. Tracked Vulkan calls need the

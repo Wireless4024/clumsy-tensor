@@ -275,7 +275,7 @@ fn ggml_packed_stages_keep_padding_broadcasts_and_partial_slots() {
 }
 
 #[test]
-#[ignore = "requires prebuilt GGML tiles and a Vulkan adapter with 48 KiB workgroup storage and matching float controls"]
+#[ignore = "requires prebuilt GGML tiles, Vulkan 48 KiB workgroup storage, matching float controls and shaderIntegerDotProduct"]
 fn ggml_tiled_q8_reuses_storage_and_writes_only_live_outputs() {
     let (info, gpu) = super::passthrough_with_limits(wgpu::Limits {
         max_compute_workgroup_storage_size: 48 * 1024,
@@ -339,7 +339,7 @@ fn ggml_tiled_q8_reuses_storage_and_writes_only_live_outputs() {
         let mut expected = packed.clone();
         expected.extend(floats(&slots));
         expected.extend([0xa5; 4]);
-        for shader in arithmetic_records(&gpu, &info, entry) {
+        for shader in super::qualified_arithmetic_records(&gpu, &info, entry, true) {
             assert_eq!(shader.workgroup_x, 256);
             let buffers = [&[0u8; 4][..], &rhs, &floats(&blank), &[0; 8], &input, &packet]
                 .into_iter()
@@ -889,11 +889,12 @@ fn delta_conv_gates_and_qkv_match_the_host_kernels() {
                     a: Global::new(a),
                     b: Global::new(b),
                     dt_bias: Global::new(bias),
-                    rate: Global::new(rate),
+                    decay: Global::new(rate),
                     g: Global::new_mut(g),
                     beta: Global::new_mut(beta),
                     tokens: tokens as u32,
                     heads: heads as u32,
+                    log_decay: 0,
                     sigmoid: Sigmoid::default(),
                 }
             };

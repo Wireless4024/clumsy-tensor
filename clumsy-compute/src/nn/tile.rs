@@ -434,6 +434,52 @@ impl<T> Identity<T> {
     }
 }
 
+#[cfg(any(clumsy_spirv, test))]
+const SHADER_SIDE: usize = mma::Mma::<crate::BF16>::SHADER_SIDE;
+
+// One 2×2 patch per invocation. Owning both halves of each workgroup word
+// avoids atomic read-modify-writes, even when the source needs a gather.
+// SAFETY: Stage::fill for a SHADER_SIDE square of halfword-aligned 16-bit
+// values, word-aligned row-major destination and one invocation per patch.
+#[cfg(any(clumsy_spirv, test))]
+#[inline(always)]
+unsafe fn copy_shader_patch<T: MemoryValue>(src: Panel<T>, dst: impl Memory<T, Access = ReadWrite>, index: u32) {
+    const SIDE: u32 = SHADER_SIDE as u32;
+    let (row, col) = (index / (SIDE / 2), index % (SIDE / 2));
+    let [rs, cs] = src.strides;
+    let base = src.source.offset_elements(src.origin);
+    let (step, pitch) = if rs == 1 { (rs, cs) } else { (cs, rs) };
+    let [top, bottom] = if src.valid == [SIDE, SIDE] && step == 1 && pitch.is_multiple_of(2) && base.is_aligned_by(4) {
+        // Coordinates count pairs on both axes, so this offset counts words
+        // for either orientation. Transpose a column-major patch in registers.
+        let words = base.cast::<u32>();
+        let at = row * rs + col * cs;
+        let a = unsafe { words.get(at as usize) };
+        let b = unsafe { words.get((at + pitch / 2) as usize) };
+        if rs == 1 {
+            [(a & 0xffff) | (b << 16), (a >> 16) | (b & 0xffff_0000)]
+        } else {
+            [a, b]
+        }
+    } else {
+        let get = |r: u32, c: u32| {
+            if r < src.valid[0] && c < src.valid[1] {
+                unsafe { base.cast::<u16>().get((r * rs + c * cs) as usize) as u32 }
+            } else {
+                0
+            }
+        };
+        let pair = |r| get(r, col * 2) | (get(r, col * 2 + 1) << 16);
+        [pair(row * 2), pair(row * 2 + 1)]
+    };
+    let out = dst.cast::<u32>();
+    let at = row * SIDE + col;
+    unsafe {
+        out.set(at as usize, top);
+        out.set((at + SIDE / 2) as usize, bottom);
+    }
+}
+
 // One pair of 16-bit rows. Four columns fill a single LDS packet;
 // eight let the lane issue two 16-byte reads instead of four 8-byte
 // reads with a wait in the middle.
@@ -566,6 +612,19 @@ unsafe impl<T: MemoryValue + crate::ArithmeticIdentity, const ALIGN: usize, cons
                 assert!(matches!(size_of::<T>(), 1 | 2 | 4) && (COLS * size_of::<T>()).is_multiple_of(16));
                 assert!(ALIGN == 16 || (size_of::<T>() == 2 && ROWS.is_multiple_of(4)));
             }
+        }
+        #[cfg(clumsy_spirv)]
+        if size_of::<T>() == 2
+            && align_of::<T>() == 2
+            && ROWS == SHADER_SIDE
+            && COLS == SHADER_SIDE
+            && ROWS * COLS == WIDTH * 4
+            && matches!(src.layout, PanelLayout::Rows)
+            && dst.is_aligned_by(4)
+        {
+            unsafe { copy_shader_patch(src, dst, index) };
+            next();
+            return;
         }
         #[cfg(not(clumsy_spirv))]
         {
@@ -756,6 +815,8 @@ pub unsafe trait Tile {
     const A_LAYOUT: PanelLayout = PanelLayout::Rows;
     const B_LAYOUT: PanelLayout = PanelLayout::Rows;
     type Acc: Copy;
+    /// Accumulated values in `cell` order, ready for the epilogue.
+    type Cells: Copy;
     const ITEMS: usize;
     const M: usize;
     const N: usize;
@@ -764,6 +825,11 @@ pub unsafe trait Tile {
     /// Whether a full panel may duplicate the register step across K.
     const UNROLL_K: bool = true;
     fn zero() -> Self::Acc;
+    /// Expose the completed accumulator, including an empty contraction.
+    /// # Safety
+    /// All participants must call together, before masking any output cells.
+    /// `item` is the caller's index in `0..ITEMS`.
+    unsafe fn distribute(item: u32, acc: Self::Acc) -> Self::Cells;
     /// Row and column, within the unit, of `cell` in work-item `item`'s fragment.
     fn cell(item: u32, cell: usize) -> (u32, u32);
     /// Accumulate `K` terms. Add the logical origins to offsets before
@@ -796,6 +862,7 @@ unsafe impl<const N: usize, const A: usize> Tile for Decimal<N, A> {
     type A = BigDecimal<N>;
     type B = BigDecimal<N>;
     type Acc = BigDecimal<A, i64>;
+    type Cells = Self::Acc;
     const ITEMS: usize = 1;
     const M: usize = 1;
     const N: usize = 1;
@@ -803,6 +870,9 @@ unsafe impl<const N: usize, const A: usize> Tile for Decimal<N, A> {
 
     fn zero() -> Self::Acc {
         BigDecimal::ZERO
+    }
+    unsafe fn distribute(_: u32, acc: Self::Acc) -> Self::Cells {
+        acc
     }
     fn cell(_: u32, _: usize) -> (u32, u32) {
         (0, 0)
@@ -880,6 +950,7 @@ unsafe impl<Op: Atom, const R: usize, const C: usize> Tile for Registers<Op, R, 
     const A_LAYOUT: PanelLayout = Op::A_LAYOUT;
     const B_LAYOUT: PanelLayout = Op::B_LAYOUT;
     type Acc = [[Op::Acc; C]; R];
+    type Cells = Self::Acc;
     const ITEMS: usize = Op::ITEMS;
     const M: usize = R * Op::M;
     const N: usize = C * Op::N;
@@ -888,6 +959,10 @@ unsafe impl<Op: Atom, const R: usize, const C: usize> Tile for Registers<Op, R, 
     #[inline(always)]
     fn zero() -> Self::Acc {
         [[Op::zero(); C]; R]
+    }
+    #[inline(always)]
+    unsafe fn distribute(_: u32, acc: Self::Acc) -> Self::Cells {
+        acc
     }
     #[inline(always)]
     fn cell(item: u32, cell: usize) -> (u32, u32) {
@@ -1077,6 +1152,51 @@ impl<Acc: Copy> Epilogue<Acc> for Store {
 mod tests {
     use super::*;
     use crate::BF16;
+
+    #[test]
+    fn cooperative_patches_preserve_bits_and_zero_only_the_padding() {
+        #[repr(align(4))]
+        struct Aligned<const N: usize>([BF16; N]);
+        let input = Aligned::<512>(core::array::from_fn(|i| BF16::from_bits(0x7f00 + i as u16)));
+        for (origin, strides, valid) in [
+            (2, [18, 1], [16, 16]),
+            (0, [1, 20], [16, 16]),
+            (1, [1, 16], [16, 16]),
+            (0, [17, 1], [16, 16]),
+            (2, [32, 2], [15, 13]),
+        ] {
+            let src = Panel {
+                source: Global::from(&input.0),
+                origin,
+                strides,
+                valid,
+                layout: PanelLayout::Rows,
+            };
+            let guard = BF16::from_bits(0xffff);
+            let mut out = Aligned([guard; 260]);
+            for index in 0..mma::Mma::<BF16>::SHADER_ITEMS {
+                let dst = Global::from(&mut out.0).offset_elements(2);
+                // SAFETY: each lane owns a disjoint patch of the aligned 16×16
+                // destination and the valid rectangle fits in the input.
+                unsafe { copy_shader_patch(src, dst, index as u32) };
+            }
+            for (i, value) in out.0[2..258].iter().enumerate() {
+                let (r, c) = (i as u32 / 16, i as u32 % 16);
+                let expected = if r < valid[0] && c < valid[1] {
+                    input.0[origin + (r * strides[0] + c * strides[1]) as usize].to_bits()
+                } else {
+                    0
+                };
+                assert_eq!(value.to_bits(), expected, "{origin} {strides:?} ({r}, {c})");
+            }
+            assert!(
+                out.0[..2]
+                    .iter()
+                    .chain(&out.0[258..])
+                    .all(|x| x.to_bits() == guard.to_bits())
+            );
+        }
+    }
 
     #[test]
     fn widening_fma_keeps_bf16_range_and_f32_residuals() {

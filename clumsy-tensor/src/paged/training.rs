@@ -71,16 +71,15 @@ pub(super) async fn append<const B: bool>(
         .broadcast_as(&[batch.tokens, shape[1], shape[2]])?;
     let keys = old[0].scatter(&indices, key, 0).await?;
     let values = old[1].scatter(&indices, value, 0).await?;
-    let region = shape.iter().product::<usize>();
-    crate::autograd::no_grad(cache.append(
+    crate::autograd::no_grad(super::append_pages(
+        &cache.device,
+        &mut cache.slab,
+        layer,
+        batch,
+        [key, value],
         &cache::clumsy_cache_bf16::TYPED,
         #[cfg(feature = "dynamic")]
         &cache::clumsy_slab_bf16::TYPED,
-        batch,
-        key,
-        value,
-        layer * 2 * region,
-        (layer * 2 + 1) * region,
     ))
     .await?;
     cache.history[layer] = if keys.requires_grad() || values.requires_grad() {

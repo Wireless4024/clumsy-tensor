@@ -279,15 +279,17 @@ Bind every packet view, even an unused input such as the weights in QK.
 | Family | Entry and packet contract | Workgroup X |
 | --- | --- | --- |
 | `nn` | KV append: F32 to F32 or BF16, or BF16 to BF16. Use distinct physical slots and element offsets into the cache. | 64 |
+| `nn` | `clumsy_slab_q8`: append finite BF16 K/V to disjoint byte regions of one Q8_0 slab. Each head ends on a 34-byte block boundary. | 32 |
 | `nn` | Paged F32 QK and AV. Map query heads to KV groups; the block table need only cover visible keys. | 32 |
-| `nn` | Streaming BF16 forward, dense or paged. One workgroup per token and query head; dimensions 1–512, key tiles of 16, 32, 64 or 128. Requires 2,576 bytes of workgroup memory. The training entry also writes one F32 natural-log LSE per row. | 64 |
+| `nn` | Streaming BF16 forward, dense or paged. One workgroup per token and query head; dimensions 1–512, key tiles of 16, 32, 64 or 128. Requires 3,088 bytes of workgroup memory. The training entry also writes one F32 natural-log LSE per row. | 64 |
+| `nn` | `clumsy_attention_stream_q8`: paged inference with the same streaming geometry, BF16 queries and output. K/V byte strides address the packed rows; only visible channels are decoded. | 64 |
 | `nn` | Streaming BF16 backward. One workgroup per query head traverses all tokens and accumulates F32 gradients without atomics. Bind ten storage views plus the packet. Initialize dK/dV to zero in physical-slot, query-head, channel order. | 32 |
 | `nn` | Attention backward finalization: optionally scale each physical K or V gradient and round to BF16 before summing groups of 1–127 query heads. | 32 |
 | `nn` | Rotary on the first 64 of 256 channels: BF16 forward, F32 backward with saved BF16 factors. | 64 |
 | `nn` | Strided complex F32 [magnitude or power](../tensors/spectral.md), forward only. Requires Float64 and its float controls. | 64 |
 | `transformer` | Four-tap causal delta convolution: token-major BF16 input and output, F32 weights and separate BF16 history buffers in channel-major order. Bind the past buffer even when `has_past` is zero. | 128 |
 | `transformer` | Delta SiLU and QKV split: packed BF16 rows, three distinct BF16 outputs, Q/K group width and repetition count, SiLU evaluator. | 128 |
-| `transformer` | Delta gates: token-major BF16 projections, per-head F32 bias and signed rate, sigmoid evaluator and separate F32 decay and BF16 update outputs. | 128 |
+| `transformer` | Delta gates: token-major BF16 projections, BF16 or F32 per-head bias, F32 signed rate or log-decay parameter, sigmoid evaluator and separate F32 decay and BF16 update outputs. | 128 |
 | `transformer` | Delta normalization and backward: token-major BF16 input, head-major F32 normalized rows or seeds, token-major F32 input gradient. Width 128. | 32 |
 | `transformer` | Gated output RMS normalization: matching 128-wide BF16 input, gate and output rows, one F32 weight vector, epsilon and SiLU evaluator. | 32 |
 | `transformer` | Single-token F32 gated delta: key-major 128×128 state per head. Bind separate outputs for the new state and readout. Requires nine storage bindings including metadata. | 32 |
@@ -316,6 +318,7 @@ Tensor decodes supported FP8 weights on WGPU before dense multiplication.
 | `clumsy_gemm_bf16_f32_16x16` | BF16 inputs, F32 accumulation and output. One group per 16×16 tile, 2 KiB per group. Requires [16×16×16 subgroup cooperative matrices](../backends/spirv.md#bf16-cooperative-matrices). No portable record. | 64 |
 | `clumsy_gemm_shader_{bf16,f16,e4m3fn,e5m2}` | Matching inputs and output, F32 sums. One group per 32×32 tile. | 128 |
 | `clumsy_gemm_shader_bf16_coop` | BF16 inputs and output, F32 sums. One group per 16×16 tile, same cooperative requirement as the F32-output entry. Writes pairs of BF16 values; the output must be word aligned with an even column count. | 64 |
+| `clumsy_gemv_shader_bf16` | One unbatched BF16 row times dense transposed weights `[N,K]`. Word-aligned inputs and output, even N and K, K ≥ 128. One logical subgroup per output pair, F32 lane sums and tree, one BF16 pair store. | 32 |
 | Unit-lower solve | Dense F32, implicit diagonal. Reserve 16 KiB per workgroup. Shader admission counts one group per eight RHS columns per batch through 256 rows, then one invocation per column per batch. | 256 |
 
 ## Optimizer shader builds
@@ -438,12 +441,22 @@ For both Q8_0 and tensor-scaled FP8, initialize the status word to zero.
 The encoder writes only the payload. Reject the result on nonzero status,
 even when other workers have already written valid blocks.
 
-For a standalone packed vector product, pack the F32 or BF16 activations
-first, then dispatch the matching MMVQ entry with the completed pack. Its
-36-byte activation blocks include a sum and are **not** Q8_0 weight blocks.
+For [Tensor WGPU inference](clumsy-tensor.md#matmul-routes), `PackedProduct::prepare_shader`
+selects the vector pack and MMVQ for one to seven activation rows. From eight
+rows it selects the matching matrix pack and whole-K 64×32 MMQ. Both routes
+accept all thirteen formats. Only MMQ uses packed signed integer dots on
+[supporting Vulkan devices](../backends/wgpu.md#shader-ownership-and-extension).
+MMVQ, portable SPIR-V and WGSL use word arithmetic.
+
+The temporary Q8 activation blocks are **not**
+Q8_0 weight blocks. The vector layout includes a sum and takes 36 bytes per
+32 values; the matrix layout takes 144 bytes per 128. Both pad K to 512.
+
+For standalone launches, pack the F32 or BF16 activations first.
 Use the [packed product declarations](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/ggml/src/packed.rs)
 for the recipe and scratch sizes. Bind LHS, RHS, output, batch axes and
-packed storage in that order, then the packet. Reserve unused bindings.
+packed storage in that order, then the packet. The pack's unused output slot
+is read-only: bind an initialized input again, not a fresh destination.
 Use a one-dimensional grid and the shader's workgroup, not a CUDA/HIP plan.
 
 | Stage | Standalone SPIR-V | Workgroup X |
@@ -459,11 +472,10 @@ requires an F32 output plane per part; Stream-K requires two writable F32 tile
 slots per worker after the pack. Finish only after the product writes are
 visible. Check the device's [workgroup storage grant](../backends/wgpu.md#device-limits)
 against the record, even for 64-row tiles. For example, Q8_0 needs 23.5 KiB
-at 64×32 and 42.5 KiB at 128×32. These packed products quantize the
-activation as well. Tensor WGPU instead multiplies the original activation
-by the [reconstructed weight](clumsy-tensor.md#matmul-routes).
+at 64×32 and 42.5 KiB at 128×32. Split-K, Stream-K, alternative MMQ tiles
+and the separate contiguous F32 row pack are standalone shader options.
 
-WGSL translations of whole-K, Split-K and Stream-K products can exceed the
+WGSL translations of MMVQ, whole-K MMQ, Split-K and Stream-K products can exceed the
 [WGSL limits](../backends/spirv.md#entry-records)
 on function variables (including Q4_K and Q5_K tiles) or both function
 variables and array constructors (including IQ1_S). Check
@@ -603,7 +615,8 @@ Tensor uses the NN `flash` entries on CPU, CUDA and HIP. See
 Use the NN `cache` writers on CPU, CUDA or HIP. Supply a physical slot per
 token and independent K and V strides. Write only private slots; scaled FP8
 may also rewrite the live prefix of the page. The [Tensor caches](../tensors/paged-attention.md)
-use these entries on native backends. Only F32 and BF16 slabs have shader writers.
+use these entries on native backends. [Shader writers](#attention-and-recurrent-shader-builds)
+cover F32, BF16 and Q8_0 slabs.
 
 | Storage | Append and attention |
 | --- | --- |

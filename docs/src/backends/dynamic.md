@@ -265,7 +265,9 @@ futures. Module loaders recover owned artifact data before returning, so catalog
 borrows never cross an await. Preparation may borrow operation metadata until its
 future completes; the prepared command retains what repeated execution needs.
 `upload` accepts owned bytes and does not allocate until polled. Its allocation
-stays unpublished until upload succeeds. A backend must preserve staging and
+stays unpublished until `Backend::write_fresh` succeeds. This defaults to a
+whole-buffer `write`. The buffer has never been used, so the backend can stage
+its initial contents with the first consumer. It must preserve staging and
 device resources until their last use, including cancellation or enqueue errors.
 The caller's executor drives these futures; the SDK never starts a nested runtime.
 

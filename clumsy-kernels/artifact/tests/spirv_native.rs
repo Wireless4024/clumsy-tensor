@@ -148,7 +148,7 @@ fn passthrough_with_limits(required_limits: wgpu::Limits) -> (wgpu::AdapterInfo,
     let info = adapter.get_info();
     // Native records may retain half/double arithmetic, full-width integers and
     // subgroup operations. Request those only when the adapter supplies them;
-    // callers separately qualify float controls and subgroup lane ordering.
+    // callers separately qualify float controls, subgroup ordering and packed dots.
     let (device, queue) = clumsy_runtime::block_on_bare(adapter.request_device(&wgpu::DeviceDescriptor {
         required_limits,
         required_features: wgpu::Features::PASSTHROUGH_SHADERS
@@ -1621,6 +1621,11 @@ fn padded(mut bytes: Vec<u8>, padding: u8) -> Vec<u8> {
 /// The caller qualifies native float controls and subgroup ordering on the
 /// selected adapter, just as the existing passthrough arithmetic/subgroup tests do.
 fn arithmetic_records(gpu: &Gpu, info: &wgpu::AdapterInfo, entry: &str) -> Vec<Shader> {
+    qualified_arithmetic_records(gpu, info, entry, false)
+}
+
+/// Only the tiled GGML test also qualifies Vulkan shaderIntegerDotProduct.
+fn qualified_arithmetic_records(gpu: &Gpu, info: &wgpu::AdapterInfo, entry: &str, packed_dot4: bool) -> Vec<Shader> {
     let requirements = requirements(&receipt(entry));
     assert!(
         requirements
@@ -1641,6 +1646,7 @@ fn arithmetic_records(gpu: &Gpu, info: &wgpu::AdapterInfo, entry: &str) -> Vec<S
                     61 | 65 => wgpu::Features::SUBGROUP, // Basic subgroup operations and shuffle.
                     // DenormPreserve, SignedZeroInfNanPreserve and RoundingModeRTE.
                     4464 | 4466 | 4467 => wgpu::Features::empty(),
+                    6018 | 6019 if packed_dot4 => wgpu::Features::empty(), // Packed 4x8 input and DotProduct.
                     other => panic!("{entry}: unqualified arithmetic capability {other}"),
                 };
             }
@@ -1667,8 +1673,8 @@ fn arithmetic_records(gpu: &Gpu, info: &wgpu::AdapterInfo, entry: &str) -> Vec<S
             }
             eprintln!("SPIRV_RECORD {entry} record={index} capabilities={capabilities} modes={modes}");
             // SAFETY: requested widths/subgroups are enabled above, and the
-            // hardware subgroups fit whole logical groups. The caller established the exact
-            // native float controls and subgroup ordering.
+            // hardware subgroups fit whole logical groups. The caller qualified
+            // native float controls, subgroup ordering and any packed dots.
             Some(unsafe { gpu.record(entry, index) })
         })
         .collect()

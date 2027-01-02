@@ -34,6 +34,12 @@ use clumsy_compute::memory::{
     Global,
     Memory,
 };
+#[cfg(feature = "dynamic")]
+use clumsy_kernels::nn::stream::{
+    self,
+    StreamArgs,
+    TrainingArgs,
+};
 use clumsy_kernels::nn::{
     cache,
     flash::{
@@ -704,45 +710,42 @@ impl<const BF16_STORAGE: bool> PagedKv<BF16_STORAGE> {
             );
             return training::append(self, layer, batch, key, value).await;
         }
-        let region = self.capacity * self.heads as usize * self.dim as usize;
-        let key_offset = layer * 2 * region;
-        let value_offset = key_offset + region;
         if BF16_STORAGE {
             if key.dtype() == DType::BF16 {
-                self.append(
+                append_pages(
+                    &self.device,
+                    &mut self.slab,
+                    layer,
+                    batch,
+                    [key, value],
                     &cache::clumsy_cache_bf16::TYPED,
                     #[cfg(feature = "dynamic")]
                     &cache::clumsy_slab_bf16::TYPED,
-                    batch,
-                    key,
-                    value,
-                    key_offset,
-                    value_offset,
                 )
                 .await
             } else {
-                self.append(
+                append_pages(
+                    &self.device,
+                    &mut self.slab,
+                    layer,
+                    batch,
+                    [key, value],
                     &cache::clumsy_cache_narrow::TYPED,
                     #[cfg(feature = "dynamic")]
                     &cache::clumsy_slab_narrow::TYPED,
-                    batch,
-                    key,
-                    value,
-                    key_offset,
-                    value_offset,
                 )
                 .await
             }
         } else {
-            self.append(
+            append_pages(
+                &self.device,
+                &mut self.slab,
+                layer,
+                batch,
+                [key, value],
                 &cache::clumsy_cache_f32::TYPED,
                 #[cfg(feature = "dynamic")]
                 &cache::clumsy_slab_f32::TYPED,
-                batch,
-                key,
-                value,
-                key_offset,
-                value_offset,
             )
             .await
         }
@@ -928,83 +931,66 @@ impl<const BF16_STORAGE: bool> PagedKv<BF16_STORAGE> {
             values.narrow(0, 1, 1)?.reshape(&shape)?,
         ])
     }
-    async fn append<T: TensorElement, I: TensorElement>(
-        &mut self,
-        kernel: &clumsy_compute::TypedKernel<cache::Append<I, T>>,
-        #[cfg(feature = "dynamic")] shader: &clumsy_compute::TypedKernel<cache::Slab<I, T>>,
-        batch: &PagedBatch,
-        key: &Tensor,
-        value: &Tensor,
-        key_offset: usize,
-        value_offset: usize,
-    ) -> Result<()> {
-        let strides = |tensor: &Tensor| -> [u64; 3] { std::array::from_fn(|axis| tensor.layout().stride(axis) as u64) };
-        let width = self.heads as usize * self.dim as usize * size_of::<T>();
-        let writes = [(
-            0,
-            batch.append_ranges(
-                &[
-                    (key_offset * size_of::<T>(), width),
-                    (value_offset * size_of::<T>(), width),
-                ],
-                false,
-            )?,
-        )];
-        // SAFETY: `append_kv` matched K/V to [tokens, heads, dim] and the cache dtype; `BatchMetadata::new` made slots
-        // unique and below capacity inside this layer's region, and `write_into` rejects slab/input aliasing.
-        unsafe {
-            #[cfg(feature = "dynamic")]
-            if matches!(self.device, Device::Dynamic(_)) {
-                return Kernel::new(&self.device, &MODULE, shader)
-                    .write_ranges(&writes)
-                    .write_into(
-                        &[key, value, &batch.slots],
-                        &mut [&mut self.slab],
-                        &[],
-                        &(),
-                        |input, output, _| {
-                            Ok(cache::Slab {
-                                key: Global::new(input[0].dense()?),
-                                value: Global::new(input[1].dense()?),
-                                slots: Global::new(input[2].dense()?),
-                                cache: Global::new_mut(output[0].dense()?),
-                                key_strides: strides(key),
-                                value_strides: strides(value),
-                                key_offset: key_offset as u64,
-                                value_offset: value_offset as u64,
-                                tokens: u32::try_from(batch.tokens)?,
-                                heads: self.heads,
-                                dim: self.dim,
-                            })
-                        },
-                    )
-                    .await;
-            }
-            Kernel::new(&self.device, &MODULE, kernel)
+}
+
+// Both dense and Q8_0 storage are contiguous [layer, K/V, slot, ...].
+// Derive the write footprint from the stored row, not the projection width.
+async fn append_pages<T: TensorElement, I: TensorElement>(
+    device: &Device,
+    slab: &mut TensorMut,
+    layer: usize,
+    batch: &PagedBatch,
+    [key, value]: [&Tensor; 2],
+    kernel: &clumsy_compute::TypedKernel<cache::Append<I, T>>,
+    #[cfg(feature = "dynamic")] shader: &clumsy_compute::TypedKernel<cache::Slab<I, T>>,
+) -> Result<()> {
+    use crate::operation::kernel::{
+        Input,
+        Output,
+        Scratch,
+    };
+    let region = slab.layout().stride(1);
+    let width = region / (batch.block_count * batch.block_size) as usize * size_of::<T>();
+    let offsets = [2 * layer * region, (2 * layer + 1) * region];
+    let writes = [(
+        0,
+        batch.append_ranges(&offsets.map(|base| (base * size_of::<T>(), width)), false)?,
+    )];
+    let inputs = [key, value, &batch.slots];
+    let packet = |i: &[Input<'_>], o: &[Output<'_>], _: &[Scratch]| {
+        Ok(cache::Slab::<I, T> {
+            key: Global::new(i[0].dense()?),
+            value: Global::new(i[1].dense()?),
+            slots: Global::new(i[2].dense()?),
+            cache: Global::new_mut(o[0].dense()?),
+            key_strides: std::array::from_fn(|a| key.layout().stride(a) as u64),
+            value_strides: std::array::from_fn(|a| value.layout().stride(a) as u64),
+            key_offset: offsets[0] as u64,
+            value_offset: offsets[1] as u64,
+            tokens: u32::try_from(batch.tokens)?,
+            heads: key.layout().dim(1) as u32,
+            dim: key.layout().dim(2) as u32,
+        })
+    };
+    // SAFETY: append_kv checked the layer, batch geometry and local [tokens, heads, dim]
+    // projections. Slots are unique and in range; write_into rejects slab/input aliasing.
+    unsafe {
+        #[cfg(feature = "dynamic")]
+        if matches!(device, Device::Dynamic(_)) {
+            return Kernel::new(device, &MODULE, shader)
                 .write_ranges(&writes)
-                .write_into(
-                    &[key, value, &batch.slots],
-                    &mut [&mut self.slab],
-                    &[],
-                    &(),
-                    |input, output, _| {
-                        let slab = Global::new_mut(output[0].dense::<T>()?);
-                        Ok(cache::Append {
-                            input: [Global::new(input[0].dense()?), Global::new(input[1].dense()?)],
-                            slots: Global::new(input[2].dense()?),
-                            cache: [key_offset, value_offset].map(|offset| slab.offset_elements(offset)),
-                            strides: [strides(key), strides(value)],
-                            tokens: u32::try_from(batch.tokens)?,
-                            heads: self.heads,
-                            dim: self.dim,
-                        })
-                    },
-                )
-                .await?;
+                .write_into(&inputs, &mut [slab], &[], &(), packet)
+                .await;
         }
-        Ok(())
+        Kernel::new(device, &MODULE, kernel)
+            .write_ranges(&writes)
+            .write_into(&inputs, &mut [slab], &[], &(), |i, o, s| {
+                packet(i, o, s).map(Into::into)
+            })
+            .await
     }
 }
+
 /// Causal SDPA with independent readable strides, using the same online softmax
 /// as paged attention. Shapes are `[tokens,heads,dim]`; query
 /// heads are a multiple of KV heads. Query row zero is at `position` relative to
@@ -1148,11 +1134,20 @@ async fn sdpa_dense_on_owner(
     if matches!(device, Device::Dynamic(_)) && !tracked {
         // Build only host metadata until the provider admits the operation.
         let batch = dense_batch(position, count, length, flash::ROWS, &Device::Cpu).await?;
-        return Ok(
-            stream_attention(&device, &batch, query, key, value, scale, window, padding_mask, false)
-                .await?
-                .0,
-        );
+        return Ok(stream_attention(
+            &device,
+            &batch,
+            query,
+            key,
+            value,
+            scale,
+            window,
+            padding_mask,
+            &stream::clumsy_attention_stream_bf16::TYPED,
+            None,
+        )
+        .await?
+        .0);
     }
     let mut batch = dense_batch(position, count, length, flash::ROWS, &device).await?;
     if padding_mask {
@@ -1208,7 +1203,7 @@ async fn dense_batch(
 }
 
 #[cfg(feature = "dynamic")]
-async fn stream_attention(
+async fn stream_attention<K: TensorElement>(
     device: &Device,
     batch: &PagedBatch,
     query: &Tensor,
@@ -1217,15 +1212,9 @@ async fn stream_attention(
     scale: f32,
     window: Option<u32>,
     padding_mask: bool,
-    save_lse: bool,
+    inference: &clumsy_compute::TypedKernel<StreamArgs<K>>,
+    training: Option<&clumsy_compute::TypedKernel<TrainingArgs<K>>>,
 ) -> Result<(Tensor, Option<Tensor>)> {
-    use clumsy_kernels::nn::stream::{
-        StreamArgs,
-        TrainingArgs,
-        clumsy_attention_stream_bf16,
-        clumsy_attention_stream_training_bf16,
-    };
-
     let causal = batch.flash.as_ref().context("missing attention metadata")?.causal;
     let heads = query.layout().dim(1);
     let dim = query.layout().dim(2);
@@ -1266,7 +1255,7 @@ async fn stream_attention(
             scale,
         })
     };
-    if save_lse {
+    if let Some(training) = training {
         // Tracked callers already own BF16 Q/K/V and a device-resident snapshot
         // of both maps. No dtype conversion, speculative output or host map.
         ensure!(dtype == DType::BF16, "streaming backward requires BF16 Q");
@@ -1274,7 +1263,7 @@ async fn stream_attention(
         // SAFETY: same visible slots and disjoint output rows as inference;
         // the row leader also writes one final statistic to a fresh F32 buffer.
         let [output, lse] = unsafe {
-            Kernel::new(device, &MODULE, &clumsy_attention_stream_training_bf16::TYPED)
+            Kernel::new(device, &MODULE, training)
                 .allocate(
                     &[query, key, value, &batch.tables, &batch.queries],
                     [spec.clone(), lse],
@@ -1291,7 +1280,7 @@ async fn stream_attention(
         };
         return Ok((output, Some(lse)));
     }
-    let kernel = Kernel::new(device, &MODULE, &clumsy_attention_stream_bf16::TYPED);
+    let kernel = Kernel::new(device, &MODULE, inference);
     if let Device::Dynamic(provider) = device {
         kernel.offered_fresh(
             provider,
@@ -1353,7 +1342,19 @@ where
     #[cfg(feature = "dynamic")]
     if matches!(device, Device::Dynamic(_)) {
         let padding = batch.flash.as_ref().context("missing attention metadata")?.padding_mask;
-        return stream_attention(device, batch, query, key, value, scale, window, padding, save_lse).await;
+        return stream_attention(
+            device,
+            batch,
+            query,
+            key,
+            value,
+            scale,
+            window,
+            padding,
+            &stream::clumsy_attention_stream_bf16::TYPED,
+            save_lse.then_some(&stream::clumsy_attention_stream_training_bf16::TYPED),
+        )
+        .await;
     }
     flash_attention_from::<T, Global<BF16>>(
         device,

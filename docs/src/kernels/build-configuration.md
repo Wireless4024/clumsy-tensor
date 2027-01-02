@@ -14,10 +14,9 @@ WASM32 LLVM donor graph. It is separate from Cargo dtype selection and Rust's
 `target_arch`. Its supported F32 transcendental leaves use native shader math
 independently of Full/Approx, `vendor-math` and `strict-math`. Native F16, F64
 and Int64 are chosen per [shader record](../backends/spirv.md#entry-records),
-not through a dtype selector: the preferred record enables `float16`,
-`subgroup` and `float64`, `--int64 native` also enables Int64, and a portable
-record, when the entry has one, follows for devices that refuse the preferred
-one.
+not through a dtype selector. `--int64 native` enables Int64 in the preferred
+record without changing the other capabilities. A portable record, when the
+entry has one, follows for devices that refuse the preferred one.
 
 ## Device debug assertions
 
@@ -212,6 +211,19 @@ reservations to 2 MiB per owner, build the application with
 time, not at device open. Rebuild the host application, not the kernel images. See
 [borrowed transfers](../runtime/completion.md#borrowed-transfers) for misses
 and independent budgets.
+
+## Vulkan submission batches
+
+To batch up to 16 ordinary `run()` dispatches on native Vulkan, rebuild the
+host application with `CLUMSY_CONFIG_SET='clumsy.vulkan.dispatches_per_submission=16'`.
+No shader rebuild is needed. The limit accepts integers from `1` (submit each
+dispatch immediately) to `65535`. Set `0` or leave the key absent or null to
+use the [driver defaults](../backends/wgpu.md#addressing-access-and-completion).
+
+Larger batches can reduce submission overhead but retain bindings longer and
+delay the first dispatch. Readback and other synchronization points still
+submit a partial batch. The limit does not split [explicit `time(n)` batches](../backends/wgpu.md#prepared-kernel-timing)
+or affect Metal or browser WebGPU.
 
 ## How a checkpoint is read
 

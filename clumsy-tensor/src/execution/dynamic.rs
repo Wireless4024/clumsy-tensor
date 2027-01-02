@@ -967,7 +967,7 @@ async fn matmul_by_entry<T: TensorElement>(
     rhs: &Tensor,
     prepared: &PreparedMatmul,
     route: MatrixEntry<T>,
-    cooperative: &[MatrixEntry<T>],
+    cooperative: Option<(MatrixEntry<T>, MatrixEntry<T>)>,
 ) -> Result<Allocation> {
     use super::family::{
         Family,
@@ -1006,10 +1006,9 @@ async fn matmul_by_entry<T: TensorElement>(
                 // Only binding knows the actual alignment, including the
                 // storage region's origin as well as the Tensor's offset.
                 let mut entry = route;
-                for &candidate in cooperative {
-                    let Some(work) = candidate.admission().and_then(|admit| admit(&args).ok()) else {
-                        continue;
-                    };
+                if let Some((tile, vector)) = cooperative
+                    && let Some(work) = tile.admission().and_then(|admit| admit(&args).ok())
+                {
                     // Provider queries take offsets relative to their resources,
                     // not the stand-in addresses used to check alignment.
                     let relative =
@@ -1023,12 +1022,20 @@ async fn matmul_by_entry<T: TensorElement>(
                     };
                     let packet = KernelPacket::new(&packet, &matrix_resources(prepared))?;
                     let bytes = output_bytes(prepared.output_layout().numel(), size_of::<T>())?;
-                    if device
-                        .erased()
-                        .supports(&packet.requirement(&NN, candidate.name(), work, bytes))?
-                    {
-                        entry = candidate;
-                        break;
+                    let supports = |candidate: MatrixEntry<T>, work| {
+                        device
+                            .erased()
+                            .supports(&packet.requirement(&NN, candidate.name(), work, bytes))
+                    };
+                    // Replace only an admitted Vulkan cooperative tile. Other
+                    // devices and partial bundles keep their existing product.
+                    if supports(tile, work)? {
+                        entry = tile;
+                        if let Some(work) = vector.admission().and_then(|admit| admit(&args).ok())
+                            && supports(vector, work)?
+                        {
+                            entry = vector;
+                        }
                     }
                 }
                 Ok(clumsy_compute::Passes::new((entry, args), None))
@@ -1047,17 +1054,17 @@ pub(crate) async fn matmul(lhs: &Tensor, rhs: &Tensor, prepared: &PreparedMatmul
         && !provider_multiplies(device, lhs, rhs, prepared, policy)?
     {
         return match family_matmul(device, lhs, rhs, prepared, policy)? {
-            FamilyMatmul::F32(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry, &[]).await,
+            FamilyMatmul::F32(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry, None).await,
             FamilyMatmul::BF16(entry) => {
-                let candidates: &[MatrixEntry<BF16>] = match NumericalPolicy::default() {
-                    NumericalPolicy::Fast => &[gemm::clumsy_gemm_shader_bf16_coop::TYPED],
-                    _ => &[],
-                };
+                let candidates = matches!(NumericalPolicy::default(), NumericalPolicy::Fast).then_some((
+                    gemm::clumsy_gemm_shader_bf16_coop::TYPED,
+                    gemm::clumsy_gemv_shader_bf16::TYPED,
+                ));
                 matmul_by_entry(device, lhs, rhs, prepared, entry, candidates).await
             }
-            FamilyMatmul::F16(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry, &[]).await,
-            FamilyMatmul::F8E4M3FN(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry, &[]).await,
-            FamilyMatmul::F8E5M2(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry, &[]).await,
+            FamilyMatmul::F16(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry, None).await,
+            FamilyMatmul::F8E4M3FN(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry, None).await,
+            FamilyMatmul::F8E5M2(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry, None).await,
         };
     }
     let left = lhs.storage().read_encoded()?;

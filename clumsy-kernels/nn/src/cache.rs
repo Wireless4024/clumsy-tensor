@@ -30,7 +30,7 @@ use clumsy_compute::{
 pub mod fp8;
 #[cfg(not(clumsy_spirv))]
 mod products;
-#[cfg(all(feature = "ggml", not(clumsy_spirv)))]
+#[cfg(feature = "ggml")]
 pub mod q8;
 #[cfg(not(clumsy_spirv))]
 pub mod turboquant;
@@ -136,6 +136,25 @@ pub struct Slab<I, O> {
     pub dim: u32,
 }
 
+#[cfg(any(clumsy_host, clumsy_spirv))]
+impl<I, O> From<Slab<I, O>> for Append<I, O> {
+    #[inline(always)]
+    fn from(a: Slab<I, O>) -> Self {
+        Self {
+            input: [a.key, a.value],
+            cache: [
+                a.cache.offset_elements(a.key_offset as usize),
+                a.cache.offset_elements(a.value_offset as usize),
+            ],
+            slots: a.slots,
+            strides: [a.key_strides, a.value_strides],
+            tokens: a.tokens,
+            heads: a.heads,
+            dim: a.dim,
+        }
+    }
+}
+
 #[clumsy_compute::kernel(plan)]
 fn slab_elements<I, O>(a: &Slab<I, O>) -> Result<u64, LaunchError> {
     elements(a.tokens, a.heads, a.dim)
@@ -149,20 +168,7 @@ macro_rules! slab {
         /// and in range in both disjoint regions of the exclusive output slab.
         #[clumsy_compute::kernel(admit=slab_elements::<$i,$o>, shader_workgroup=[64,1,1])]
         pub unsafe fn $name(a: Slab<$i, $o>) {
-            unsafe {
-                append(Append {
-                    input: [a.key, a.value],
-                    cache: [
-                        a.cache.offset_elements(a.key_offset as usize),
-                        a.cache.offset_elements(a.value_offset as usize),
-                    ],
-                    slots: a.slots,
-                    strides: [a.key_strides, a.value_strides],
-                    tokens: a.tokens,
-                    heads: a.heads,
-                    dim: a.dim,
-                });
-            }
+            unsafe { append(a.into()) }
         }
     };
 }

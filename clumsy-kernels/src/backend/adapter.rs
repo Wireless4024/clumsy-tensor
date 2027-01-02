@@ -210,8 +210,8 @@ impl<B: Backend> ErasedDevice for Adapter<B> {
         Box::pin(async move { Ok(Box::new(allocation.await?) as Box<dyn ErasedBuffer>) })
     }
     fn upload(&self, spec: BufferSpec, bytes: Vec<u8>) -> LocalFuture<'static, Box<dyn ErasedBuffer>> {
-        // Validate before allocation; never expose the fresh buffer while its
-        // initial transfer is pending. Cancellation follows Backend's contract.
+        // Validate before allocation and publish only after the provider has
+        // established ordering of the initial contents before any consumer.
         let allocation = self.allocation(spec);
         let device = self.device.clone();
         Box::pin(async move {
@@ -219,7 +219,7 @@ impl<B: Backend> ErasedDevice for Adapter<B> {
             let buffer = allocation.await?;
             // SAFETY: this fresh, unpublished allocation has exclusive access.
             unsafe {
-                B::write(device, buffer.value.clone(), 0, bytes).await?;
+                B::write_fresh(device, buffer.value.clone(), bytes).await?;
             }
             Ok(Box::new(buffer) as Box<dyn ErasedBuffer>)
         })

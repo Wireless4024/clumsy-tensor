@@ -406,9 +406,19 @@ impl Kernel for DeltaConfig {
         self.linear_num_key_heads = units[1].len();
         let dtypes = [7, 8, 9].map(|i| inputs[i].dtype());
         let delta = Delta::load(builder::<Self>(inputs), &self, dtypes, WeightLayout::Hf).await?;
+        let mask = Default::default();
         each_sequence(&inputs[0], async |row| {
             let (output, _) = delta
-                .forward(row, &[row.layout().dim(0)], &[None], &self, 0, &mut |_, _| {}, None)
+                .forward(
+                    row,
+                    &[row.layout().dim(0)],
+                    &[None],
+                    &mask,
+                    &self,
+                    0,
+                    &mut |_, _| {},
+                    None,
+                )
                 .await?;
             Ok(output)
         })

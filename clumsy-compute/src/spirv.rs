@@ -23,13 +23,27 @@ pub(crate) fn subgroups() -> (u32, u32) {
     unsafe { (__clumsy_spv_subgroup_id(), __clumsy_spv_num_subgroups()) }
 }
 
-/// # Safety
-/// One whole subgroup accumulates into `dst` with uniform arguments. All
-/// three matrices are disjoint 16-byte aligned row-major 16×16 workgroup
-/// regions. Synchronize the workgroup before and after the step.
+// The donor's u32 is only an SSA token. The builder replaces it and its
+// loop phis with the hardware subgroup's opaque KHR accumulator type.
 #[inline(always)]
-pub(crate) unsafe fn bf16_step(lhs: *const crate::BF16, rhs: *const crate::BF16, dst: *mut f32) {
-    unsafe { __clumsy_spv_bf16_step(lhs.cast(), rhs.cast(), dst) }
+pub(crate) fn bf16_zero() -> u32 {
+    unsafe { __clumsy_spv_bf16_zero() }
+}
+
+/// # Safety
+/// One whole subgroup advances its sum with uniform, 16-byte aligned
+/// row-major 16×16 panels, readable until the next workgroup barrier.
+#[inline(always)]
+pub(crate) unsafe fn bf16_step(sum: u32, lhs: *const crate::BF16, rhs: *const crate::BF16) -> u32 {
+    unsafe { __clumsy_spv_bf16_step(sum, lhs.cast(), rhs.cast()) }
+}
+
+/// # Safety
+/// The same whole subgroup stores its sum to an exclusive, 16-byte aligned
+/// row-major 16×16 workgroup region. Synchronize before reading it.
+#[inline(always)]
+pub(crate) unsafe fn bf16_store(sum: u32, dst: *mut f32) {
+    unsafe { __clumsy_spv_bf16_store(sum, dst) }
 }
 
 unsafe extern "C" {
@@ -37,6 +51,7 @@ unsafe extern "C" {
     fn __clumsy_spv_is_aligned(pointer: *const u8, alignment: u32) -> bool;
     fn __clumsy_spv_packet_offset(pointer: *const u8, bytes: u32) -> u32;
     fn __clumsy_spv_native(feature: u32) -> bool;
+    fn __clumsy_spv_dot4(a: u32, b: u32, c: i32) -> i32;
     fn __clumsy_spv_workgroup_ptr(site: *mut u8, bytes: u32) -> *mut u8;
     fn __clumsy_spv_workgroup_barrier();
     fn __clumsy_spv_index_below(index: u32, count: u32) -> u32;
@@ -46,7 +61,9 @@ unsafe extern "C" {
     fn __clumsy_spv_subgroup_lane() -> u32;
     fn __clumsy_spv_subgroup_id() -> u32;
     fn __clumsy_spv_num_subgroups() -> u32;
-    fn __clumsy_spv_bf16_step(lhs: *const u16, rhs: *const u16, dst: *mut f32);
+    fn __clumsy_spv_bf16_zero() -> u32;
+    fn __clumsy_spv_bf16_step(sum: u32, lhs: *const u16, rhs: *const u16) -> u32;
+    fn __clumsy_spv_bf16_store(sum: u32, dst: *mut f32);
     fn __clumsy_spv_subgroup_shuffle(value: u32, source: u32) -> u32;
     fn __clumsy_spv_subgroup_ballot(predicate: u32, word: u32) -> u32;
     fn __clumsy_spv_unsupported_atomic() -> !;
@@ -191,6 +208,8 @@ pub(crate) enum Native {
     /// Hardware subgroup operations in the compute stage, with complete
     /// 32-lane segments: see [`subgroup`](crate::subgroup).
     Subgroup = 2,
+    /// Signed dot product of two words of four packed bytes.
+    Dot4 = 4,
 }
 
 /// Whether the record being built uses `feature`. The artifact pass replaces
@@ -201,6 +220,12 @@ pub(crate) fn native(feature: Native) -> bool {
     // SAFETY: the marker has no definition and no effect; the pass consumes
     // every call before anything could run it.
     unsafe { __clumsy_spv_native(feature as u32) }
+}
+
+#[inline(always)]
+pub(crate) fn dot4(a: u32, b: u32, c: i32) -> i32 {
+    // SAFETY: the leaf operates on integer values only.
+    unsafe { __clumsy_spv_dot4(a, b, c) }
 }
 
 #[inline(always)]

@@ -190,9 +190,9 @@ The builder lowers one optimized module once per record. Compute code asks
 capability, the pass answers with a constant, and the side not taken folds
 away. Both `spirv` and `cargo xtask spirv` accept `--int64 software|native`.
 The default, `software`, lowers U64/I64 through U32 words and rejects any emitted
-record requiring Int64. The preferred record still enables `float16`, `subgroup`
-and `float64`, and declares what its floats keep as described below. Explicit
-`--int64 native` also enables native Int64 in that record. A shader that then asks nothing
+record requiring Int64. The preferred record enables `float16`, `subgroup`,
+`float64` and `dot4` (packed signed 4×8-bit dot products). Explicit
+`--int64 native` also enables Int64 in that record. A shader that then asks nothing
 optional is the entry's only record, as a contiguous entry that computes in
 no float is: an integer cast, a selection or `identity`. Otherwise the portable
 lowering follows as the last record, `<entry>.1.spv`, for a device that
@@ -245,8 +245,9 @@ Naga's baseline capability validation, a WGSL parse/validation round trip, and
 declare the bindings the SPIR-V declares. An entry that fails one of these is
 published without a translation, `SPIRV_BUILD_NO_WGSL` names the reason, and it
 runs only where a driver takes SPIR-V. The translation is made from the last
-record, and only when that record asks nothing optional: WGSL carries no
-requirements a device could be compared with. None of these checks establishes
+record, and only when that record asks for no optional features. WGPU still
+checks the translation's workgroup size, storage and bindings against the
+[device limits](wgpu.md#device-limits). None of these checks establishes
 hardware results or performance.
 
 A translation can pass two limits that WGSL only guarantees up to: 8192 bytes
@@ -258,11 +259,11 @@ limit it passes; another WGSL implementation may refuse it. Some NN matrix
 products exceed the first limit, and the `iq1_s`, `iq1_m` and `iq2_s`
 decoders exceed both with their [codebooks](#constant-tables).
 
-Hardware tests identify whether they load emitted WGSL or native SPIR-V; the
-[WGPU provider](wgpu.md#shader-ownership-and-extension) loads the `.spv` itself
-on Vulkan. A Vulkan device must enable a feature for every capability a module
-declares, used or not, and SPIRV-Tools 2025.1 keeps an `Int8` capability after
-removing all 8-bit types. The builder drops that declaration from a module
+Hardware tests identify whether they load emitted WGSL or native SPIR-V. The
+[WGPU provider](wgpu.md#shader-ownership-and-extension) prefers embedded
+SPIR-V on Vulkan with passthrough. A Vulkan device must enable a feature for
+every capability a module declares, used or not, and SPIRV-Tools 2025.1 keeps
+an `Int8` capability after removing all 8-bit types. The builder drops it from a module
 with no 8-bit integer type and records every other capability in the record's
 requirements; it does not refuse one. The device that loads the module decides.
 
@@ -918,10 +919,10 @@ operation from validated SPIR-V, including its dimensions, and publishes them
 as the record's `bf16_mma` requirement; `#[kernel]` needs no feature list. Such
 a record has no WGSL translation. The [dense products](../kernels/alu-gemm.md)
 `clumsy_gemm_bf16_f32_16x16` and `clumsy_gemm_shader_bf16_coop` require
-the 16×16×16 shape. One hardware
-subgroup performs each step on the staged panels. The workgroup exchanges
-the accumulator through shared memory because KHR leaves its lane layout
-unspecified. No particular mapping of invocation IDs to lanes is required.
+the 16×16×16 shape. One hardware subgroup keeps the F32 matrix across all
+K steps on the staged panels. KHR leaves its lane layout unspecified, so the
+subgroup stores the completed matrix to shared memory once for the whole
+workgroup to read. No particular mapping of invocation IDs to lanes is required.
 
 Use SPIRV-Tools with `SPV_KHR_bfloat16` support for these entries. Version
 2026.1 works; 2025.1 rejects capability 5116. Set `SPIRV_OPT` and `SPIRV_VAL`
@@ -1028,7 +1029,7 @@ into scoped atomic instructions.
 | `Memory` atomics on U32 words | Load, store and read-modify-write on writable storage and workgroup words; see [atomics](#atomics) |
 | `SubgroupValue` collectives | 32 logical lanes: hardware subgroup operations in the record lowered for `subgroup`, workgroup memory and barriers in the portable record; see [logical and hardware subgroups](#logical-and-hardware-subgroups) |
 | `workgroup::Workgroup` and `WorkgroupValue` | One item's state, or one logical subgroup's local value, in each invocation; see [work-items and workgroup values](#work-items-and-workgroup-values) |
-| Matrix product | [Dense F32 and BF16 products](../features/clumsy-kernels.md#additional-nn-matrix-shader-builds) and [GGML packed products](../features/clumsy-kernels.md#ggml-shader-entries). Each record retains its arithmetic capabilities, storage requirements and packet/tile contract; standalone qualification does not enable Tensor WGPU routes. |
+| Matrix product | [Dense F32 and BF16 products](../features/clumsy-kernels.md#additional-nn-matrix-shader-builds) and [GGML packed products](../features/clumsy-kernels.md#ggml-shader-entries). Under `Fast`, [Tensor WGPU inference](../features/clumsy-tensor.md#matmul-routes) can use MMVQ or whole-K MMQ when both the pack and product records fit. |
 | GGML decode | Blocks of every GGML format to dense F32, F16 or BF16 values, with flat or inline axes, through the ggml family's dequantize entries |
 | Random fills, dropout and FP8 codecs | [Data shader entries](../features/clumsy-kernels.md#data-shader-entries), workgroup requirements and WGSL limits. For Tensor WGPU see [random fills and dropout](../features/clumsy-tensor.md#random-numbers) and [scaled FP8 encoding and decoding](../features/clumsy-tensor.md#quantized-storage) |
 | Compare-exchange, eight-byte atomics, `SubgroupValue::sync` and the raw scalar `subgroup::*` collectives | Explicit unsupported markers, rejected by final validation |
@@ -1137,6 +1138,10 @@ unary, binary, ternary, data, nn, optim, reduce, indexing, conv, ggml and transf
 entries such as `clumsy_abs_i64_contiguous`, `clumsy_cast_f32_f16`,
 `clumsy_dropout_f32` and `clumsy_delta_conv4_bf16`. Name the tests to run, as the
 subgroup command below does, or build those entries into the same directory first.
+For passthrough tests, check the selected adapter against the prerequisites in
+each test's `#[ignore]` before running it. The tiled GGML test needs Vulkan
+`shaderIntegerDotProduct` as well as 48 KiB of workgroup storage and matching
+float controls. These tests bypass the provider's record selection.
 
 Use the agreed lock file for the physical GPU selected by the test; the CUDA-0
 path above is an example for a card shared with that Clumsy execution owner.

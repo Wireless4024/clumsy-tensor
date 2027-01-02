@@ -245,7 +245,7 @@ async fn check(device: &Rc<Device>, workgroup: u32) -> Result<bool> {
             .await?,
     );
     // The check reads no packet, and a binding cannot be empty.
-    Dispatch::new(device, Rc::new(pipeline), &[&seen.raw], &[0; 4], invocations)
+    Dispatch::new(device, Rc::new(pipeline), [&seen.raw], &[0; 4], invocations)
         .await?
         .run(device)?;
     // SAFETY: the buffer is this function's alone, WGPU zeroed it before the

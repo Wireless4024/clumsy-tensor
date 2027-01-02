@@ -97,6 +97,17 @@ encoded allocation. F32, F16, and BF16 activation/reconstruction combinations
 accumulate in F32 in quantized matmul. The result follows the
 activation dtype. Bias addition remains a separate operation.
 
+### WGPU GGML inference
+
+With `wgpu,ggml`, use the `Fast` numerical policy to keep the weight compressed
+when the SPIR-V or WGSL shaders fit the device. For `[N, K]` weights, call
+`x.matmul(&weight.permute(&[1, 0])?, None)`. The [packed route](../features/clumsy-tensor.md#matmul-routes)
+quantizes the activation once per product. It does not share a pack across
+projections or tune the recipe. A frozen BF16 GGUF `Linear` uses the original
+block scales when both stages qualify and keeps logical BF16 reconstruction
+otherwise. A direct `matmul` with an explicit BF16 weight view always uses
+the decoded weight. Neither route supports WGPU gradients.
+
 ### Shared CPU/CUDA/HIP quantized products
 
 For weights stored as `[N, K]`, use `x.matmul(&weight.permute(&[1, 0])?, None)`;

@@ -163,10 +163,17 @@ unsafe impl Backend for Wgpu {
     async fn allocate(device: Rc<Self::Device>, spec: BufferSpec) -> Result<Self::Buffer> {
         #[cfg(feature = "fastrace")]
         let _span = clumsy_kernels::profiling::fastrace::Span::enter_with_local_parent("wgpu.allocate");
-        device.allocate(spec).await
+        device.allocate_uninitialized(spec).await
     }
     fn buffer_spec(buffer: &Self::Buffer) -> BufferSpec {
         buffer.spec
+    }
+    async unsafe fn write_fresh(device: Rc<Self::Device>, buffer: Rc<Self::Buffer>, bytes: Vec<u8>) -> Result<()> {
+        if device.stage_fresh(&buffer, &bytes)? {
+            return Ok(());
+        }
+        // SAFETY: the adapter has exclusive access to the entire fresh buffer.
+        unsafe { Self::write(device, buffer, 0, bytes).await }
     }
     async unsafe fn write(
         device: Rc<Self::Device>,
@@ -212,10 +219,18 @@ unsafe impl Backend for Wgpu {
         module: Option<&Rc<Self::Module>>,
         options: PrepareOptions,
     ) -> Result<Self::Dispatch> {
-        #[cfg(feature = "fastrace")]
-        let _span = clumsy_kernels::profiling::fastrace::Span::enter_with_local_parent("wgpu.prepare");
         // SAFETY: the caller retains grants through preparation and each replay.
-        unsafe { dispatch::prepare(device, operation, resources, module, options).await }
+        let prepare = unsafe { dispatch::prepare(device, operation, resources, module, options) };
+        #[cfg(feature = "fastrace")]
+        let prepare = {
+            use clumsy_kernels::profiling::fastrace::{
+                Span,
+                future::FutureExt,
+            };
+            let span = Span::enter_with_local_parent("wgpu.prepare").with_property(|| ("wgpu.entry", operation.name()));
+            prepare.in_span(span)
+        };
+        prepare.await
     }
     unsafe fn run(device: &Rc<Self::Device>, dispatch: &mut Self::Dispatch) -> Result<()> {
         dispatch.run(device)

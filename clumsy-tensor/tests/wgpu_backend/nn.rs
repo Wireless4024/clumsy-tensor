@@ -27,6 +27,7 @@ fn transformer_inventory() -> Result<()> {
         (delta_conv::clumsy_delta_conv4_bf16::TYPED.name(), "conv"),
         (delta_qkv::clumsy_delta_silu_qkv_bf16::TYPED.name(), "split_qkv"),
         (delta_gates::clumsy_delta_gates_bf16::TYPED.name(), "gates"),
+        (delta_gates::clumsy_delta_gates_bf16_bias_bf16::TYPED.name(), "gates"),
         (delta_norm::clumsy_delta_norm128_bf16_f32::TYPED.name(), "normalize"),
         (
             delta_norm::clumsy_delta_norm128_bf16_f32_backward::TYPED.name(),
@@ -89,6 +90,9 @@ fn inventory() -> Result<()> {
         (cache::clumsy_slab_narrow::TYPED.name(), "F32 to BF16 KV append"),
         (cache::clumsy_slab_bf16::TYPED.name(), "BF16 KV append"),
         (cache::clumsy_slab_f32::TYPED.name(), "F32 KV append"),
+        // The NN shader build enables ggml independently of the Tensor host.
+        ("clumsy_slab_q8", "BF16 to Q8_0 KV append with ggml"),
+        ("clumsy_attention_stream_q8", "paged Q8_0 inference with ggml"),
         (
             gemm::clumsy_gemm_bf16_f32_16x16::TYPED.name(),
             "kernel only: BF16 product with F32 output",
@@ -97,6 +101,7 @@ fn inventory() -> Result<()> {
         (gemm::clumsy_gemm_f32_64x64::TYPED.name(), "matmul and GEMM"),
         (gemm::clumsy_gemm_shader_bf16::TYPED.name(), "matmul and GEMM"),
         (gemm::clumsy_gemm_shader_bf16_coop::TYPED.name(), "matmul and GEMM"),
+        (gemm::clumsy_gemv_shader_bf16::TYPED.name(), "matmul and GEMM"),
         (gemm::clumsy_gemm_shader_f16::TYPED.name(), "matmul and GEMM"),
         (gemm::clumsy_gemm_shader_e4m3fn::TYPED.name(), "matmul and GEMM"),
         (gemm::clumsy_gemm_shader_e5m2::TYPED.name(), "matmul and GEMM"),

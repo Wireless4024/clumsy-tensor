@@ -57,6 +57,37 @@ fn vulkan_version(adapter: &wgpu::Adapter) -> Option<u32> {
     Some(adapter.physical_device_capabilities().properties().api_version)
 }
 
+/// wgpu-hal enables shaderIntegerDotProduct whenever supported, for both
+/// ordinary and cooperative devices. Before 1.3 it also needs the extension
+/// on the opened device. Packed operands need no shaderInt8 feature.
+fn packed_dot4(adapter: &wgpu::Adapter, device: &wgpu::Device) -> bool {
+    use ash::vk;
+    let core = vulkan_version(adapter).is_some_and(|version| version >= VULKAN_1_3);
+    // SAFETY: only borrow the Vulkan handles for the feature query.
+    let Some(hal) = (unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }) else {
+        return false;
+    };
+    let instance = hal.shared_instance();
+    if instance.instance_api_version() < VULKAN_1_1
+        || !(core
+            || hal
+                .enabled_device_extensions()
+                .contains(&ash::khr::shader_integer_dot_product::NAME))
+    {
+        return false;
+    }
+    let mut dot = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default();
+    // SAFETY: the instance supports this query, and the extension or core
+    // version permits the live feature structure on the chain.
+    unsafe {
+        instance.raw_instance().get_physical_device_features2(
+            hal.raw_physical_device(),
+            &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut dot),
+        );
+    }
+    dot.shader_integer_dot_product == vk::TRUE
+}
+
 /// Read `properties` from the physical device behind a Vulkan adapter, whose
 /// properties WGPU does not keep. `core` is the device version that made the
 /// structure core. False, with the structure as it was, for an adapter that
@@ -211,17 +242,22 @@ const BACKENDS: wgpu::Backends = if cfg!(target_vendor = "apple") {
     wgpu::Backends::VULKAN
 };
 
-// Amortize queue submission over short chains without holding an unbounded
-// number of resources or waiting for the end of a long chain to start work.
-fn passes_per_submission(adapter: &wgpu::Adapter) -> usize {
+// Bound both the bindings retained by the encoder and the delay to first work.
+fn dispatches_per_submission(adapter: &wgpu::Adapter) -> usize {
     use ash::vk;
-    // On RADV even short batches increased device time for compute-heavy
-    // passes enough to outweigh the host savings. Keep its immediate cadence.
+    // Zero keeps driver selection; it must never reach the encoder as a limit.
+    const VULKAN_BATCH: usize =
+        clumsy_compute::clumsy_config_literal!("clumsy.vulkan.dispatches_per_submission", [0..=65535], 0);
+    if VULKAN_BATCH != 0 && vulkan_version(adapter).is_some() {
+        return VULKAN_BATCH;
+    }
     let mut driver = vk::PhysicalDeviceDriverProperties::default();
-    if properties(adapter, VULKAN_1_2, &mut driver) && driver.driver_id == vk::DriverId::MESA_RADV {
-        1
-    } else {
-        4
+    properties(adapter, VULKAN_1_2, &mut driver);
+    match driver.driver_id {
+        // Amortize pass and submission overhead on long chains of small kernels.
+        vk::DriverId::NVIDIA_PROPRIETARY | vk::DriverId::MESA_RADV => 32,
+        // Includes non-Vulkan adapters, for which the driver ID stays unset.
+        _ => 4,
     }
 }
 
@@ -318,6 +354,7 @@ impl Device {
         };
         let grants = Grants {
             bf16_mma,
+            packed_dot4: passthrough && optional && packed_dot4(&adapter, &raw),
             features: raw.features(),
             workgroup_bytes: raw.limits().max_compute_workgroup_storage_size,
             float_controls,
@@ -331,7 +368,7 @@ impl Device {
         Ok(Some(Self::new(
             native,
             grants,
-            passes_per_submission(&adapter),
+            dispatches_per_submission(&adapter),
             ordinal,
         )))
     }
@@ -366,9 +403,9 @@ impl Completion {
         let result = self.native.as_ref().unwrap().raw.poll(wgpu::PollType::Poll);
         match result {
             Ok(status) => {
-                // A waiter for an older submission may poll while newer passes
-                // have been encoded but haven't reached the native queue yet.
-                let clean = status.is_queue_empty() && self.pending.borrow().is_none();
+                // A waiter for an older submission can poll before newer
+                // passes or fresh uploads have reached the native queue.
+                let clean = status.is_queue_empty() && !self.has_pending();
                 self.clean.set(clean);
                 Ok(clean)
             }

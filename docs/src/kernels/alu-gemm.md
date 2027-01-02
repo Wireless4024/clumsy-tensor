@@ -228,6 +228,12 @@ come after the reduction. Splitting K can lose a small cancellation residual;
 use `Pytorch` (default) or `Accuracy` to keep tiled GEMM. TF32 and
 F16 inputs with F16 accumulation use tiled GEMM even under `Fast`.
 
+On Vulkan, a `Fast` BF16 product eligible for cooperative matrices can use
+[paired GEMV](../features/clumsy-kernels.md#additional-nn-matrix-shader-builds)
+instead of computing a 16-row tile for one input row. Each lane reuses its
+input pair for two neighboring outputs. The subgroup reduces both F32 sums
+before one lane rounds and writes the whole output word.
+
 GEMV needs at least 128 terms in K. For an N=1 result the same worker
 computes the transposed product. In the general case, a single vector with
 the matrix's shorter stride along K can stream the whole matrix once. For

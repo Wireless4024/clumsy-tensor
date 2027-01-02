@@ -100,14 +100,17 @@ fn streaming_attention_masks_page_padding_and_rescales_prior_tiles() {
     };
     // The latest page comes first in memory. The largest score in the
     // window is in the earlier tile; masked values must never contribute.
-    let mut keys = [BF16::ZERO; 32];
-    let mut values = [BF16::from_f32(f32::NAN); 32];
-    keys[31] = BF16::from_f32(1.);
+    // K stores channel pairs. V stores two independent planes of 32 slots.
+    let mut keys = [BF16::ZERO; 64];
+    let mut values = [BF16::from_f32(f32::NAN); 64];
+    keys[31 * 2] = BF16::from_f32(1.);
     values[31] = BF16::from_f32(3.);
     values[0] = BF16::from_f32(6.);
-    let mut output = [BF16::ZERO; 2];
+    values[32 + 31] = BF16::from_f32(6.);
+    values[32] = BF16::from_f32(3.);
+    let mut output = [BF16::ZERO; 4];
     let mut lse = [f32::NAN; 2];
-    let query = [BF16::from_f32(1.), BF16::ZERO];
+    let query = [BF16::from_f32(1.), BF16::ZERO, BF16::ZERO, BF16::ZERO];
     let tables = [1, 0];
     let queries = [0, 16];
     // SAFETY: both heads read the same two valid positions of the one KV
@@ -120,11 +123,11 @@ fn streaming_attention_masks_page_padding_and_rescales_prior_tiles() {
             tables: Global::new(tables.as_ptr()),
             queries: Global::new(queries.as_ptr()),
             output: Global::new_mut(output.as_mut_ptr()),
-            strides: [[1; 3]; 3],
+            strides: [[4, 2, 1], [2, 2, 1], [1, 64, 32]],
             tokens: 1,
             heads: 2,
             kv_heads: 1,
-            dim: 1,
+            dim: 2,
             block_size: 16,
             max_len: 32,
             window: 2,
@@ -134,14 +137,72 @@ fn streaming_attention_masks_page_padding_and_rescales_prior_tiles() {
             scale: core::f32::consts::LN_2,
         };
         clumsy_attention_stream_bf16(stream);
-        assert_eq!(output.map(BF16::to_f32), [4., 4.5]);
+        assert_eq!(output.map(BF16::to_f32), [4., 5., 4.5, 4.5]);
         clumsy_attention_stream_training_bf16(TrainingArgs {
             stream,
             lse: Global::new_mut(lse.as_mut_ptr()),
         });
     }
-    assert_eq!(output.map(BF16::to_f32), [4., 4.5]);
+    assert_eq!(output.map(BF16::to_f32), [4., 5., 4.5, 4.5]);
     for (actual, expected) in lse.into_iter().zip([3f32.ln(), 2f32.ln()]) {
         assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
     }
+}
+
+#[test]
+fn streaming_attention_pairs_match_strided_rows_with_scalar_tails() {
+    use clumsy_kernels_nn::stream::{
+        StreamArgs,
+        TrainingArgs,
+        clumsy_attention_stream_training_bf16,
+    };
+    // An odd row starts alternate pairs halfway through a word, leaves a
+    // single query/key channel and spans one full output strip plus a tail.
+    const DIM: usize = 259;
+    let run = |stride: usize| {
+        let rows = |count: usize, seed: usize| {
+            let mut data = vec![BF16::from_f32(f32::NAN); count * DIM * stride].into_boxed_slice();
+            for (i, x) in data.iter_mut().step_by(stride).enumerate() {
+                *x = BF16::from_f32(((i * seed % 47) as f32 - 23.) / 31.);
+            }
+            data
+        };
+        let q = rows(1, 7);
+        let k = rows(17, 11);
+        let v = rows(17, 13);
+        let queries = [0, 16];
+        let tables = [0];
+        let mut output = [BF16::from_f32(f32::NAN); DIM];
+        let mut lse = [f32::NAN];
+        // SAFETY: one query attends to all 17 dense keys in two tiles. Each
+        // row spans DIM strided elements and the two outputs are disjoint.
+        unsafe {
+            clumsy_attention_stream_training_bf16(TrainingArgs {
+                stream: StreamArgs {
+                    query: Global::new(q.as_ptr()),
+                    key: Global::new(k.as_ptr()),
+                    value: Global::new(v.as_ptr()),
+                    tables: Global::new(tables.as_ptr()),
+                    queries: Global::new(queries.as_ptr()),
+                    output: Global::new_mut(output.as_mut_ptr()),
+                    strides: [[(DIM * stride) as u64, (DIM * stride) as u64, stride as u64]; 3],
+                    tokens: 1,
+                    heads: 1,
+                    kv_heads: 1,
+                    dim: DIM as u32,
+                    block_size: 0,
+                    max_len: 17,
+                    window: 0,
+                    causal: 1,
+                    ascending: 0,
+                    columns: 16,
+                    scale: 0.0625,
+                },
+                lse: Global::new_mut(lse.as_mut_ptr()),
+            });
+        }
+        assert!(lse[0].is_finite() && output.iter().all(|x| x.is_finite()));
+        (output.map(BF16::to_bits), lse[0].to_bits())
+    };
+    assert_eq!(run(1), run(2));
 }

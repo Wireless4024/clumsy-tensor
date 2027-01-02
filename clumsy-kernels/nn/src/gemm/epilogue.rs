@@ -53,14 +53,26 @@ pub(super) trait Finish<Sum: Copy = f32>: Packet {
     unsafe fn finish(self, sum: Sum, col: usize) -> Self::Output;
 
     /// # Safety
-    /// Use with the matching tile in `product`, which only requests cells
-    /// inside the output. The packet covers each logical column.
+    /// Use with the matching tile in `product`. Every participant applies
+    /// the epilogue once, even at the edges. Only valid cells are requested
+    /// from the result and the packet covers each logical column.
     #[inline(always)]
     unsafe fn epilogue<At: Tile>(self) -> impl Epilogue<At::Acc, Output: Fragment<Self::Output>>
     where
-        At::Acc: Fragment<Sum>,
+        At::Cells: Fragment<Sum>,
     {
-        move |acc: At::Acc, at: Position| {
+        let convert = unsafe { self.convert::<At>() };
+        move |acc: At::Acc, at: Position| convert.apply(unsafe { At::distribute(at.item, acc) }, at)
+    }
+
+    /// # Safety
+    /// As for `epilogue`, after distributing the completed sum.
+    #[inline(always)]
+    unsafe fn convert<At: Tile>(self) -> impl Epilogue<At::Cells, Output: Fragment<Self::Output>>
+    where
+        At::Cells: Fragment<Sum>,
+    {
+        move |acc: At::Cells, at: Position| {
             cells(acc, move |sum, cell| {
                 let (_, col) = At::cell(at.item, cell);
                 unsafe { self.finish(sum, (at.col + col) as usize) }
@@ -88,9 +100,9 @@ impl<D: MemoryValue, P: Packet<Output = D>> Finish<D> for P {
     // Keep the fragment itself. Capturing the packet here would spill
     // shader resource handles into private storage on larger tiles.
     #[inline(always)]
-    unsafe fn epilogue<At: Tile>(self) -> impl Epilogue<At::Acc, Output: Fragment<D>>
+    unsafe fn convert<At: Tile>(self) -> impl Epilogue<At::Cells, Output: Fragment<D>>
     where
-        At::Acc: Fragment<D>,
+        At::Cells: Fragment<D>,
     {
         clumsy_compute::nn::tile::Store
     }
@@ -107,11 +119,11 @@ macro_rules! same_format {
             // Conversion needs no packet. In particular a shader cannot put
             // the packet's resource handles in the lazy cell closure.
             #[inline(always)]
-            unsafe fn epilogue<At: Tile>(self) -> impl Epilogue<At::Acc, Output: Fragment<$ty>>
+            unsafe fn convert<At: Tile>(self) -> impl Epilogue<At::Cells, Output: Fragment<$ty>>
             where
-                At::Acc: Fragment<$sum>,
+                At::Cells: Fragment<$sum>,
             {
-                |acc: At::Acc, _: Position| cells(acc, |sum: $sum, _| f32::from(sum).conv::<$ty>())
+                |acc: At::Cells, _: Position| cells(acc, |sum: $sum, _| f32::from(sum).conv::<$ty>())
             }
         }
     )+};

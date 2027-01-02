@@ -497,20 +497,42 @@ unsafe impl<T: Operand<A>, A: crate::FloatConstants + crate::FusedMulAdd, const 
     }
 }
 
+/// Opaque subgroup accumulator. Its lane layout is up to the device.
 #[cfg(clumsy_spirv)]
-// SAFETY: the workgroup exchanges four adjacent values per invocation;
-// the cooperative operation uses exactly the two 16×16 panels.
+#[derive(Clone, Copy)]
+pub struct ShaderSum(u32);
+
+#[cfg(clumsy_spirv)]
+// SAFETY: one whole hardware subgroup consumes the two staged 16×16 panels.
+// The final exchange gives each invocation four disjoint adjacent columns.
 unsafe impl super::Tile for Mma<BF16> {
     type A = BF16;
     type B = BF16;
-    type Acc = [f32; 4];
+    type Acc = ShaderSum;
+    type Cells = [f32; 4];
     const ITEMS: usize = Self::SHADER_ITEMS;
     const M: usize = Self::SHADER_SIDE;
     const N: usize = Self::SHADER_SIDE;
     const K: usize = 16;
     #[inline(always)]
     fn zero() -> Self::Acc {
-        [0.; 4]
+        ShaderSum(crate::spirv::bf16_zero())
+    }
+    #[inline(always)]
+    unsafe fn distribute(item: u32, acc: Self::Acc) -> Self::Cells {
+        // KHR leaves the lane layout unspecified. Exchange just the final
+        // matrix, before the epilogue masks or converts any cells.
+        crate::shared_memory!(tile: [f32; 256]);
+        unsafe {
+            if crate::spirv::subgroups().0 == 0 {
+                crate::spirv::bf16_store(acc.0, tile.as_mut_ptr());
+            }
+            crate::workgroup::shared_barrier();
+            let cells = core::array::from_fn(|i| tile.get(item as usize * 4 + i));
+            // A grid-stride successor can have no K panels (and no barriers).
+            crate::workgroup::shared_barrier();
+            cells
+        }
     }
     #[inline(always)]
     fn cell(item: u32, cell: usize) -> (u32, u32) {
@@ -518,7 +540,7 @@ unsafe impl super::Tile for Mma<BF16> {
     }
     #[inline(always)]
     unsafe fn step<const A_PITCH: usize, const B_PITCH: usize>(
-        item: u32,
+        _: u32,
         acc: &mut Self::Acc,
         a: impl Memory<BF16>,
         b: impl Memory<BF16>,
@@ -527,22 +549,9 @@ unsafe impl super::Tile for Mma<BF16> {
     ) {
         let a = a.offset_elements(a_origin);
         let b = b.offset_elements(b_origin);
-        // KHR owns the lane layout. Exchange the accumulator through workgroup
-        // memory so the epilogue still gets a known, complete fragment.
         const { assert!(A_PITCH == 16 && B_PITCH == 16) };
-        crate::shared_memory!(tile: [f32; 256]);
-        unsafe {
-            for (i, value) in acc.iter().enumerate() {
-                tile.set(item as usize * 4 + i, *value);
-            }
-            crate::workgroup::shared_barrier();
-            if crate::spirv::subgroups().0 == 0 {
-                crate::spirv::bf16_step(a.as_ptr(), b.as_ptr(), tile.as_mut_ptr());
-            }
-            crate::workgroup::shared_barrier();
-            for (i, value) in acc.iter_mut().enumerate() {
-                *value = tile.get(item as usize * 4 + i);
-            }
+        if crate::spirv::subgroups().0 == 0 {
+            acc.0 = unsafe { crate::spirv::bf16_step(acc.0, a.as_ptr(), b.as_ptr()) };
         }
     }
 }

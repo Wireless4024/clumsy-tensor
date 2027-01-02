@@ -92,7 +92,7 @@ async fn compare_grids(device: &Rc<Device>, module: &Loaded, rows: usize, cols: 
         let mut dispatch = Dispatch::new(
             device,
             pipeline.clone(),
-            &[&source.raw, &weight.raw, &output.raw],
+            [&source.raw, &weight.raw, &output.raw],
             packet.bytes(),
             work,
         )

@@ -62,7 +62,8 @@ constexpr unsigned NativeFloat16 = 0;
 constexpr unsigned NativeInt64 = 1;
 constexpr unsigned NativeSubgroup = 2;
 constexpr unsigned NativeFloat64 = 3;
-constexpr unsigned NativeCount = 4;
+constexpr unsigned NativeDot4 = 4;
+constexpr unsigned NativeCount = 5;
 
 // #[kernel] emits these retained constants beside its generated wrappers.
 // Decode their values through LLVM's data layout, including Rust's byte-array
@@ -149,7 +150,7 @@ std::optional<uint32_t> nativeOf(StringRef Name, StringRef Pass) {
   if (!Name.consume_front("<native=") || !Name.consume_back(">"))
     return std::nullopt;
   uint32_t Native = 0;
-  SmallVector<StringRef, 4> Features;
+  SmallVector<StringRef, NativeCount> Features;
   Name.split(Features, ';', -1, false);
   for (StringRef Feature : Features) {
     auto Code = StringSwitch<std::optional<unsigned>>(Feature)
@@ -157,6 +158,7 @@ std::optional<uint32_t> nativeOf(StringRef Name, StringRef Pass) {
         .Case("int64", NativeInt64)
         .Case("subgroup", NativeSubgroup)
         .Case("float64", NativeFloat64)
+        .Case("dot4", NativeDot4)
         .Default(std::nullopt);
     if (!Code) return std::nullopt;
     Native |= 1u << *Code;
@@ -301,7 +303,7 @@ bool calls(const Instruction &I, StringRef Name) {
 
 bool sharedMatrixAccess(const Instruction &I) {
   return calls(I, "__clumsy_matrix_store") || calls(I, "__clumsy_matrix_load_shared_a") ||
-         calls(I, "__clumsy_matrix_load_shared_b") || calls(I, "__clumsy_matrix_load_shared_c");
+         calls(I, "__clumsy_matrix_load_shared_b");
 }
 
 // Bytes is the displacement from the first word of the variable.
@@ -989,6 +991,65 @@ struct Accesses : PassInfoMixin<Accesses> {
   uint32_t Native;
   explicit Accesses(uint32_t Native) : Native(Native) {}
 
+  // Rust carries a matrix as an opaque i32 token, never as its component bits.
+  // Rebuild the entire SSA chain with the KHR type, including loop backedges.
+  void matrices(Function &F, ArrayRef<CallInst *> Calls) {
+    if (!has(Native, NativeSubgroup))
+      fail(*Calls.front(), "BF16 matrices require the native subgroup profile");
+    const DataLayout &DL = F.getDataLayout();
+    IRBuilder<InstSimplifyFolder> B(F.getContext(), InstSimplifyFolder(DL));
+    Type *Matrix = TargetExtType::get(F.getContext(), "spirv.CooperativeMatrixKHR",
+                                      {B.getFloatTy()}, {3, 16, 16, 2});
+    DenseMap<Instruction *, Instruction *> Typed;
+    for (CallInst *Call : Calls) {
+      bool Zero = calls(*Call, "__clumsy_spv_bf16_zero");
+      bool Store = calls(*Call, "__clumsy_spv_bf16_store");
+      if (Call->getType() != (Store ? B.getVoidTy() : B.getInt32Ty()) ||
+          Call->arg_size() != (Zero ? 0 : Store ? 2 : 3) ||
+          (!Zero && Call->getArgOperand(0)->getType() != B.getInt32Ty()))
+        fail(*Call, "invalid BF16 matrix arguments");
+      B.SetInsertPoint(Call);
+      SmallVector<Value *, 5> Args;
+      // Wire up the sum once every possible incoming call has a typed result.
+      if (!Zero) Args.push_back(PoisonValue::get(Matrix));
+      for (unsigned I = 1; I < Call->arg_size(); ++I) {
+        Value *Ptr = Call->getArgOperand(I);
+        if (!Ptr->getType()->isPointerTy()) fail(*Call, "invalid BF16 matrix pointer");
+        auto A = workgroupAddress(Ptr, B, DL, *Call, true);
+        if (!A) fail(*Call, "BF16 matrix access requires a workgroup array");
+        checkWorkgroupExtent(*A->Storage, A->Bytes, 16 * 16 * (Store ? 4 : 2), DL, *Call);
+        A->Storage->setAlignment(Align(16));
+        // Matrix strides and indices count pointee words, not BF16 elements.
+        Args.push_back(A->Storage);
+        Args.push_back(B.CreateLShr(A->Bytes, B.getInt32(2)));
+      }
+      SmallVector<Type *, 5> Types;
+      for (Value *Arg : Args) Types.push_back(Arg->getType());
+      auto Name = (Call->getCalledFunction()->getName() + "_words").str();
+      Typed[Call] = B.CreateCall(F.getParent()->getOrInsertFunction(
+          Name, FunctionType::get(Store ? B.getVoidTy() : Matrix, Types, false)), Args);
+    }
+    auto Sum = [&](auto &&Self, Value *V, Instruction &At) -> Value * {
+      if (auto *Known = Typed.lookup(dyn_cast<Instruction>(V))) return Known;
+      auto *Phi = dyn_cast<PHINode>(V);
+      if (!Phi) fail(At, "expected an opaque BF16 matrix accumulator");
+      auto *Result = PHINode::Create(Matrix, Phi->getNumIncomingValues(), "", Phi->getIterator());
+      Typed[Phi] = Result;
+      for (unsigned I = 0; I < Phi->getNumIncomingValues(); ++I)
+        Result->addIncoming(Self(Self, Phi->getIncomingValue(I), *Phi), Phi->getIncomingBlock(I));
+      return Result;
+    };
+    for (CallInst *Call : Calls)
+      if (!Call->arg_empty())
+        Typed.lookup(Call)->setOperand(0, Sum(Sum, Call->getArgOperand(0), *Call));
+    for (auto [Old, New] : Typed)
+      for (User *U : Old->users())
+        if (!Typed.contains(dyn_cast<Instruction>(U)))
+          fail(*Old, "BF16 matrix accumulator escapes its opaque operations");
+    for (auto [Old, New] : Typed) Old->dropAllReferences();
+    for (auto [Old, New] : Typed) Old->eraseFromParent();
+  }
+
   // Keep the object's original byte address and exact store extent. A wide
   // scalar is only a temporary carrier here: ordinary word/halfword/byte
   // accesses go through the same resource lowering as every narrow access.
@@ -1038,43 +1099,18 @@ struct Accesses : PassInfoMixin<Accesses> {
       if (auto *Branch = dyn_cast<CondBrInst>(BB.getTerminator()))
         Conditions.registerBranch(Branch);
     SmallVector<Instruction *, 16> Work;
+    SmallVector<CallInst *, 4> Matrices;
     for (Instruction &I : instructions(F))
       if (isa<LoadInst, StoreInst, AtomicRMWInst, AtomicCmpXchgInst>(I) ||
-          atomicForm(I, "") || calls(I, "__clumsy_spv_bf16_step"))
+          atomicForm(I, ""))
         Work.push_back(&I);
-    bool Changed = false;
+      else if (calls(I, "__clumsy_spv_bf16_zero") || calls(I, "__clumsy_spv_bf16_step") ||
+               calls(I, "__clumsy_spv_bf16_store"))
+        Matrices.push_back(cast<CallInst>(&I));
+    bool Changed = !Matrices.empty();
+    if (Changed) matrices(F, Matrices);
     for (unsigned Next = 0; Next < Work.size(); ++Next) {
       Instruction *I = Work[Next];
-      if (calls(*I, "__clumsy_spv_bf16_step")) {
-        auto *Call = cast<CallInst>(I);
-        if (!has(Native, NativeSubgroup))
-          fail(*I, "BF16 matrices require the native subgroup profile");
-        if (!Call->getType()->isVoidTy() || Call->arg_size() != 3)
-          fail(*I, "invalid BF16 matrix arguments");
-        IRBuilder<InstSimplifyFolder> B(F.getContext(), InstSimplifyFolder(DL));
-        B.SetInsertPoint(I);
-        // Matrix strides and indices count pointee words, not BF16 elements.
-        SmallVector<Value *, 6> Args;
-        auto Shared = [&](unsigned Index, unsigned Width) {
-          auto A = workgroupAddress(Call->getArgOperand(Index), B, DL, *I, true);
-          if (!A) fail(*I, "BF16 matrix access requires a workgroup array");
-          checkWorkgroupExtent(*A->Storage, A->Bytes, Width, DL, *I);
-          A->Storage->setAlignment(Align(16));
-          Args.push_back(A->Storage);
-          Args.push_back(B.CreateLShr(A->Bytes, B.getInt32(2)));
-        };
-        Shared(0, 16 * 16 * 2);
-        Shared(1, 16 * 16 * 2);
-        Shared(2, 16 * 16 * 4);
-        SmallVector<Type *, 6> Types;
-        for (Value *Arg : Args) Types.push_back(Arg->getType());
-        B.CreateCall(F.getParent()->getOrInsertFunction(
-            "__clumsy_spv_bf16_step_words",
-            FunctionType::get(B.getVoidTy(), Types, false)), Args);
-        Call->eraseFromParent();
-        Changed = true;
-        continue;
-      }
       if (atomicForm(*I, "")) {
         // The marker takes a generic pointer, so its argument is a cast of the
         // resource pointer. The call that replaces it names the resource and
@@ -3541,6 +3577,9 @@ struct FloatControls : PassInfoMixin<FloatControls> {
     bool Half = false, Float = false, Double = false;
     for (Function &F : M)
       for (Instruction &I : instructions(F)) {
+        // The +0 seed is a constituent of OpCompositeConstruct, not scalar
+        // F32 arithmetic. Do not narrow matrix admission for that literal.
+        if (calls(I, "__clumsy_matrix_splat")) continue;
         Half |= IsHalf(&I) || any_of(I.operand_values(), IsHalf);
         Float |= IsFloat(&I) || any_of(I.operand_values(), IsFloat);
         Double |= IsDouble(&I) || any_of(I.operand_values(), IsDouble);

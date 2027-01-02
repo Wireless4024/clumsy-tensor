@@ -37,6 +37,7 @@ pub(crate) enum Source<'a> {
 pub(crate) struct Pipeline {
     pub entry: &'static str,
     pub raw: wgpu::ComputePipeline,
+    pub group_layout: wgpu::BindGroupLayout,
     pub workgroup: u32,
     pub writable: Box<[bool]>,
     pub row_grids: OnceCell<Option<crate::dispatch::RowGrids>>,
@@ -93,7 +94,7 @@ impl Pipeline {
             }
             Source::Wgsl(text) => Module::Wgsl(text),
         };
-        let raw = device
+        let (raw, group_layout) = device
             .checked(|| {
                 let module = match module {
                     // SAFETY: `Variant::with_shaders`' caller vouches for the module
@@ -119,29 +120,31 @@ impl Pipeline {
                     }),
                 };
                 let entries: Vec<_> = bindings(writable).collect();
-                let group = device.raw.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                let group_layout = device.raw.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                     label: Some(entry),
                     entries: &entries,
                 });
                 let layout = device.raw.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some(entry),
-                    bind_group_layouts: &[Some(&group)],
+                    bind_group_layouts: &[Some(&group_layout)],
                     immediate_size: 0,
                 });
-                device.raw.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                let pipeline = device.raw.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some(entry),
                     layout: Some(&layout),
                     module: &module,
                     entry_point: Some("main"),
                     compilation_options: Default::default(),
                     cache: None,
-                })
+                });
+                (pipeline, group_layout)
             })
             .await
             .with_context(|| format!("load {entry}"))?;
         Ok(Self {
             entry,
             raw,
+            group_layout,
             workgroup,
             writable: writable.into(),
             row_grids: OnceCell::new(),
@@ -277,6 +280,7 @@ pub(crate) struct Grants {
     pub workgroup_bytes: u32,
     pub float_controls: FloatControls,
     pub subgroups: Subgroups,
+    pub packed_dot4: bool,
     pub bf16_mma: Option<MatrixGrant>,
 }
 
@@ -387,6 +391,10 @@ fn refusal(record: &ShaderRecord, grants: &Grants) -> Option<String> {
     };
     let controls = FIRST_FLOAT_CONTROL..FIRST_FLOAT_CONTROL + FLOAT_CONTROLS.len() as u32;
     for &capability in record.capabilities {
+        // DotProductInput4x8BitPacked and DotProduct, not the vector types.
+        if grants.packed_dot4 && matches!(capability, 6018 | 6019) {
+            continue;
+        }
         if let Some(grant) = matrix
             && (matches!(capability, 5116 | 5118 | 5345 | 6022) || capability == 39 && grant.int8)
         {
@@ -429,6 +437,9 @@ fn refusal(record: &ShaderRecord, grants: &Grants) -> Option<String> {
         }
     }
     for &extension in record.extensions {
+        if grants.packed_dot4 && extension == "SPV_KHR_integer_dot_product" {
+            continue;
+        }
         if matrix.is_none()
             || !matches!(
                 extension,
@@ -1240,6 +1251,17 @@ mod tests {
             version: [1, 6],
             ..PORTABLE
         };
+        const PACKED: ShaderRecord = ShaderRecord {
+            capabilities: &[6018, 6019],
+            extensions: &["SPV_KHR_integer_dot_product"],
+            ..PORTABLE
+        };
+        let mut dot = Grants::default();
+        let product = entry(&[PACKED, PORTABLE]);
+        assert_eq!(granted(&product, &dot, false), Ok(1));
+        dot.packed_dot4 = true;
+        assert_eq!(granted(&product, &dot, false), Ok(0));
+        assert!(refusal(&record([1, 4], &[6017, 6019], PACKED.extensions, &[]), &dot).is_some());
         let native = Grants {
             features: HALF_FEATURES,
             float_controls: EVERY_MODE,

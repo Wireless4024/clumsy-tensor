@@ -24,8 +24,12 @@ use std::{
         OnceCell,
         RefCell,
     },
+    collections::HashMap,
     io,
-    rc::Rc,
+    rc::{
+        Rc,
+        Weak,
+    },
     sync::{
         Arc,
         Mutex,
@@ -75,9 +79,11 @@ pub(crate) struct Device {
     pub passthrough: bool,
     /// What a passthrough module may declare on this device.
     pub grants: Grants,
-    passes_per_submission: usize,
+    dispatches_per_submission: usize,
     /// One extracted archive and lazy pipeline table per shader table.
     modules: RefCell<Vec<(&'static Shaders, Loaded)>>,
+    /// Immutable storage for exact, rebased packets. Never holds tensor bindings.
+    pub packets: RefCell<HashMap<Box<[u8]>, wgpu::Buffer>>,
     /// Whether this device runs whole logical subgroups in invocation order, for each
     /// workgroup size [`crate::subgroup_order::ordered`] has checked.
     subgroup_order: RefCell<Vec<(u32, bool)>>,
@@ -98,12 +104,24 @@ struct Native {
 }
 
 struct Pending {
+    // An open pass locks its encoder. Always end it before using the encoder
+    // again, including on submit and when dropping the whole batch.
+    pass: Option<wgpu::ComputePass<'static>>,
     encoder: wgpu::CommandEncoder,
-    passes: usize,
+    dispatches: usize,
+}
+
+impl Pending {
+    fn finish(self) -> wgpu::CommandBuffer {
+        drop(self.pass);
+        self.encoder.finish()
+    }
 }
 
 struct Completion {
     pending: RefCell<Option<Pending>>,
+    idle: RefCell<IdleStorage>,
+    staged_bytes: Cell<usize>,
     #[cfg(feature = "fastrace")]
     trace: trace::Trace,
     native: Option<Native>,
@@ -118,7 +136,8 @@ impl Completion {
     fn submit(&self, commands: impl IntoIterator<Item = wgpu::CommandBuffer>) {
         #[cfg(feature = "fastrace")]
         let _span = clumsy_kernels::profiling::fastrace::local::LocalSpan::enter_with_local_parent("wgpu.submit");
-        let pending = self.pending.take().map(|batch| batch.encoder.finish());
+        let pending = self.pending.take().map(Pending::finish);
+        self.staged_bytes.set(0);
         self.clean.set(false);
         // Only the current marker can prove the queue clean. The old callback
         // still wakes its waiters so they can check the new boundary.
@@ -131,8 +150,15 @@ impl Completion {
             .submit(pending.into_iter().chain(commands));
     }
 
+    fn has_pending(&self) -> bool {
+        self.staged_bytes.get() != 0 || self.pending.borrow().is_some()
+    }
+
     fn flush(&self) {
-        if self.pending.borrow().is_some() {
+        // Full encoders submit without a wait. A completion boundary ends the
+        // chain, so idle storage need not outlive it, even on cancellation.
+        self.idle.take();
+        if self.has_pending() {
             self.submit([]);
         }
         #[cfg(feature = "fastrace")]
@@ -222,6 +248,41 @@ pub(crate) struct Buffer {
     pub raw: wgpu::Buffer,
     pub spec: BufferSpec,
     pub padded: u64,
+    recycle: Weak<Completion>,
+}
+
+// Cover a layer's overlapping temporaries (about 31 MiB idle at peak in
+// BF16 prefill) without retaining every size in a long, unsynchronized chain.
+const MAX_IDLE_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Default)]
+struct IdleStorage {
+    buffers: Vec<wgpu::Buffer>,
+    bytes: usize,
+}
+
+impl IdleStorage {
+    fn take(&mut self, bytes: usize) -> Option<wgpu::Buffer> {
+        let index = self.buffers.iter().rposition(|b| b.size() == bytes as u64)?;
+        self.bytes -= bytes;
+        Some(self.buffers.swap_remove(index))
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        // Prepared SDK dispatches and transfers hold the logical Buffer. Only
+        // encoded commands can still use its backing now, and later commands
+        // on this same queue are ordered after them, even within one pass.
+        let Some(owner) = self.recycle.upgrade() else { return };
+        if owner.pending.borrow().is_some() {
+            let mut idle = owner.idle.borrow_mut();
+            if self.spec.bytes() <= MAX_IDLE_BYTES - idle.bytes {
+                idle.bytes += self.spec.bytes();
+                idle.buffers.push(self.raw.clone());
+            }
+        }
+    }
 }
 
 /// Every storage buffer is bound as a whole, including its private word padding.
@@ -239,7 +300,7 @@ pub(crate) fn storage_size(bytes: usize, limits: &wgpu::Limits) -> Result<u64> {
 }
 
 impl Device {
-    fn new(native: Native, grants: Grants, passes_per_submission: usize, _ordinal: usize) -> Self {
+    fn new(native: Native, grants: Grants, dispatches_per_submission: usize, _ordinal: usize) -> Self {
         let raw = native.raw.clone();
         let queue = native.queue.clone();
         let fault = Arc::new(Mutex::new(None));
@@ -258,6 +319,8 @@ impl Device {
         });
         let completion = Rc::new(Completion {
             pending: RefCell::new(None),
+            idle: RefCell::default(),
+            staged_bytes: Cell::new(0),
             #[cfg(feature = "fastrace")]
             trace: trace::Trace::new(_ordinal),
             native: Some(native),
@@ -273,8 +336,9 @@ impl Device {
             completion,
             passthrough: grants.features.contains(wgpu::Features::PASSTHROUGH_SHADERS),
             grants,
-            passes_per_submission,
+            dispatches_per_submission,
             modules: RefCell::new(Vec::new()),
+            packets: RefCell::default(),
             subgroup_order: RefCell::new(Vec::new()),
             copy: OnceCell::new(),
         }
@@ -292,13 +356,9 @@ impl Device {
         Ok(())
     }
 
-    /// A finished pass retains its bindings in the encoder. Keep that encoder
-    /// with the teardown owner, not the dispatch or a cancellable future.
-    pub(crate) fn encode(
-        &self,
-        entry: &'static str,
-        encode: impl FnOnce(&mut wgpu::CommandEncoder, Option<wgpu::ComputePassTimestampWrites<'_>>),
-    ) {
+    /// The open pass and its encoder retain bindings for the teardown owner,
+    /// independently of the dispatch or a cancellable future.
+    pub(crate) fn encode(&self, entry: &'static str, encode: impl FnOnce(&mut wgpu::ComputePass<'_>)) {
         // A resource returned by an earlier invocation enrolls in the current
         // one on reuse. Repeated replay coalesces the same local registry entry.
         register_teardown(self.completion.clone());
@@ -308,17 +368,34 @@ impl Device {
             let _span = clumsy_kernels::profiling::fastrace::local::LocalSpan::enter_with_local_parent("wgpu.encode");
             let mut pending = self.completion.pending.borrow_mut();
             let batch = pending.get_or_insert_with(|| Pending {
+                pass: None,
                 encoder: self
                     .raw
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(entry) }),
-                passes: 0,
+                dispatches: 0,
             });
+            let record = |timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>| {
+                let descriptor = wgpu::ComputePassDescriptor {
+                    label: Some(entry),
+                    timestamp_writes,
+                };
+                if !self.passthrough || descriptor.timestamp_writes.is_some() {
+                    // Each trace sample must measure just its own dispatch.
+                    drop(batch.pass.take());
+                    encode(&mut batch.encoder.begin_compute_pass(&descriptor));
+                } else {
+                    let pass = batch
+                        .pass
+                        .get_or_insert_with(|| batch.encoder.begin_compute_pass(&descriptor).forget_lifetime());
+                    encode(pass);
+                }
+            };
             #[cfg(feature = "fastrace")]
-            self.trace_pass(entry, |writes| encode(&mut batch.encoder, writes));
+            self.trace_pass(entry, record);
             #[cfg(not(feature = "fastrace"))]
-            encode(&mut batch.encoder, None);
-            batch.passes += 1;
-            batch.passes == self.passes_per_submission
+            record(None);
+            batch.dispatches += 1;
+            batch.dispatches == self.dispatches_per_submission
         };
         if full {
             self.completion.submit([]);
@@ -328,6 +405,28 @@ impl Device {
     pub(crate) fn submit(&self, commands: impl IntoIterator<Item = wgpu::CommandBuffer>) {
         register_teardown(self.completion.clone());
         self.completion.submit(commands);
+    }
+
+    /// Queue writes precede all commands in the next submission. Only a fresh
+    /// allocation is known not to occur in an already encoded command. Bound
+    /// unsubmitted staging to one launch packet's worth across all such writes;
+    /// loading a whole model must not retain a second model in staging.
+    pub(crate) fn stage_fresh(&self, buffer: &Buffer, bytes: &[u8]) -> Result<bool> {
+        let staged = self.completion.staged_bytes.get();
+        if !self.passthrough || bytes.len() % 4 != 0 || bytes.len() > crate::dispatch::MAX_PACKET - staged {
+            return Ok(false);
+        }
+        self.check_error()?;
+        if !bytes.is_empty() {
+            #[cfg(feature = "fastrace")]
+            let _span = clumsy_kernels::profiling::fastrace::local::LocalSpan::enter_with_local_parent("wgpu.stage");
+            register_teardown(self.completion.clone());
+            self.completion.clean.set(false);
+            self.completion.staged_bytes.set(staged + bytes.len());
+            self.queue.write_buffer(&buffer.raw, 0, bytes);
+            self.check_error()?;
+        }
+        Ok(true)
     }
 
     pub(crate) fn write_buffer(&self, buffer: &wgpu::Buffer, offset: u64, bytes: &[u8]) -> Result<()> {
@@ -355,13 +454,42 @@ impl Device {
         Ok(value)
     }
 
-    pub(crate) async fn allocate(&self, spec: BufferSpec) -> Result<Buffer> {
+    /// Internal buffers, including the subgroup probe, start zeroed.
+    pub(crate) fn allocate(&self, spec: BufferSpec) -> impl Future<Output = Result<Buffer>> {
+        self.storage(spec, false)
+    }
+
+    /// SDK allocations are uninitialized. Keep padded tails zeroed and always
+    /// give stage_fresh new backing: its queue writes precede encoded readers.
+    pub(crate) fn allocate_uninitialized(&self, spec: BufferSpec) -> impl Future<Output = Result<Buffer>> {
+        let bytes = spec.bytes();
+        let reuse =
+            self.passthrough && bytes % 4 == 0 && bytes > crate::dispatch::MAX_PACKET && bytes <= MAX_IDLE_BYTES;
+        self.storage(spec, reuse)
+    }
+
+    async fn storage(&self, spec: BufferSpec, reuse: bool) -> Result<Buffer> {
         let limits = self.raw.limits();
         ensure!(
             spec.alignment() <= limits.min_storage_buffer_offset_alignment as usize,
             "WGPU allocation alignment exceeds the portable storage-buffer guarantee"
         );
         let padded = storage_size(spec.bytes(), &limits)?;
+        let recycle = if reuse {
+            let recycle = Rc::downgrade(&self.completion);
+            if let Some(raw) = self.completion.idle.borrow_mut().take(spec.bytes()) {
+                self.check_error()?;
+                return Ok(Buffer {
+                    raw,
+                    spec,
+                    padded,
+                    recycle,
+                });
+            }
+            recycle
+        } else {
+            Weak::new()
+        };
         let raw = self
             .checked(|| {
                 self.raw.create_buffer(&wgpu::BufferDescriptor {
@@ -372,9 +500,12 @@ impl Device {
                 })
             })
             .await?;
-        // WebGPU zero-initializes the physical allocation, including the private
-        // padded tail required by packed masked stores. Logical extent stays exact.
-        Ok(Buffer { raw, spec, padded })
+        Ok(Buffer {
+            raw,
+            spec,
+            padded,
+            recycle,
+        })
     }
 
     pub(crate) fn module(&self, name: &'static str, shaders: &'static Shaders) -> Result<Loaded> {
@@ -874,6 +1005,7 @@ pub(crate) mod tests {
                     workgroup_bytes: grants.workgroup_bytes,
                     float_controls: FloatControls::default(),
                     subgroups: Subgroups::default(),
+                    packed_dot4: false,
                     bf16_mma: None,
                 }
             );
@@ -882,6 +1014,25 @@ pub(crate) mod tests {
                 records.iter().all(|(_, record, count)| record + 1 == *count),
                 "{records:?}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan packed signed integer dots and the native Q8_0 MMQ record"]
+    fn packed_dot_device_compiles_the_q8_matrix_and_portable_records() -> Result<()> {
+        const DOT_PRODUCT_INPUT_4X8_BIT_PACKED: u32 = 6018;
+        let name = "clumsy_ggml_mmq64_q8_0";
+        let module = crate::ggml_module();
+        let shaders = catalogue::with_variant(&module, KEY, |_, variant| variant.and_then(|v| v.shaders()))
+            .context("the GGML module has no shaders")?;
+        let entry = shaders.entries.iter().find(|entry| entry.name == name).context(name)?;
+        for (features, enabled) in [("features=all", true), ("features=none", false)] {
+            let (grants, records) = compiled(crate::ggml_module(), &selected(features)?, &[name])?;
+            assert_eq!(grants.packed_dot4, enabled);
+            assert_eq!(records, [(name, usize::from(!enabled), 2)]);
+            let record = &entry.records[records[0].1];
+            assert_eq!(record.capabilities.contains(&DOT_PRODUCT_INPUT_4X8_BIT_PACKED), enabled);
         }
         Ok(())
     }
@@ -1063,7 +1214,7 @@ pub(crate) mod tests {
                     .await?,
             );
             let dispatch =
-                crate::dispatch::Dispatch::new(&device, pipeline, &[&output.raw], packet.bytes(), work).await?;
+                crate::dispatch::Dispatch::new(&device, pipeline, [&output.raw], packet.bytes(), work).await?;
             // SAFETY: private buffer, initialized guards and ordered access on one queue.
             let bytes = unsafe {
                 transfer::write(device.clone(), output.clone(), 0, vec![0; 67 * 4]).await?;
@@ -1147,20 +1298,18 @@ pub(crate) mod tests {
                 // SAFETY: this test exclusively owns the counters and orders all accesses on one queue.
                 unsafe { transfer::write(device.clone(), buffer.clone(), 0, vec![0; 4096]).await? };
                 let dispatch =
-                    crate::dispatch::Dispatch::new(&device, Rc::new(pipeline), &[&buffer.raw], &[0; 4], 1024).await?;
-                let limit = device.passes_per_submission;
-                for _ in 0..limit {
+                    crate::dispatch::Dispatch::new(&device, Rc::new(pipeline), [&buffer.raw], &[0; 4], 1024).await?;
+                let limit = device.dispatches_per_submission;
+                eprintln!("{features}: {limit} dispatches per submission");
+                for n in 1..=limit + 2 {
                     dispatch.run(&device)?;
+                    assert_eq!(
+                        device.completion.pending.borrow().as_ref().map_or(0, |b| b.dispatches),
+                        n % limit
+                    );
                 }
-                assert!(device.completion.pending.borrow().is_none());
-                dispatch.run(&device)?;
-                dispatch.run(&device)?;
-                assert_eq!(
-                    device.completion.pending.borrow().as_ref().map_or(0, |b| b.passes),
-                    2 % limit
-                );
-                // An aligned upload must overwrite both pending increments, not
-                // jump the queue and leave the first counter two ticks ahead.
+                // An aligned upload must overwrite both preceding increments,
+                // even if they are still pending.
                 // SAFETY: the counters are still private to this queue.
                 unsafe { transfer::write(device.clone(), buffer.clone(), 0, vec![0; 4]).await? };
                 assert!(device.completion.pending.borrow().is_none());
@@ -1193,10 +1342,109 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "requires a reserved hardware adapter"]
+    fn native_reuse_orders_old_readers_before_new_writers() -> Result<()> {
+        use clumsy_kernels::backend::Backend as _;
+
+        let mut device = Device::open(&selected("")?)?;
+        // Keep the first reader pending, submit with the next writer.
+        device.dispatches_per_submission = 2;
+        let device = Rc::new(device);
+        clumsy_runtime::block_on_bare(async {
+            let staged = crate::dispatch::MAX_PACKET;
+            for len in [staged, staged + 4] {
+                let spec = BufferSpec::new(Format::Dense(DType::U8), len, 1)?;
+                let input = Rc::new(crate::Wgpu::allocate(device.clone(), spec).await?);
+                let saved = Rc::new(device.allocate(spec).await?);
+                let zero = device.allocate(spec).await?;
+                let result = Rc::new(device.allocate(spec).await?);
+                // SAFETY: private input, initialized before any readers.
+                unsafe { transfer::write(device.clone(), input.clone(), 0, vec![0x5a; len]).await? };
+                transfer::byte_copy(&device, &input.raw, &saved.raw, len, 0, 0)
+                    .await?
+                    .run(&device)?;
+                let previous = input.raw.clone();
+                drop(input);
+
+                let next = crate::Wgpu::allocate(device.clone(), spec).await?;
+                let reuse = device.passthrough && len > staged;
+                assert_eq!(next.raw == previous, reuse);
+                transfer::byte_copy(&device, &zero.raw, &next.raw, len, 0, 0)
+                    .await?
+                    .run(&device)?;
+                transfer::byte_copy(&device, &next.raw, &result.raw, len, 0, 0)
+                    .await?
+                    .run(&device)?;
+                drop(next);
+                assert_eq!(device.completion.idle.borrow().bytes, if reuse { len } else { 0 });
+                // SAFETY: both copies fully initialize private outputs on this queue.
+                unsafe {
+                    assert_eq!(transfer::read(device.clone(), saved, 0..len).await?, vec![0x5a; len]);
+                    assert_eq!(transfer::read(device.clone(), result, 0..len).await?, vec![0; len]);
+                }
+                assert!(device.completion.idle.borrow().buffers.is_empty());
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires a reserved hardware adapter"]
+    fn native_fresh_uploads_share_the_next_submission() -> Result<()> {
+        use clumsy_kernels::backend::{
+            Access,
+            Adapter,
+            ErasedDevice,
+            Initialization,
+            ResourceView,
+        };
+        let owner = Adapter::<crate::Wgpu>::new(Device::open(&selected("")?)?);
+        let device = owner.device();
+        let spec = BufferSpec::new(Format::Dense(DType::U8), 4, 1)?;
+        clumsy_runtime::block_on_bare(async {
+            let input = device.allocate(spec).await?;
+            let output = device.allocate(spec).await?;
+            transfer::byte_copy(device, &input.raw, &output.raw, 4, 0, 0)
+                .await?
+                .run(device)?;
+            let fresh = owner.upload(spec, vec![1, 2, 3, 4]).await?;
+            let pass_open = device
+                .completion
+                .pending
+                .borrow()
+                .as_ref()
+                .is_some_and(|b| b.pass.is_some());
+            assert_eq!(pass_open, device.passthrough && device.dispatches_per_submission > 1);
+            let view = ResourceView::new(&*fresh, 0, 4, Access::Read, Initialization::Initialized)?;
+            // SAFETY: the fresh upload is the only writer, ordered before this read.
+            assert_eq!(unsafe { owner.readback(view).await? }, [1, 2, 3, 4]);
+            assert!(!device.completion.has_pending());
+            Ok::<_, anyhow::Error>(())
+        })?;
+
+        // Even with no dispatch and no surviving buffer handle, a fresh upload
+        // must enroll this device for teardown and outlive an older queue marker.
+        let mut runtime = Runtime::builder().backend(Backend::Poll).build()?;
+        runtime.block_on(async {
+            let older = device.complete();
+            drop(owner.upload(spec, vec![5; 4]).await?);
+            older.await?;
+            if device.passthrough {
+                assert!(device.completion.has_pending());
+                assert!(!device.completion.clean.get());
+            }
+            Ok::<_, anyhow::Error>(())
+        })?;
+        assert!(!device.completion.has_pending());
+        assert!(device.completion.clean.get());
+        device.check_error()
+    }
+
+    #[test]
+    #[ignore = "requires a reserved hardware adapter"]
     fn native_deferred_submission_fault_is_reported_once_after_drain() -> Result<()> {
         let mut device = Device::open(&selected("")?)?;
-        // Exercise a partial batch even on a driver that normally submits immediately.
-        device.passes_per_submission = 2;
+        // This fault needs a pending dispatch even in a single-dispatch build.
+        device.dispatches_per_submission = 2;
         clumsy_runtime::block_on_bare(async {
             let spec = BufferSpec::new(Format::Dense(DType::U8), 4, 1)?;
             let input = device.allocate(spec).await?;

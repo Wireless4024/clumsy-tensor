@@ -129,7 +129,8 @@ with Clumsy's software policy. Other functions retain their implementation and
 must pass the same artifact checks. F16, BF16, F64 and wide-integer Rust APIs
 remain available, but native shader capabilities are checked on live emitted
 operations; their presence in Compute does not enable Float16/Float64/Int64 in
-the portable shader record. The preferred [shader record](../docs/src/backends/spirv.md) enables `float16`, `subgroup` and `float64`; `--int64 native` also enables Int64.
+the portable shader record. See [shader records](../docs/src/backends/spirv.md#entry-records)
+for the preferred capabilities and the `--int64 native` option.
 
 ## Decimal and encoded storage
 

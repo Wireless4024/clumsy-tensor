@@ -266,6 +266,7 @@ impl Mtp {
                         &past,
                         history,
                         &rotary,
+                        &model.delta_mask,
                         c,
                         self.kind,
                         &mut |_, _| {},

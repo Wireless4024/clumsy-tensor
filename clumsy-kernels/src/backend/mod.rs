@@ -153,6 +153,18 @@ pub unsafe trait Backend: Sized + 'static {
     fn allocate(device: Rc<Self::Device>, spec: BufferSpec) -> impl Future<Output = Result<Self::Buffer>> + 'static;
     fn buffer_spec(buffer: &Self::Buffer) -> BufferSpec;
 
+    /// Initialize a fresh buffer before publication. The provider may order this
+    /// copy with its first consumer; cancellation and staging obey [`Self::write`].
+    /// # Safety
+    /// The allocation has never been exposed or used. `bytes` covers it exactly.
+    unsafe fn write_fresh(
+        device: Rc<Self::Device>,
+        buffer: Rc<Self::Buffer>,
+        bytes: Vec<u8>,
+    ) -> impl Future<Output = Result<()>> + 'static {
+        // SAFETY: the entire unpublished allocation is exclusively writable.
+        unsafe { Self::write(device, buffer, 0, bytes) }
+    }
     /// Copies owned bytes into an already checked byte range. Completion may be
     /// asynchronous. No borrowed host staging is left with the device.
     /// # Safety

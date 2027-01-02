@@ -373,6 +373,48 @@ impl PackedProduct {
         matrix_tiles(format)
     }
 
+    /// Two-pass shader recipe: one logical subgroup per pack workgroup,
+    /// followed by MMVQ or the whole-K tile common to all matrix formats.
+    /// Decline if the padded activation cannot fit one shader binding.
+    /// Check both entries against the device and its published shader records
+    /// before committing to physical weight reconstruction.
+    #[cfg(clumsy_host)]
+    pub fn prepare_shader<T: Scalar>(
+        format: QuantizedFormat,
+        reconstruction: DType,
+        a: &QuantizedMatmulArgs<T>,
+        axes: &[u64],
+        binding_limit: usize,
+    ) -> Result<Option<Self>, LaunchError> {
+        fn work(a: &ProductArgs) -> Result<u64, LaunchError> {
+            Ok(u64::from(a.workgroup_count) * u64::from(a.workgroup_size))
+        }
+
+        let recipe = if a.m >= MMQ_MIN_ROWS {
+            PackedRecipe::Mmq { rows: 64, tokens: 32 }
+        } else if let Some(recipe) = Self::vector_recipe(format, a.m, a.k) {
+            recipe
+        } else {
+            return Ok(None);
+        };
+        let Some(batch) = Self::validate(format, reconstruction, a, axes, None)? else {
+            return Ok(None);
+        };
+        let Some(mut product) = Self::prepare_validated(format, a, axes, None, batch, recipe, Some(binding_limit))?
+        else {
+            return Ok(None);
+        };
+        let groups = pack_subgroups(product.layout, product.scratch_bytes);
+        product.geometry.pack = Geometry {
+            workgroup_count: groups.min(u64::from(u32::MAX)) as u32,
+            workgroup_size: 32,
+            shared: 0,
+        };
+        product.pack = product.pack.with_admission(Some(work));
+        product.multiply = product.multiply.with_admission(Some(work));
+        Ok(Some(product))
+    }
+
     /// Preferred MMVQ specialization, without the ordinary multi-group F32
     /// fallback restriction. Explicit preparation still validates the invocation.
     #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
@@ -431,7 +473,7 @@ impl PackedProduct {
         gpu: Option<&Gpu>,
         mode: MmqMode,
     ) -> Result<Option<Self>, LaunchError> {
-        let Some((rank, batches)) = Self::validate(format, reconstruction, a, axes, gpu)? else {
+        let Some(batch) = Self::validate(format, reconstruction, a, axes, gpu)? else {
             return Ok(None);
         };
         let recipe = if a.m >= MMQ_MIN_ROWS
@@ -490,7 +532,7 @@ impl PackedProduct {
             };
             recipe
         };
-        Self::prepare_validated(format, a, axes, gpu, rank, batches, recipe)
+        Self::prepare_validated(format, a, axes, gpu, batch, recipe, None)
     }
 
     /// Prepare one legal specialization without shape or occupancy preferences.
@@ -506,10 +548,10 @@ impl PackedProduct {
         gpu: Option<&Gpu>,
         recipe: PackedRecipe,
     ) -> Result<Option<Self>, LaunchError> {
-        let Some((rank, batches)) = Self::validate(format, reconstruction, a, axes, gpu)? else {
+        let Some(batch) = Self::validate(format, reconstruction, a, axes, gpu)? else {
             return Ok(None);
         };
-        Self::prepare_validated(format, a, axes, gpu, rank, batches, recipe)
+        Self::prepare_validated(format, a, axes, gpu, batch, recipe, None)
     }
 
     #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
@@ -557,9 +599,9 @@ impl PackedProduct {
         a: &QuantizedMatmulArgs<T>,
         axes: &[u64],
         gpu: Option<&Gpu>,
-        rank: usize,
-        batches: u64,
+        (rank, batches): (usize, u64),
         recipe: PackedRecipe,
+        binding_limit: Option<usize>,
     ) -> Result<Option<Self>, LaunchError> {
         let mut matmul32 = None;
         let mut parts = 1;
@@ -647,8 +689,13 @@ impl PackedProduct {
         };
         let pack_bytes = layout
             .bytes(a.m as usize, a.k as usize, batches as usize)
-            .filter(|&n| n <= isize::MAX as usize)
-            .ok_or(LaunchError::ArithmeticOverflow)?;
+            .filter(|&n| n <= isize::MAX as usize);
+        if let Some(limit) = binding_limit
+            && pack_bytes.is_none_or(|bytes| bytes > limit)
+        {
+            return Ok(None);
+        }
+        let pack_bytes = pack_bytes.ok_or(LaunchError::ArithmeticOverflow)?;
         // MMVQ packs depend on the activation, not the weight format. Matrix
         // recipes use different activation scaling and need separate scratch.
         // Every stage overwrites its live output/partial slots; repeated dispatch
@@ -668,13 +715,7 @@ impl PackedProduct {
             workgroup_size,
             shared,
         };
-        let pack_subgroups = (pack_bytes
-            / size_of::<Q8Block>()
-            / if matches!(layout, OperandLayout::Matrix(_)) {
-                4
-            } else {
-                1
-            }) as u64;
+        let pack_subgroups = pack_subgroups(layout, pack_bytes);
         let finish_grid = if matches!(recipe, PackedRecipe::StreamK { .. }) {
             u64::from(matmul32.as_ref().unwrap().tiles)
         } else {
@@ -757,6 +798,16 @@ impl PackedProduct {
             )
         })
     }
+}
+
+#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+fn pack_subgroups(layout: OperandLayout, bytes: usize) -> u64 {
+    let blocks = if matches!(layout, OperandLayout::Matrix(_)) {
+        4
+    } else {
+        1
+    };
+    (bytes / size_of::<Q8Block>() / blocks) as u64
 }
 
 #[clumsy_compute::kernel(launch=plan, shader_workgroup=[32,1,1])]

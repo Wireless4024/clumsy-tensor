@@ -595,6 +595,24 @@ fn vector_rows_match_general_pack_with_zero_k_padding() {
     }
 }
 #[test]
+fn shader_pack_fits_one_host_binding_before_committing_to_mmq() {
+    use clumsy_kernels_ggml::PackedProduct;
+
+    // On a 32-bit host four or five bindings leave 29 bits for offsets.
+    // K=32 pads to 512, even though the same activation row is broadcast.
+    let plan = |rows, limit| {
+        let mut a = typed_packet::<BF16>(rows, 1, 32, 1);
+        a.lhs_strides[0] = 0;
+        PackedProduct::prepare_shader(QuantizedFormat::Q8_0, DType::F32, &a, &[1, 0, 0], limit).unwrap()
+    };
+    let limit = (1 << 29) - 1;
+    let rows = limit / 576;
+    assert_eq!(plan(rows, limit).unwrap().scratch_bytes, rows * 576);
+    assert!(plan(rows + 1, limit).is_none());
+    assert!(plan(4_000_000, limit).is_none()); // Exceeds isize::MAX on wasm32.
+}
+
+#[test]
 fn hip_mmq_pack_bounds_global_x_without_allocating_the_batch() {
     let k = 512 << 20;
     let a = typed_packet::<BF16>(32, 1, k, 1);

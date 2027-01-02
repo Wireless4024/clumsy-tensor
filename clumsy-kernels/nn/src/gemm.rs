@@ -28,6 +28,8 @@ pub mod packed;
     clumsy_cuda_cap = "mma_m16n8k8_tf32"
 ))]
 pub mod reduced;
+#[cfg(any(clumsy_host, clumsy_spirv))]
+mod shader_vector;
 #[cfg(not(clumsy_spirv))]
 pub mod vector;
 
@@ -76,6 +78,8 @@ pub use epilogue::Bf16Args;
 use epilogue::Packet;
 #[cfg(not(clumsy_spirv))]
 pub use fp8::*;
+#[cfg(any(clumsy_host, clumsy_spirv))]
+pub use shader_vector::clumsy_gemv_shader_bf16;
 
 const SMALL: usize = 32;
 const LARGE: usize = 64;
@@ -1011,7 +1015,7 @@ pub unsafe fn product<
                 let stored = epilogue.apply(*acc, at);
                 #[cfg(clumsy_spirv)]
                 if shader_pairs::<D>(TILE_M, TILE_N) {
-                    // The cooperative step returns four adjacent columns per
+                    // The cooperative tile returns four adjacent columns per
                     // invocation. Own complete words: masked half stores need
                     // device-scope atomics under the Vulkan memory model.
                     let store_pair = |cell| {
