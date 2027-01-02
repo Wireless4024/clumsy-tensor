@@ -190,9 +190,9 @@ The builder lowers one optimized module once per record. Compute code asks
 capability, the pass answers with a constant, and the side not taken folds
 away. Both `spirv` and `cargo xtask spirv` accept `--int64 software|native`.
 The default, `software`, lowers U64/I64 through U32 words and rejects any emitted
-record requiring Int64. The preferred record still enables `float16`, `subgroup`
-and `float64`, and declares what its floats keep as described below. Explicit
-`--int64 native` also enables native Int64 in that record. A shader that then asks nothing
+record requiring Int64. The preferred record enables `float16`, `subgroup`,
+`float64` and `dot4` (packed signed 4×8-bit dot products). Explicit
+`--int64 native` also enables Int64 in that record. A shader that then asks nothing
 optional is the entry's only record, as a contiguous entry that computes in
 no float is: an integer cast, a selection or `identity`. Otherwise the portable
 lowering follows as the last record, `<entry>.1.spv`, for a device that
@@ -1138,6 +1138,10 @@ unary, binary, ternary, data, nn, optim, reduce, indexing, conv, ggml and transf
 entries such as `clumsy_abs_i64_contiguous`, `clumsy_cast_f32_f16`,
 `clumsy_dropout_f32` and `clumsy_delta_conv4_bf16`. Name the tests to run, as the
 subgroup command below does, or build those entries into the same directory first.
+For passthrough tests, check the selected adapter against the prerequisites in
+each test's `#[ignore]` before running it. The tiled GGML test needs Vulkan
+`shaderIntegerDotProduct` as well as 48 KiB of workgroup storage and matching
+float controls. These tests bypass the provider's record selection.
 
 Use the agreed lock file for the physical GPU selected by the test; the CUDA-0
 path above is an example for a card shared with that Clumsy execution owner.

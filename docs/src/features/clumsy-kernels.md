@@ -440,7 +440,11 @@ even when other workers have already written valid blocks.
 For [Tensor WGPU inference](clumsy-tensor.md#matmul-routes), `PackedProduct::prepare_shader`
 selects the vector pack and MMVQ for one to seven activation rows. From eight
 rows it selects the matching matrix pack and whole-K 64×32 MMQ. Both routes
-accept all thirteen formats. The temporary Q8 activation blocks are **not**
+accept all thirteen formats. Only MMQ uses packed signed integer dots on
+[supporting Vulkan devices](../backends/wgpu.md#shader-ownership-and-extension).
+MMVQ, portable SPIR-V and WGSL use word arithmetic.
+
+The temporary Q8 activation blocks are **not**
 Q8_0 weight blocks. The vector layout includes a sum and takes 36 bytes per
 32 values; the matrix layout takes 144 bytes per 128. Both pad K to 512.
 

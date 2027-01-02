@@ -85,8 +85,8 @@ impl Int64Policy {
 
     fn preferred(self) -> &'static str {
         match self {
-            Self::Software => "float16;subgroup;float64",
-            Self::Native => "float16;int64;subgroup;float64",
+            Self::Software => "float16;subgroup;float64;dot4",
+            Self::Native => "float16;int64;subgroup;float64;dot4",
         }
     }
 }
@@ -2909,7 +2909,10 @@ impl Family<'_> {
         capture(
             llvm.command("llc")
                 .args(["-O0", "-filetype=obj"])
-                .arg("--spirv-ext=+SPV_KHR_vulkan_memory_model,+SPV_KHR_bfloat16,+SPV_KHR_cooperative_matrix")
+                .arg(concat!(
+                    "--spirv-ext=+SPV_KHR_vulkan_memory_model,+SPV_KHR_bfloat16,",
+                    "+SPV_KHR_cooperative_matrix,+SPV_KHR_integer_dot_product"
+                ))
                 .arg(format!("-mtriple={SHADER}"))
                 .arg(&lowered)
                 .arg("-o")
@@ -3073,7 +3076,7 @@ mod tests {
         ] {
             let policy = Cli::try_parse_from(arguments).unwrap().build.int64;
             assert_eq!(policy, expected);
-            for capability in ["float16", "float64", "subgroup"] {
+            for capability in ["float16", "float64", "subgroup", "dot4"] {
                 assert!(policy.preferred().split(';').any(|name| name == capability));
             }
             assert_eq!(

@@ -1005,6 +1005,7 @@ pub(crate) mod tests {
                     workgroup_bytes: grants.workgroup_bytes,
                     float_controls: FloatControls::default(),
                     subgroups: Subgroups::default(),
+                    packed_dot4: false,
                     bf16_mma: None,
                 }
             );
@@ -1013,6 +1014,25 @@ pub(crate) mod tests {
                 records.iter().all(|(_, record, count)| record + 1 == *count),
                 "{records:?}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan packed signed integer dots and the native Q8_0 MMQ record"]
+    fn packed_dot_device_compiles_the_q8_matrix_and_portable_records() -> Result<()> {
+        const DOT_PRODUCT_INPUT_4X8_BIT_PACKED: u32 = 6018;
+        let name = "clumsy_ggml_mmq64_q8_0";
+        let module = crate::ggml_module();
+        let shaders = catalogue::with_variant(&module, KEY, |_, variant| variant.and_then(|v| v.shaders()))
+            .context("the GGML module has no shaders")?;
+        let entry = shaders.entries.iter().find(|entry| entry.name == name).context(name)?;
+        for (features, enabled) in [("features=all", true), ("features=none", false)] {
+            let (grants, records) = compiled(crate::ggml_module(), &selected(features)?, &[name])?;
+            assert_eq!(grants.packed_dot4, enabled);
+            assert_eq!(records, [(name, usize::from(!enabled), 2)]);
+            let record = &entry.records[records[0].1];
+            assert_eq!(record.capabilities.contains(&DOT_PRODUCT_INPUT_4X8_BIT_PACKED), enabled);
         }
         Ok(())
     }

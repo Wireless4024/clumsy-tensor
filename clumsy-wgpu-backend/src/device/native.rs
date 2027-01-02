@@ -57,6 +57,37 @@ fn vulkan_version(adapter: &wgpu::Adapter) -> Option<u32> {
     Some(adapter.physical_device_capabilities().properties().api_version)
 }
 
+/// wgpu-hal enables shaderIntegerDotProduct whenever supported, for both
+/// ordinary and cooperative devices. Before 1.3 it also needs the extension
+/// on the opened device. Packed operands need no shaderInt8 feature.
+fn packed_dot4(adapter: &wgpu::Adapter, device: &wgpu::Device) -> bool {
+    use ash::vk;
+    let core = vulkan_version(adapter).is_some_and(|version| version >= VULKAN_1_3);
+    // SAFETY: only borrow the Vulkan handles for the feature query.
+    let Some(hal) = (unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }) else {
+        return false;
+    };
+    let instance = hal.shared_instance();
+    if instance.instance_api_version() < VULKAN_1_1
+        || !(core
+            || hal
+                .enabled_device_extensions()
+                .contains(&ash::khr::shader_integer_dot_product::NAME))
+    {
+        return false;
+    }
+    let mut dot = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default();
+    // SAFETY: the instance supports this query, and the extension or core
+    // version permits the live feature structure on the chain.
+    unsafe {
+        instance.raw_instance().get_physical_device_features2(
+            hal.raw_physical_device(),
+            &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut dot),
+        );
+    }
+    dot.shader_integer_dot_product == vk::TRUE
+}
+
 /// Read `properties` from the physical device behind a Vulkan adapter, whose
 /// properties WGPU does not keep. `core` is the device version that made the
 /// structure core. False, with the structure as it was, for an adapter that
@@ -323,6 +354,7 @@ impl Device {
         };
         let grants = Grants {
             bf16_mma,
+            packed_dot4: passthrough && optional && packed_dot4(&adapter, &raw),
             features: raw.features(),
             workgroup_bytes: raw.limits().max_compute_workgroup_storage_size,
             float_controls,

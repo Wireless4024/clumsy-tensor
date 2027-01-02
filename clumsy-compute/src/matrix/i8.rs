@@ -60,6 +60,18 @@ mod m16n8 {
     #[cfg(not(all(clumsy_cuda, target_feature = "sm_80")))]
     pub type B = [[u32; 8]; 2];
 
+    // Keep packed shader dots on the matrix tile: adjacent cells reuse the
+    // same words. The streaming vector product is faster with its own dot.
+    #[cfg(not(all(clumsy_cuda, target_feature = "sm_80")))]
+    #[inline(always)]
+    fn dot4(a: u32, b: u32, c: i32) -> i32 {
+        #[cfg(clumsy_spirv)]
+        if crate::spirv::native(crate::spirv::Native::Dot4) {
+            return crate::spirv::dot4(a, b, c);
+        }
+        crate::encoding::ggml::vecdot::dot4(a, b, c)
+    }
+
     impl I8Tile<8> {
         #[inline(always)]
         pub(crate) fn cell(&self, i: u32) -> (u32, u32) {
@@ -85,7 +97,7 @@ mod m16n8 {
             #[cfg(not(all(clumsy_cuda, target_feature = "sm_80")))]
             core::array::from_fn(|i| {
                 let (r, t) = self.cell(i as u32);
-                (0..4).fold(0, |c, k| crate::encoding::ggml::vecdot::dot4(a(r, k), b(t, k), c))
+                (0..4).fold(0, |c, k| dot4(a(r, k), b(t, k), c))
             })
         }
         /// Load A once for reuse across adjacent B tiles. Native A rows are 16-byte-aligned shared memory.
@@ -121,11 +133,7 @@ mod m16n8 {
             }
             .map(|v| v as i32);
             #[cfg(not(all(clumsy_cuda, target_feature = "sm_80")))]
-            core::array::from_fn(|i| {
-                (0..8).fold(0, |s, k| {
-                    crate::encoding::ggml::vecdot::dot4(a[i / 2][k], b[i % 2][k], s)
-                })
-            })
+            core::array::from_fn(|i| (0..8).fold(0, |s, k| dot4(a[i / 2][k], b[i % 2][k], s)))
         }
         /// Multiply one 16-value half of a K32 fragment pair. Both halves can
         /// share the aligned matrix load even when their weight scales differ.
@@ -137,11 +145,7 @@ mod m16n8 {
             }
             .map(|v| v as i32);
             #[cfg(not(all(clumsy_cuda, target_feature = "sm_80")))]
-            core::array::from_fn(|i| {
-                (4 * h..4 * h + 4).fold(0, |s, k| {
-                    crate::encoding::ggml::vecdot::dot4(a[i / 2][k], b[i % 2][k], s)
-                })
-            })
+            core::array::from_fn(|i| (4 * h..4 * h + 4).fold(0, |s, k| dot4(a[i / 2][k], b[i % 2][k], s)))
         }
     }
 }

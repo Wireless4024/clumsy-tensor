@@ -805,7 +805,15 @@ A record that declares an optional capability loads only on a device that
 grants the matching feature, and one that declares a float-controls execution
 mode only where the Vulkan driver reports that it honors the mode for that
 float width; the provider reads those properties from Vulkan, since WGPU keeps
-none. A [BF16 cooperative matrix](spirv.md#bf16-cooperative-matrices) needs
+none.
+
+Packed signed dot products (`SPV_KHR_integer_dot_product`) require
+`shaderIntegerDotProduct` and, before Vulkan 1.3, the enabled device extension
+`VK_KHR_shader_integer_dot_product`. The operands are packed words, so no
+`shaderInt8` feature is needed. With `features=none` or without this grant,
+[GGML MMQ](../features/clumsy-kernels.md#ggml-shader-entries) uses its portable record.
+
+A [BF16 cooperative matrix](spirv.md#bf16-cooperative-matrices) needs
 WGPU's experimental cooperative matrix feature, `VK_KHR_cooperative_matrix`,
 the Vulkan memory model and `VK_KHR_shader_bfloat16` enabled on the same
 logical device. The provider checks the exact compute-stage subgroup tile,

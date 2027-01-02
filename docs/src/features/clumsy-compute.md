@@ -577,6 +577,9 @@ shader can do:
 
 - U32 and F32 are the baseline. The supported F32 math leaves are shader
   instructions whatever the variant, policy or `vendor-math` setting.
+- A `dot4` record multiplies four signed byte pairs per packed word with
+  `OpSDot` and adds the result to the I32 accumulator without saturation.
+  [GGML matrix tiles](clumsy-kernels.md#ggml-shader-entries) use this path.
 - F16 and BF16 are stored packed and computed in F32 through a software
   codec. A record lowered for `float16` computes F16 `Add`, `Sub` and `Mul` in
   half precision.

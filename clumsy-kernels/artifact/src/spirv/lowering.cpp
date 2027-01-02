@@ -62,7 +62,8 @@ constexpr unsigned NativeFloat16 = 0;
 constexpr unsigned NativeInt64 = 1;
 constexpr unsigned NativeSubgroup = 2;
 constexpr unsigned NativeFloat64 = 3;
-constexpr unsigned NativeCount = 4;
+constexpr unsigned NativeDot4 = 4;
+constexpr unsigned NativeCount = 5;
 
 // #[kernel] emits these retained constants beside its generated wrappers.
 // Decode their values through LLVM's data layout, including Rust's byte-array
@@ -149,7 +150,7 @@ std::optional<uint32_t> nativeOf(StringRef Name, StringRef Pass) {
   if (!Name.consume_front("<native=") || !Name.consume_back(">"))
     return std::nullopt;
   uint32_t Native = 0;
-  SmallVector<StringRef, 4> Features;
+  SmallVector<StringRef, NativeCount> Features;
   Name.split(Features, ';', -1, false);
   for (StringRef Feature : Features) {
     auto Code = StringSwitch<std::optional<unsigned>>(Feature)
@@ -157,6 +158,7 @@ std::optional<uint32_t> nativeOf(StringRef Name, StringRef Pass) {
         .Case("int64", NativeInt64)
         .Case("subgroup", NativeSubgroup)
         .Case("float64", NativeFloat64)
+        .Case("dot4", NativeDot4)
         .Default(std::nullopt);
     if (!Code) return std::nullopt;
     Native |= 1u << *Code;

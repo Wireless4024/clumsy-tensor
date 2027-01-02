@@ -51,6 +51,7 @@ unsafe extern "C" {
     fn __clumsy_spv_is_aligned(pointer: *const u8, alignment: u32) -> bool;
     fn __clumsy_spv_packet_offset(pointer: *const u8, bytes: u32) -> u32;
     fn __clumsy_spv_native(feature: u32) -> bool;
+    fn __clumsy_spv_dot4(a: u32, b: u32, c: i32) -> i32;
     fn __clumsy_spv_workgroup_ptr(site: *mut u8, bytes: u32) -> *mut u8;
     fn __clumsy_spv_workgroup_barrier();
     fn __clumsy_spv_index_below(index: u32, count: u32) -> u32;
@@ -207,6 +208,8 @@ pub(crate) enum Native {
     /// Hardware subgroup operations in the compute stage, with complete
     /// 32-lane segments: see [`subgroup`](crate::subgroup).
     Subgroup = 2,
+    /// Signed dot product of two words of four packed bytes.
+    Dot4 = 4,
 }
 
 /// Whether the record being built uses `feature`. The artifact pass replaces
@@ -217,6 +220,12 @@ pub(crate) fn native(feature: Native) -> bool {
     // SAFETY: the marker has no definition and no effect; the pass consumes
     // every call before anything could run it.
     unsafe { __clumsy_spv_native(feature as u32) }
+}
+
+#[inline(always)]
+pub(crate) fn dot4(a: u32, b: u32, c: i32) -> i32 {
+    // SAFETY: the leaf operates on integer values only.
+    unsafe { __clumsy_spv_dot4(a, b, c) }
 }
 
 #[inline(always)]

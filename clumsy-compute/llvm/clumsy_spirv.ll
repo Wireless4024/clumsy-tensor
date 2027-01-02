@@ -276,6 +276,14 @@ declare i32 @__clumsy_spv_workgroup_size_x()
 declare i32 @__clumsy_spv_workgroup_size_y()
 declare i32 @__clumsy_spv_workgroup_size_z()
 
+; LLVM takes the accumulator first. OpSDot operates on the packed words
+; directly and the following integer add is not saturating.
+declare i32 @llvm.spv.dot4add.i8packed(i32, i32, i32)
+define i32 @__clumsy_spv_dot4(i32 %a, i32 %b, i32 %c) alwaysinline {
+  %sum = call i32 @llvm.spv.dot4add.i8packed(i32 %c, i32 %a, i32 %b)
+  ret i32 %sum
+}
+
 ; Workgroup rendezvous that also orders workgroup-memory accesses. The leaf
 ; carries the intrinsic's convergence, so a call is never duplicated into paths
 ; that only some invocations take, inlined or not. LLVM declares the intrinsic
